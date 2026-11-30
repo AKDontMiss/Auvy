@@ -1,6 +1,8 @@
 import 'package:auvy/services/listening_policy.dart';
 import 'dart:async';
 import 'package:flutter/material.dart';
+import 'package:auvy/logic/song_details_completion.dart';
+import 'package:auvy/presentation/theme/auvy_tokens.dart';
 import 'package:auvy/logic/media_kind.dart';
 import 'package:auvy/presentation/widgets/spoken_word_nav.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -8,7 +10,6 @@ import 'package:auvy/data/dummy_data.dart';
 import 'package:auvy/presentation/widgets/explicit_badge.dart';
 import 'package:auvy/providers/player_provider.dart';
 import 'package:auvy/providers/listen_together_provider.dart';
-import 'package:auvy/presentation/widgets/dynamic_background.dart';
 import 'package:auvy/providers/theme_provider.dart';
 import 'package:auvy/services/haptic_service.dart';
 import 'package:auvy/logic/audio_cache_manager.dart';
@@ -20,6 +21,11 @@ import 'package:auvy/presentation/widgets/animated_toast.dart';
 import 'package:auvy/providers/conform_provider.dart';
 import 'package:auvy/providers/density_provider.dart';
 import 'package:auvy/presentation/widgets/playing_equalizer.dart';
+import 'package:auvy/presentation/desktop/desktop_hover.dart';
+import 'package:auvy/presentation/desktop/desktop_shell.dart';
+import 'package:auvy/presentation/theme/accent_tones.dart';
+import 'package:auvy/presentation/widgets/queue_pull.dart';
+import 'package:auvy/providers/search_provider.dart';
 
 // Fixed row metrics — the initial auto-scroll offset math depends on these.
 const double _kTileHeight = 64.0;
@@ -31,7 +37,10 @@ const double _kSheetRadius = 28.0;
 /// the card. A function rather than a constant, because these hand-built rows follow
 /// Appearance → List spacing through it.
 EdgeInsets get _kTileInset => EdgeInsets.symmetric(
-    horizontal: 12, vertical: 2 + densityNow.rowVerticalPadding / 2);
+    horizontal: 14, vertical: 3 + densityNow.rowVerticalPadding / 2);
+
+/// The Autoplay row's marker in the list (Flow's endless-radio row).
+const String _autoplayRow = 'Autoplay';
 
 class QueueSheet extends ConsumerStatefulWidget {
   /// The DraggableScrollableSheet's controller, when hosted in one. A
@@ -52,7 +61,19 @@ class QueueSheet extends ConsumerStatefulWidget {
   /// Drag below this and releasing dismisses instead of snapping back.
   static const double minSize = 0.4;
 
-  const QueueSheet({super.key, this.scrollController, this.sheetController});
+  /// Flow's pull-up host inside the player (see queue_pull.dart). When set,
+  /// the header and the list's top edge drive the pull (Flow's drag handle
+  /// and nested scroll), the host clips the corners, and the header keeps
+  /// clear of the status bar.
+  final QueuePull? pull;
+
+  /// Shown in a pane rather than a sheet (the computer's side pane): no grab
+  /// handle, and a drag on the header moves nothing (a sheet's drag would
+  /// close the page the pane is on).
+  final bool embedded;
+
+  const QueueSheet(
+      {super.key, this.scrollController, this.sheetController, this.pull, this.embedded = false});
 
   @override
   ConsumerState<QueueSheet> createState() => _QueueSheetState();
@@ -68,6 +89,44 @@ class _QueueSheetState extends ConsumerState<QueueSheet> {
   // One-shot guard: drag events keep arriving during the sheet's exit
   // animation — a second pop here would dismiss the PLAYER underneath too.
   bool _dismissing = false;
+
+  /// Pixels the current header drag has moved the pulled sheet.
+  double _headerDrag = 0;
+
+  /// The list's share of a pull: pixels it has moved the sheet this drag.
+  double _listPull = 0;
+  bool _listPulling = false;
+
+  /// Flow's nested scroll for the pulled sheet: dragging down past the
+  /// list's top moves the sheet down, and while the sheet is part-way the
+  /// list gives an upward drag to the sheet first. The release settles it.
+  bool _onPullScroll(ScrollNotification n) {
+    final pull = widget.pull;
+    if (pull == null) return false;
+    if (n is OverscrollNotification && n.dragDetails != null && n.overscroll < 0) {
+      if (!_listPulling) {
+        _listPulling = true;
+        _listPull = 0;
+        pull.claim();
+      }
+      _listPull += -n.overscroll;
+      pull.dragBy(-n.overscroll);
+    } else if (n is ScrollUpdateNotification &&
+        n.dragDetails != null &&
+        _listPulling &&
+        (n.scrollDelta ?? 0) > 0 &&
+        pull.offset.value > 0) {
+      // Finger back up while the sheet is lowered: the sheet rises first.
+      final d = n.scrollDelta!;
+      _listPull -= d;
+      pull.dragBy(-d);
+      if (_scrollController.hasClients) _scrollController.jumpTo(0);
+    } else if (n is ScrollEndNotification && _listPulling) {
+      _listPulling = false;
+      pull.settle(n.dragDetails?.primaryVelocity ?? 0, _listPull);
+    }
+    return false;
+  }
 
   ScrollController get _scrollController =>
       widget.scrollController ?? (_ownedController ??= ScrollController());
@@ -89,9 +148,12 @@ class _QueueSheetState extends ConsumerState<QueueSheet> {
     final isShuffle     = ref.watch(playerProvider.select((ps) => ps.isShuffle));
     final history       = ref.watch(playerProvider.select((ps) => ps.history));
     final historyCursor = ref.watch(playerProvider.select((ps) => ps.historyCursor));
-    final contextTitle  = ref.watch(playerProvider.select((ps) => ps.contextTitle));
     final isPlaying     = ref.watch(playerProvider.select((ps) => ps.isPlaying));
 
+    // Songs that came without a length (some feeds give none) are looked up
+    // in one batch, so every row shows one.
+    askQueueLengths(ProviderScope.containerOf(context, listen: false),
+        [?currentSong, ...queue, ...history.take(15)]);
     final notifier = ref.read(playerProvider.notifier);
     final themeColor = ref.watch(themeProvider);
     final lastRemoved = ref.watch(lastRemovedItemProvider);
@@ -114,8 +176,7 @@ class _QueueSheetState extends ConsumerState<QueueSheet> {
 
       // After Previous, the tracks stepped back over play next (see
       // PlayerState.historyAhead), so they are listed as upcoming, and Recently
-      // Played starts below the track playing. They used to be listed as played,
-      // while Next went to them.
+      // Played starts below the track playing, as Next goes to them.
       final ahead = (historyCursor > 0 && historyCursor < history.length)
           ? history.sublist(0, historyCursor).reversed.where((s) => s.id != currentId).toList()
           : const <Song>[];
@@ -134,15 +195,15 @@ class _QueueSheetState extends ConsumerState<QueueSheet> {
       }
 
       final historyItems = distinctHistory.take(15).toList().reversed.toList();
+      // One continuous list, as Flow's queue is: what played, what is playing
+      // (its own colour) and what comes next, with no headers between them.
       if (historyItems.isNotEmpty) {
-        displayItems.add({'item': "Recently Played", 'realIdx': -1, 'zone': 'header'});
         for (final song in historyItems) {
           displayItems.add({'item': song, 'realIdx': -2, 'zone': 'history'});
         }
       }
 
       // Current track, always shown (even when history is empty).
-      displayItems.add({'item': "Now Playing", 'realIdx': -1, 'zone': 'header'});
       displayItems.add({'item': currentSong, 'realIdx': -3, 'zone': 'current'});
 
       // Upcoming
@@ -152,27 +213,26 @@ class _QueueSheetState extends ConsumerState<QueueSheet> {
       upcomingCount = ahead.length + safeUser.length + safeContext.length + safeAuto.length;
 
       if (ahead.isNotEmpty) {
-        displayItems.add({'item': "Playing Next", 'realIdx': -1, 'zone': 'header'});
         for (final s in ahead) {
           displayItems.add({'item': s, 'realIdx': -2, 'zone': 'ahead'});
         }
       }
       if (safeUser.isNotEmpty) {
-        displayItems.add({'item': "Next in Queue", 'realIdx': -1, 'zone': 'header'});
         for (final s in safeUser) {
           displayItems.add({'item': s, 'realIdx': queue.indexOf(s), 'zone': 'upcoming'});
         }
       }
       if (safeContext.isNotEmpty) {
-        displayItems.add({'item': contextTitle ?? "Playing From", 'realIdx': -1, 'zone': 'header'});
         for (final s in safeContext) {
           displayItems.add({'item': s, 'realIdx': queue.indexOf(s), 'zone': 'upcoming'});
         }
       }
-      if (safeAuto.isNotEmpty) {
-        displayItems.add({'item': "Autoplay", 'realIdx': -1, 'zone': 'header'});
+      // Flow's endless-radio row: Autoplay with its switch, then the songs it
+      // added, each marked as such.
+      displayItems.add({'item': _autoplayRow, 'realIdx': -1, 'zone': 'header'});
+      if (safeAuto.isNotEmpty && ListeningPolicy.autoplay) {
         for (final s in safeAuto) {
-          displayItems.add({'item': s, 'realIdx': queue.indexOf(s), 'zone': 'upcoming'});
+          displayItems.add({'item': s, 'realIdx': queue.indexOf(s), 'zone': 'auto'});
         }
       }
     }
@@ -185,8 +245,8 @@ class _QueueSheetState extends ConsumerState<QueueSheet> {
           if (item['zone'] == 'current') break;
           offset += item['zone'] == 'header' ? _kHeaderHeight : _kTileHeight;
         }
-        // Land with the current track's header just below the sheet header.
-        offset = (offset - _kHeaderHeight).clamp(0.0, double.infinity);
+        // Land with one played row above the playing one.
+        offset = (offset - _kTileHeight).clamp(0.0, double.infinity);
         if (offset > 0 && _scrollController.position.maxScrollExtent > 0) {
           _scrollController.jumpTo(
               offset.clamp(0.0, _scrollController.position.maxScrollExtent));
@@ -198,23 +258,52 @@ class _QueueSheetState extends ConsumerState<QueueSheet> {
     // The sheet clips EVERYTHING (backdrop included) to its rounded top —
     // DynamicBackground paints a full-bleed square backdrop, and unclipped its
     // corners poked out past the rounded sheet as a dark "block" at the top.
+    final pull = widget.pull;
     return ClipRRect(
-      borderRadius: const BorderRadius.vertical(top: Radius.circular(_kSheetRadius)),
-      child: DynamicBackground(
-        // Floats above a page, so it must paint its own backdrop rather than
-        // pass through to the page behind it.
-        force: true,
+      borderRadius: pull != null
+          ? BorderRadius.zero
+          : const BorderRadius.vertical(top: Radius.circular(_kSheetRadius)),
+      // One flat surface in the accent's tone, as Flow's queue sheet is.
+      child: ColoredBox(
+        color: AccentTones.of(themeColor).surfaceHigh,
         child: Container(
-          // Single flat tint keeps text readable over the blurred artwork —
-          // no BackdropFilter here (see DynamicBackground for why).
-          color: Colors.black.withOpacity(0.65),
+          color: Colors.transparent,
           child: Column(
             children: [
-              _buildHeader(context, ref, upcomingCount, isShuffle, themeColor, lastRemoved),
-              Divider(height: 1, thickness: 1, color: Colors.white.withOpacity(0.06)),
+              if (pull != null)
+                // Only add status-bar clearance as the sheet actually enters
+                // the top inset near full screen; at half-open there is zero
+                // dead blank margin above "Up next" (fixes iOS 59 pt notch gap).
+                AnimatedBuilder(
+                  animation: pull.offset,
+                  child: _buildHeader(context, ref, upcomingCount, isShuffle, themeColor, lastRemoved),
+                  builder: (context, header) {
+                    final topInset = MediaQuery.paddingOf(context).top;
+                    final sheetTop = pull.offset.value.clamp(0.0, 1.0) * pull.hiddenY;
+                    final topPad = (topInset - sheetTop).clamp(0.0, topInset);
+                    return Padding(
+                      padding: EdgeInsets.only(top: topPad),
+                      child: header,
+                    );
+                  },
+                )
+              else
+                _buildHeader(context, ref, upcomingCount, isShuffle, themeColor, lastRemoved),
               Expanded(
-                child: ReorderableListView.builder(
+                child: _PullLock(
+                  pull: pull,
+                  builder: (context, locked) => NotificationListener<ScrollNotification>(
+                  onNotification: pull == null ? null : _onPullScroll,
+                  child: ReorderableListView.builder(
                   scrollController: _scrollController,
+                  // Pulled from the player: locked while half-open so vertical
+                  // drags resize the sheet without fighting the list; once at
+                  // full height, clamping physics lets an overscroll pull down.
+                  physics: pull != null
+                      ? (locked
+                          ? const NeverScrollableScrollPhysics()
+                          : const ClampingScrollPhysics())
+                      : null,
                   padding: const EdgeInsets.only(bottom: 120, top: 4),
                   buildDefaultDragHandles: false,
                   proxyDecorator: (child, index, animation) =>
@@ -285,11 +374,7 @@ class _QueueSheetState extends ConsumerState<QueueSheet> {
                     final String zone = data['zone'] as String? ?? 'upcoming';
 
                     if (item is String) {
-                      // No per-section autoplay refresh: the refresh button in the sheet header (beside
-                      // shuffle) covers it and works even when the section is empty.
-                      return _buildSectionHeader(item, themeColor,
-                          key: ValueKey('header_${item}_$index'),
-                          highlight: item == "Now Playing");
+                      return _buildAutoplayRow(themeColor, key: ValueKey('header_${item}_$index'));
                     }
 
                     final song = item as Song;
@@ -304,8 +389,16 @@ class _QueueSheetState extends ConsumerState<QueueSheet> {
                         isCurrent: isCurrent,
                         isHistory: isHistory,
                         isPlaying: isPlaying,
+                        // The playing row plays and pauses (Flow's queue); the
+                        // others jump to their song.
                         onTap: isCurrent
-                            ? null
+                            ? () {
+                                HapticService.selection();
+                                if (ref.read(listenTogetherProvider.notifier).scheduleToggle()) {
+                                  return;
+                                }
+                                notifier.togglePlay();
+                              }
                             : () {
                                 if (ref
                                     .read(listenTogetherProvider.notifier)
@@ -330,7 +423,7 @@ class _QueueSheetState extends ConsumerState<QueueSheet> {
                                 const SizedBox(width: 8),
                                 Text(label,
                                     style: TextStyle(
-                                        color: c, fontWeight: FontWeight.w700, fontSize: 13)),
+                                        color: c, fontWeight: FontWeight.w600, fontSize: AuvyTokens.fontSm)),
                               ]),
                             );
                         return Dismissible(
@@ -342,7 +435,11 @@ class _QueueSheetState extends ConsumerState<QueueSheet> {
                               HapticService.light();
                               final album = ContentMenus.buildAlbumForSong(song);
                               final rootNav = Navigator.of(context, rootNavigator: true);
-                              Navigator.pop(context);
+                              if (widget.pull != null) {
+                                widget.pull!.close();
+                              } else if (!widget.embedded) {
+                                Navigator.pop(context);
+                              }
                               if (AppNavigation.isPlayerOpen) {
                                 rootNav.popUntil((route) =>
                                     route.settings.name != AppNavigation.playerRouteName);
@@ -399,8 +496,13 @@ class _QueueSheetState extends ConsumerState<QueueSheet> {
                       displayIndex: index,
                       song: song,
                       themeColor: themeColor,
+                      fromAutoplay: zone == 'auto',
+                      embedded: widget.embedded,
+                      pull: widget.pull,
                     );
                   },
+                ),
+                ),
                 ),
               )
             ],
@@ -423,12 +525,16 @@ class _QueueSheetState extends ConsumerState<QueueSheet> {
       child: Padding(
         // The SAME inset the drag highlight uses. See _kTileInset.
         padding: _kTileInset,
+        // Each row a rounded block a step above the sheet, the playing one
+        // rounder and in the accent's container colour (after Flow's queue).
         child: Material(
-          color: isCurrent ? themeColor.withOpacity(0.10) : Colors.transparent,
-          borderRadius: BorderRadius.circular(14),
+          color: isCurrent
+              ? AccentTones.of(themeColor).secondaryContainer
+              : _kRowColor,
+          borderRadius: BorderRadius.circular(isCurrent ? 30 : 14),
+          clipBehavior: Clip.antiAlias,
           child: InkWell(
             onTap: onTap,
-            borderRadius: BorderRadius.circular(ListeningPolicy.roundArtwork(14)),
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 10),
               child: Row(
@@ -443,18 +549,19 @@ class _QueueSheetState extends ConsumerState<QueueSheet> {
                           path: song.image,
                           width: densityNow.artwork(44),
                           height: densityNow.artwork(44),
-                          borderRadius: 9),
+                          borderRadius: isCurrent ? 22 : 10),
                       if (isCurrent)
                         Positioned.fill(
                           child: Container(
                             decoration: BoxDecoration(
-                              color: Colors.black.withOpacity(0.45),
-                              borderRadius: BorderRadius.circular(9),
+                              color: Colors.black.withOpacity(0.35),
+                              borderRadius: BorderRadius.circular(22),
                             ),
                             child: Center(
                               child: isPlaying
                                   ? const PlayingEqualizer(size: 12)
-                                  : Icon(Icons.pause_rounded, color: themeColor, size: 20),
+                                  // Paused: a play glyph, since a tap plays.
+                                  : const Icon(Icons.play_arrow_rounded, color: Colors.white, size: 24),
                             ),
                           ),
                         ),
@@ -470,10 +577,10 @@ class _QueueSheetState extends ConsumerState<QueueSheet> {
                             maxLines: 1, overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                               color: isCurrent
-                                  ? themeColor
-                                  : Colors.white.withOpacity(isHistory ? 0.60 : 0.95),
-                              fontSize: 15,
-                              fontWeight: isCurrent ? FontWeight.w700 : FontWeight.w500,
+                                  ? AccentTones.of(themeColor).primary
+                                  : Colors.white,
+                              fontSize: AuvyTokens.fontMd,
+                              fontWeight: FontWeight.w600,
                             )),
                         SizedBox(height: densityNow.lineGap),
                         Row(
@@ -496,19 +603,18 @@ class _QueueSheetState extends ConsumerState<QueueSheet> {
                             Flexible(
                               child: ExplicitArtistLine(
                                   isExplicit: song.isExplicit == true,
-                                  text: song.displayArtist,
+                                  text: _artistAndLength(ref, song, conformedForDisplay(ref, song)),
                                   badgeSize: 12,
-                                  style: TextStyle(
-                                      color: Colors.white.withOpacity(isHistory ? 0.35 : 0.5),
-                                      fontSize: 12.5)),
+                                  style: const TextStyle(
+                                      color: AuvyTokens.textSecondary,
+                                      fontSize: AuvyTokens.fontXs)),
                             ),
                           ],
                         ),
                       ],
                     ),
                   ),
-                  if (isHistory)
-                    Icon(Icons.history_rounded, size: 15, color: Colors.white.withOpacity(0.25)),
+                  _DownloadedMark(songId: song.id, color: AccentTones.of(themeColor).primary),
                 ],
               ),
             ),
@@ -529,9 +635,24 @@ class _QueueSheetState extends ConsumerState<QueueSheet> {
     // DraggableScrollableSheet cannot see these drags on its own — without the
     // handoff below the header could not pull the sheet up at all, and its old
     // handler popped the whole sheet on the first 12px of downward movement.
+    final drags = !widget.embedded;
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
-      onVerticalDragUpdate: (details) {
+      onVerticalDragStart: !drags || widget.pull == null
+          ? null
+          : (_) {
+              _headerDrag = 0;
+              widget.pull!.claim();
+            },
+      onVerticalDragUpdate: !drags ? null : (details) {
+        final pull = widget.pull;
+        if (pull != null) {
+          // Flow's drag handle: the sheet follows the finger.
+          final dy = details.primaryDelta ?? 0;
+          _headerDrag += dy;
+          pull.dragBy(dy);
+          return;
+        }
         final sheet = widget.sheetController;
         if (sheet == null) {
           // Fixed-height host (no draggable sheet): a downward drag dismisses.
@@ -551,7 +672,12 @@ class _QueueSheetState extends ConsumerState<QueueSheet> {
         // rather than hitting a wall before the dismiss threshold.
         sheet.jumpTo(next.clamp(QueueSheet.minSize * 0.75, 1.0));
       },
-      onVerticalDragEnd: (details) {
+      onVerticalDragEnd: !drags ? null : (details) {
+        final pull = widget.pull;
+        if (pull != null) {
+          pull.settle(details.primaryVelocity ?? 0, _headerDrag);
+          return;
+        }
         final sheet = widget.sheetController;
         if (sheet == null || _dismissing || !sheet.isAttached) return;
         final size = sheet.size;
@@ -580,9 +706,19 @@ class _QueueSheetState extends ConsumerState<QueueSheet> {
             // shortcut for the drag, and the only way to expand the sheet
             // without a gesture. The hit target is padded well past the 4px bar
             // so it is actually reachable.
-            GestureDetector(
+            if (drags) GestureDetector(
               behavior: HitTestBehavior.opaque,
               onTap: () {
+                if (widget.pull != null) {
+                  HapticService.light();
+                  // Half-open → expand to full; already full → close (one-tap ergonomics).
+                  if (widget.pull!.fraction < 0.75) {
+                    widget.pull!.animateTo(0);
+                  } else {
+                    widget.pull!.close();
+                  }
+                  return;
+                }
                 final sheet = widget.sheetController;
                 if (sheet == null || !sheet.isAttached) return;
                 HapticService.light();
@@ -603,26 +739,25 @@ class _QueueSheetState extends ConsumerState<QueueSheet> {
                 ),
               ),
             ),
-            const SizedBox(height: 14),
+            if (drags) const SizedBox(height: 14),
             Row(
               children: [
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Text("Queue",
+                      const Text("UP NEXT",
                           style: TextStyle(
                               color: Colors.white,
-                              fontSize: 22,
-                              fontWeight: FontWeight.w800,
-                              letterSpacing: -0.4)),
+                              fontSize: AuvyTokens.fontLg,
+                              fontWeight: FontWeight.w700,
+                              letterSpacing: 1)),
                       const SizedBox(height: 2),
                       Text(
-                        upcomingCount == 1 ? "1 track up next" : "$upcomingCount tracks up next",
-                        style: TextStyle(
-                            color: Colors.white.withOpacity(0.72),
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w500),
+                        upcomingCount == 1 ? "1 track" : "$upcomingCount tracks",
+                        style: const TextStyle(
+                            color: AuvyTokens.textSecondary,
+                            fontSize: AuvyTokens.fontXs),
                       ),
                     ],
                   ),
@@ -659,12 +794,13 @@ class _QueueSheetState extends ConsumerState<QueueSheet> {
                   icon: isSmartShuffle ? Icons.auto_awesome_rounded : Icons.shuffle_rounded,
                   active: isShuffle || isSmartShuffle,
                   activeColor: themeColor,
+                  side: _Side.left,
                   onTap: () {
                     HapticService.light();
                     ref.read(playerProvider.notifier).cycleShuffleMode();
                   },
                 ),
-                const SizedBox(width: 6),
+                const SizedBox(width: 4),
                 // ALWAYS-available radio top-up: regenerate autoplay from the
                 // current track even after the queue was fully cleared (the
                 // per-section ↻ disappears with the Autoplay section, leaving no
@@ -676,32 +812,27 @@ class _QueueSheetState extends ConsumerState<QueueSheet> {
                     active: false,
                     busy: refreshing,
                     activeColor: themeColor,
+                    side: _Side.right,
                     onTap: () async {
                       if (refreshing) return;
                       HapticService.medium();
                       // Awaited and confirmed: the refresh can finish in ~20 ms and adds tracks far down
                       // the list, so without a message it looks like nothing happened.
-                      final before = ref.read(playerProvider).autoplayQueue.length;
                       // Refreshing locally regenerated this device's suggestions only, and the
-                      // host's next mirror overwrote them — refresh appeared to work for the
-                      // host and do nothing for a listener.
-                      if (!ref.read(listenTogetherProvider.notifier).requestQueueRefresh()) {
-                        await ref.read(playerProvider.notifier).refreshAutoplay();
+                      // host's next mirror overwrote them — so a listener asks the host instead.
+                      String said;
+                      if (ref.read(listenTogetherProvider.notifier).requestQueueRefresh()) {
+                        said = 'Asked the host for more like this';
+                      } else {
+                        said = await ref.read(playerProvider.notifier).refreshAutoplay();
                       }
-                      if (!context.mounted) return;
-                      final added =
-                          ref.read(playerProvider).autoplayQueue.length;
+                      if (!context.mounted || said.isEmpty) return;
+                      final ok = said.startsWith('Queued') || said.startsWith('Asked');
                       AnimatedToast.show(
                         context,
-                        text: added > 0
-                            ? 'Queued $added more like this'
-                            : (before > 0
-                                ? 'Nothing new found right now'
-                                : 'Could not reach YouTube Music'),
-                        icon: added > 0
-                            ? Icons.playlist_add_check_rounded
-                            : Icons.refresh_rounded,
-                        color: added > 0 ? themeColor : Colors.orange,
+                        text: said,
+                        icon: ok ? Icons.playlist_add_check_rounded : Icons.refresh_rounded,
+                        color: ok ? themeColor : Colors.orange,
                       );
                     },
                   );
@@ -728,28 +859,57 @@ class _QueueSheetState extends ConsumerState<QueueSheet> {
     );
   }
 
-  Widget _buildSectionHeader(String label, Color themeColor,
-      {Key? key, bool highlight = false, Widget? trailing}) {
-    return Container(
+  /// Flow's endless-radio row: a radio glyph in the accent, the name, a switch.
+  Widget _buildAutoplayRow(Color themeColor, {Key? key}) {
+    final tones = AccentTones.of(themeColor);
+    return StatefulBuilder(
       key: key,
-      height: _kHeaderHeight,
-      padding: const EdgeInsets.fromLTRB(22, 16, 22, 6),
-      child: Row(
-        children: [
-          Text(label.toUpperCase(),
-              style: TextStyle(
-                color: highlight ? themeColor : Colors.white.withOpacity(0.66),
-                fontSize: 11,
-                fontWeight: FontWeight.w800,
-                letterSpacing: 1.1,
-              )),
-          const SizedBox(width: 10),
-          Expanded(child: Divider(color: Colors.white.withOpacity(0.06), height: 1)),
-          if (trailing != null) ...[const SizedBox(width: 10), trailing],
-        ],
+      builder: (context, setLocal) => Padding(
+        padding: const EdgeInsets.fromLTRB(14, 10, 14, 4),
+        child: Material(
+          color: Colors.transparent,
+          borderRadius: BorderRadius.circular(16),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: () async {
+              HapticService.selection();
+              await ListeningPolicy.setAutoplay(!ListeningPolicy.autoplay);
+              setLocal(() {});
+              if (mounted) setState(() {});
+            },
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+              child: Row(
+                children: [
+                  Icon(Icons.sensors_rounded, color: tones.primary, size: 22),
+                  const SizedBox(width: 12),
+                  const Expanded(
+                    child: Text('Autoplay',
+                        style: TextStyle(
+                            color: Colors.white,
+                            fontSize: AuvyTokens.fontMd,
+                            fontWeight: FontWeight.w600)),
+                  ),
+                  Switch(
+                    value: ListeningPolicy.autoplay,
+                    activeTrackColor: tones.primary,
+                    activeThumbColor: tones.onPrimary,
+                    onChanged: (v) async {
+                      HapticService.selection();
+                      await ListeningPolicy.setAutoplay(v);
+                      setLocal(() {});
+                      if (mounted) setState(() {});
+                    },
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }
+
 
   /// The lifted-tile look while reordering: drawn at the tile's own inset (12, 2) and
   /// radius (14) behind the row via a Stack, so the highlight matches the card rather
@@ -817,11 +977,48 @@ class _QueueSheetState extends ConsumerState<QueueSheet> {
   }
 }
 
+/// A queue row's block (Flow's): darker than the sheet.
+const Color _kRowColor = Color(0x38000000);
+
+/// "Artist • 3:45", the line under a queue row's title (Flow's). The length
+/// is the version shown and played ([shown], the audio of a video Auvy swapped
+/// in, whose intro and outro made the video's longer), else the row's own; an
+/// unknown length ('' or the "0:00" an old save carries) is left out.
+String _artistAndLength(WidgetRef ref, Song song, [Song? shown]) {
+  final looked = ref.watch(queueLengthsProvider.select((m) => m[song.id])) ?? '';
+  final d = [shown?.duration ?? '', song.duration, looked]
+      .firstWhere(hasKnownLength, orElse: () => '');
+  if (d.isEmpty) return song.displayArtist;
+  return '${song.displayArtist} • $d';
+}
+
+/// A small tick on a downloaded song's row.
+class _DownloadedMark extends StatelessWidget {
+  const _DownloadedMark({required this.songId, required this.color});
+  final String songId;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) => ValueListenableBuilder<int>(
+        valueListenable: AudioCacheManager.cacheEpoch,
+        builder: (context, _, __) => AudioCacheManager().isExplicitlyDownloaded(songId)
+            ? Padding(
+                padding: const EdgeInsets.only(left: 8),
+                child: Icon(Icons.check_circle_outline_rounded, size: 16, color: color),
+              )
+            : const SizedBox.shrink(),
+      );
+}
+
+/// Which end of a joined pair a header button is.
+enum _Side { left, right }
+
 class _HeaderIcon extends StatelessWidget {
   final IconData icon;
   final bool active;
   final Color activeColor;
   final VoidCallback onTap;
+  final _Side side;
 
   /// Replaces the glyph with a spinner and ignores taps. A tint alone wasn't visible
   /// long enough; refreshAutoplay keeps its busy flag for at least 550 ms so the
@@ -833,12 +1030,18 @@ class _HeaderIcon extends StatelessWidget {
     required this.active,
     required this.activeColor,
     required this.onTap,
+    required this.side,
     this.busy = false,
   });
 
   @override
   Widget build(BuildContext context) {
     final lit = active || busy;
+    // Flow's tonal pair: the accent's primary when on, its secondary
+    // container when off; the outer ends round, the inner ones tight.
+    final tones = AccentTones.of(activeColor);
+    const full = Radius.circular(21);
+    const edge = Radius.circular(6);
     return GestureDetector(
       // Swallow taps while busy so a second press cannot re-enter the work. The
       // caller also guards, but the button should not even look tappable here.
@@ -846,14 +1049,12 @@ class _HeaderIcon extends StatelessWidget {
       behavior: HitTestBehavior.opaque,
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 160),
-        width: 38, height: 38,
+        width: 52, height: 42,
         decoration: BoxDecoration(
-          color: lit ? activeColor.withOpacity(0.18) : Colors.white.withOpacity(0.07),
-          shape: BoxShape.circle,
-          // A ring while busy, so the state reads even at a glance on a dark sheet.
-          border: busy
-              ? Border.all(color: activeColor.withOpacity(0.55), width: 1.2)
-              : null,
+          color: lit ? tones.primary : tones.secondaryContainer,
+          borderRadius: BorderRadius.horizontal(
+              left: side == _Side.left ? full : edge,
+              right: side == _Side.right ? full : edge),
         ),
         child: busy
             ? Center(
@@ -861,10 +1062,10 @@ class _HeaderIcon extends StatelessWidget {
                   width: 16,
                   height: 16,
                   child: CircularProgressIndicator(
-                      strokeWidth: 2, color: activeColor),
+                      strokeWidth: 2, color: tones.onPrimary),
                 ),
               )
-            : Icon(icon, size: 19, color: lit ? activeColor : Colors.white70),
+            : Icon(icon, size: 20, color: lit ? tones.onPrimary : tones.onSecondaryContainer),
       ),
     );
   }
@@ -884,21 +1085,21 @@ class _HeaderPill extends StatelessWidget {
       onTap: onTap,
       behavior: HitTestBehavior.opaque,
       child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
         decoration: BoxDecoration(
-          color: filled ? color.withOpacity(0.16) : Colors.white.withOpacity(0.07),
-          borderRadius: BorderRadius.circular(20),
+          color: filled ? color.withOpacity(0.16) : Colors.white.withOpacity(0.08),
+          borderRadius: BorderRadius.circular(21),
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(icon, size: 15, color: filled ? color : Colors.white70),
-            const SizedBox(width: 5),
+            Icon(icon, size: 16, color: filled ? color : Colors.white70),
+            const SizedBox(width: 4),
             Text(label,
                 style: TextStyle(
                     color: filled ? color : Colors.white70,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w700)),
+                    fontSize: AuvyTokens.fontXs,
+                    fontWeight: FontWeight.w600)),
           ],
         ),
       ),
@@ -912,7 +1113,12 @@ class _QueueItemTile extends ConsumerWidget {
   final Song song;
   final Color themeColor;
 
-  const _QueueItemTile({super.key, required this.index, required this.displayIndex, required this.song, required this.themeColor});
+  /// Added by autoplay: marked with the radio glyph, as Flow marks radio songs.
+  final bool fromAutoplay;
+  final bool embedded;
+  final QueuePull? pull;
+
+  const _QueueItemTile({super.key, required this.index, required this.displayIndex, required this.song, required this.themeColor, this.fromAutoplay = false, this.embedded = false, this.pull});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -934,7 +1140,11 @@ class _QueueItemTile extends ConsumerWidget {
             final album = ContentMenus.buildAlbumForSong(song);
 
             final rootNav = Navigator.of(context, rootNavigator: true);
-            Navigator.pop(context); // close the queue sheet
+            if (pull != null) {
+              pull!.close();
+            } else if (!embedded) {
+              Navigator.pop(context); // close the queue sheet
+            }
             if (AppNavigation.isPlayerOpen) {
               // Close the PlayerPage (and ONLY it) when it's actually open.
               rootNav.popUntil((route) =>
@@ -961,69 +1171,85 @@ class _QueueItemTile extends ConsumerWidget {
             ref.read(playerProvider.notifier).removeFromQueue(index);
           }
         },
-        background: _buildSwipeAction(Alignment.centerLeft, Icons.album_rounded, themeColor, "View Album"),
-        secondaryBackground: _buildSwipeAction(Alignment.centerRight, Icons.delete_outline_rounded, Colors.redAccent, "Remove"),
+        background: _buildSwipeAction(Alignment.centerLeft, Icons.album_outlined, themeColor, "View album"),
+        secondaryBackground: _buildSwipeAction(Alignment.centerRight, Icons.playlist_remove_rounded, themeColor, "Remove", remove: true),
         child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
-          child: Material(
-            color: Colors.transparent,
-            borderRadius: BorderRadius.circular(14),
-            child: InkWell(
-              onTap: () {
-                if (ref
-                    .read(listenTogetherProvider.notifier)
-                    .requestQueueJump(song)) {
-                  return;
-                }
-                ref.read(playerProvider.notifier).jumpToQueueIndex(index);
-              },
-              borderRadius: BorderRadius.circular(ListeningPolicy.roundArtwork(14)),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 10),
-                child: Row(
-                  children: [
-                    AuvyImage(path: display.image, width: 44, height: 44, borderRadius: 9),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(display.title,
-                              maxLines: 1, overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                  color: Colors.white.withOpacity(0.95),
-                                  fontSize: 15,
-                                  fontWeight: FontWeight.w600)),
-                          const SizedBox(height: 3),
-                          Row(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 3),
+          // Holding anywhere on the row picks it up to reorder (Flow's queue
+          // has no handle).
+          child: ReorderableDelayedDragStartListener(
+            index: displayIndex,
+            child: StreamexRowHover(
+              borderRadius: BorderRadius.circular(14),
+              child: Material(
+                color: _kRowColor,
+                borderRadius: BorderRadius.circular(14),
+                clipBehavior: Clip.antiAlias,
+                child: InkWell(
+                  hoverColor: DesktopShell.computer(context) ? Colors.transparent : null,
+                  highlightColor: DesktopShell.computer(context) ? Colors.transparent : null,
+                  onTap: () {
+                    if (ref
+                        .read(listenTogetherProvider.notifier)
+                        .requestQueueJump(song)) {
+                      return;
+                    }
+                    ref.read(playerProvider.notifier).jumpToQueueIndex(index);
+                  },
+                  borderRadius: BorderRadius.circular(ListeningPolicy.roundArtwork(14)),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    child: Row(
+                      children: [
+                        AuvyImage(path: display.image, width: 44, height: 44, borderRadius: 10),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              if (isDownloaded) ...[
-                                Icon(Icons.download_done_rounded, size: 13, color: themeColor.withOpacity(0.7)),
-                                const SizedBox(width: 4),
-                              ],
-                              Expanded(
-                                child: Text(song.displayArtist,
-                                    maxLines: 1, overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(color: Colors.white.withOpacity(0.72), fontSize: 12.5)),
-                              ),
+                              Text(display.title,
+                                  maxLines: 1, overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: AuvyTokens.fontMd,
+                                      fontWeight: FontWeight.w600)),
+                              const SizedBox(height: 2),
+                              Text(_artistAndLength(ref, song, display),
+                                  maxLines: 1, overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                      color: AuvyTokens.textSecondary, fontSize: AuvyTokens.fontXs)),
                             ],
                           ),
+                        ),
+                        if (isDownloaded) ...[
+                          const SizedBox(width: 8),
+                          Icon(Icons.check_circle_outline_rounded,
+                              size: 16, color: AccentTones.of(themeColor).primary),
                         ],
-                      ),
+                        if (fromAutoplay) ...[
+                          const SizedBox(width: 8),
+                          Icon(Icons.sensors_rounded,
+                              size: 18,
+                              color: AccentTones.of(themeColor).primary.withValues(alpha: 0.75)),
+                          const SizedBox(width: 4),
+                        ],
+                        // The handle says the row can be moved, and drags at once
+                        // (holding anywhere on the row drags it too).
+                        ReorderableDragStartListener(
+                          index: displayIndex,
+                          child: Container(
+                            width: 40,
+                            height: 56,
+                            alignment: Alignment.center,
+                            color: Colors.transparent,
+                            child: Icon(Icons.drag_handle_rounded,
+                                color: Colors.white.withValues(alpha: 0.35), size: 22),
+                          ),
+                        ),
+                      ],
                     ),
-                    // A generous grab target so reordering is easy.
-                    ReorderableDragStartListener(
-                      index: displayIndex,
-                      child: Container(
-                        width: 40, height: 56,
-                        alignment: Alignment.center,
-                        color: Colors.transparent,
-                        child: Icon(Icons.drag_handle_rounded,
-                            color: Colors.white.withOpacity(0.3), size: 22),
-                      ),
-                    ),
-                  ],
+                  ),
                 ),
               ),
             ),
@@ -1033,23 +1259,105 @@ class _QueueItemTile extends ConsumerWidget {
     );
   }
 
-  Widget _buildSwipeAction(Alignment alignment, IconData icon, Color color, String label) {
+  /// Flow's queue swipe background: one block in the action's tone (the
+  /// error container colour for a removal, the tertiary one otherwise), its
+  /// icon and label side by side at the edge the row left.
+  Widget _buildSwipeAction(Alignment alignment, IconData icon, Color accent, String label,
+      {bool remove = false}) {
+    final scheme = AccentTones.of(accent).scheme;
+    final bg = remove ? scheme.errorContainer : scheme.tertiaryContainer;
+    final fg = remove ? scheme.onErrorContainer : scheme.onTertiaryContainer;
     return Container(
-      margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+      margin: const EdgeInsets.symmetric(horizontal: 14, vertical: 3),
       padding: const EdgeInsets.symmetric(horizontal: 24),
       alignment: alignment,
-      decoration: BoxDecoration(
-        color: color.withOpacity(0.15),
-        borderRadius: BorderRadius.circular(14),
-      ),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
+      decoration: BoxDecoration(color: bg, borderRadius: BorderRadius.circular(16)),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
         children: [
-          Icon(icon, color: color, size: 22),
-          const SizedBox(height: 3),
-          Text(label, style: TextStyle(color: color, fontSize: 10, fontWeight: FontWeight.w700)),
+          Icon(icon, color: fg, size: 24),
+          const SizedBox(width: 8),
+          Text(label, style: TextStyle(color: fg, fontSize: 14, fontWeight: FontWeight.w500)),
         ],
       ),
     );
   }
+}
+
+/// The pulled queue's list while the sheet is below full height: held still,
+/// and a drag on it moves the sheet instead (see [QueuePull.locked]). The
+/// plain list otherwise, and always outside the player.
+class _PullLock extends StatefulWidget {
+  const _PullLock({required this.pull, required this.builder});
+  final QueuePull? pull;
+  final Widget Function(BuildContext context, bool locked) builder;
+
+  @override
+  State<_PullLock> createState() => _PullLockState();
+}
+
+class _PullLockState extends State<_PullLock> {
+  double _drag = 0;
+
+  @override
+  Widget build(BuildContext context) {
+    final pull = widget.pull;
+    if (pull == null) return widget.builder(context, false);
+    return ValueListenableBuilder<bool>(
+      valueListenable: pull.locked,
+      builder: (context, locked, _) => GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onVerticalDragStart: !locked
+            ? null
+            : (_) {
+                _drag = 0;
+                pull.claim();
+              },
+        onVerticalDragUpdate: !locked
+            ? null
+            : (d) {
+                final dy = d.primaryDelta ?? 0;
+                _drag += dy;
+                pull.dragBy(dy);
+              },
+        onVerticalDragEnd: !locked ? null : (d) => pull.settle(d.primaryVelocity ?? 0, _drag),
+        onVerticalDragCancel: !locked ? null : () => pull.settle(0, _drag),
+        child: widget.builder(context, locked),
+      ),
+    );
+  }
+}
+
+/// Lengths found for queue songs that arrived without one, by song id.
+final queueLengthsProvider = StateProvider<Map<String, String>>((ref) => const {});
+
+/// Song ids already looked up this session, found or not.
+final Set<String> _queueLengthsAsked = {};
+
+/// Looks up, in one batch, the lengths of [songs] that have none (YouTube
+/// songs only), and adds what it finds to [queueLengthsProvider].
+void askQueueLengths(ProviderContainer container, Iterable<Song> songs) {
+  final ids = <String>[
+    for (final s in songs)
+      if (s.id.length == 11 &&
+          !hasKnownLength(s.duration) &&
+          (container.read(queueLengthsProvider)[s.id] == null) &&
+          _queueLengthsAsked.add(s.id))
+        s.id,
+  ];
+  if (ids.isEmpty) return;
+  unawaited(() async {
+    try {
+      final found = await container.read(searchServiceProvider).songDetails(ids);
+      final add = <String, String>{
+        for (final e in found.entries)
+          if (hasKnownLength(e.value.duration)) e.key: e.value.duration,
+      };
+      if (add.isEmpty) return;
+      container.read(queueLengthsProvider.notifier).update((m) => {...m, ...add});
+    } catch (_) {
+      // Offline or refused: asked again next time the queue is shown.
+      _queueLengthsAsked.removeAll(ids);
+    }
+  }());
 }

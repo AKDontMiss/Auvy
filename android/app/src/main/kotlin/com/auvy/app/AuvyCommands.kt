@@ -32,8 +32,45 @@ object AuvyCommands {
     private const val ARG_PREFIX = "auvy.arg."
     /** Set on an intent once handled, so a recreated activity doesn't run it twice. */
     private const val EXTRA_HANDLED = "auvy.command.handled"
+    /** The per-install secret in Auvy's own intents (see [token]). */
+    private const val EXTRA_TOKEN = "auvy.token"
 
     private const val PREFS = "auvy_commands"
+
+    @Volatile private var cachedToken: String? = null
+
+    /**
+     * A random secret, made once per install and kept in this app's private
+     * preferences, that Auvy puts in every intent it makes for itself: shortcuts,
+     * pinned playlists, the tile, the "song found" notification. MainActivity is
+     * exported, so any app can send it the same actions; only an intent carrying
+     * this counts as Auvy's own, and anything else may open a screen but asks
+     * before it plays.
+     */
+    fun token(context: Context): String {
+        cachedToken?.let { return it }
+        synchronized(this) {
+            cachedToken?.let { return it }
+            val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            val saved = prefs.getString("token", null)
+            val t = if (saved != null && saved.length >= 32) saved else {
+                val bytes = ByteArray(32).also { java.security.SecureRandom().nextBytes(it) }
+                bytes.joinToString("") { "%02x".format(it) }
+                    .also { prefs.edit().putString("token", it).apply() }
+            }
+            cachedToken = t
+            return t
+        }
+    }
+
+    /** Whether [intent] was made by Auvy itself: it carries [token]. */
+    fun isOwn(context: Context, intent: Intent?): Boolean {
+        val got = try { intent?.getStringExtra(EXTRA_TOKEN) } catch (_: Exception) { null } ?: return false
+        return java.security.MessageDigest.isEqual(got.toByteArray(), token(context).toByteArray())
+    }
+
+    /** Puts [token] in an intent Auvy makes for itself. */
+    fun stamp(context: Context, intent: Intent): Intent = intent.putExtra(EXTRA_TOKEN, token(context))
 
     /** The commands an intent may carry: those [commandIntent] is used for. */
     private val INTENT_COMMANDS = setOf("play", "playCollection", "playPlaylist", "openSearch", "openNowPlaying")
@@ -110,9 +147,13 @@ object AuvyCommands {
         channel = ch
     }
 
-    /** Sends a command to Dart now, or holds it until Dart is ready. */
-    fun run(command: String, args: Map<String, Any?>) {
-        val entry = mapOf("command" to command, "args" to args)
+    /**
+     * Sends a command to Dart now, or holds it until Dart is ready. [trusted]
+     * says Auvy itself sent it (see [token]); Dart asks before an untrusted one
+     * plays anything.
+     */
+    fun run(command: String, args: Map<String, Any?>, trusted: Boolean) {
+        val entry = mapOf("command" to command, "args" to args + ("trusted" to trusted))
         main.post {
             val ch = channel
             if (ch != null && dartReady) {
@@ -127,7 +168,17 @@ object AuvyCommands {
      * Takes the command out of an intent that opened MainActivity, if it carries
      * one: a shortcut, a share, a music link or a voice search.
      */
-    fun handleIntent(intent: Intent?) {
+    fun handleIntent(context: Context, intent: Intent?) {
+        // Another app's intent can carry anything, and below Android 13 reading
+        // one extra unpacks them all: a malformed one must not crash Auvy.
+        try {
+            handleIntentUnchecked(context, intent)
+        } catch (e: Exception) {
+            android.util.Log.w("AuvyCommands", "ignored an unreadable intent: ${e.javaClass.simpleName}")
+        }
+    }
+
+    private fun handleIntentUnchecked(context: Context, intent: Intent?) {
         if (intent == null || intent.getBooleanExtra(EXTRA_HANDLED, false)) return
         // Reopened from Recents: the original intent comes back, and running its
         // command again would be wrong.
@@ -136,8 +187,9 @@ object AuvyCommands {
         when (intent.action) {
             ACTION_COMMAND -> {
                 // MainActivity is the launcher activity, so it is exported and any
-                // app can send it this action. Only what Auvy's own shortcuts,
-                // widgets and tile send gets through, with only their arguments.
+                // app can send it this action. Only the commands and arguments
+                // Auvy's own shortcuts and tile send get through, and they play at
+                // once only when the intent carries Auvy's secret ([isOwn]).
                 val command = intent.getStringExtra(EXTRA_COMMAND)
                 if (command == null || command !in INTENT_COMMANDS) {
                     handled = false
@@ -155,26 +207,30 @@ object AuvyCommands {
                         }
                     }
                     if (args["from"] !in INTENT_SOURCES) args["from"] = "shortcut"
-                    run(command, args)
+                    run(command, args, trusted = isOwn(context, intent))
                 }
             }
+            // A share or a link opens the link sheet; it never plays on its own.
             Intent.ACTION_SEND -> {
                 val text = intent.getStringExtra(Intent.EXTRA_TEXT)
                 // A share carries a link and maybe a sentence; nothing longer is a link.
                 if (text.isNullOrBlank() || text.length > 4096) handled = false
-                else run("openLink", mapOf("url" to text, "from" to "share"))
+                else run("openLink", mapOf("url" to text, "from" to "share"), trusted = false)
             }
             Intent.ACTION_VIEW -> {
                 val data = intent.data
                 if (data == null || (data.scheme != "https" && data.scheme != "http") ||
                     data.toString().length > 4096) handled = false
-                else run("openLink", mapOf("url" to data.toString(), "from" to "link"))
+                else run("openLink", mapOf("url" to data.toString(), "from" to "link"), trusted = false)
             }
+            // Android won't say who sent this unless the sender opts in, and any
+            // app can. Assistant and Android Auto use the media session instead,
+            // which checks its callers; this legacy path asks first.
             MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH -> {
                 val query = intent.getStringExtra(SearchManager.QUERY).orEmpty()
                 // An empty query means "play something": carry on where it stopped.
-                if (query.isBlank()) run("play", mapOf("from" to "voice"))
-                else run("searchPlay", mapOf("query" to query, "from" to "voice"))
+                if (query.isBlank()) run("play", mapOf("from" to "voice"), trusted = false)
+                else run("searchPlay", mapOf("query" to query.take(200), "from" to "voice"), trusted = false)
             }
             else -> handled = false
         }
@@ -183,7 +239,7 @@ object AuvyCommands {
 
     /** An intent that opens Auvy and runs [command] there. */
     fun commandIntent(context: Context, command: String, vararg args: Pair<String, Any>): Intent =
-        Intent(context, MainActivity::class.java)
+        stamp(context, Intent(context, MainActivity::class.java)
             .setAction(ACTION_COMMAND)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             .putExtra(EXTRA_COMMAND, command)
@@ -195,7 +251,7 @@ object AuvyCommands {
                         is Int -> putExtra(ARG_PREFIX + k, v)
                     }
                 }
-            }
+            })
 
     fun commandPendingIntent(context: Context, requestCode: Int, command: String, vararg args: Pair<String, Any>): PendingIntent =
         PendingIntent.getActivity(
@@ -230,9 +286,27 @@ object AuvyCommands {
                 shortcut("search", "Search", "Search Auvy", R.drawable.ic_shortcut_search,
                     commandIntent(context, "openSearch"), 3),
             )
+            refreshPinnedPlaylists(context, sm)
         } catch (e: Exception) {
             android.util.Log.w("AuvyCommands", "shortcuts not published: ${e.message}")
         }
+    }
+
+    /**
+     * Playlists pinned before intents carried [token] would now ask before they
+     * play; their intents are made again with it. Only the intent is updated
+     * (the label and cover stay as the launcher has them).
+     */
+    private fun refreshPinnedPlaylists(context: Context, sm: ShortcutManager) {
+        val stale = sm.pinnedShortcuts.mapNotNull { info ->
+            val intent = info.intent ?: return@mapNotNull null
+            if (!info.id.startsWith("playlist:") || isOwn(context, intent)) return@mapNotNull null
+            val name = intent.getStringExtra(ARG_PREFIX + "name") ?: return@mapNotNull null
+            ShortcutInfo.Builder(context, info.id)
+                .setIntent(commandIntent(context, "playPlaylist", "name" to name))
+                .build()
+        }
+        if (stale.isNotEmpty()) sm.updateShortcuts(stale)
     }
 
     /**

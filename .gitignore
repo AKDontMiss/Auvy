@@ -37,6 +37,9 @@ migrate_working_dir/
 .pub-cache/
 .pub/
 /build/
+# A local package's lock file is the app's business, not the package's: the
+# app's own pubspec.lock pins every version.
+/packages/*/pubspec.lock
 
 # Gradle writes here too, and the root-only rule above never covered it. A
 # problems-report.html had been committed and was then copied into the PUBLIC

@@ -1,18 +1,27 @@
 import 'package:auvy/services/listening_policy.dart';
+import 'package:auvy/presentation/desktop/desktop_wide.dart';
 import 'package:flutter/material.dart';
+import 'package:auvy/presentation/widgets/setup_chrome.dart';
+import 'package:auvy/presentation/widgets/flow_motion.dart';
 import 'package:auvy/presentation/widgets/now_playing_row.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:auvy/data/dummy_data.dart';
 import 'package:auvy/presentation/widgets/auvy_image.dart';
 import 'package:auvy/presentation/widgets/dynamic_background.dart';
-import 'package:auvy/presentation/widgets/player_menu_sheet.dart';
 import 'package:auvy/providers/intelligence_provider.dart';
 import 'package:auvy/providers/player_provider.dart';
 import 'package:auvy/providers/theme_provider.dart';
 import 'package:auvy/services/haptic_service.dart';
-import 'package:auvy/providers/density_provider.dart';
 import 'package:auvy/services/device_info_service.dart';
 import 'package:auvy/services/play_devices.dart';
+import 'package:auvy/presentation/widgets/content_menus.dart';
+import 'package:auvy/presentation/theme/accent_tones.dart';
+import 'package:auvy/presentation/widgets/auvy_pill.dart';
+import 'package:auvy/presentation/widgets/auvy_search_field.dart';
+import 'package:auvy/presentation/widgets/settings_kit.dart';
+import 'package:auvy/logic/media_kind.dart';
+import 'package:auvy/logic/track_identity.dart';
+import 'package:auvy/presentation/desktop/desktop_shell.dart';
 
 // LISTENING HISTORY — makeover in the Stats-page design language.
 // Overview cards (today / this week / total plays) → day-grouped timeline
@@ -26,19 +35,29 @@ class _HistoryEntry {
   _HistoryEntry(this.song, this.playedAt, this.playCount, {this.deviceName});
 }
 
+typedef _Derived = ({
+  List<_HistoryEntry> entries,
+  List<_DayGroup> groups,
+  List<int> years,
+  Set<MediaKind> kinds,
+  int today,
+  int week,
+  int total,
+});
+
 class _DayGroup {
   final String label;
   final List<_HistoryEntry> entries = [];
   _DayGroup(this.label);
 }
 
-class HistoryPage extends ConsumerStatefulWidget {
+class HistoryPage extends ConsumerStatefulWidget with DesktopWidePage {
   const HistoryPage({super.key});
 
   @override
   ConsumerState<HistoryPage> createState() => _HistoryPageState();
 
-  static String _dayLabel(DateTime d, DateTime now) {
+  static String _dayLabel(DateTime d, DateTime now, {bool full = false}) {
     final today = DateTime(now.year, now.month, now.day);
     final day = DateTime(d.year, d.month, d.day);
     final diff = today.difference(day).inDays;
@@ -47,6 +66,11 @@ class HistoryPage extends ConsumerStatefulWidget {
     const week = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
     const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
     if (diff < 7) return week[d.weekday - 1];
+    if (full) {
+      const longMonths = ['January', 'February', 'March', 'April', 'May', 'June', 'July',
+          'August', 'September', 'October', 'November', 'December'];
+      return '${longMonths[d.month - 1]} ${d.day}, ${d.year}';
+    }
     final year = d.year != now.year ? ' ${d.year}' : '';
     return '${months[d.month - 1]} ${d.day}$year';
   }
@@ -65,6 +89,72 @@ class _HistoryPageState extends ConsumerState<HistoryPage> {
   /// on every keystroke.
   String _query = '';
   final TextEditingController _searchController = TextEditingController();
+
+  /// Flow's filter row: what kind of thing was played (null: everything),
+  /// the order, and the year (null: every year).
+  MediaKind? _kind;
+  bool _oldestFirst = false;
+
+  /// How many day sections are built. Every section is a pinned header and a
+  /// list, and the scroll view lays out each one to know its length, so a long
+  /// history is built in pages of [_groupPage] days as the list nears its end.
+  int _shownGroups = _groupPage;
+  static const int _groupPage = 20;
+
+  /// One page at a time: a fling sends many notifications near the end, and
+  /// each one queuing a page built several pages in one frame.
+  bool _groupsQueued = false;
+
+  bool _onHistoryScroll(ScrollNotification n, int total) {
+    if (n.metrics.axis == Axis.vertical &&
+        n.metrics.extentAfter < 1500 &&
+        _shownGroups < total &&
+        !_groupsQueued) {
+      _groupsQueued = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        _groupsQueued = false;
+        if (mounted) setState(() => _shownGroups += _groupPage);
+      });
+    }
+    return false;
+  }
+  int? _year;
+
+  /// How many rows are built so far. The page opens on its header alone and
+  /// adds [_revealStep] rows a frame until the window is full, then larger
+  /// steps until every loaded day is in: a wide window shows dozens of rows,
+  /// and each day section lays out its header and first row even off screen,
+  /// so building them all in one frame stalls the opening motion.
+  int _rowsAllowed = 0;
+  static const int _revealStep = 12;
+  static const int _revealLater = 24;
+  bool _revealQueued = false;
+
+  /// One more step next frame while fewer than [total] rows are built.
+  void _revealMore(int total) {
+    if (_rowsAllowed >= total || _revealQueued) return;
+    _revealQueued = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _revealQueued = false;
+      if (!mounted) return;
+      setState(() => _rowsAllowed +=
+          _rowsAllowed < _revealStep * 8 ? _revealStep : _revealLater);
+    });
+  }
+
+  /// The rows and groups worked out from every play, and what they were
+  /// worked out from: rebuilt only when one of those changes, not on each
+  /// build (a page of days scrolled in, a device name arriving).
+  List<Object?>? _derivedFrom;
+  _Derived? _derived;
+
+  static bool _sameInputs(List<Object?>? a, List<Object?> b) {
+    if (a == null || a.length != b.length) return false;
+    for (var i = 0; i < a.length; i++) {
+      if (!identical(a[i], b[i]) && a[i] != b[i]) return false;
+    }
+    return true;
+  }
 
   @override
   void initState() {
@@ -98,6 +188,26 @@ class _HistoryPageState extends ConsumerState<HistoryPage> {
     final now = DateTime.now();
     final q = _query.trim().toLowerCase();
 
+    final inputs = <Object?>[
+      intel,
+      rawHistory,
+      historyPlayedAt,
+      historyPlayedDevice,
+      ledger,
+      PlayDevices.instance.version.value,
+      currentDevice,
+      q,
+      _kind,
+      _year,
+      _oldestFirst,
+      DateTime(now.year, now.month, now.day),
+    ];
+    final known = _derived;
+    if (known != null && _sameInputs(_derivedFrom, inputs)) {
+      return _flowPage(context, theme, known.entries, known.groups, known.years, known.kinds,
+          playsToday: known.today, playsWeek: known.week, playsTotal: known.total);
+    }
+
     // Built from the play ledger (`lastPlayTimestamps` and the per-play stamps), not
     // just the player's in-memory session list, so it includes imported plays and
     // agrees with the overview cards above. The session list is merged in for tracks
@@ -114,8 +224,7 @@ class _HistoryPageState extends ConsumerState<HistoryPage> {
         s.albumTitle.toLowerCase().contains(q) ||
         (device != null && device.toLowerCase().contains(q));
 
-    // The device of each PLAY, not of the song's latest play (which used to be
-    // shown on every play of that song, and nothing on older ones): from the
+    // The device of each PLAY, not of the song's latest play: from the
     // per-play record (see PlayDevices); failing that, the song's history entry
     // names the device of its latest play, so that one play gets it when the
     // times agree. Otherwise nothing: an unknown device is left blank, never
@@ -149,7 +258,9 @@ class _HistoryPageState extends ConsumerState<HistoryPage> {
     // This session's plays not yet written to the ledger (a track only gets a stamp
     // once it crosses the listen threshold). Added only when the ledger has no stamp
     // for it, so a playing track doesn't appear twice.
+    final sessionSeen = <String>{};
     for (final s in rawHistory) {
+      if (!sessionSeen.add(s.id)) continue;
       if (intel.playHistory[s.id]?.isNotEmpty ?? false) continue;
       final songDevice = historyPlayedDevice[s.id] ?? currentDevice;
       if (!matchesQuery(s, songDevice)) continue;
@@ -169,19 +280,50 @@ class _HistoryPageState extends ConsumerState<HistoryPage> {
       ));
     }
 
+    // The calendar day of a play. A local date costs a time-zone lookup, slow
+    // on some systems, so the last day found is kept with its bounds: plays
+    // come newest first, and most share the day of the play before them.
+    DateTime? lastDay;
+    var dayFrom = 0, dayTo = 0;
+    DateTime dayOf(DateTime at) {
+      final ms = at.millisecondsSinceEpoch;
+      if (lastDay != null && ms >= dayFrom && ms < dayTo) return lastDay!;
+      final day = DateTime(at.year, at.month, at.day);
+      lastDay = day;
+      dayFrom = day.millisecondsSinceEpoch;
+      dayTo = DateTime(day.year, day.month, day.day + 1).millisecondsSinceEpoch;
+      return day;
+    }
+
+    // The years and kinds there are plays of, for the filter chips; worked out
+    // before the chips narrow the list, so a chip never hides its own options.
+    final years = <int>{
+      for (final e in entries)
+        if (e.playedAt != null) dayOf(e.playedAt!).year
+    }.toList()
+      ..sort((a, b) => b.compareTo(a));
+    final kinds = <MediaKind>{for (final e in entries) e.song.mediaKind};
+    if (_kind != null || _year != null) {
+      entries.retainWhere((e) =>
+          (_kind == null || e.song.mediaKind == _kind) &&
+          (_year == null || (e.playedAt != null && dayOf(e.playedAt!).year == _year)));
+    }
+
     // Overview numbers from the exact play ledger.
     int playsToday = 0, playsWeek = 0, playsTotal = 0;
     final todayStart = DateTime(now.year, now.month, now.day);
     final weekStart = todayStart.subtract(const Duration(days: 6));
+    // Compared as milliseconds: no date is made for each play.
+    final todayMs = todayStart.millisecondsSinceEpoch;
+    final weekMs = weekStart.millisecondsSinceEpoch;
     intel.playHistory.forEach((_, stamps) {
       for (final raw in stamps) {
         int ts = raw;
         if (ts <= 0) continue;
         if (ts < 10000000000) ts *= 1000;
-        final d = DateTime.fromMillisecondsSinceEpoch(ts);
         playsTotal++;
-        if (!d.isBefore(todayStart)) playsToday++;
-        if (!d.isBefore(weekStart)) playsWeek++;
+        if (ts >= todayMs) playsToday++;
+        if (ts >= weekMs) playsWeek++;
       }
     });
 
@@ -196,28 +338,44 @@ class _HistoryPageState extends ConsumerState<HistoryPage> {
         undated.add(e);
         continue;
       }
-      final day = DateTime(at.year, at.month, at.day);
+      final day = dayOf(at);
       byDay.putIfAbsent(day, () => []).add(e);
     }
 
-    final orderedDays = byDay.keys.toList()..sort((a, b) => b.compareTo(a));
+    final orderedDays = byDay.keys.toList()
+      ..sort((a, b) => _oldestFirst ? a.compareTo(b) : b.compareTo(a));
     final groups = <_DayGroup>[];
     for (final day in orderedDays) {
-      final g = _DayGroup(HistoryPage._dayLabel(day, now));
+      final g = _DayGroup(
+          HistoryPage._dayLabel(day, now, full: true));
       final sorted = byDay[day]!
-        ..sort((a, b) => b.playedAt!.compareTo(a.playedAt!));
+        ..sort((a, b) => _oldestFirst
+            ? a.playedAt!.compareTo(b.playedAt!)
+            : b.playedAt!.compareTo(a.playedAt!));
 
-      // Collapse near-simultaneous duplicate entries for the exact same track
-      // (e.g. if recorded at both start and scrobble threshold, or synced).
+      // One listen recorded twice is shown once: the same recording (by id,
+      // or by title and artist when it was saved under another id, a video
+      // and its audio, say) twice within less than the song's own length.
+      // Two real plays of a song are at least its length apart.
       final deduped = <_HistoryEntry>[];
       for (final e in sorted) {
         if (deduped.isNotEmpty) {
           final prev = deduped.last;
-          if (prev.song.id == e.song.id &&
-              prev.playedAt != null &&
+          final lenMs = durationMsFromDisplayString(e.song.duration);
+          final window = Duration(milliseconds: lenMs > 0 ? (lenMs * 0.9).round() : 90000);
+          if (prev.playedAt != null &&
               e.playedAt != null &&
               prev.playedAt!.difference(e.playedAt!).abs() <
-                  const Duration(seconds: 90)) {
+                  (window < const Duration(seconds: 90) ? const Duration(seconds: 90) : window) &&
+              isSameTrack(
+                playingId: prev.song.id,
+                playingTitle: prev.song.title,
+                playingArtist: prev.song.artist,
+                rowId: e.song.id,
+                rowTitle: e.song.title,
+                rowArtist: e.song.artist,
+                requireArtist: true,
+              )) {
             continue;
           }
         }
@@ -237,226 +395,168 @@ class _HistoryPageState extends ConsumerState<HistoryPage> {
       groups.add(_DayGroup('Earlier')..entries.addAll(dedupedUndated));
     }
 
+    _derivedFrom = inputs;
+    _derived = (
+      entries: entries,
+      groups: groups,
+      years: years,
+      kinds: kinds,
+      today: playsToday,
+      week: playsWeek,
+      total: playsTotal,
+    );
+    return _flowPage(context, theme, entries, groups, years, kinds,
+        playsToday: playsToday, playsWeek: playsWeek, playsTotal: playsTotal);
+  }
+
+  // ── Flow's history ─────────────────────────────────────────────
+  //
+  // The top bar with an overflow menu (Clear all), the search field, a row of
+  // filter chips (what was played, newest or oldest first, the year), then the
+  // plays under sticky day headers: Today, Yesterday, the weekday for the rest
+  // of the week, then the full date. Auvy's own extras keep their place: the
+  // play counts sit in a card above the list, and each row says when and on
+  // which device it was played.
+
+  static String _kindLabel(MediaKind? k) => switch (k) {
+        null => 'All',
+        MediaKind.music => 'Songs',
+        MediaKind.podcast => 'Podcasts',
+        MediaKind.audiobook => 'Audiobooks',
+        MediaKind.liveStream => 'Radio',
+      };
+
+  Widget _flowPage(
+    BuildContext context,
+    Color theme,
+    List<_HistoryEntry> entries,
+    List<_DayGroup> groups,
+    List<int> years,
+    Set<MediaKind> kinds, {
+    required int playsToday,
+    required int playsWeek,
+    required int playsTotal,
+  }) {
+    final tones = AccentTones.of(theme);
+    // The order the rows are shown in, which is the order a tapped row's
+    // queue continues in.
+    final shown = [for (final g in groups) ...g.entries];
+    final filtered = _query.trim().isNotEmpty || _kind != null || _year != null;
+    final wide = DesktopShell.computer(context);
+    // The day sections shown, each with how many of its rows are built yet
+    // (see _rowsAllowed); a section with none yet is left out.
+    final shownDays = <(_DayGroup, int)>[];
+    var left = _rowsAllowed;
+    var loaded = 0;
+    for (final g in groups.take(_shownGroups)) {
+      loaded += g.entries.length;
+      if (left <= 0) continue;
+      final n = g.entries.length < left ? g.entries.length : left;
+      shownDays.add((g, n));
+      left -= n;
+    }
+    _revealMore(loaded);
+
+    Widget row(_HistoryEntry entry, BorderRadius radius) => _FlowHistoryRow(
+          entry: entry,
+          tones: tones,
+          radius: radius,
+          onTap: () {
+            HapticService.light();
+            final at = shown.indexOf(entry);
+            final queue = shown.sublist(at < 0 ? 0 : at).map((e) => e.song).toList();
+            ref.read(playerProvider.notifier).playSong(
+                  entry.song,
+                  newQueue: queue,
+                  isManual: true,
+                  source: 'History',
+                );
+          },
+          onMenu: () => ContentMenus.showSongMenu(context, entry.song, ref),
+        );
+
     return DynamicBackground(
       child: Scaffold(
         backgroundColor: Colors.transparent,
-        // The keyboard must not resize this page: DynamicBackground sits outside the
-        // Scaffold, so a resized body would leave a visible strip. Matches the other pages
-        // with search fields.
         resizeToAvoidBottomInset: false,
         body: SafeArea(
-          child: CustomScrollView(
-            physics: const BouncingScrollPhysics(),
-            slivers: [
-              // Header
-              SliverToBoxAdapter(
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(8, 8, 16, 4),
-                  child: Row(
-                    children: [
-                      IconButton(
-                        tooltip: 'Back',
-                        icon: const Icon(Icons.arrow_back, color: Colors.white),
-                        onPressed: () => Navigator.of(context).pop(),
-                      ),
-                      const SizedBox(width: 4),
-                      const Text('History',
-                          style: TextStyle(
-                              fontSize: 26, fontWeight: FontWeight.w800, color: Colors.white)),
-                      const Spacer(),
-                      if (entries.isNotEmpty)
-                        IconButton(
-                          icon: const Icon(Icons.delete_sweep_rounded, color: Colors.white70),
-                          tooltip: 'Clear history',
-                          onPressed: () => _confirmClear(context, ref, theme),
+          bottom: false,
+          child: Column(
+            children: [
+              const AuvyPageHeader(title: 'History'),
+              // Flow's search field: 16 at the sides, 8 above and below.
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                child: AuvySearchField(
+                  controller: _searchController,
+                  hint: 'Search history',
+                  onChanged: (v) => setState(() => _query = v),
+                  onSubmitted: (_) => FocusScope.of(context).unfocus(),
+                  trailing: _query.isEmpty
+                      ? null
+                      : IconButton(
+                          tooltip: 'Clear search',
+                          icon: const Icon(Icons.close_rounded, color: Colors.white70, size: 20),
+                          onPressed: () {
+                            _searchController.clear();
+                            setState(() => _query = '');
+                          },
                         ),
-                    ],
-                  ),
                 ),
               ),
-
-              // Search. Filters the plays themselves, so a query answers
-              // "when did I listen to this, and how often" rather than just
-              // "is it in my history".
-              SliverToBoxAdapter(
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
-                  child: TextField(
-                    controller: _searchController,
-                    onChanged: (v) => setState(() => _query = v),
-                    // The list filters as you type, so the action key has
-                    // nothing left to submit — it closes the keyboard and
-                    // hands the results back. Declared rather than left to
-                    // the default, which offers a newline in a single-line
-                    // field.
-                    textInputAction: TextInputAction.search,
-                    onSubmitted: (_) => FocusScope.of(context).unfocus(),
-                    style: const TextStyle(color: Colors.white, fontSize: 14),
-                    cursorColor: theme,
-                    decoration: InputDecoration(
-                      isDense: true,
-                      hintText: 'Search a track, artist or album',
-                      hintStyle: TextStyle(
-                          color: Colors.white.withOpacity(0.45), fontSize: 14),
-                      prefixIcon: Icon(Icons.search_rounded,
-                          color: Colors.white.withOpacity(0.55), size: 20),
-                      suffixIcon: _query.isEmpty
-                          ? null
-                          : IconButton(
-                              tooltip: 'Clear search',
-                              icon: Icon(Icons.close_rounded,
-                                  color: Colors.white.withOpacity(0.55), size: 18),
-                              onPressed: () {
-                                _searchController.clear();
-                                setState(() => _query = '');
-                              },
+              _filterRow(theme, years, kinds),
+              Expanded(
+                child: entries.isEmpty
+                    ? _flowEmpty(tones, filtered)
+                    : NotificationListener<ScrollNotification>(
+                        onNotification: (n) => _onHistoryScroll(n, groups.length),
+                        child: Scrollbar(
+                        interactive: true,
+                        child: CustomScrollView(
+                          physics: const BouncingScrollPhysics(),
+                          slivers: [
+                            // How often: what the list itself can't say at a
+                            // glance. A search adds how many plays it found.
+                            SliverToBoxAdapter(
+                              child: Padding(
+                                padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
+                                child: _countsCard(tones, playsToday, playsWeek, playsTotal,
+                                    found: _query.trim().isNotEmpty ? entries.length : null),
+                              ),
                             ),
-                      filled: true,
-                      fillColor: Colors.white.withOpacity(0.06),
-                      contentPadding:
-                          const EdgeInsets.symmetric(vertical: 12, horizontal: 12),
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(14),
-                        borderSide: BorderSide.none,
+                            for (final (group, built) in shownDays)
+                              SliverMainAxisGroup(slivers: [
+                                SliverPersistentHeader(
+                                  pinned: true,
+                                  delegate: _DayHeader(group.label, FlowMotion.background(ref)),
+                                ),
+                                // A phone's single column; on a computer the
+                                // day's plays across as many columns as fit.
+                                DesktopShell.rowsSliver(
+                                  context,
+                                  itemCount: built,
+                                  // Flow's grouped list: on a phone each day is
+                                  // one group (tiles 2 apart, only the group's
+                                  // outer corners fully rounded); on a computer,
+                                  // where the day runs across columns, each play
+                                  // is a rounded tile of its own.
+                                  itemBuilder: (context, i) => wide
+                                      ? Padding(
+                                          padding: const EdgeInsets.only(bottom: 4),
+                                          child: row(group.entries[i], BorderRadius.circular(16)),
+                                        )
+                                      : Padding(
+                                          padding: const EdgeInsets.fromLTRB(16, 0, 16, 2),
+                                          child: row(group.entries[i], setupRowRadius(i, built)),
+                                        ),
+                                ),
+                              ]),
+                            const SliverToBoxAdapter(child: SizedBox(height: 180)),
+                          ],
+                        ),
                       ),
-                    ),
-                  ),
-                ),
+                      ),
               ),
-
-              // How many plays the current view is showing. With a query this
-              // IS the answer to "how often did I play this", so it is worth
-              // stating rather than leaving the reader to count rows.
-              if (entries.isNotEmpty && _query.trim().isNotEmpty)
-                SliverToBoxAdapter(
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(18, 0, 18, 10),
-                    child: Text(
-                      '${entries.length} play${entries.length == 1 ? '' : 's'} found',
-                      style: TextStyle(
-                          color: Colors.white.withOpacity(0.55),
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w600),
-                    ),
-                  ),
-                ),
-
-              if (entries.isEmpty)
-                SliverFillRemaining(
-                  hasScrollBody: false,
-                  child: Center(
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        Icon(
-                            _query.trim().isEmpty
-                                ? Icons.history_rounded
-                                : Icons.search_off_rounded,
-                            size: 56,
-                            color: Colors.white.withOpacity(0.2)),
-                        const SizedBox(height: 16),
-                        // The empty state must say WHICH empty it is: nothing
-                        // played yet, versus nothing matching what was typed.
-                        Text(
-                            _query.trim().isEmpty
-                                ? 'No listening history yet'
-                                : 'Nothing played matches that',
-                            style:
-                                TextStyle(color: Colors.white.withOpacity(0.72), fontSize: 16)),
-                        const SizedBox(height: 6),
-                        Text(
-                            _query.trim().isEmpty
-                                ? 'Tracks you play will show up here'
-                                : 'Try part of a title, artist or album',
-                            style:
-                                TextStyle(color: Colors.white.withOpacity(0.66), fontSize: 13)),
-                      ],
-                    ),
-                  ),
-                )
-              else ...[
-                // Overview cards
-                SliverToBoxAdapter(
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
-                    child: Row(
-                      children: [
-                        _statCard(theme, Icons.today_rounded, '$playsToday', 'Today'),
-                        const SizedBox(width: 10),
-                        _statCard(theme, Icons.date_range_rounded, '$playsWeek', 'This week'),
-                        const SizedBox(width: 10),
-                        _statCard(theme, Icons.all_inclusive_rounded, '$playsTotal', 'All plays'),
-                      ],
-                    ),
-                  ),
-                ),
-
-                // Day-grouped timeline
-                for (final group in groups) ...[
-                  SliverToBoxAdapter(
-                    child: Padding(
-                      padding: const EdgeInsets.fromLTRB(24, 20, 24, 8),
-                      child: Row(
-                        children: [
-                          Text(group.label.toUpperCase(),
-                              style: TextStyle(
-                                  color: theme,
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w800,
-                                  letterSpacing: 1.2)),
-                          const SizedBox(width: 10),
-                          Expanded(
-                              child: Divider(color: Colors.white.withOpacity(0.08), height: 1)),
-                          const SizedBox(width: 10),
-                          Text('${group.entries.length}',
-                              style: TextStyle(
-                                  color: Colors.white.withOpacity(0.66),
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.w700)),
-                        ],
-                      ),
-                    ),
-                  ),
-                  SliverPadding(
-                    padding: const EdgeInsets.symmetric(horizontal: 16),
-                    sliver: SliverList(
-                      delegate: SliverChildBuilderDelegate(
-                        (context, i) {
-                          final entry = group.entries[i];
-                          // Global index for "resume from here" queueing.
-                          final globalIndex = entries.indexOf(entry);
-                          return _HistoryTile(
-                            entry: entry,
-                            theme: theme,
-                            onTap: () {
-                              HapticService.light();
-                              final queue =
-                                  entries.sublist(globalIndex).map((e) => e.song).toList();
-                              ref.read(playerProvider.notifier).playSong(
-                                    entry.song,
-                                    newQueue: queue,
-                                    isManual: true,
-                                    source: 'History',
-                                  );
-                            },
-                            onMenu: () {
-                              showModalBottomSheet(
-                                context: context,
-                                backgroundColor: Colors.transparent,
-                                isScrollControlled: true,
-                                useRootNavigator: true,
-                                builder: (_) => PlayerMenuSheet(song: entry.song),
-                              );
-                            },
-                          );
-                        },
-                        childCount: group.entries.length,
-                      ),
-                    ),
-                  ),
-                ],
-                const SliverToBoxAdapter(child: SizedBox(height: 180)),
-              ],
             ],
           ),
         ),
@@ -464,196 +564,292 @@ class _HistoryPageState extends ConsumerState<HistoryPage> {
     );
   }
 
-  Widget _statCard(Color theme, IconData icon, String value, String label) {
-    return Expanded(
-      child: Container(
-        padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 12),
-        decoration: BoxDecoration(
-          color: Colors.white.withOpacity(0.05),
-          borderRadius: BorderRadius.circular(16),
-          border: Border.all(color: Colors.white.withOpacity(0.06)),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Icon(icon, color: theme, size: 18),
-            const SizedBox(height: 8),
-            FittedBox(
-              fit: BoxFit.scaleDown,
-              child: Text(value,
-                  style: const TextStyle(
-                      color: Colors.white, fontSize: 20, fontWeight: FontWeight.w800)),
+  /// Flow's chip row: the kinds, then the order and the year, each a chip
+  /// that opens a short menu.
+  Widget _filterRow(Color theme, List<int> years, Set<MediaKind> kinds) {
+    final kindOptions = <MediaKind?>[
+      null,
+      for (final k in MediaKind.values)
+        if (kinds.contains(k)) k,
+    ];
+    return SizedBox(
+      height: 52,
+      child: ListView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        children: [
+          for (final k in kindOptions) ...[
+            AuvyPill(
+              label: _kindLabel(k),
+              selected: _kind == k,
+              onTap: () => setState(() => _kind = k),
             ),
-            const SizedBox(height: 2),
-            Text(label, style: TextStyle(color: Colors.white.withOpacity(0.66), fontSize: 11)),
+            const SizedBox(width: 8),
           ],
-        ),
-      ),
-    );
-  }
-
-  void _confirmClear(BuildContext context, WidgetRef ref, Color theme) {
-    showDialog(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        // Surface/shape/typography come from ThemeData.dialogTheme. See main.dart.
-        title: const Text('Clear history?', style: TextStyle(color: Colors.white)),
-        content: const Text(
-          'This removes every track from your listening history. Your stats are kept.',
-          style: TextStyle(color: Colors.white70),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel', style: TextStyle(color: Colors.white54)),
-          ),
-          TextButton(
-            onPressed: () {
-              ref.read(intelligenceProvider.notifier).clearListeningHistory();
-              ref.read(playerProvider.notifier).clearPlaybackHistory();
-              Navigator.pop(ctx);
-            },
-            child: Text('Clear', style: TextStyle(color: theme, fontWeight: FontWeight.bold)),
-          ),
+          Builder(builder: (chip) {
+            return AuvyPill(
+              label: _oldestFirst ? 'Oldest first' : 'Newest first',
+              selected: _oldestFirst,
+              dropdown: true,
+              onTap: () async {
+                final v = await _chipMenu<bool>(
+                    chip, theme, const [(false, 'Newest first'), (true, 'Oldest first')], _oldestFirst);
+                if (v != null && mounted) setState(() => _oldestFirst = v);
+              },
+            );
+          }),
+          const SizedBox(width: 8),
+          Builder(builder: (chip) {
+            return AuvyPill(
+              label: _year?.toString() ?? 'All years',
+              selected: _year != null,
+              dropdown: true,
+              onTap: () async {
+                // -1 stands for every year (a dismissed menu returns null).
+                final v = await _chipMenu<int>(chip, theme,
+                    [(-1, 'All years'), for (final y in years) (y, '$y')], _year ?? -1);
+                if (v != null && mounted) setState(() => _year = v < 0 ? null : v);
+              },
+            );
+          }),
         ],
       ),
     );
   }
+
+  /// A chip's menu, opened under the chip.
+  Future<T?> _chipMenu<T>(
+      BuildContext chip, Color theme, List<(T, String)> options, T current) {
+    final tones = AccentTones.of(theme);
+    final box = chip.findRenderObject() as RenderBox;
+    final overlay = Overlay.of(chip).context.findRenderObject() as RenderBox;
+    final at = box.localToGlobal(Offset(0, box.size.height + 4), ancestor: overlay);
+    return showMenu<T>(
+      context: chip,
+      position: RelativeRect.fromLTRB(at.dx, at.dy, overlay.size.width - at.dx, 0),
+      color: tones.surfaceHigh,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+      items: [
+        for (final (value, label) in options)
+          PopupMenuItem<T>(
+            value: value,
+            height: 48,
+            child: Text(label,
+                style: TextStyle(
+                    color: value == current ? tones.primary : Colors.white,
+                    fontSize: 15,
+                    fontWeight: value == current ? FontWeight.w600 : FontWeight.w400)),
+          ),
+      ],
+    );
+  }
+
+  /// The plays today, this week and in all, as one tonal card.
+  Widget _countsCard(AccentTones tones, int today, int week, int total, {int? found}) {
+    Widget cell(String value, String label) => Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              FittedBox(
+                fit: BoxFit.scaleDown,
+                child: Text(value,
+                    style: const TextStyle(
+                        color: Colors.white, fontSize: 22, fontWeight: FontWeight.w400)),
+              ),
+              const SizedBox(height: 2),
+              Text(label,
+                  style: TextStyle(color: Colors.white.withValues(alpha: 0.6), fontSize: 12)),
+            ],
+          ),
+        );
+    return Container(
+      padding: const EdgeInsets.fromLTRB(20, 16, 20, 16),
+      decoration: BoxDecoration(
+        color: tones.surfaceHigh,
+        borderRadius: BorderRadius.circular(24),
+      ),
+      child: Row(
+        children: [
+          if (found != null) cell('$found', found == 1 ? 'Play found' : 'Plays found'),
+          cell('$today', 'Today'),
+          cell('$week', 'This week'),
+          cell('$total', 'All plays'),
+        ],
+      ),
+    );
+  }
+
+  /// Flow's empty state: the icon on a large rounded tile, then what is empty
+  /// and why.
+  Widget _flowEmpty(AccentTones tones, bool filtered) {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(32),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 96,
+              height: 96,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: tones.surfaceHigh,
+                borderRadius: BorderRadius.circular(28),
+              ),
+              child: Icon(filtered ? Icons.search_off_rounded : Icons.history_rounded,
+                  size: 44, color: Colors.white.withValues(alpha: 0.7)),
+            ),
+            const SizedBox(height: 12),
+            Text(filtered ? 'No results' : 'No listening history yet',
+                textAlign: TextAlign.center,
+                style: TextStyle(color: Colors.white.withValues(alpha: 0.7), fontSize: 16)),
+            const SizedBox(height: 12),
+            Text(
+                filtered
+                    ? 'Nothing played matches that. Try another word or filter.'
+                    : 'Tracks you play will show up here',
+                textAlign: TextAlign.center,
+                style: TextStyle(color: Colors.white.withValues(alpha: 0.7), fontSize: 14)),
+          ],
+        ),
+      ),
+    );
+  }
+
+
 }
 
-class _HistoryTile extends StatelessWidget {
+
+/// Flow's day header: semibold, on the page's own colour so it covers the
+/// rows that scroll under it while it sticks to the top.
+class _DayHeader extends SliverPersistentHeaderDelegate {
+  _DayHeader(this.label, this.background);
+  final String label;
+  final Color background;
+
+  static const double _height = 48;
+
+  @override
+  double get minExtent => _height;
+  @override
+  double get maxExtent => _height;
+
+  @override
+  Widget build(BuildContext context, double shrinkOffset, bool overlapsContent) {
+    return Container(
+      color: background,
+      alignment: Alignment.centerLeft,
+      padding: const EdgeInsets.symmetric(horizontal: 16),
+      child: Text(label,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(
+              color: Colors.white, fontSize: 16, fontWeight: FontWeight.w600)),
+    );
+  }
+
+  @override
+  bool shouldRebuild(_DayHeader old) => old.label != label || old.background != background;
+}
+
+/// Flow's history row: 72 tall, a 56 cover, the title over "artist • when"
+/// (and on which device), the song's menu at the end. The playing song's row
+/// is filled with the accent's container colour, as Flow does.
+class _FlowHistoryRow extends ConsumerWidget {
+  const _FlowHistoryRow({
+    required this.entry,
+    required this.tones,
+    required this.onTap,
+    required this.onMenu,
+    required this.radius,
+  });
   final _HistoryEntry entry;
-  final Color theme;
+  final AccentTones tones;
+
+  /// The tile's corners: its place in the day's group, or a whole round
+  /// tile. The playing row is always fully rounded.
+  final BorderRadius radius;
   final VoidCallback onTap;
   final VoidCallback onMenu;
 
-  const _HistoryTile({
-    required this.entry,
-    required this.theme,
-    required this.onTap,
-    required this.onMenu,
-  });
-
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final song = entry.song;
+    final playing = ref.watch(playerProvider.select((p) => p.currentSong?.id == song.id));
     final time = entry.playedAt != null ? HistoryPage._timeLabel(entry.playedAt!) : '';
     final name = entry.deviceName?.trim() ?? '';
     final device = name.isEmpty || name == 'Unknown device' ? null : name;
+    final fg = playing ? tones.scheme.onSecondaryContainer : Colors.white;
+    final sub = fg.withValues(alpha: playing ? 0.8 : 0.6);
+    final details = [
+      if (song.displayArtist.isNotEmpty) song.displayArtist,
+      if (time.isNotEmpty) time,
+      if (device != null) device,
+    ].join(' • ');
 
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(14),
-      child: Padding(
-        // Hand-built row: the ListTile theme funnel cannot reach it, so it
-// reads the density setting directly.
-        padding: EdgeInsets.symmetric(
-            horizontal: 8, vertical: 2 + densityNow.rowVerticalPadding),
-        child: Row(
-          children: [
-            ClipRRect(
-              borderRadius: BorderRadius.circular(ListeningPolicy.roundArtwork(10)),
-              child: Stack(children: [
-                AuvyImage(
-                    path: song.image,
-                    width: densityNow.artwork(50),
-                    height: densityNow.artwork(50),
-                    fit: BoxFit.cover),
-                NowPlayingArtOverlay(
-                    rowId: song.id,
-                    title: song.title,
-                    artist: song.displayArtist,
-                    duration: song.duration,
-                    size: 50,
-                    borderRadius: 0),
-              ]),
+    return Material(
+      color: playing ? tones.scheme.secondaryContainer : tones.surfaceHigh,
+      shape: RoundedRectangleBorder(
+          borderRadius: playing ? BorderRadius.circular(20) : radius),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        onLongPress: () {
+          HapticService.medium();
+          onMenu();
+        },
+        child: SizedBox(
+          height: 72,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            child: Row(
+              children: [
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(ListeningPolicy.roundArtwork(8)),
+                  child: Stack(children: [
+                    AuvyImage(path: song.image, width: 56, height: 56, fit: BoxFit.cover),
+                    NowPlayingArtOverlay(
+                        rowId: song.id,
+                        title: song.title,
+                        artist: song.displayArtist,
+                        duration: song.duration,
+                        size: 56,
+                        borderRadius: 0),
+                  ]),
+                ),
+                const SizedBox(width: 16),
+                Expanded(
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(song.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                              color: fg,
+                              fontSize: 16,
+                              fontWeight: playing ? FontWeight.w700 : FontWeight.w500)),
+                      const SizedBox(height: 4),
+                      Text(details,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(color: sub, fontSize: 12)),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'More options',
+                  icon: Icon(Icons.more_vert_rounded,
+                      color: playing ? fg : Colors.white.withValues(alpha: 0.7), size: 22),
+                  onPressed: onMenu,
+                ),
+              ],
             ),
-            const SizedBox(width: 14),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  NowPlayingTitle(
-                      title: song.title,
-                      rowId: song.id,
-                      artist: song.displayArtist,
-                      duration: song.duration,
-                      style: const TextStyle(
-                          color: Colors.white, fontSize: 15, fontWeight: FontWeight.w600)),
-                  const SizedBox(height: 2),
-                  Text(song.displayArtist,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(color: Colors.white.withOpacity(0.72), fontSize: 12.5)),
-                  if (time.isNotEmpty || device != null || entry.playCount > 1) ...[
-                    const SizedBox(height: 3),
-                    // One line, trimmed at the end: when, on which device, how
-                    // often. Nothing beside it, so nothing can overlap it.
-                    Text.rich(
-                      TextSpan(children: [
-                        if (time.isNotEmpty)
-                          TextSpan(
-                              text: time,
-                              style: TextStyle(color: theme.withOpacity(0.9), fontWeight: FontWeight.w700)),
-                        if (device != null) ...[
-                          if (time.isNotEmpty) const TextSpan(text: '  ·  '),
-                          WidgetSpan(
-                            alignment: PlaceholderAlignment.middle,
-                            child: Padding(
-                              padding: const EdgeInsets.only(right: 3),
-                              child: Icon(_deviceIcon(device),
-                                  size: 12, color: Colors.white.withOpacity(0.55)),
-                            ),
-                          ),
-                          TextSpan(text: device),
-                        ],
-                        if (entry.playCount > 1) ...[
-                          if (time.isNotEmpty || device != null) const TextSpan(text: '  ·  '),
-                          TextSpan(text: '${entry.playCount} plays'),
-                        ],
-                      ]),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                          color: Colors.white.withOpacity(0.55),
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w500),
-                    ),
-                  ],
-                ],
-              ),
-            ),
-            IconButton(
-              tooltip: 'More options',
-              icon: const Icon(Icons.more_vert_rounded, color: Colors.white38, size: 20),
-              onPressed: onMenu,
-            ),
-          ],
+          ),
         ),
       ),
     );
   }
 }
 
-/// The icon for a device name in the history's details line.
-IconData _deviceIcon(String name) {
-  final lower = name.toLowerCase();
-  if (lower.contains('iphone') ||
-      lower.contains('ipad') ||
-      lower.contains('ipod') ||
-      lower.contains('apple') ||
-      lower.contains('mac') ||
-      lower.contains('ios')) {
-    return Icons.phone_iphone_rounded;
-  }
-  if (lower.contains('android') ||
-      lower.contains('samsung') ||
-      lower.contains('pixel') ||
-      lower.contains('xiaomi') ||
-      lower.contains('oneplus') ||
-      lower.contains('galaxy') ||
-      lower.startsWith('sm-')) {
-    return Icons.phone_android_rounded;
-  }
-  return Icons.devices_rounded;
-}

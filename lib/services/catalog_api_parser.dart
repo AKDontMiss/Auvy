@@ -202,8 +202,19 @@ class CatalogApiParser {
       if (shelf is Map) {
         final title = _firstRunText(_dig(shelf, ['title', 'runs']));
         final items = _itemsFromContents(shelf['contents']);
+        // Its "Show all" (the title's link, or the button under the list) opens
+        // the artist's full song list; the shelf itself shows about five.
+        final moreEp = _dig(shelf, ['title', 'runs', 0, 'navigationEndpoint', 'browseEndpoint']) ??
+            _dig(shelf, ['bottomEndpoint', 'browseEndpoint']);
+        final moreBrowseId = (_dig(moreEp, ['browseId']) ?? '').toString();
+        final moreParams = (_dig(moreEp, ['params']) ?? '').toString();
         if (title.isNotEmpty && items.isNotEmpty) {
-          sections.add({'title': title, 'items': items});
+          sections.add({
+            'title': title,
+            'items': items,
+            if (moreBrowseId.isNotEmpty) 'moreBrowseId': moreBrowseId,
+            if (moreParams.isNotEmpty) 'moreParams': moreParams,
+          });
         }
         return; // consumed
       }
@@ -593,8 +604,15 @@ class CatalogApiParser {
 
     final subRuns = _dig(r, ['flexColumns', 1, 'musicResponsiveListItemFlexColumnRenderer', 'text', 'runs']);
     final meta = _artistAlbumFromRuns(subRuns);
+    // Search rows carry the length in their second or third text column;
+    // playlist and album rows carry it in a separate fixed column at the end.
+    final fixed = _dig(r, ['fixedColumns', 0, 'musicResponsiveListItemFixedColumnRenderer', 'text']);
     final durMs = _durationFromRuns(subRuns) ??
         _durationFromRuns(_dig(r, ['flexColumns', 2, 'musicResponsiveListItemFlexColumnRenderer', 'text', 'runs'])) ??
+        _durationFromRuns(fixed is Map ? fixed['runs'] : null) ??
+        _durationFromRuns(fixed is Map && fixed['simpleText'] != null
+            ? [{'text': fixed['simpleText']}]
+            : null) ??
         0;
 
     final resolved = _resolveTypeAndId(pageType, videoId, browseId);
@@ -771,6 +789,8 @@ class CatalogApiParser {
       'artists': meta.artists,
       'album': meta.album,
       'albumId': meta.albumId,
+      // The byline ends with the album's year ("Artist • Album • 2022").
+      'releaseDate': _yearFromRuns(byline),
       'thumbnail': _thumbnail(r),
       'durationMs': durMs,
       'isExplicit': _hasExplicitBadge(r['badges']),

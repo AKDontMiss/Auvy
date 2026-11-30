@@ -768,7 +768,8 @@ class AudioCaptureService : Service() {
     private fun openAppIntent(foundTrack: String? = null): PendingIntent {
         val intent = Intent(this, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-        if (foundTrack != null) intent.putExtra(MainActivity.EXTRA_FOUND, foundTrack)
+        // Stamped: only Auvy's own "song found" tap may open and play a result.
+        if (foundTrack != null) AuvyCommands.stamp(this, intent.putExtra(MainActivity.EXTRA_FOUND, foundTrack))
         return PendingIntent.getActivity(
             this,
             // Distinct request code per payload, OR the extra is ignored.

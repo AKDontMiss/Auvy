@@ -1,8 +1,14 @@
 import 'package:auvy/logic/music_link.dart';
+import 'package:auvy/presentation/desktop/desktop_wide.dart';
 import 'package:auvy/presentation/widgets/open_link_sheet.dart';
 import 'package:auvy/services/listening_policy.dart';
 import 'package:auvy/providers/view_count_provider.dart';
 import 'package:flutter/material.dart';
+import 'package:auvy/presentation/widgets/flow_row_surface.dart';
+import 'package:auvy/presentation/desktop/desktop_shell.dart';
+import 'package:auvy/presentation/widgets/hub_kit.dart';
+import 'package:auvy/presentation/widgets/auvy_pill.dart';
+import 'package:auvy/presentation/theme/accent_tones.dart';
 import 'package:auvy/presentation/widgets/add_to_playlist_sheet.dart';
 import 'package:auvy/presentation/widgets/dynamic_background.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -22,7 +28,6 @@ import 'package:auvy/presentation/pages/playlist_page.dart';
 import 'package:auvy/presentation/widgets/auvy_image.dart'; 
 import 'package:auvy/presentation/widgets/animated_toast.dart'; 
 import 'package:auvy/presentation/widgets/skeleton_loader.dart';
-import 'package:auvy/presentation/main_layout.dart';
 import 'package:auvy/presentation/pages/moods_page.dart';
 import 'package:auvy/presentation/widgets/explicit_badge.dart';
 import 'package:auvy/presentation/widgets/song_recognition_sheet.dart';
@@ -30,14 +35,21 @@ import 'package:auvy/presentation/widgets/content_menus.dart';
 import 'package:auvy/providers/conform_provider.dart';
 import 'package:auvy/providers/density_provider.dart';
 import 'package:auvy/services/haptic_service.dart'; // Phase 7
+import 'package:auvy/presentation/desktop/desktop_tokens.dart';
 
-class SearchPage extends ConsumerStatefulWidget {
+class SearchPage extends ConsumerStatefulWidget with DesktopWidePage {
   /// Words to search for as soon as the page opens, so other surfaces can hand free
   /// text to search instead of building their own (e.g. a typed phrase on the moods
   /// page that names no category). Null leaves the page empty, waiting for input.
   final String? initialQuery;
 
   const SearchPage({super.key, this.initialQuery});
+
+  /// Puts the cursor in the search field (Ctrl+F in the computer layout). A
+  /// focused field scrolls itself into view.
+  static void requestFocus() => _focusRequests.value++;
+  static final ValueNotifier<int> _focusRequests = ValueNotifier(0);
+
   @override
   ConsumerState<SearchPage> createState() => _SearchPageState();
 }
@@ -47,7 +59,10 @@ class _SearchPageState extends ConsumerState<SearchPage> {
   /// Search scope, fixed at 'All': every search is a mixed search. Still a field
   /// because it gates the results builder; the scope-specific branches below are
   /// unused but kept so scope chips could be added back easily.
-  final String _selectedFilter = 'All';
+  /// Which kind of result is shown: all of them in sections, or one kind
+  /// (Flow's filter chips on a phone). The results are already here for every
+  /// kind, so a chip only changes what is drawn.
+  String _selectedFilter = 'All';
   final FocusNode _searchFocusNode = FocusNode();
 
   // Ignores a second navigation within a short window, so a double tap can't
@@ -72,7 +87,7 @@ class _SearchPageState extends ConsumerState<SearchPage> {
     final seed = widget.initialQuery?.trim() ?? '';
     if (seed.isNotEmpty) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _onSearchChanged(seed);
+        if (mounted) _handleRecentSearchTap(seed);
       });
     }
     // NO autofocus here: this page is built at app START (inside the tab
@@ -84,15 +99,21 @@ class _SearchPageState extends ConsumerState<SearchPage> {
     // _searchFocusNode.hasFocus, which doesn't subscribe to changes, and the search
     // bar's AnimatedBuilder only rebuilds the bar itself.
     _searchFocusNode.addListener(_onFocusChanged);
+    SearchPage._focusRequests.addListener(_focusField);
   }
 
   void _onFocusChanged() {
     if (mounted) setState(() {});
   }
 
+  void _focusField() {
+    if (mounted) _searchFocusNode.requestFocus();
+  }
+
   @override
   void dispose() {
     _searchFocusNode.removeListener(_onFocusChanged);
+    SearchPage._focusRequests.removeListener(_focusField);
     _searchController.dispose();
     _searchFocusNode.dispose();
     super.dispose();
@@ -101,12 +122,18 @@ class _SearchPageState extends ConsumerState<SearchPage> {
   /// The field's text at the last change, to tell a paste from typing.
   String _lastSearchText = '';
 
+  /// A computer: completions stay up from typing until a search runs. A
+  /// mouse press takes the field's focus before its click lands, so tying
+  /// them to focus (as a phone does) took them away under the click.
+  bool _completionsOpen = false;
+
   void _onSearchChanged(String query) {
     // A Spotify, Apple Music or YouTube link pasted in opens it instead of
     // searching for its text. Only on a paste (many characters at once), so
     // typing can never trigger it.
     final grew = query.length - _lastSearchText.length;
     _lastSearchText = query;
+    _completionsOpen = query.trim().isNotEmpty;
     if (grew > 10 && _openIfMusicLink(query)) return;
     // Rebuild only: flips the idle↔results branch and the clear button. It rebuilds
     // the whole page, which is why the ranking below is cached.
@@ -138,6 +165,7 @@ class _SearchPageState extends ConsumerState<SearchPage> {
   List<Map<String, dynamic>>? _splitOther;
 
   void _handleRecentSearchTap(String query) {
+    _completionsOpen = false;
     _searchController.text = query;
     setState(() {});
     
@@ -162,15 +190,29 @@ class _SearchPageState extends ConsumerState<SearchPage> {
       body: SafeArea(
         child: CustomScrollView(
           physics: const BouncingScrollPhysics(),
+          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
           slivers: [
             SliverToBoxAdapter(child: _buildSearchBar(themeColor)),
+            if (_searchController.text.isNotEmpty)
+              SliverToBoxAdapter(child: _filterChips()),
             // No scope filter chips: search always runs in "All" mode (`_selectedFilter`
             // stays 'All'), and the results already separate Top Results from the rest.
             const SliverToBoxAdapter(child: SizedBox(height: 14)),
 
-            // Toggle between History List and Search Results
+            // Nothing typed: the moods and genres to browse, or, once the field
+            // is focused to type, the recent searches. Then completions and
+            // results as the query is typed.
             if (_searchController.text.isEmpty)
-              _buildRecentSearches(searchState, themeColor)
+              // A computer's focus moves with every click and key, which made
+              // the page flick between the two: both, the recent ones first.
+              DesktopShell.computer(context)
+                  ? SliverMainAxisGroup(slivers: [
+                      _buildRecentSearches(searchState, themeColor),
+                      const MoodsBrowse(),
+                    ])
+                  : _searchFocusNode.hasFocus
+                      ? _buildRecentSearches(searchState, themeColor)
+                      : const MoodsBrowse()
             else ...[
               // Completions sit ABOVE the results, not instead of them: results
               // for the previous query stay visible and usable while the user
@@ -195,7 +237,11 @@ class _SearchPageState extends ConsumerState<SearchPage> {
   // Use optimized skeleton while loading
   if (state.isLoading) return [_buildSliverSkeleton()];
   
-  if (state.results.isEmpty && state.songs.isEmpty) {
+  if (state.results.isEmpty &&
+      state.songs.isEmpty &&
+      state.artists.isEmpty &&
+      state.albums.isEmpty &&
+      state.playlists.isEmpty) {
     return [
       SliverToBoxAdapter(
         child: Container(
@@ -215,7 +261,7 @@ class _SearchPageState extends ConsumerState<SearchPage> {
               const SizedBox(height: 12),
               Text(state.error == null ? "No results found" : "Search unavailable",
                   style: TextStyle(
-                      color: Colors.white.withOpacity(0.7), fontSize: 15, fontWeight: FontWeight.w600)),
+                      color: Colors.white.withOpacity(0.7), fontSize: AuvyTokens.fontLg, fontWeight: FontWeight.w600)),
               const SizedBox(height: 6),
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 40),
@@ -223,7 +269,7 @@ class _SearchPageState extends ConsumerState<SearchPage> {
                     state.error ?? "Try a different keyword or filter",
                     textAlign: TextAlign.center,
                     style: TextStyle(
-                        color: Colors.white.withOpacity(0.66), fontSize: 12.5)),
+                        color: Colors.white.withOpacity(0.66), fontSize: AuvyTokens.fontSm)),
               ),
             ],
           ),
@@ -315,86 +361,34 @@ class _SearchPageState extends ConsumerState<SearchPage> {
           'cached until the results or the taste profile change');
     }
 
-    return [
-      // Section 1: Top Matches
-      _buildSectionHeader("Top Results", themeColor),
-      SliverList(
-        delegate: SliverChildBuilderDelegate(
-          (context, index) => _buildMixedResultItem(
-            topResults[index]['type'], 
-            topResults[index]['data'], 
-            songs, 
-            index, 
-            themeColor
-          ),
-          childCount: topResults.length,
-        ),
-      ),
+    {
+      return _flowAllResults(state, themeColor, songs, topResults);
+    }
 
-      // Surprise SHELF: Horizontal Featured Artists
-      if (state.artists.length > 3)
-        SliverToBoxAdapter(
-          child: _buildHorizontalCategory(
-            "Featured Artists", 
-            state.artists, 
-            (artist) => ArtistPage(artist: artist)
-          ),
-        ),
-
-      // Surprise SHELF: Horizontal Explore Albums
-      if (state.albums.length > 2)
-        SliverToBoxAdapter(
-          child: _buildHorizontalCategory(
-            "Explore Albums", 
-            state.albums, 
-            (album) => AlbumPage(
-              album: Album(
-                id: album.id.replaceFirst('album_', ''), 
-                title: album.title, 
-                image: album.image, 
-                releaseDate: album.releaseDate, 
-                recordType: 'album'
-              ),
-              artistName: album.artist,
-            ),
-          ),
-        ),
-
-      // Section 2: Deep Results (Other Hits)
-      _buildSectionHeader("Other", themeColor),
-      SliverList(
-        delegate: SliverChildBuilderDelegate(
-          (context, index) => _buildMixedResultItem(
-            otherResults[index]['type'], 
-            otherResults[index]['data'], 
-            songs, 
-            index, 
-            themeColor
-          ),
-          childCount: otherResults.length,
-        ),
-      ),
-    ];
   }
 
   // --- SPECIFIC FILTERS: Tracks ---
   if (_selectedFilter == 'Tracks') {
     return [
-      SliverList(
-        delegate: SliverChildBuilderDelegate(
-          (context, index) => _buildTrackTile(state.results[index], state.results, index, themeColor),
-          childCount: state.results.length,
-        ),
-      ),
+      _rowsSliver(context, state.results.length, (index) => _buildTrackTile(state.results[index], state.results, index, themeColor)),
     ];
   }
 
   // --- SPECIFIC FILTERS: Artists ---
   if (_selectedFilter == 'Artists') {
     return [
+      _rowsSliver(context, state.artists.length, (index) => Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            child: _buildArtistListItem(state.artists[index]),
+          )),
+    ];
+  }
+  if (_selectedFilter == 'Artists') {
+    return [
       SliverPadding(
         padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
         sliver: SliverGrid(
+          // As many columns as fit in the computer layout; three on a phone.
           gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
             crossAxisCount: 3, 
             childAspectRatio: 0.8, 
@@ -413,28 +407,266 @@ class _SearchPageState extends ConsumerState<SearchPage> {
   // --- SPECIFIC FILTERS: Albums ---
   if (_selectedFilter == 'Albums') {
     return [
-      SliverList(
-        delegate: SliverChildBuilderDelegate(
-          (context, index) => _buildSwipeableAlbumTile(state.albums[index], themeColor),
-          childCount: state.albums.length,
-        ),
-      ),
+      _rowsSliver(context, state.albums.length, (index) => _buildSwipeableAlbumTile(state.albums[index], themeColor)),
     ];
   }
 
   // --- SPECIFIC FILTERS: Playlists ---
   if (_selectedFilter == 'Playlists') {
     return [
-      SliverList(
-        delegate: SliverChildBuilderDelegate(
-          (context, index) => _buildPlaylistListTile(state.playlists[index]),
-          childCount: state.playlists.length,
-        ),
-      ),
+      _rowsSliver(context, state.playlists.length, (index) => _buildPlaylistListTile(state.playlists[index])),
     ];
   }
   return [];
 }
+
+  /// Flow's filter chips: All, Songs, Artists, Albums, Playlists.
+  Widget _filterChips() {
+    const chips = [('All', 'All'), ('Tracks', 'Songs'), ('Artists', 'Artists'), ('Albums', 'Albums'), ('Playlists', 'Playlists')];
+    return SizedBox(
+      height: 52,
+      child: ListView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        children: [
+          for (final (value, label) in chips)
+            Padding(
+              padding: const EdgeInsets.only(right: 8),
+              child: AuvyPill(
+                label: label,
+                selected: _selectedFilter == value,
+                onTap: () {
+                  FocusScope.of(context).unfocus();
+                  setState(() => _selectedFilter = value);
+                },
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  /// A phone's All view, after Flow's music search: the top result as a card
+  /// of its own, then a section per kind (Songs, Artists, Albums, Playlists),
+  /// each a few rows; a section's title opens that kind alone.
+  List<Widget> _flowAllResults(SearchState state, Color themeColor, List<Song> songs,
+      List<Map<String, dynamic>> topResults) {
+    // An artist whose name is what was typed is the answer ("Coldplay" means
+    // the band, not the first song with Coldplay in it); otherwise the
+    // ranked list's first.
+    String norm(String t) => t.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), '');
+    final typed = norm(_searchController.text);
+    final namedArtist = typed.isEmpty
+        ? null
+        : state.artists.where((a) => norm(a.title) == typed).firstOrNull;
+    final top = namedArtist != null
+        ? <String, dynamic>{'type': 'artist', 'data': namedArtist}
+        : (topResults.isEmpty ? null : topResults.first);
+    final topId = (top?['data'] as Song?)?.id;
+    final topSongs = songs.where((s) => s.id != topId).take(5).toList();
+    final artists = state.artists.where((a) => a.id != topId).take(3).toList();
+    final albums = state.albums.where((a) => a.id != topId).take(3).toList();
+    final playlists = state.playlists.take(3).toList();
+    Widget header(String title, String filter) => SliverToBoxAdapter(
+          child: HubTitle(title, onSeeAll: () {
+            FocusScope.of(context).unfocus();
+            setState(() => _selectedFilter = filter);
+          }),
+        );
+    return [
+      if (top != null) ...[
+        const SliverToBoxAdapter(child: HubTitle('Top result')),
+        SliverToBoxAdapter(child: _topResultCard(top['type'] as String, top['data'] as Song, themeColor)),
+      ],
+      if (topSongs.isNotEmpty) ...[
+        header('Songs', 'Tracks'),
+        _rowsSliver(context, topSongs.length, (i) => _buildTrackTile(topSongs[i], songs, i, themeColor)),
+      ],
+      if (artists.isNotEmpty) ...[
+        header('Artists', 'Artists'),
+        _rowsSliver(context, artists.length, (i) => Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+              child: _buildArtistListItem(artists[i]),
+            )),
+      ],
+      if (albums.isNotEmpty) ...[
+        header('Albums', 'Albums'),
+        _rowsSliver(context, albums.length, (i) => _buildSwipeableAlbumTile(albums[i], themeColor)),
+      ],
+      if (playlists.isNotEmpty) ...[
+        header('Playlists', 'Playlists'),
+        _rowsSliver(context, playlists.length, (i) => _buildPlaylistListTile(playlists[i])),
+      ],
+    ];
+  }
+
+  void _openResult(String type, Song data) {
+    FocusScope.of(context).unfocus();
+    HapticService.selection();
+    _safeNavigate(() {
+      switch (type) {
+        case 'song':
+          ref.read(playerProvider.notifier).playSong(data, source: 'Search');
+        case 'artist':
+          AppNavigation.push(context, ArtistPage(artist: data), name: AppNavigation.artistTag(data));
+        case 'album':
+          AppNavigation.push(
+            context,
+            AlbumPage(
+              album: Album(
+                id: data.id.replaceFirst('album_', ''),
+                title: data.title,
+                image: data.image,
+                releaseDate: data.releaseDate,
+                recordType: 'album',
+              ),
+              artistName: data.artist,
+            ),
+          );
+        case 'playlist':
+          final id = data.id.replaceFirst('playlist_', '');
+          AppNavigation.push(
+            context,
+            PlaylistPage(
+              externalId: id,
+              externalTitle: data.title,
+              externalImage: data.image,
+              externalSubtitle: '${data.songCount ?? 0} tracks',
+              isAlbumView: false,
+            ),
+            name: AppNavigation.playlistTag(id),
+          );
+      }
+    });
+  }
+
+  /// Flow's TopResultCard: the first hit in a large tonal card, its artwork
+  /// (round for an artist) beside its title and what it is; an artist also
+  /// gets Shuffle and Radio.
+  Widget _topResultCard(String type, Song data, Color themeColor) {
+    final tones = AccentTones.of(themeColor);
+    final fg = tones.scheme.onPrimaryContainer;
+    final isArtist = type == 'artist';
+    final subtitle = switch (type) {
+      'artist' => 'Artist',
+      'song' => 'Song • ${data.displayArtist}',
+      'album' => 'Album • ${data.artist}',
+      _ => 'Playlist • ${data.artist}',
+    };
+    Widget button(IconData icon, String label, Color bg, Color fgc, VoidCallback onTap) => Expanded(
+          child: Material(
+            color: bg,
+            shape: const StadiumBorder(),
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              onTap: () {
+                HapticService.medium();
+                onTap();
+              },
+              child: SizedBox(
+                height: 40,
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(icon, size: 20, color: fgc),
+                    const SizedBox(width: 8),
+                    Text(label, style: TextStyle(color: fgc, fontSize: 14, fontWeight: FontWeight.w500)),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+    // Compact: the answer at a glance, without pushing the songs below off
+    // the screen; on a computer no wider than a readable row.
+    return Align(
+      alignment: Alignment.centerLeft,
+      child: ConstrainedBox(
+      constraints: BoxConstraints(maxWidth: DesktopShell.computer(context) ? 560 : double.infinity),
+      child: Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+      child: Material(
+        color: tones.primaryContainer,
+        borderRadius: BorderRadius.circular(20),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: () => _openResult(type, data),
+          onLongPress: type == 'song' ? () => ContentMenus.showSongMenu(context, data, ref) : null,
+          child: Padding(
+            padding: const EdgeInsets.all(12),
+            child: Column(
+              children: [
+                Row(
+                  children: [
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(isArtist ? 32 : 10),
+                      child: AuvyImage(path: data.image, width: 64, height: 64, fit: BoxFit.cover),
+                    ),
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(data.title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(color: fg, fontSize: 18, fontWeight: FontWeight.w600, height: 1.2)),
+                          const SizedBox(height: 2),
+                          Text(subtitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(color: fg.withValues(alpha: 0.8), fontSize: 13)),
+                        ],
+                      ),
+                    ),
+                    if (type == 'song')
+                      IconButton(
+                        tooltip: 'More options',
+                        icon: Icon(Icons.more_vert_rounded, color: fg),
+                        onPressed: () => ContentMenus.showSongMenu(context, data, ref),
+                      )
+                    else
+                      Icon(Icons.chevron_right_rounded, color: fg),
+                  ],
+                ),
+                if (isArtist) ...[
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      button(Icons.shuffle_rounded, 'Shuffle', tones.primary, tones.onPrimary, () async {
+                        final player = ref.read(playerProvider.notifier);
+                        final pool = await ref
+                            .read(searchServiceProvider)
+                            .getArtistRadioPool(data.id, name: data.title);
+                        if (pool.isEmpty) {
+                          AnimatedToast.message('No songs found for ${data.title}');
+                          return;
+                        }
+                        final queue = [...pool]..shuffle();
+                        player.playSong(queue.first,
+                            newQueue: queue, index: 0, source: 'Search', locationName: data.title);
+                      }),
+                      const SizedBox(width: 8),
+                      button(Icons.radio_rounded, 'Radio', tones.scheme.secondaryContainer,
+                          tones.scheme.onSecondaryContainer, () async {
+                        final queued = await ref.read(playerProvider.notifier).startArtistRadio(
+                              artistId: data.id,
+                              artistName: data.title,
+                            );
+                        if (queued == 0) AnimatedToast.message('No radio available for ${data.title}');
+                      }),
+                    ],
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+      ),
+      ),
+    );
+  }
 
 // Auvy's section voice: quiet small-caps overlines (same recipe as
 // artist_page) — ONE helper for every header on this page.
@@ -444,14 +676,10 @@ Widget _sectionHeader(String title, {String? actionLabel, VoidCallback? onAction
     child: Row(
       children: [
         Expanded(
-          child: Text(title.toUpperCase(),
+          child: Text(title,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                  color: Colors.white.withOpacity(0.66),
-                  fontSize: 11.5,
-                  fontWeight: FontWeight.w800,
-                  letterSpacing: 1.8)),
+              style: AuvyTokens.sectionTitle),
         ),
         if (actionLabel != null && onAction != null)
           GestureDetector(
@@ -461,12 +689,7 @@ Widget _sectionHeader(String title, {String? actionLabel, VoidCallback? onAction
             },
             child: Padding(
               padding: const EdgeInsets.symmetric(vertical: 4),
-              child: Text(actionLabel.toUpperCase(),
-                  style: TextStyle(
-                      color: Colors.white.withOpacity(0.72),
-                      fontSize: 10.5,
-                      fontWeight: FontWeight.w800,
-                      letterSpacing: 1.2)),
+              child: Text(actionLabel, style: AuvyTokens.textAction),
             ),
           ),
       ],
@@ -474,9 +697,6 @@ Widget _sectionHeader(String title, {String? actionLabel, VoidCallback? onAction
   );
 }
 
-Widget _buildSectionHeader(String title, Color themeColor) {
-  return SliverToBoxAdapter(child: _sectionHeader(title));
-}
 
 Widget _buildSwipeableAlbumTile(Song album, Color themeColor) {
   return _SwipeableAlbumSearchTile(
@@ -532,24 +752,6 @@ Widget _buildSwipeableAlbumTile(Song album, Color themeColor) {
   );
 }
 
-// Helper to build mixed result items
-Widget _buildMixedResultItem(String type, Song data, List<Song> allSongs, int index, Color themeColor) {
-  switch (type) {
-    case 'song':
-      return _buildTrackTile(data, allSongs, index, themeColor);
-    case 'artist':
-      return Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-        child: _buildArtistListItem(data),
-      );
-    case 'album':
-      return _buildSwipeableAlbumTile(data, themeColor);
-    case 'playlist':
-      return _buildPlaylistListTile(data);
-    default:
-      return const SizedBox.shrink();
-  }
-}
 
 Widget _buildTrackTile(Song song, List<Song> allSongs, int index, Color themeColor) {
 return TweenAnimationBuilder<double>(
@@ -619,14 +821,14 @@ return TweenAnimationBuilder<double>(
                   style: const TextStyle(
                     color: Colors.white,
                     fontWeight: FontWeight.w500,
-                    fontSize: 15,
+                    fontSize: AuvyTokens.fontLg,
                   ),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                 ),
                 const Text(
                   "Artist",
-                  style: TextStyle(color: Colors.white54, fontSize: 13),
+                  style: TextStyle(color: Colors.white54, fontSize: AuvyTokens.fontSm),
                 ),
               ],
             ),
@@ -664,7 +866,7 @@ return TweenAnimationBuilder<double>(
         (playlist.songCount != null && playlist.songCount! > 0)
             ? "Playlist • ${playlist.songCount} tracks"
             : "Playlist • ${playlist.artist}",
-        style: const TextStyle(color: Colors.white54, fontSize: 13),
+        style: const TextStyle(color: Colors.white54, fontSize: AuvyTokens.fontSm),
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
       ),
@@ -691,50 +893,48 @@ return TweenAnimationBuilder<double>(
   Widget _buildSliverSkeleton() {
     return SliverPadding(
       padding: const EdgeInsets.all(16),
-      sliver: SliverList(
-        delegate: SliverChildBuilderDelegate(
-          (context, index) => Padding(
+      sliver: _rowsSliver(context, 8, (index) => Padding(
             padding: const EdgeInsets.only(bottom: 16),
             child: Row(children: [
               const SkeletonLoader(width: 56, height: 56, borderRadius: 8),
               const SizedBox(width: 16),
-              Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                SkeletonLoader(width: MediaQuery.of(context).size.width * 0.5, height: 16),
-                const SizedBox(height: 8),
-                SkeletonLoader(width: MediaQuery.of(context).size.width * 0.3, height: 12),
-              ]),
+              // Sized from the row, not the window: on a computer the rows sit
+              // in columns, and half the window overflowed one.
+              Expanded(
+                child: LayoutBuilder(
+                  builder: (context, box) =>
+                      Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                    SkeletonLoader(width: box.maxWidth * 0.7, height: 16),
+                    const SizedBox(height: 8),
+                    SkeletonLoader(width: box.maxWidth * 0.42, height: 12),
+                  ]),
+                ),
+              ),
             ]),
-          ),
-          childCount: 8,
-        ),
-      ),
+          )),
     );
   }
 
   Widget _buildSearchBar(Color themeColor) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 16, 20, 16),
+    final bar = Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
       // Rebuilds only on focus flips — drives the pill's accent treatment.
       child: AnimatedBuilder(
         animation: _searchFocusNode,
         builder: (context, child) {
           final focused = _searchFocusNode.hasFocus;
+          // The computer layout: an input's radius and a neutral focus ring,
+          // no coloured glow.
+          // Flow's search bar: 56 tall, fully round, one surface step up, no
+          // outline or glow (a little lighter while typing).
           return AnimatedContainer(
             duration: const Duration(milliseconds: 180),
             curve: Curves.easeOut,
+            height: 56,
+            alignment: Alignment.center,
             decoration: BoxDecoration(
-              color: Colors.white.withOpacity(0.07),
-              borderRadius: BorderRadius.circular(20),
-              border: Border.all(
-                color: focused ? themeColor.withOpacity(0.35) : Colors.white.withOpacity(0.10),
-              ),
-              boxShadow: [
-                BoxShadow(
-                  color: themeColor.withOpacity(focused ? 0.10 : 0.0),
-                  blurRadius: 18,
-                  spreadRadius: -2,
-                ),
-              ],
+              color: Colors.white.withValues(alpha: focused ? 0.12 : 0.09),
+              borderRadius: BorderRadius.circular(28),
             ),
             child: child,
           );
@@ -757,16 +957,17 @@ return TweenAnimationBuilder<double>(
 
               String type = _selectedFilter == 'All' ? 'all' : _selectedFilter.toLowerCase().substring(0, _selectedFilter.length - 1);
               ref.read(searchProvider.notifier).performSearch(query, type: type);
+              _completionsOpen = false;
               FocusScope.of(context).unfocus();
             }
           },
-          style: const TextStyle(color: Colors.white, fontSize: 15.5),
+          style: const TextStyle(color: Colors.white, fontSize: AuvyTokens.fontLg),
           decoration: InputDecoration(
             // Says that a link works here too: a pasted Spotify, Apple Music or
             // YouTube link opens it (see _openIfMusicLink).
             hintText: "Search, or paste a music link",
             // Same size as the typed text, so neither jumps when one replaces the other.
-            hintStyle: const TextStyle(color: Colors.white60, fontSize: 15.5),
+            hintStyle: const TextStyle(color: Colors.white60, fontSize: AuvyTokens.fontLg),
             hintMaxLines: 1,
             isDense: true,
             prefixIcon: const Icon(Icons.search_rounded, color: Colors.white38),
@@ -798,7 +999,7 @@ return TweenAnimationBuilder<double>(
                       child: Padding(
                         // Keeps the 48dp minimum touch target the IconButton gave
                         // for free.
-                        padding: const EdgeInsets.all(13.5),
+                        padding: const EdgeInsets.all(12),
                         // A neutral glyph rather than the Shazam logo: Auvy has no agreement with
                         // Shazam/Apple, so it shouldn't carry their trademark.
                         child: Icon(
@@ -815,6 +1016,18 @@ return TweenAnimationBuilder<double>(
         ),
       ),
     );
+    // A phone: Flow's plain top bar over the search bar.
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Padding(
+          padding: EdgeInsets.fromLTRB(20, 12, 20, 10),
+          child: Text('SEARCH',
+              style: TextStyle(color: AuvyTokens.textPrimary, fontSize: 22, fontWeight: FontWeight.w400)),
+        ),
+        bar,
+      ],
+    );
   }
 
   // Search always shows one blended list; the results view groups Top Results /
@@ -824,97 +1037,33 @@ return TweenAnimationBuilder<double>(
   // rails built from playback history had no real artist images to show, so there
   // isn't one.)
 
+  /// Recent searches, shown while the field is focused and still empty: the
+  /// moment the listener is about to type, which is when a past query is a
+  /// shortcut rather than clutter.
   Widget _buildRecentSearches(SearchState state, Color themeColor) {
     final recent = state.recentQueries.take(12).toList();
-
-    // Most-recent artists, deduped, artwork required — straight from history.
-    final history = ref.watch(playerProvider.select((s) => s.history));
-    final seenArtists = <String>{};
-    final artists = <({String name, String image})>[];
-    for (final s in history) {
-      final name = s.artist.split(',').first.trim();
-      if (name.isEmpty || name.toLowerCase().startsWith('unknown')) continue;
-      if (s.image.isEmpty) continue;
-      if (seenArtists.add(name.toLowerCase())) {
-        artists.add((name: name, image: s.image));
-        if (artists.length >= 14) break;
-      }
-    }
-
-    // Brand-new user: nothing to personalize with yet.
-    if (recent.isEmpty && artists.isEmpty) {
-      return SliverFillRemaining(
-        hasScrollBody: false,
-        child: Center(
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(Icons.travel_explore_rounded, size: 48, color: Colors.white.withOpacity(0.25)),
-              const SizedBox(height: 12),
-              Text("Find something to play",
-                  style: TextStyle(
-                      color: Colors.white.withOpacity(0.7), fontSize: 15, fontWeight: FontWeight.w600)),
-              const SizedBox(height: 6),
-              Text("Search songs, artists and albums",
-                  style: TextStyle(color: Colors.white.withOpacity(0.66), fontSize: 12.5)),
-            ],
-          ),
+    if (recent.isEmpty) {
+      return SliverToBoxAdapter(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 18, 20, 0),
+          child: Text('Search songs, artists and albums, or paste a music link',
+              style: TextStyle(color: Colors.white.withOpacity(0.55), fontSize: AuvyTokens.fontSm)),
         ),
       );
     }
-
-    return SliverList(
-      delegate: SliverChildListDelegate([
-        // Browse by mood/genre — YouTube Music's own categories. Auvy had no
-        // genre browsing at all before this; discovery was search or the home
-        // feed, which meant no way to go looking for a vibe you can't name.
-        Padding(
-          // Breathing room above and below: this row sits directly under the
-          // search bar now, and 4px looked cramped against it.
-          padding: const EdgeInsets.fromLTRB(20, 6, 20, 14),
-          child: GestureDetector(
-            onTap: () {
-              HapticService.selection();
-              Navigator.push(context, MainLayout.smoothRoute(const MoodsPage()));
-            },
-            child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-              decoration: BoxDecoration(
-                color: Colors.white.withOpacity(0.06),
-                borderRadius: BorderRadius.circular(14),
-                border: Border.all(color: Colors.white.withOpacity(0.07)),
-              ),
-              child: Row(children: [
-                Icon(Icons.grid_view_rounded, size: 19, color: themeColor),
-                const SizedBox(width: 12),
-                const Expanded(
-                  child: Text('Moods & genres',
-                      style: TextStyle(
-                          color: Colors.white,
-                          fontSize: 14.5,
-                          fontWeight: FontWeight.w700)),
-                ),
-                Icon(Icons.chevron_right_rounded,
-                    color: Colors.white.withOpacity(0.35), size: 20),
-              ]),
-            ),
-          ),
+    // Rows, not a chip cloud: as history accumulates, wrapped pills reflow
+    // into an untidy block; rows stay aligned and keep the remove button in a
+    // fixed place. In columns on a computer.
+    return SliverMainAxisGroup(slivers: [
+      SliverToBoxAdapter(
+        child: _sectionHeader(
+          "Recent searches",
+          actionLabel: "Clear all",
+          onAction: () => ref.read(searchProvider.notifier).clearHistory(),
         ),
-        if (recent.isNotEmpty) ...[
-          _sectionHeader(
-            "Recent searches",
-            actionLabel: "Clear all",
-            onAction: () => ref.read(searchProvider.notifier).clearHistory(),
-          ),
-          // A LIST, not a chip cloud. As history accumulates, wrapped pills
-          // reflow into an untidy block of ragged rows that pushes everything
-          // else off screen; rows scan top-to-bottom in recency order, stay
-          // aligned however long the queries are, and give the remove button a
-          // fixed place.
-          for (final q in recent) _buildRecentRow(q),
-        ],
-      ]),
-    );
+      ),
+      _rowsSliver(context, recent.length, (i) => _buildRecentRow(recent[i])),
+    ]);
   }
 
   /// YouTube Music's query completions for what's typed. Shows nothing while
@@ -925,7 +1074,8 @@ return TweenAnimationBuilder<double>(
     // results down. Both submit paths unfocus, so this gives the right behaviour both
     // ways, and tapping the field again brings them back. Rebuilt via the focus
     // listener registered in initState.
-    if (!_searchFocusNode.hasFocus) {
+    final shownHere = DesktopShell.computer(context) ? _completionsOpen : _searchFocusNode.hasFocus;
+    if (!shownHere) {
       return const SliverToBoxAdapter(child: SizedBox.shrink());
     }
 
@@ -945,7 +1095,7 @@ return TweenAnimationBuilder<double>(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          for (final s in shown) _buildSuggestionRow(s, themeColor),
+          _rowsBox(context, shown.length, (i) => _buildSuggestionRow(shown[i], themeColor)),
           Padding(
             padding: const EdgeInsets.fromLTRB(20, 6, 20, 10),
             child: Divider(color: Colors.white.withOpacity(0.07), height: 1),
@@ -962,7 +1112,7 @@ return TweenAnimationBuilder<double>(
       // other query rather than being a special case.
       onTap: () => _handleRecentSearchTap(suggestion),
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(20, 11, 12, 11),
+        padding: const EdgeInsets.fromLTRB(20, 12, 12, 12),
         child: Row(
           children: [
             Icon(Icons.search_rounded,
@@ -975,7 +1125,7 @@ return TweenAnimationBuilder<double>(
                 overflow: TextOverflow.ellipsis,
                 style: const TextStyle(
                     color: Colors.white,
-                    fontSize: 14.5,
+                    fontSize: AuvyTokens.fontMd,
                     fontWeight: FontWeight.w500),
               ),
             ),
@@ -1014,7 +1164,7 @@ return TweenAnimationBuilder<double>(
     return InkWell(
       onTap: () => _handleRecentSearchTap(query),
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(20, 11, 12, 11),
+        padding: const EdgeInsets.fromLTRB(20, 12, 12, 12),
         child: Row(
           children: [
             Icon(Icons.history_rounded,
@@ -1027,7 +1177,7 @@ return TweenAnimationBuilder<double>(
                 overflow: TextOverflow.ellipsis,
                 style: const TextStyle(
                     color: Colors.white,
-                    fontSize: 14.5,
+                    fontSize: AuvyTokens.fontMd,
                     fontWeight: FontWeight.w500),
               ),
             ),
@@ -1054,37 +1204,6 @@ return TweenAnimationBuilder<double>(
     );
   }
   
-  Widget _buildHorizontalCategory(String title, List<Song> items, Widget Function(Song) targetBuilder) {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        _sectionHeader(title),
-        SizedBox(
-          height: 140,
-          child: ListView.builder(
-            scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.symmetric(horizontal: 20),
-            itemCount: items.length,
-            itemBuilder: (context, i) {
-              if (title == "Featured Artists" || title == "Artists") return _buildArtistCircle(items[i]);
-              
-              return _PressableScale(
-                onTap: () => AppNavigation.push(context, targetBuilder(items[i])),
-                child: Container(
-                  width: 100, margin: const EdgeInsets.only(right: 12),
-                  child: Column(children: [
-                    AuvyImage(path: items[i].image, width: 100, height: 100, borderRadius: 12),
-                    const SizedBox(height: 8),
-                    Text(items[i].title, style: const TextStyle(color: Colors.white, fontSize: 12), maxLines: 1, overflow: TextOverflow.ellipsis),
-                  ]),
-                ),
-              );
-            },
-          ),
-        ),
-      ],
-    );
-  }
 
   // A round artist result that scales slightly when pressed.
   Widget _buildArtistCircle(Song artist) {
@@ -1108,7 +1227,7 @@ return TweenAnimationBuilder<double>(
             const SizedBox(height: 8),
             Text(
               artist.title,
-              style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w500),
+              style: const TextStyle(color: Colors.white, fontSize: AuvyTokens.fontXs, fontWeight: FontWeight.w500),
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               textAlign: TextAlign.center,
@@ -1168,7 +1287,11 @@ class _SwipeableSearchTile extends ConsumerWidget {
     // Show the audio track's square cover + clean title once resolved; playback
     // still targets the original row (onTap) so queue logic is unchanged.
     final display = conformedForDisplay(ref, song);
-    return SwipeActionTile(
+    // A computer: the row lightens under the mouse (FlowRowSurface); a
+    // phone's row as it was.
+    return FlowRowSurface(
+      enabled: DesktopShell.computer(context),
+      child: SwipeActionTile(
       swipeId: song.id,
       onTap: onTap,
       // Press-and-hold opens the song options menu (same ContentMenu as home).
@@ -1178,19 +1301,28 @@ class _SwipeableSearchTile extends ConsumerWidget {
       // Queue is the LEFT pill on every page. See _SwipeableAlbumTrackTile.
       leftAction: SwipeAction(
         icon: Icons.queue_music_rounded,
-        label: "QUEUE",
+        label: "Queue",
         color: const Color(0xFFFFD740),
         flyToMiniPlayer: true,
         onTap: (pos) => onQueue(pos),
       ),
       rightAction: SwipeAction(
         icon: Icons.playlist_add_rounded,
-        label: "PLAYLIST",
+        label: "Playlist",
         color: themeColor,
         onTap: (pos) => onPlaylist(pos),
       ),
-      child: Container(
-        color: Colors.transparent,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 200),
+        // The current song's row is lit, the same as everywhere.
+        color: watchIsCurrentRow(ref,
+              rowId: song.id,
+              altId: display.id,
+              title: display.title,
+              artist: song.displayArtist,
+              duration: song.duration)
+            ? nowPlayingRowFill(ref)
+            : Colors.transparent,
         child: ListTile(
           leading: Stack(
             children: [
@@ -1220,7 +1352,7 @@ class _SwipeableSearchTile extends ConsumerWidget {
                   altId: display.id,
                   artist: song.displayArtist,
                   duration: song.duration,
-                  style: const TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w500),
+                  style: const TextStyle(color: Colors.white, fontSize: AuvyTokens.fontLg, fontWeight: FontWeight.w500),
                 ),
               ),
             ],
@@ -1236,7 +1368,7 @@ class _SwipeableSearchTile extends ConsumerWidget {
               Expanded(
                 child: Text(
                   song.displayArtist,
-                  style: const TextStyle(color: Colors.white54, fontSize: 13),
+                  style: const TextStyle(color: Colors.white54, fontSize: AuvyTokens.fontSm),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                 ),
@@ -1246,18 +1378,19 @@ class _SwipeableSearchTile extends ConsumerWidget {
           // Stream/view count (e.g. "12M plays") when YouTube exposes it —
           // matches the album page. The options menu opens on press-and-hold
           // (long-press on the whole tile, wired below).
-          trailing: () {
+          trailing: withSwipeHover(() {
             final v = watchTrackViews(ref, song.id, song.viewCount);
             return v == null
                 ? null
                 : Text(v,
                     style: TextStyle(
-                        color: Colors.white.withOpacity(0.72), fontSize: 11));
-          }(),
+                        color: Colors.white.withOpacity(0.72), fontSize: AuvyTokens.fontXs));
+          }()),
         ),
       ),
-    );
+    ));
   }
+
 }
 
 class _SwipeableAlbumSearchTile extends ConsumerWidget {
@@ -1285,14 +1418,14 @@ class _SwipeableAlbumSearchTile extends ConsumerWidget {
       // Queue is the LEFT pill on every page. See _SwipeableAlbumTrackTile.
       leftAction: SwipeAction(
         icon: Icons.queue_music_rounded,
-        label: "QUEUE",
+        label: "Queue",
         color: const Color(0xFFFFD740),
         flyToMiniPlayer: true,
         onTap: (pos) => onQueue(pos),
       ),
       rightAction: SwipeAction(
         icon: Icons.favorite,
-        label: "LIKE",
+        label: "Like",
         color: themeColor,
         onTap: (pos) => onFavorite(pos),
       ),
@@ -1328,7 +1461,7 @@ class _SwipeableAlbumSearchTile extends ConsumerWidget {
                     "Album • ${album.artist}",
                     style: const TextStyle(
                       color: Colors.white54,
-                      fontSize: 13,
+                      fontSize: AuvyTokens.fontSm,
                     ),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
@@ -1336,9 +1469,42 @@ class _SwipeableAlbumSearchTile extends ConsumerWidget {
                 ],
               ),
             ),
+            const SwipeHoverSlot(),
           ],
         ),
       ),
     );
   }
+}
+
+/// [count] rows a phone lists one under another; on a computer dealt into as
+/// many columns as fit (about 480 each, at most three), so a wide window
+/// shows more of them rather than wider rows. Rows keep their own heights.
+Widget _rowsBox(BuildContext context, int count, Widget Function(int) row) {
+  if (!DesktopShell.computer(context)) {
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [for (var i = 0; i < count; i++) row(i)]);
+  }
+  return LayoutBuilder(builder: (context, box) {
+    final cols = (box.maxWidth / 480).floor().clamp(1, 3);
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        for (var c = 0; c < cols; c++)
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [for (var i = c; i < count; i += cols) row(i)],
+            ),
+          ),
+      ],
+    );
+  });
+}
+
+/// [_rowsBox] as a sliver: a lazy list on a phone.
+Widget _rowsSliver(BuildContext context, int count, Widget Function(int) row) {
+  if (!DesktopShell.computer(context)) {
+    return SliverList(delegate: SliverChildBuilderDelegate((_, i) => row(i), childCount: count));
+  }
+  return SliverToBoxAdapter(child: _rowsBox(context, count, row));
 }

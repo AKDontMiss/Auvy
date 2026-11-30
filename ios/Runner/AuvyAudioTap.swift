@@ -76,9 +76,15 @@ final class AuvyAudioTap {
 
     /// Puts the tap on [item] when something is switched on and it has none yet.
     /// Live HLS radio has no audio track to tap; it simply plays unprocessed.
-    func attachIfNeeded(to item: AVPlayerItem?) {
-        guard let item = item, isNeeded, item.audioMix == nil else { return }
+    /// Optional [onReady] fires on the main actor once the tap is attached (or
+    /// immediately if no tap is needed), so playback starts with DSP active from frame 0.
+    func attachIfNeeded(to item: AVPlayerItem?, onReady: (() -> Void)? = nil) {
+        guard let item = item, isNeeded, item.audioMix == nil else {
+            onReady?()
+            return
+        }
         Task { @MainActor in
+            defer { onReady?() }
             guard let track = try? await item.asset.loadTracks(withMediaType: .audio).first else {
                 AuvyPlayer.log("eq: no audio track to process on this item; playing it unprocessed")
                 return
@@ -124,40 +130,56 @@ final class AuvyAudioTap {
 /// buffer that finds it busy keeps the previous settings for 20 ms.
 final class AuvyTapSettings {
     private let lock: UnsafeMutablePointer<os_unfair_lock>
+    private let meterLock: UnsafeMutablePointer<os_unfair_lock>
     private let bands = UnsafeMutablePointer<Float>.allocate(capacity: 5)
     private var eqOn = false
     private var gainDb: Float = 0
     private var version: UInt64 = 0
-    /// The level meter: a flag the render thread reads and a value it writes,
-    /// one 32-bit word each, no lock (a torn read can't happen on one aligned
-    /// word, and a stale one only delays the glow by a buffer).
-    private let meterFlag = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
-    private let levelValue = UnsafeMutablePointer<Float>.allocate(capacity: 1)
+    private var meterFlag: Int32 = 0
+    private var levelValue: Float = 0
 
     init() {
         lock = .allocate(capacity: 1)
         lock.initialize(to: os_unfair_lock())
+        meterLock = .allocate(capacity: 1)
+        meterLock.initialize(to: os_unfair_lock())
         bands.initialize(repeating: 0, count: 5)
-        meterFlag.initialize(to: 0)
-        levelValue.initialize(to: 0)
     }
 
     deinit {
         lock.deinitialize(count: 1)
         lock.deallocate()
+        meterLock.deinitialize(count: 1)
+        meterLock.deallocate()
         bands.deallocate()
-        meterFlag.deallocate()
-        levelValue.deallocate()
     }
 
-    var metering: Bool { meterFlag.pointee != 0 }
-    var level: Float { levelValue.pointee }
-    func setMetering(_ on: Bool) {
-        meterFlag.pointee = on ? 1 : 0
-        if !on { levelValue.pointee = 0 }
+    var metering: Bool {
+        guard os_unfair_lock_trylock(meterLock) else { return false }
+        defer { os_unfair_lock_unlock(meterLock) }
+        return meterFlag != 0
     }
-    func resetLevel() { levelValue.pointee = 0 }
-    func storeLevel(_ value: Float) { levelValue.pointee = value }
+    var level: Float {
+        os_unfair_lock_lock(meterLock)
+        defer { os_unfair_lock_unlock(meterLock) }
+        return levelValue
+    }
+    func setMetering(_ on: Bool) {
+        os_unfair_lock_lock(meterLock)
+        meterFlag = on ? 1 : 0
+        if !on { levelValue = 0 }
+        os_unfair_lock_unlock(meterLock)
+    }
+    func resetLevel() {
+        os_unfair_lock_lock(meterLock)
+        levelValue = 0
+        os_unfair_lock_unlock(meterLock)
+    }
+    func storeLevel(_ value: Float) {
+        guard os_unfair_lock_trylock(meterLock) else { return }
+        levelValue = value
+        os_unfair_lock_unlock(meterLock)
+    }
 
     func update(eqOn: Bool, bands newBands: [Float], gainDb: Float) {
         os_unfair_lock_lock(lock)
@@ -166,6 +188,16 @@ final class AuvyTapSettings {
         self.gainDb = gainDb
         version &+= 1
         os_unfair_lock_unlock(lock)
+    }
+
+    /// Blocking copy used during non-realtime tap prepare() so initial settings are never missed.
+    func copyBlocking(into context: AuvyTapContext) {
+        os_unfair_lock_lock(lock)
+        defer { os_unfair_lock_unlock(lock) }
+        context.appliedVersion = version
+        context.eqOn = eqOn
+        for i in 0..<5 { context.bandDb[i] = Double(bands[i]) }
+        context.targetGain = Float(pow(10, Double(gainDb) / 20))
     }
 
     /// Copies newer settings into [context]. False when there is nothing new or
@@ -230,18 +262,29 @@ final class AuvyTapContext {
             && (format.mFormatFlags & kAudioFormatFlagIsFloat) != 0
             && format.mBitsPerChannel == 32
         memory.update(repeating: 0, count: Self.maxChannels * Self.bandCount * 2)
-        // Forces a fresh copy and coefficients for this sample rate.
+        // Blocking copy in non-realtime prepare() guarantees initial EQ/gain apply on buffer 0.
         appliedVersion = .max
-        _ = settings.copyIfNewer(into: self)
+        settings.copyBlocking(into: self)
         recomputeCoefficients()
         currentGain = targetGain
     }
 
     func recomputeCoefficients() {
+        let prevMask = activeMask
         activeMask = 0
         for band in 0..<Self.bandCount {
             let db = bandDb[band]
-            guard eqOn, abs(db) > 0.05 else { continue }
+            guard eqOn, abs(db) > 0.05 else {
+                // Zero stale biquad filter state when a band deactivates so re-enabling
+                // it later cannot pop with old energy.
+                if prevMask & (1 << UInt8(band)) != 0 {
+                    for ch in 0..<Self.maxChannels {
+                        let z = memory + (ch * Self.bandCount + band) * 2
+                        z[0] = 0; z[1] = 0
+                    }
+                }
+                continue
+            }
             activeMask |= 1 << UInt8(band)
             let f0 = min(Self.frequencies[band], sampleRate * 0.45)
             let w0 = 2 * Double.pi * f0 / sampleRate
@@ -352,11 +395,22 @@ extension AuvyTapContext {
         let n = min(frames, Int(first.mDataByteSize) / (MemoryLayout<Float>.size * stride))
         guard n > 1 else { return }
         let data = raw.assumingMemoryBound(to: Float.self)
+        // Average stereo L+R channels when available (either interleaved or 2 planar buffers).
+        let secondData: UnsafeMutablePointer<Float>? = (stride == 1 && buffers.count >= 2)
+            ? buffers[1].mData?.assumingMemoryBound(to: Float.self)
+            : nil
         var sum: Float = 0
         var count = 0
         var i = 0
         while i < n {
-            let x = data[i * stride]
+            let x: Float
+            if stride >= 2 {
+                x = (data[i * stride] + data[i * stride + 1]) * 0.5
+            } else if let r = secondData {
+                x = (data[i] + r[i]) * 0.5
+            } else {
+                x = data[i * stride]
+            }
             sum += x * x
             count += 1
             i += 2

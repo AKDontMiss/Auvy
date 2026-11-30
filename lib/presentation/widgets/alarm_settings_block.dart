@@ -1,7 +1,10 @@
 import 'dart:async';
+import 'package:auvy/presentation/widgets/settings_kit.dart';
+import 'package:auvy/presentation/theme/accent_tones.dart';
 import 'dart:io' show Platform;
 
 import 'package:flutter/material.dart';
+import 'package:auvy/presentation/desktop/desktop_popup.dart';
 import 'package:auvy/logic/library_integrity.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:auvy/providers/theme_provider.dart';
@@ -66,7 +69,7 @@ class _SongPickerSheetState extends State<_SongPickerSheet> {
                     style: TextStyle(
                         color: Colors.white,
                         fontSize: 16,
-                        fontWeight: FontWeight.w700)),
+                        fontWeight: FontWeight.w600)),
               ),
             ),
             Padding(
@@ -244,7 +247,7 @@ class _AlarmSettingsBlockState extends ConsumerState<AlarmSettingsBlock> {
     final picked = await showWheelTimePicker(
       context,
       theme: ref.read(themeProvider),
-      title: 'WAKE ME AT',
+      title: 'Wake me at',
       initialHour: AlarmService.hour,
       initialMinute: AlarmService.minute,
       hourCount: 24,
@@ -254,20 +257,13 @@ class _AlarmSettingsBlockState extends ConsumerState<AlarmSettingsBlock> {
     if (mounted) setState(() {});
   }
 
-  Widget _chip(IconData icon, Color tint) => Container(
-        width: 34,
-        height: 34,
-        decoration: BoxDecoration(
-          color: tint.withOpacity(0.16),
-          borderRadius: BorderRadius.circular(10),
-        ),
-        child: Icon(icon, color: tint, size: 18),
-      );
+  /// The accent's scheme (set in build): the rows take Settings' look, one
+  /// colour throughout rather than a colour per row.
+  ColorScheme _s = AccentTones.of(Colors.blue).scheme;
 
-  Widget _divider() => Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16),
-        child: Container(height: 1, color: Colors.white.withOpacity(0.05)),
-      );
+  Widget _chip(IconData icon, Color tint) => SettingsIconChip(icon: icon, tint: tint);
+
+  Widget _divider() => const SettingsDivider();
 
   Widget _toggle({
     required IconData icon,
@@ -287,13 +283,10 @@ class _AlarmSettingsBlockState extends ConsumerState<AlarmSettingsBlock> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(title,
-                  style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 14.5,
-                      fontWeight: FontWeight.w600)),
+                  style: settingsTitleStyle(context)),
               const SizedBox(height: 2),
               Text(subtitle,
-                  style: const TextStyle(color: Colors.white60, fontSize: 12)),
+                  style: settingsSubtitleStyle(context)),
             ],
           ),
         ),
@@ -345,7 +338,7 @@ class _AlarmSettingsBlockState extends ConsumerState<AlarmSettingsBlock> {
       return;
     }
 
-    final chosen = await showModalBottomSheet<String>(
+    final chosen = await showAdaptiveSheet<String>(
       context: context,
       useRootNavigator: true,
       backgroundColor: const Color(0xFF161616),
@@ -373,7 +366,7 @@ class _AlarmSettingsBlockState extends ConsumerState<AlarmSettingsBlock> {
                     style: TextStyle(
                         color: Colors.white,
                         fontSize: 16,
-                        fontWeight: FontWeight.w700)),
+                        fontWeight: FontWeight.w600)),
               ),
             ),
             Expanded(
@@ -431,7 +424,7 @@ class _AlarmSettingsBlockState extends ConsumerState<AlarmSettingsBlock> {
       return;
     }
 
-    final chosen = await showModalBottomSheet<Song>(
+    final chosen = await showAdaptiveSheet<Song>(
       context: context,
       // Same reason as the sheet that opens this one: the mini-player floats
       // above the tab navigator, so anything shown below it gets covered.
@@ -472,10 +465,7 @@ class _AlarmSettingsBlockState extends ConsumerState<AlarmSettingsBlock> {
             const SizedBox(width: 12),
             Expanded(
               child: Text(label,
-                  style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 14.5,
-                      fontWeight: FontWeight.w600)),
+                  style: settingsTitleStyle(context)),
             ),
           ]),
           const SizedBox(height: 10),
@@ -487,20 +477,16 @@ class _AlarmSettingsBlockState extends ConsumerState<AlarmSettingsBlock> {
                 GestureDetector(
                   onTap: () => onPick(o.$1),
                   child: Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
                     decoration: BoxDecoration(
-                      color: current == o.$1
-                          ? tint
-                          : Colors.white.withOpacity(0.07),
-                      borderRadius: BorderRadius.circular(11),
+                      color: current == o.$1 ? _s.secondaryContainer : _s.surfaceContainerHighest,
+                      borderRadius: BorderRadius.circular(8),
                     ),
                     child: Text(o.$2,
                         style: TextStyle(
-                            color:
-                                current == o.$1 ? Colors.black : Colors.white60,
-                            fontSize: 11,
-                            fontWeight: FontWeight.w800)),
+                            color: current == o.$1 ? _s.onSecondaryContainer : _s.onSurfaceVariant,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600)),
                   ),
                 ),
             ],
@@ -530,10 +516,7 @@ class _AlarmSettingsBlockState extends ConsumerState<AlarmSettingsBlock> {
             const SizedBox(width: 12),
             Expanded(
               child: Text(label,
-                  style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 14.5,
-                      fontWeight: FontWeight.w600)),
+                  style: settingsTitleStyle(context)),
             ),
           ]),
           const SizedBox(height: 10),
@@ -545,21 +528,16 @@ class _AlarmSettingsBlockState extends ConsumerState<AlarmSettingsBlock> {
                 GestureDetector(
                   onTap: () => onPick(o.$1),
                   child: Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
                     decoration: BoxDecoration(
-                      color: current == o.$1
-                          ? tint
-                          : Colors.white.withOpacity(0.07),
-                      borderRadius: BorderRadius.circular(11),
+                      color: current == o.$1 ? _s.secondaryContainer : _s.surfaceContainerHighest,
+                      borderRadius: BorderRadius.circular(8),
                     ),
                     child: Text(o.$2,
                         style: TextStyle(
-                            color: current == o.$1
-                                ? Colors.black
-                                : Colors.white60,
-                            fontSize: 11,
-                            fontWeight: FontWeight.w800)),
+                            color: current == o.$1 ? _s.onSecondaryContainer : _s.onSurfaceVariant,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600)),
                   ),
                 ),
             ],
@@ -572,6 +550,7 @@ class _AlarmSettingsBlockState extends ConsumerState<AlarmSettingsBlock> {
   @override
   Widget build(BuildContext context) {
     final theme = ref.watch(themeProvider);
+    _s = AccentTones.of(theme).scheme;
     const dayNames = ['M', 'T', 'W', 'T', 'F', 'S', 'S'];
     const sources = [
       ('liked', 'Liked'),
@@ -599,7 +578,7 @@ class _AlarmSettingsBlockState extends ConsumerState<AlarmSettingsBlock> {
       children: [
         _toggle(
           icon: Icons.alarm_rounded,
-          tint: const Color(0xFFFFCC80),
+          tint: _s.primary,
           title: 'Wake up to music',
           subtitle: AlarmService.enabled
               ? '${AlarmService.timeLabel} · ${AlarmService.daysLabel}'
@@ -635,20 +614,17 @@ class _AlarmSettingsBlockState extends ConsumerState<AlarmSettingsBlock> {
             child: Padding(
               padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
               child: Row(children: [
-                _chip(Icons.schedule_rounded, const Color(0xFFFFCC80)),
+                _chip(Icons.schedule_rounded, _s.primary),
                 const SizedBox(width: 12),
-                const Expanded(
+                Expanded(
                   child: Text('Alarm time',
-                      style: TextStyle(
-                          color: Colors.white,
-                          fontSize: 14.5,
-                          fontWeight: FontWeight.w600)),
+                      style: settingsTitleStyle(context)),
                 ),
                 Text(AlarmService.timeLabel,
                     style: TextStyle(
                         color: theme,
                         fontSize: 20,
-                        fontWeight: FontWeight.w900)),
+                        fontWeight: FontWeight.w600)),
               ]),
             ),
           ),
@@ -659,21 +635,17 @@ class _AlarmSettingsBlockState extends ConsumerState<AlarmSettingsBlock> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Row(children: [
-                  _chip(Icons.repeat_rounded, const Color(0xFFB39DDB)),
+                  _chip(Icons.repeat_rounded, _s.primary),
                   const SizedBox(width: 12),
                   Expanded(
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        const Text('Repeat',
-                            style: TextStyle(
-                                color: Colors.white,
-                                fontSize: 14.5,
-                                fontWeight: FontWeight.w600)),
+                        Text('Repeat',
+                            style: settingsTitleStyle(context)),
                         const SizedBox(height: 2),
                         Text(AlarmService.daysLabel,
-                            style: const TextStyle(
-                                color: Colors.white60, fontSize: 12)),
+                            style: settingsSubtitleStyle(context)),
                       ],
                     ),
                   ),
@@ -708,7 +680,7 @@ class _AlarmSettingsBlockState extends ConsumerState<AlarmSettingsBlock> {
                                       ? Colors.black
                                       : Colors.white54,
                                   fontSize: 12.5,
-                                  fontWeight: FontWeight.w800)),
+                                  fontWeight: FontWeight.w600)),
                         ),
                       ),
                   ],
@@ -725,14 +697,11 @@ class _AlarmSettingsBlockState extends ConsumerState<AlarmSettingsBlock> {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 Row(children: [
-                  _chip(Icons.queue_music_rounded, const Color(0xFF80CBC4)),
+                  _chip(Icons.queue_music_rounded, _s.primary),
                   const SizedBox(width: 12),
-                  const Expanded(
+                  Expanded(
                     child: Text('Play',
-                        style: TextStyle(
-                            color: Colors.white,
-                            fontSize: 14.5,
-                            fontWeight: FontWeight.w600)),
+                        style: settingsTitleStyle(context)),
                   ),
                 ]),
                 const SizedBox(height: 10),
@@ -764,7 +733,7 @@ class _AlarmSettingsBlockState extends ConsumerState<AlarmSettingsBlock> {
                           horizontal: 10, vertical: 6),
                       decoration: BoxDecoration(
                         color: AlarmService.source == s.$1
-                            ? const Color(0xFF80CBC4)
+                            ? _s.primary
                             : Colors.white.withOpacity(0.07),
                         borderRadius: BorderRadius.circular(11),
                       ),
@@ -774,7 +743,7 @@ class _AlarmSettingsBlockState extends ConsumerState<AlarmSettingsBlock> {
                                   ? Colors.black
                                   : Colors.white60,
                               fontSize: 11,
-                              fontWeight: FontWeight.w800)),
+                              fontWeight: FontWeight.w600)),
                     ),
                   ),
                 ),
@@ -824,11 +793,11 @@ class _AlarmSettingsBlockState extends ConsumerState<AlarmSettingsBlock> {
                         ],
                       ),
                     ),
-                    const Text('Change',
+                    Text('Change',
                         style: TextStyle(
-                            color: Color(0xFF80CBC4),
+                            color: _s.primary,
                             fontSize: 11.5,
-                            fontWeight: FontWeight.w700)),
+                            fontWeight: FontWeight.w600)),
                     const SizedBox(width: 4),
                   ]),
                 ),
@@ -841,29 +810,26 @@ class _AlarmSettingsBlockState extends ConsumerState<AlarmSettingsBlock> {
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
             child: Row(children: [
-              _chip(Icons.campaign_rounded, const Color(0xFFFFAB91)),
+              _chip(Icons.campaign_rounded, _s.primary),
               const SizedBox(width: 12),
-              const Expanded(
+              Expanded(
                 child: Text('Alarm volume',
-                    style: TextStyle(
-                        color: Colors.white,
-                        fontSize: 14.5,
-                        fontWeight: FontWeight.w600)),
+                    style: settingsTitleStyle(context)),
               ),
               Text('${(AlarmService.volume * 100).round()}%',
-                  style: const TextStyle(
-                      color: Color(0xFFFFAB91),
+                  style: TextStyle(
+                      color: _s.primary,
                       fontSize: 12,
-                      fontWeight: FontWeight.w800)),
+                      fontWeight: FontWeight.w600)),
             ]),
           ),
           Padding(
             padding: const EdgeInsets.fromLTRB(52, 0, 16, 8),
             child: SliderTheme(
               data: SliderTheme.of(context).copyWith(
-                activeTrackColor: const Color(0xFFFFAB91),
+                activeTrackColor: _s.primary,
                 inactiveTrackColor: Colors.white24,
-                thumbColor: const Color(0xFFFFAB91),
+                thumbColor: _s.primary,
                 overlayColor: const Color(0x22FFAB91),
                 trackHeight: 3,
               ),
@@ -871,6 +837,7 @@ class _AlarmSettingsBlockState extends ConsumerState<AlarmSettingsBlock> {
                 value: AlarmService.volume.clamp(0.05, 1.0),
                 min: 0.05,
                 max: 1.0,
+                label: '${(AlarmService.volume * 100).round()}%',
                 // Persist only when the drag ENDS — writing prefs on every
                 // pixel of a slider drag is dozens of disk writes per gesture.
                 onChanged: (v) => setState(() => AlarmService.volume = v),
@@ -884,7 +851,7 @@ class _AlarmSettingsBlockState extends ConsumerState<AlarmSettingsBlock> {
           _divider(),
           _toggle(
             icon: Icons.volume_up_rounded,
-            tint: const Color(0xFF9FA8DA),
+            tint: _s.primary,
             title: 'Gentle fade-in',
             // Reads the LIVE value. Hardcoding "~30 seconds" was true only until
             // the duration became adjustable, and a subtitle that contradicts the
@@ -904,7 +871,7 @@ class _AlarmSettingsBlockState extends ConsumerState<AlarmSettingsBlock> {
           if (AlarmService.fadeIn)
             _chipRow(
               icon: Icons.timelapse_rounded,
-              tint: const Color(0xFF9FA8DA),
+              tint: _s.primary,
               label: 'Ramp over',
               options: const [(2, '2s'), (5, '5s'), (10, '10s'), (15, '15s')],
               current: AlarmService.fadeSeconds,
@@ -919,7 +886,7 @@ class _AlarmSettingsBlockState extends ConsumerState<AlarmSettingsBlock> {
           // meet at the most light-sensitive moment of the day.
           _chipRowStr(
             icon: Icons.wallpaper_rounded,
-            tint: const Color(0xFF80DEEA),
+            tint: _s.primary,
             label: 'Alarm screen',
             options: const [
               ('accent', 'Accent'),
@@ -934,7 +901,7 @@ class _AlarmSettingsBlockState extends ConsumerState<AlarmSettingsBlock> {
           ),
           _toggle(
             icon: Icons.blur_on_rounded,
-            tint: const Color(0xFF80DEEA),
+            tint: _s.primary,
             title: 'Pulse while playing',
             subtitle: 'The artwork breathes gently with the music',
             value: AlarmService.pulse,
@@ -946,7 +913,7 @@ class _AlarmSettingsBlockState extends ConsumerState<AlarmSettingsBlock> {
           _divider(),
           _chipRow(
             icon: Icons.snooze_rounded,
-            tint: const Color(0xFFCE93D8),
+            tint: _s.primary,
             label: 'Snooze',
             options: const [(5, '5m'), (10, '10m'), (15, '15m')],
             current: AlarmService.snoozeMinutes,
@@ -964,7 +931,7 @@ class _AlarmSettingsBlockState extends ConsumerState<AlarmSettingsBlock> {
               child: Row(
                 children: [
                   Icon(Icons.snooze_rounded,
-                      size: 18, color: const Color(0xFFCE93D8).withOpacity(0.9)),
+                      size: 18, color: _s.primary.withOpacity(0.9)),
                   const SizedBox(width: 10),
                   Expanded(
                     child: Text(
@@ -987,7 +954,7 @@ class _AlarmSettingsBlockState extends ConsumerState<AlarmSettingsBlock> {
                       }
                     },
                     child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
                       decoration: BoxDecoration(
                         color: Colors.white.withOpacity(0.08),
                         borderRadius: BorderRadius.circular(20),
@@ -996,7 +963,7 @@ class _AlarmSettingsBlockState extends ConsumerState<AlarmSettingsBlock> {
                           style: TextStyle(
                               color: Colors.white,
                               fontSize: 12,
-                              fontWeight: FontWeight.w700)),
+                              fontWeight: FontWeight.w600)),
                     ),
                   ),
                 ],

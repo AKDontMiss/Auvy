@@ -5,6 +5,7 @@ import 'package:auvy/services/catalog_api_client.dart';
 import 'dart:ui' show PlatformDispatcher;
 import 'package:auvy/services/activity_log.dart';
 import 'package:auvy/services/performance_monitor.dart';
+import 'package:auvy/presentation/widgets/flow_motion.dart';
 import 'package:flutter/material.dart';
 import 'package:auvy/core/native_licenses.dart';
 
@@ -12,6 +13,8 @@ import 'package:auvy/core/native_audio_engine.dart';
 import 'package:auvy/core/net/app_token.dart';
 import 'package:auvy/presentation/widgets/dynamic_background.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/gestures.dart' show kBackMouseButton;
+import 'package:auvy/core/app_navigation.dart';
 import 'package:auvy/logic/audio_cache_manager.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
@@ -30,6 +33,7 @@ import 'package:auvy/providers/connectivity_provider.dart';
 import 'package:flutter/foundation.dart'
     show kDebugMode, kIsWeb, kReleaseMode, LicenseRegistry, LicenseEntryWithLineBreaks;
 import 'package:firebase_core/firebase_core.dart';
+import 'package:cloud_firestore/cloud_firestore.dart' show FirebaseFirestore, Settings;
 import 'package:firebase_app_check/firebase_app_check.dart';
 import 'package:auvy/services/cloud_sync_service.dart';
 import 'package:auvy/logic/stall_watchdog.dart';
@@ -38,6 +42,11 @@ import 'package:auvy/logic/recognition/headless_recognition.dart'
 import 'package:auvy/core/app_colors.dart';
 import 'package:auvy/services/device_info_service.dart';
 import 'package:auvy/core/utils/container_path_resolver.dart';
+import 'package:auvy/core/desktop/desktop_platform.dart';
+import 'package:auvy/core/desktop/mac_file_secure_storage.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:auvy/core/desktop/windows_system_channels.dart' show DesktopToast;
+import 'package:auvy/presentation/desktop/desktop_shell.dart' show DesktopScrollBehavior;
 
 /// Entry point for the headless engine that identifies a quick-settings capture
 /// while Auvy is closed. Started by name from AudioCaptureService.
@@ -54,7 +63,18 @@ void main() {
   runZoned(
     // Async because the headless check below must finish before runApp.
     () async {
+      // Computers: the platform channels the phones answer natively are answered
+      // by Dart hosts (lib/core/desktop/), installed in the binding before
+      // anything calls them.
+      DesktopPlatform.ensureBinding();
       WidgetsFlutterBinding.ensureInitialized();
+      DesktopPlatform.install();
+
+      // The public Mac release keeps its secure storage in a private file, not
+      // the keychain (see MacFileSecureStorage). Before anything reads it.
+      if (Platform.isMacOS && kMacPublicRelease) {
+        MacFileSecureStorage.install((await getApplicationSupportDirectory()).path);
+      }
 
       // iPhone: large preference values (the library, taste data, history) go to
       // files, out of iOS's 4 MB settings store. Before anything reads a
@@ -87,6 +107,34 @@ void main() {
       if (!kIsWeb && Platform.isIOS) {
         LicenseRegistry.addLicense(() async* {
           yield const LicenseEntryWithLineBreaks(<String>['libwebp'], kLibwebpLicense);
+        });
+      }
+      if (!kIsWeb && (Platform.isWindows || Platform.isMacOS)) {
+        LicenseRegistry.addLicense(() async* {
+          yield LicenseEntryWithLineBreaks(<String>['libmpv', 'FFmpeg'],
+              Platform.isWindows ? kLibmpvLicense : kLibmpvMacLicense);
+          if (Platform.isWindows) {
+            yield const LicenseEntryWithLineBreaks(<String>['WebView2'], kWebView2License);
+          }
+        });
+      }
+      // The native SDKs each platform links (Dart packages list themselves).
+      if (!kIsWeb) {
+        LicenseRegistry.addLicense(() async* {
+          yield const LicenseEntryWithLineBreaks(<String>['Firebase'], kFirebaseNotice);
+          if (Platform.isAndroid) {
+            yield const LicenseEntryWithLineBreaks(
+                <String>['AndroidX', 'Media3 (ExoPlayer)', 'Material Components', 'Guava', 'Kotlin'],
+                kAndroidNativeNotice);
+          }
+          if (Platform.isIOS || Platform.isMacOS) {
+            yield const LicenseEntryWithLineBreaks(
+                <String>['gRPC', 'Abseil', 'BoringSSL', 'Promises', 'GTMSessionFetcher', 'GoogleUtilities'],
+                kAppleNativeNotice);
+            yield const LicenseEntryWithLineBreaks(<String>['LevelDB'], kLevelDbLicense);
+            yield const LicenseEntryWithLineBreaks(<String>['nanopb'], kNanopbLicense);
+          }
+          yield const LicenseEntryWithLineBreaks(<String>['Apache License 2.0'], kApache2License);
         });
       }
 
@@ -247,7 +295,15 @@ void main() {
 Future<void> _initFirebase() async {
   final t = DateTime.now();
   try {
-    await Firebase.initializeApp();
+    // Null on the phones, which read their config files; a computer has none.
+    await Firebase.initializeApp(options: DesktopPlatform.firebaseOptions);
+    // Windows: Firestore's on-disk cache is opened synchronously on the thread
+    // that also draws the window, which froze the app for about two seconds at
+    // every launch. Auvy keeps its own local copy of everything it syncs, so on
+    // Windows the cloud is read as the backup it is, without that cache.
+    if (DesktopPlatform.isWindows) {
+      FirebaseFirestore.instance.settings = const Settings(persistenceEnabled: false);
+    }
     // App Check attests that requests come from the genuine app. Safe to activate
     // before enforcement is enabled in the Firebase console.
     //   • Debug builds use the debug provider; register the printed debug token in
@@ -258,16 +314,23 @@ Future<void> _initFirebase() async {
     // from the Worker's custom token), not by App Check. To enforce App Check:
     // Firebase console → App Check → register both apps → set Firestore to
     // "Enforced".
-    try {
-      await FirebaseAppCheck.instance.activate(
-        androidProvider:
-            kDebugMode ? AndroidProvider.debug : AndroidProvider.playIntegrity,
-        appleProvider:
-            kDebugMode ? AppleProvider.debug : AppleProvider.appAttest,
-      );
-      print('App Check activated (${kDebugMode ? "debug" : "playIntegrity/appAttest"})');
-    } catch (e) {
-      print("WARN: App Check activation failed (non-fatal): $e");
+    //
+    // Android and iOS only: on a computer App Check offers nothing but a debug
+    // provider, which attests no one and must not ship in a release.
+    if (Platform.isAndroid || Platform.isIOS) {
+      try {
+        await FirebaseAppCheck.instance.activate(
+          providerAndroid: kDebugMode
+              ? const AndroidDebugProvider()
+              : const AndroidPlayIntegrityProvider(),
+          providerApple: kDebugMode
+              ? const AppleDebugProvider()
+              : const AppleAppAttestProvider(),
+        );
+        print('App Check activated (${kDebugMode ? "debug" : "playIntegrity/appAttest"})');
+      } catch (e) {
+        print("WARN: App Check activation failed (non-fatal): $e");
+      }
     }
     CloudSyncService.markAvailable();
     print("Firebase ready — cloud sync enabled");
@@ -328,6 +391,32 @@ Future<void> _initBackgroundServices() async {
     }(),
     () async {
       final t = DateTime.now();
+      // Before the first secure-storage read: whether this version of the
+      // plugin can still decrypt what an earlier one stored. Read-only (it never
+      // migrates or deletes) and it names no key or value. A sign-out after an
+      // update then has its cause in the log. Android only: elsewhere the plugin
+      // answers "ok" without checking, and the log would claim a check that
+      // never ran.
+      if (Platform.isAndroid) {
+        try {
+          final status = await appSecureStorage.checkUpgradeStatus();
+          print(status.hasDataLoss
+              ? 'WARN: secure storage: ${status.state.name} '
+                  '(${status.reason.name}, ${status.entryCount} entries)'
+              : 'boot: secure storage ${status.state.name}');
+        } catch (e) {
+          print('WARN: secure storage check failed: ${e.runtimeType}');
+        }
+      }
+      // iPhone, once: the keychain items become "this device only". Before the
+      // first read or write, so nothing races it.
+      if (Platform.isIOS) {
+        try {
+          await migrateKeychainToThisDevice();
+        } catch (e) {
+          print('WARN: keychain move failed (${e.runtimeType}); trying again next launch');
+        }
+      }
       try {
         final cookieManager = SessionCookieManager();
         await cookieManager.loadCookies();
@@ -391,9 +480,16 @@ class MyApp extends ConsumerWidget {
     });
 
     return MaterialApp(
+      navigatorKey: AppNavigation.rootKey,
       debugShowCheckedModeBanner: false,
-      title: 'Auvy', 
-      builder: (context, child) => DynamicBackground(child: child!),
+      navigatorObservers: [MotionProbeObserver('root')],
+      title: 'Auvy',
+      // Computers: a mouse drags lists too (sideways shelves have no other way to
+      // move without a trackpad). Null on the phones: Flutter's default.
+      scrollBehavior: DesktopPlatform.isComputer ? const DesktopScrollBehavior() : null,
+      // A computer draws its own toasts (the phones show the system's).
+      builder: (context, child) => DynamicBackground(
+          child: DesktopPlatform.isComputer ? DesktopToast.layer(_ComputerBack(child: child!)) : child!),
       theme: ThemeData(
         brightness: Brightness.dark,
         primaryColor: primaryColor,
@@ -405,6 +501,14 @@ class MyApp extends ConsumerWidget {
         scaffoldBackgroundColor: Colors.transparent,
         canvasColor: Colors.transparent,
         useMaterial3: true,
+        // Flow's page motion for every MaterialPageRoute too (see flow_motion.dart).
+        pageTransitionsTheme: const PageTransitionsTheme(builders: {
+          TargetPlatform.android: FlowPageTransitionsBuilder(),
+          TargetPlatform.iOS: FlowPageTransitionsBuilder(),
+          TargetPlatform.windows: FlowPageTransitionsBuilder(),
+          TargetPlatform.macOS: FlowPageTransitionsBuilder(),
+          TargetPlatform.linux: FlowPageTransitionsBuilder(),
+        }),
         // UI density: ListTiles and Material controls read these two theme values, so
         // every list row in the app follows the setting (see density_provider.dart).
         visualDensity: density.visual,
@@ -440,9 +544,43 @@ class MyApp extends ConsumerWidget {
           inactiveTrackColor: Colors.white24,
           thumbColor: Colors.white,
           overlayColor: primaryColor.withOpacity(0.2),
+          // A slider with a label shows its value in a bubble while it is
+          // dragged or pressed (volume, speed, the timer, the equaliser).
+          showValueIndicator: ShowValueIndicator.onDrag,
         ),
       ),
       home: const SplashScreen(),
+    );
+  }
+}
+
+/// A computer's Back for whatever is open above the pages: Esc, or the
+/// mouse's back button, closes the top menu, sheet, popup or the player, as
+/// Back does on a phone. A key or click the pages take for themselves (the
+/// tabs' own back) never reaches this.
+class _ComputerBack extends StatelessWidget {
+  const _ComputerBack({required this.child});
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    return Listener(
+      onPointerDown: (event) {
+        if (event.buttons & kBackMouseButton != 0) AppNavigation.backAboveThePages();
+      },
+      child: Focus(
+        canRequestFocus: false,
+        skipTraversal: true,
+        onKeyEvent: (node, event) {
+          if (event is KeyDownEvent &&
+              event.logicalKey == LogicalKeyboardKey.escape &&
+              AppNavigation.backAboveThePages()) {
+            return KeyEventResult.handled;
+          }
+          return KeyEventResult.ignored;
+        },
+        child: child,
+      ),
     );
   }
 }

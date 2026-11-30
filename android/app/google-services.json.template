@@ -1,4 +1,4 @@
-﻿{
+{
   "//": "Replace this file with the google-services.json from YOUR OWN Firebase project (Firebase console -> Project settings -> Your apps -> Android). The real one is deliberately not published: it points at the upstream project. Auvy needs Firestore (cloud backup) and App Check, with security rules that let each signed-in user reach only their own data.",
   "project_info": {
     "project_number": "YOUR_PROJECT_NUMBER",

@@ -1,0 +1,285 @@
+#include "media_session.h"
+
+#include <flutter/standard_method_codec.h>
+
+// C++/WinRT and the interop header, kept out of the runner's warning level.
+#pragma warning(push, 0)
+#include <systemmediatransportcontrolsinterop.h>
+#include <winrt/base.h>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Media.h>
+#include <winrt/Windows.Storage.h>
+#include <winrt/Windows.Storage.Streams.h>
+#pragma warning(pop)
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+
+namespace wf = winrt::Windows::Foundation;
+namespace wm = winrt::Windows::Media;
+namespace ws = winrt::Windows::Storage;
+namespace wss = winrt::Windows::Storage::Streams;
+
+namespace {
+
+constexpr UINT kButtonMessage = WM_APP + 10;
+constexpr UINT kSeekMessage = WM_APP + 11;
+constexpr wchar_t kRelayClass[] = L"AUVY_MEDIA_SESSION_RELAY";
+
+winrt::hstring Wide(const std::string& s) {
+  if (s.empty()) return {};
+  const int n = ::MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+  std::wstring w(static_cast<size_t>(n), L'\0');
+  ::MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
+  return winrt::hstring(w);
+}
+
+const flutter::EncodableValue* Field(const flutter::EncodableMap& map, const char* key) {
+  const auto it = map.find(flutter::EncodableValue(key));
+  return it == map.end() ? nullptr : &it->second;
+}
+
+std::string Text(const flutter::EncodableMap& map, const char* key) {
+  const auto* v = Field(map, key);
+  if (v == nullptr) return {};
+  if (const auto* s = std::get_if<std::string>(v)) return *s;
+  return {};
+}
+
+int64_t Number(const flutter::EncodableMap& map, const char* key) {
+  const auto* v = Field(map, key);
+  if (v == nullptr) return 0;
+  if (const auto* i = std::get_if<int32_t>(v)) return *i;
+  if (const auto* l = std::get_if<int64_t>(v)) return *l;
+  if (const auto* d = std::get_if<double>(v)) return static_cast<int64_t>(*d);
+  return 0;
+}
+
+bool Flag(const flutter::EncodableMap& map, const char* key, bool fallback) {
+  const auto* v = Field(map, key);
+  if (v == nullptr) return fallback;
+  if (const auto* b = std::get_if<bool>(v)) return *b;
+  return fallback;
+}
+
+wf::TimeSpan Ms(int64_t ms) { return std::chrono::milliseconds(ms); }
+
+const char* ButtonName(wm::SystemMediaTransportControlsButton button) {
+  switch (button) {
+    case wm::SystemMediaTransportControlsButton::Play: return "play";
+    case wm::SystemMediaTransportControlsButton::Pause: return "pause";
+    case wm::SystemMediaTransportControlsButton::Next: return "next";
+    case wm::SystemMediaTransportControlsButton::Previous: return "previous";
+    case wm::SystemMediaTransportControlsButton::Stop: return "stop";
+    default: return nullptr;
+  }
+}
+
+}  // namespace
+
+struct MediaSession::State {
+  wm::SystemMediaTransportControls smtc{nullptr};
+  winrt::event_token button_token{};
+  winrt::event_token seek_token{};
+  // The artwork last set, so play/pause doesn't fetch it again, and a counter
+  // so a slow file lookup can't overwrite a newer song's artwork.
+  std::string art;
+  std::atomic<uint64_t> art_generation{0};
+};
+
+MediaSession::MediaSession(flutter::BinaryMessenger* messenger, HWND window)
+    : state_(std::make_shared<State>()) {
+  channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+      messenger, "com.auvy.app/media_session", &flutter::StandardMethodCodec::GetInstance());
+  channel_->SetMethodCallHandler(
+      [this](const auto& call, auto result) { Handle(call, std::move(result)); });
+
+  WNDCLASSW relay_class{};
+  relay_class.lpfnWndProc = WndProc;
+  relay_class.hInstance = ::GetModuleHandleW(nullptr);
+  relay_class.lpszClassName = kRelayClass;
+  ::RegisterClassW(&relay_class);
+  relay_ = ::CreateWindowExW(0, kRelayClass, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr,
+                             relay_class.hInstance, nullptr);
+  ::SetWindowLongPtrW(relay_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+
+  try {
+    // A desktop app gets its controls through the interop interface, for its
+    // own top-level window.
+    auto interop = winrt::get_activation_factory<wm::SystemMediaTransportControls,
+                                                 ISystemMediaTransportControlsInterop>();
+    wm::SystemMediaTransportControls smtc{nullptr};
+    winrt::check_hresult(interop->GetForWindow(
+        window, winrt::guid_of<wm::SystemMediaTransportControls>(), winrt::put_abi(smtc)));
+    smtc.IsPlayEnabled(true);
+    smtc.IsPauseEnabled(true);
+    smtc.IsNextEnabled(true);
+    smtc.IsPreviousEnabled(true);
+    smtc.IsStopEnabled(true);
+    smtc.IsEnabled(false);  // until there is a song to show
+    const HWND relay = relay_;
+    state_->button_token = smtc.ButtonPressed(
+        [relay](const auto&, const wm::SystemMediaTransportControlsButtonPressedEventArgs& e) {
+          ::PostMessageW(relay, kButtonMessage, static_cast<WPARAM>(e.Button()), 0);
+        });
+    state_->seek_token = smtc.PlaybackPositionChangeRequested(
+        [relay](const auto&, const wm::PlaybackPositionChangeRequestedEventArgs& e) {
+          const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              e.RequestedPlaybackPosition())
+                              .count();
+          ::PostMessageW(relay, kSeekMessage, 0, static_cast<LPARAM>(ms));
+        });
+    state_->smtc = smtc;
+  } catch (const winrt::hresult_error&) {
+    state_->smtc = nullptr;
+  }
+}
+
+MediaSession::~MediaSession() {
+  if (channel_) channel_->SetMethodCallHandler(nullptr);
+  if (state_->smtc) {
+    try {
+      state_->smtc.ButtonPressed(state_->button_token);
+      state_->smtc.PlaybackPositionChangeRequested(state_->seek_token);
+      state_->smtc.IsEnabled(false);
+    } catch (const winrt::hresult_error&) {
+    }
+    state_->smtc = nullptr;
+  }
+  if (relay_) ::DestroyWindow(relay_);
+}
+
+void MediaSession::Handle(
+    const flutter::MethodCall<flutter::EncodableValue>& call,
+    std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>> result) {
+  if (call.method_name() == "update") {
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    if (args != nullptr) Update(*args);
+    result->Success(flutter::EncodableValue(state_->smtc != nullptr));
+  } else if (call.method_name() == "clear") {
+    Clear();
+    result->Success();
+  } else {
+    result->NotImplemented();
+  }
+}
+
+void MediaSession::SetListener(std::function<void(const NowPlaying&)> listener) {
+  listener_ = std::move(listener);
+}
+
+void MediaSession::Press(const char* button) {
+  if (channel_ && button != nullptr) {
+    channel_->InvokeMethod("button", std::make_unique<flutter::EncodableValue>(std::string(button)));
+  }
+}
+
+void MediaSession::Update(const flutter::EncodableMap& args) {
+  // The notification-area icon follows even where the media panel is missing.
+  if (listener_) {
+    NowPlaying now;
+    now.title = Text(args, "title");
+    now.artist = Text(args, "artist");
+    now.playing = Flag(args, "playing", false);
+    now.has_song = true;
+    now.can_next = Flag(args, "canNext", true);
+    now.can_previous = Flag(args, "canPrevious", true);
+    listener_(now);
+  }
+  auto smtc = state_->smtc;
+  if (!smtc) return;
+  try {
+    auto updater = smtc.DisplayUpdater();
+    updater.Type(wm::MediaPlaybackType::Music);
+    auto music = updater.MusicProperties();
+    music.Title(Wide(Text(args, "title")));
+    music.Artist(Wide(Text(args, "artist")));
+    music.AlbumTitle(Wide(Text(args, "album")));
+
+    const std::string url = Text(args, "artUrl");
+    const std::string path = Text(args, "artPath");
+    const std::string art = !path.empty() ? path : url;
+    if (art != state_->art) {
+      state_->art = art;
+      const uint64_t generation = ++state_->art_generation;
+      if (art.empty()) {
+        updater.Thumbnail(nullptr);
+      } else if (path.empty()) {
+        updater.Thumbnail(wss::RandomAccessStreamReference::CreateFromUri(wf::Uri(Wide(url))));
+      } else {
+        // A file needs an asynchronous lookup; its result applies only if no
+        // newer artwork was set meanwhile. The controls are agile, so this may
+        // run on the thread the lookup completes on.
+        std::weak_ptr<State> weak = state_;
+        ws::StorageFile::GetFileFromPathAsync(Wide(path))
+            .Completed([weak, smtc, generation](const auto& op, wf::AsyncStatus status) {
+              if (status != wf::AsyncStatus::Completed) return;
+              const auto state = weak.lock();
+              if (!state) return;
+              if (state->art_generation.load() != generation) return;
+              try {
+                auto u = smtc.DisplayUpdater();
+                u.Thumbnail(wss::RandomAccessStreamReference::CreateFromFile(op.GetResults()));
+                u.Update();
+              } catch (const winrt::hresult_error&) {
+              }
+            });
+      }
+    }
+    updater.Update();
+
+    smtc.PlaybackStatus(Flag(args, "playing", false) ? wm::MediaPlaybackStatus::Playing
+                                                     : wm::MediaPlaybackStatus::Paused);
+    smtc.IsNextEnabled(Flag(args, "canNext", true));
+    smtc.IsPreviousEnabled(Flag(args, "canPrevious", true));
+    smtc.IsEnabled(true);
+
+    const int64_t duration = Number(args, "durationMs");
+    if (duration > 0) {
+      wm::SystemMediaTransportControlsTimelineProperties timeline;
+      timeline.StartTime(Ms(0));
+      timeline.EndTime(Ms(duration));
+      timeline.MinSeekTime(Ms(0));
+      timeline.MaxSeekTime(Ms(duration));
+      timeline.Position(Ms(Number(args, "positionMs")));
+      smtc.UpdateTimelineProperties(timeline);
+    }
+  } catch (const winrt::hresult_error&) {
+  }
+}
+
+void MediaSession::Clear() {
+  if (listener_) listener_(NowPlaying{});
+  auto smtc = state_->smtc;
+  if (!smtc) return;
+  try {
+    ++state_->art_generation;
+    state_->art.clear();
+    auto updater = smtc.DisplayUpdater();
+    updater.ClearAll();
+    updater.Update();
+    smtc.PlaybackStatus(wm::MediaPlaybackStatus::Closed);
+    smtc.IsEnabled(false);
+  } catch (const winrt::hresult_error&) {
+  }
+}
+
+void MediaSession::Deliver(UINT message, WPARAM wparam, LPARAM lparam) {
+  if (!channel_) return;
+  if (message == kButtonMessage) {
+    Press(ButtonName(static_cast<wm::SystemMediaTransportControlsButton>(wparam)));
+  } else if (message == kSeekMessage) {
+    channel_->InvokeMethod("seek",
+                           std::make_unique<flutter::EncodableValue>(static_cast<int64_t>(lparam)));
+  }
+}
+
+LRESULT CALLBACK MediaSession::WndProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
+  if (message == kButtonMessage || message == kSeekMessage) {
+    auto* self = reinterpret_cast<MediaSession*>(::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (self != nullptr) self->Deliver(message, wparam, lparam);
+    return 0;
+  }
+  return ::DefWindowProcW(hwnd, message, wparam, lparam);
+}

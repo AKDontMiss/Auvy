@@ -156,9 +156,14 @@ class AlarmReceiver : BroadcastReceiver() {
             return
         }
 
-        if (action == Intent.ACTION_BOOT_COMPLETED ||
+        val rebooted = action == Intent.ACTION_BOOT_COMPLETED ||
             action == "android.intent.action.QUICKBOOT_POWERON"
-        ) {
+        // The alarm is armed for a moment in time worked out from the local
+        // clock, so a new time zone (travel) or a changed clock leaves it at the
+        // wrong hour: 07:30 must stay 07:30 where the phone now is.
+        val clockChanged = action == Intent.ACTION_TIME_CHANGED ||
+            action == Intent.ACTION_TIMEZONE_CHANGED
+        if (rebooted || clockChanged) {
             // Re-arming needs the saved config, which lives in Dart's prefs. Read
             // the same SharedPreferences file directly — launching Flutter just to
             // reschedule would be far heavier than this.
@@ -168,8 +173,12 @@ class AlarmReceiver : BroadcastReceiver() {
                 // A reboot drops EVERY alarm, the snooze one-shot included, so its
                 // recorded fire time is now a lie. Cleared before the early return
                 // below, because it is wrong whether or not the alarm is enabled.
-                prefs.edit()
-                    .remove("flutter.${AlarmAudioService.PREF_SNOOZE_AT}").apply()
+                // A clock change keeps the snooze: it is a span from when it was
+                // set, not a time of day, and its alarm is still armed.
+                if (rebooted) {
+                    prefs.edit()
+                        .remove("flutter.${AlarmAudioService.PREF_SNOOZE_AT}").apply()
+                }
                 val enabled = prefs.getBoolean("flutter.auvy_alarm_enabled", false)
                 if (!enabled) return
                 val hour = prefs.getLong("flutter.auvy_alarm_hour", 7L).toInt()
@@ -179,7 +188,7 @@ class AlarmReceiver : BroadcastReceiver() {
                     .mapNotNull { it.trim().toIntOrNull() }
                     .toSet()
                 AlarmScheduler.schedule(context, hour, minute, days)
-                Log.i("AuvyAlarm", "re-armed after boot")
+                Log.i("AuvyAlarm", if (rebooted) "re-armed after boot" else "re-armed for the new clock")
             } catch (e: Exception) {
                 Log.w("AuvyAlarm", "boot re-arm failed: ${e.message}")
             }
@@ -192,6 +201,7 @@ class AlarmReceiver : BroadcastReceiver() {
         // below is only about showing the app. Receiving your own exact alarm
         // (setAlarmClock) is an allowed exemption for starting a foreground service
         // from the background.
+        AlarmAudioService.firedAtElapsedMs = android.os.SystemClock.elapsedRealtime()
         AlarmAudioService.start(context)
 
         // setAlarmClock is one-shot, so a repeating alarm must be re-armed after

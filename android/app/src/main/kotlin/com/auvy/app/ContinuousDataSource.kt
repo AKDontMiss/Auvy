@@ -84,9 +84,13 @@ class ContinuousDataSource(
     }
 
     /// The range delivered all it promised, so it stopped at the resolver's cap
-    /// rather than at the end of the file.
-    private fun endedAtCap(): Boolean =
-        rangeRead > 0L && rangePromised != UNSET && rangeRead >= rangePromised
+    /// rather than at the end of the file. Stop when the known file length is
+    /// already reached so we never open an out-of-bounds trailing range past EOF.
+    private fun endedAtCap(): Boolean {
+        val knownTotal = spec?.key?.let(totalLength) ?: 0L
+        if (knownTotal > 0L && position >= knownTotal) return false
+        return rangeRead > 0L && rangePromised != UNSET && rangeRead >= rangePromised
+    }
 
     override fun getUri(): Uri? = upstream.uri
 

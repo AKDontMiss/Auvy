@@ -1,10 +1,21 @@
 import 'package:auvy/services/app_commands.dart';
+import 'package:auvy/presentation/widgets/collection_menu_rows.dart';
+import 'package:auvy/presentation/desktop/desktop_wide.dart';
+import 'package:auvy/presentation/widgets/flow_motion.dart';
 import 'package:auvy/services/listening_policy.dart';
 import 'package:auvy/providers/view_count_provider.dart';
 import 'package:auvy/presentation/widgets/item_transfer_overlay.dart';
 import 'dart:math' as math;
 import 'dart:io';
 import 'package:flutter/material.dart';
+import 'package:auvy/logic/song_details_completion.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:auvy/presentation/theme/accent_tones.dart';
+import 'package:auvy/presentation/widgets/flow_sheet.dart';
+import 'package:auvy/presentation/widgets/flow_track_lanes.dart';
+import 'package:auvy/presentation/widgets/flow_menu.dart';
+import 'package:auvy/presentation/widgets/flow_row_surface.dart';
+import 'package:auvy/presentation/widgets/header_metrics.dart';
 import 'package:auvy/presentation/widgets/auvy_pill.dart';
 import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
@@ -46,6 +57,10 @@ import 'package:auvy/core/app_colors.dart';
 import 'package:auvy/presentation/widgets/auvy_search_field.dart';
 import 'package:auvy/providers/download_provider.dart';
 import 'package:auvy/providers/density_provider.dart';
+import 'package:auvy/presentation/desktop/desktop_hover.dart';
+import 'package:auvy/presentation/desktop/desktop_shell.dart';
+import 'package:auvy/presentation/desktop/desktop_tokens.dart';
+import 'package:auvy/presentation/desktop/desktop_popup.dart';
 
 String getThemedIcon(String originalPath, String title, Color themeColor) {
   if (!originalPath.startsWith('assets/')) return originalPath;
@@ -85,7 +100,7 @@ final playlistTracksProvider = FutureProvider.family<List<Song>, String>((ref, i
 });
 
 
-class PlaylistPage extends ConsumerStatefulWidget {
+class PlaylistPage extends ConsumerStatefulWidget with DesktopWidePage {
   final LibraryItem? libraryPlaylist;
   final String? externalId;
   final String? externalTitle;
@@ -118,6 +133,10 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
   final ScrollController _scrollController = ScrollController();
   String _searchQuery = '';
 
+  /// A phone hides "Find in playlist" behind a search button in the top bar
+  /// (after Flow's collection pages); this is whether it has been opened.
+  bool _searchOpen = false;
+
   /// The last "not editable" verdict logged, so it isn't repeated on every rebuild.
   /// See where it's assigned in [build].
   String? _lastEditabilityVerdict;
@@ -130,6 +149,36 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
 
   String _currentSort = _kDefaultSort;
   bool _isAscending = true;
+
+  /// Where this page's sort is kept, so a playlist reopens in the order it was
+  /// left in: one entry per playlist (a remote one's id, a library one's title).
+  String get _sortPrefKey {
+    final id = widget.externalId ?? '';
+    final name = widget.libraryPlaylist?.title ?? widget.externalTitle ?? '';
+    return 'playlist_sort:${id.isNotEmpty ? id : name}';
+  }
+
+  Future<void> _loadSort() async {
+    final prefs = await SharedPreferences.getInstance();
+    final saved = prefs.getString(_sortPrefKey);
+    if (saved == null || !mounted) return;
+    final parts = saved.split('|');
+    const known = [_kDefaultSort, 'Title', 'Artist', 'Album'];
+    if (!known.contains(parts.first)) return;
+    setState(() {
+      _currentSort = parts.first;
+      _isAscending = parts.length < 2 || parts[1] != 'desc';
+    });
+  }
+
+  Future<void> _saveSort() async {
+    final prefs = await SharedPreferences.getInstance();
+    if (_currentSort == _kDefaultSort) {
+      await prefs.remove(_sortPrefKey);
+    } else {
+      await prefs.setString(_sortPrefKey, '$_currentSort|${_isAscending ? 'asc' : 'desc'}');
+    }
+  }
 
   // Multi-select lives inside edit mode (entered from the app bar, not long-press,
   // which opens the track menu). In edit mode you can rename (tap the title),
@@ -197,6 +246,7 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
   @override
   void initState() {
     super.initState();
+    _loadSort();
     // Opening a playlist doesn't record it as recently played; only playing a track
     // from it does (see _recordPlayFromPlaylist, called from a track's onTap), so the
     // home mosaic doesn't list playlists that were merely browsed.
@@ -261,7 +311,7 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
       builder: (ctx) => AlertDialog(
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
         title: const Text("Rename playlist",
-            style: TextStyle(color: Colors.white, fontSize: 17)),
+            style: TextStyle(color: Colors.white, fontSize: AuvyTokens.fontXl)),
         content: TextField(
           controller: controller,
           autofocus: true,
@@ -272,7 +322,7 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
           style: const TextStyle(color: Colors.white),
           maxLength: 60,
           decoration: InputDecoration(
-            counterStyle: const TextStyle(color: Colors.white54, fontSize: 11),
+            counterStyle: const TextStyle(color: Colors.white54, fontSize: AuvyTokens.fontXs),
             hintText: "Playlist name",
             hintStyle: const TextStyle(color: Colors.white54),
             focusedBorder: UnderlineInputBorder(
@@ -292,7 +342,7 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
             onPressed: () => Navigator.pop(ctx, controller.text),
             child: Text("Save",
                 style: TextStyle(
-                    color: themeColor, fontWeight: FontWeight.w800)),
+                    color: themeColor, fontWeight: FontWeight.w600)),
           ),
         ],
       ),
@@ -326,6 +376,97 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
   ///
   /// Returns a sliver (the empty case too), because the page body is a slivers array
   /// (see _buildPremiumSearchAndSort).
+  /// The playlist's own actions, in Flow's menu (flow_menu.dart): a radio from
+  /// it, adding it to another playlist, its link; rename, cover, removing
+  /// duplicates (when there are any) and selecting songs for the bulk
+  /// actions; and putting the playlist on the home screen.
+  Future<void> _showPlaylistActions(
+      String title, bool isEditable, String image, List<Song> tracks) async {
+    HapticService.selection();
+    final dupes = isEditable
+        ? ref.read(libraryProvider.notifier).countDuplicatesInPlaylist(title)
+        : 0;
+    final canSelect = isEditable || title == "Liked Songs";
+    final canPin = Platform.isAndroid && title != 'Cached';
+    final picked = await showFlowMenu<String>(context, builder: (sheet) {
+      void pick(String v) => Navigator.pop(sheet, v);
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          FlowMenuHeader(
+            title: title,
+            subtitle: 'Playlist',
+            artwork: image.isNotEmpty
+                ? AuvyImage(path: image, width: 56, height: 56, fit: BoxFit.cover)
+                : null,
+          ),
+          collectionPlayGroup(context, ref,
+              songs: tracks,
+              source: 'Playlist',
+              name: title,
+              close: () => Navigator.pop(sheet),
+              // A catalogue playlist has a public link; a user's own doesn't.
+              link: () {
+                final id = (widget.externalId ?? '').replaceFirst('VL', '');
+                return RegExp(r'^(PL|RD|OLAK5uy)[A-Za-z0-9_-]+$').hasMatch(id)
+                    ? 'https://music.youtube.com/playlist?list=$id'
+                    : null;
+              }()),
+          if (isEditable || dupes > 0 || canSelect)
+          FlowMenuGroup(title: 'Edit', rows: [
+            if (isEditable)
+              FlowMenuRow(icon: Icons.edit_outlined, title: 'Rename', onTap: () => pick('rename')),
+            if (isEditable)
+              FlowMenuRow(icon: Icons.image_outlined, title: 'Change cover', onTap: () => pick('cover')),
+            if (dupes > 0)
+              FlowMenuRow(
+                icon: Icons.filter_none_rounded,
+                title: 'Remove duplicates',
+                supporting: dupes == 1 ? '1 song appears twice' : '$dupes songs appear more than once',
+                onTap: () => pick('dupes'),
+              ),
+            if (canSelect)
+              FlowMenuRow(
+                icon: Icons.checklist_rounded,
+                title: 'Select songs',
+                supporting: 'Act on several at once',
+                onTap: () => pick('select'),
+              ),
+          ]),
+          if (canPin)
+            FlowMenuGroup(title: 'More', rows: [
+              FlowMenuRow(
+                icon: Icons.add_to_home_screen_rounded,
+                title: 'Add to home screen',
+                supporting: 'One tap plays it',
+                onTap: () => pick('pin'),
+              ),
+            ]),
+        ],
+      );
+    });
+    if (!mounted || picked == null) return;
+    switch (picked) {
+      case 'rename':
+        await _renamePlaylist(title);
+      case 'cover':
+        await _chooseCover(title);
+        // From the menu the pick is kept at once (edit mode keeps it on the tick).
+        if (mounted && _pendingCoverPath != null) _commitPendingCover(title);
+      case 'dupes':
+        final removed = ref.read(libraryProvider.notifier).removeDuplicatesFromPlaylist(title);
+        if (removed > 0) {
+          AnimatedToast.message('Removed $removed duplicate${removed == 1 ? '' : 's'}');
+          setState(() {});
+        }
+      case 'select':
+        setState(() => _editMode = true);
+      case 'pin':
+        await _pinToHomeScreen(title, image);
+    }
+  }
+
   Widget _buildDuplicateBanner(String title, Color themeColor) {
     final dupes =
         ref.read(libraryProvider.notifier).countDuplicatesInPlaylist(title);
@@ -353,7 +494,7 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
                     ? '1 track appears twice in this playlist'
                     : '$dupes tracks appear more than once',
                 style: TextStyle(
-                    color: Colors.white.withOpacity(0.82), fontSize: 12.5),
+                    color: Colors.white.withOpacity(0.82), fontSize: AuvyTokens.fontSm),
               ),
             ),
             TextButton(
@@ -384,7 +525,7 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
   /// picking good artwork is the easy option.
   Future<void> _chooseCover(String title) async {
     HapticService.light();
-    final choice = await showModalBottomSheet<String>(
+    final choice = await showAdaptiveSheet<String>(
       context: context,
       // Same reason as the picker: keep the mini player behind the barrier.
       useRootNavigator: true,
@@ -403,7 +544,7 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
               title: const Text('Choose from Auvy covers',
                   style: TextStyle(color: Colors.white, fontWeight: FontWeight.w600)),
               subtitle: const Text('A curated set, searchable',
-                  style: TextStyle(color: Colors.white60, fontSize: 12)),
+                  style: TextStyle(color: Colors.white60, fontSize: AuvyTokens.fontXs)),
               onTap: () => Navigator.pop(ctx, 'library'),
             ),
             ListTile(
@@ -516,7 +657,7 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
       ref.read(libraryProvider.notifier).updatePlaylistImage(title, durable);
       if (!mounted) return;
       AnimatedToast.show(context,
-          text: 'Cover art updated!',
+          text: 'Cover art updated',
           icon: Icons.image,
           color: ref.read(themeProvider));
     } catch (_) {
@@ -613,12 +754,14 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
         seed: seed,
         exclude: _addedSuggestionIds,
         avoid: _shownSuggestionIds,
+        // Four pages of four in the lanes below.
+        limit: 16,
       );
       // Remember what this round produced so the NEXT refresh reaches past it.
       // Cleared when it grows large: by then the pool has been well explored, and
       // an ever-growing exclusion set would eventually starve the section.
       if (_shownSuggestionIds.length > 120) _shownSuggestionIds.clear();
-      _shownSuggestionIds.addAll(out.take(8).map((s) => s.id));
+      _shownSuggestionIds.addAll(out.map((s) => s.id));
       return out;
     }();
     return _trackSuggestionsFuture!;
@@ -797,10 +940,9 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
       child: Scaffold(
         backgroundColor: Colors.transparent,
         resizeToAvoidBottomInset: false,
-        body: CustomScrollView(
-          controller: _scrollController,
-          physics: const BouncingScrollPhysics(),
-          slivers: [
+        // The header and its actions, then the tracks, scrolled as one.
+        body: Builder(builder: (context) {
+          final headerSlivers = <Widget>[
             // Header. Gets the tracks (not just their count) so it can show the
             // total running time.
             _buildPremiumHeader(title, subtitle, themedIconPath, isEditable, themeColor, filteredTracks),
@@ -821,7 +963,11 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
             if (_editMode && isEditable)
               _buildDuplicateBanner(title, themeColor),
 
+          ];
+          final bodySlivers = <Widget>[
             _buildPremiumSearchAndSort(),
+
+            // The column titles over the table rows (computer layout only).
 
             // TRACK LIST
             _buildTracksList(filteredTracks, title, isRemote, externalTracksAsync, isPodcast),
@@ -834,13 +980,20 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
 
             SliverToBoxAdapter(
               child: SizedBox(
-                  height: ref.watch(playerProvider
-                              .select((p) => p.currentSong != null))
-                      ? 100
-                      : 20),
+                  height: DesktopShell.computer(context)
+                      ? 40
+                      : (ref.watch(playerProvider
+                                  .select((p) => p.currentSong != null))
+                              ? 160
+                              : 96)),
             ),
-          ],
-        ),
+          ];
+          return CustomScrollView(
+            controller: _scrollController,
+            physics: const BouncingScrollPhysics(),
+            slivers: [...headerSlivers, ...bodySlivers],
+          );
+        }),
       ),
     );
   }
@@ -929,14 +1082,39 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
       bool isEditable, Color themeColor, List<Song> tracks) {
     final int trackCount = tracks.length;
     final String durationLabel = _totalDurationLabel(tracks);
+    // A larger cover and title in the computer layout, as Sonara's and Cider's
+    // collection pages have.
+    // On a phone the cover is centred above the words, after Flow's
+    // collection pages; the computer keeps the cover beside them.
+    final double coverSize = 224;
+    // The words under a phone's cover, measured: the kind, the title (one or
+    // two lines), the facts. Sized to them so a short title leaves no band of
+    // empty space pushing the cover down.
+    final double textWidth = MediaQuery.sizeOf(context).width - 40;
+    final double wordsHeight = 16 + // gap under the cover
+            measuredTextHeight(context, 'Playlist', AuvyTokens.sectionLabel, width: textWidth) +
+            6 +
+            measuredTextHeight(
+                context,
+                title,
+                const TextStyle(
+                    fontSize: AuvyTokens.font3xl, fontWeight: FontWeight.w600, height: 1.15),
+                width: textWidth,
+                maxLines: 2) +
+            8 +
+            measuredTextHeight(context, 'Playlist · 00 songs · 0 hr 00 min',
+                const TextStyle(fontSize: AuvyTokens.fontSm, fontWeight: FontWeight.w500),
+                width: textWidth) +
+            4; // slack for font metrics
     // Expanded header height, derived from the same numbers the padding uses (top
-    // inset + toolbar + 128 cover + 18), because the top inset differs between devices
-    // (e.g. Dynamic Island).
+    // inset + toolbar + cover + words + bottom room), because the top inset
+    // differs between devices (e.g. Dynamic Island).
     final double expanded = MediaQuery.of(context).padding.top +
         kToolbarHeight -
         6 + // the padding below trims 6 off the toolbar allowance
-        128 + // the cover
-        18; // bottom breathing room
+        coverSize + // the cover
+        wordsHeight +
+        (6); // bottom breathing room
     // Stored subtitles often already end in their own "N songs/tracks" chunk
     // (LibraryItem subtitles do), which doubled up with the live count below:
     // "PLAYLIST • 6 SONGS • 6 SONGS". Strip it — the live count is the one
@@ -945,13 +1123,19 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
         .replaceAll(RegExp(r'\s*[•·]?\s*\d+\s+(songs?|tracks?)\s*$', caseSensitive: false), '')
         .trim();
     final String meta = [
-      if (baseSubtitle.isNotEmpty) baseSubtitle,
+      // Not when it only repeats the kind shown above the title.
+      if (baseSubtitle.isNotEmpty &&
+          baseSubtitle.toLowerCase() != _collectionKind(title).toLowerCase())
+        baseSubtitle,
       if (trackCount > 0) trackCount == 1 ? '1 song' : '$trackCount songs',
       if (durationLabel.isNotEmpty) durationLabel,
     ].join('  •  ');
 
     return SliverAppBar(
-      expandedHeight: expanded,
+      // The bar adds the status bar's height to this itself; [expanded]
+      // already counts it (the content below is laid out from the screen's
+      // top), so it comes off here, or the header gains an empty band.
+      expandedHeight: expanded - MediaQuery.of(context).padding.top,
       pinned: true,
       backgroundColor: Colors.transparent,
       elevation: 0,
@@ -963,7 +1147,20 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
         // Edit is available for every playlist the user can change, not only ones with
         // something to reorder: edit mode also holds rename, cover art and bulk selection.
         // The button stays visible regardless of the search filter.
-        if (isEditable || title == "Liked Songs")
+        // A phone: no Edit button. The playlist's own actions (rename, cover,
+        // duplicates, selecting songs) are in Flow's overflow menu; the
+        // songs' own are on their rows. While selecting, a tick ends it.
+        if (!_editMode &&
+            (tracks.isNotEmpty ||
+                isEditable ||
+                title == 'Liked Songs' ||
+                (Platform.isAndroid && title != 'Cached')))
+          _CircleGlassButton(
+            icon: Icons.more_vert_rounded,
+            onTap: () => _showPlaylistActions(title, isEditable, imagePath, tracks),
+          ),
+        if ((isEditable || title == "Liked Songs") &&
+            (_editMode))
           _CircleGlassButton(
             icon: _editMode ? Icons.check_rounded : Icons.edit_rounded,
             onTap: () {
@@ -984,16 +1181,27 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
             },
           ),
         _CircleGlassButton(
+            icon: _searchOpen ? Icons.search_off_rounded : Icons.search_rounded,
+            onTap: () {
+              HapticService.selection();
+              setState(() {
+                _searchOpen = !_searchOpen;
+                // Closing the search shows the whole list again.
+                if (!_searchOpen) {
+                  _searchController.clear();
+                  _searchQuery = '';
+                  FocusScope.of(context).unfocus();
+                }
+              });
+            },
+          ),
+        _CircleGlassButton(
           icon: Icons.ios_share_rounded,
           onTap: () => _sharePlaylist(title, imagePath, subtitle),
         ),
         // Android: the playlist as its own home-screen icon (one tap plays it),
         // the counterpart of "Hey Siri, play … in Auvy" on iPhone.
-        if (Platform.isAndroid && title != 'Cached')
-          _CircleGlassButton(
-            icon: Icons.add_to_home_screen_rounded,
-            onTap: () => _pinToHomeScreen(title, imagePath),
-          ),
+        // A phone has it in the overflow menu, so the bar stays short.
         if (title == "Downloads")
           _CircleGlassButton(
             icon: Icons.folder_open_rounded,
@@ -1032,7 +1240,7 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
                     begin: Alignment.topCenter,
                     end: Alignment.bottomCenter,
                     colors: [
-                      themeColor.withOpacity(0.22 * contentOpacity),
+                      themeColor.withValues(alpha: AuvyTokens.headerWash * contentOpacity),
                       Colors.transparent,
                     ],
                   ),
@@ -1049,12 +1257,14 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
                     // Bottom-aligned row, matching the album header's rhythm so
                     // the two pages sit at the same optical height.
                     padding: EdgeInsets.fromLTRB(
-                        20, topPad + kToolbarHeight - 6, 20, 18),
+                        20, topPad + kToolbarHeight - 6, 20, 6),
                     child: Column(
                       mainAxisAlignment: MainAxisAlignment.end,
                       children: [
-                        Row(
-                          crossAxisAlignment: CrossAxisAlignment.end,
+                        Flex(
+                          direction: Axis.vertical,
+                          crossAxisAlignment:
+                              CrossAxisAlignment.center,
                           children: [
                             Stack(
                               children: [
@@ -1073,8 +1283,8 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
                                     );
                                   },
                                   child: Container(
-                                  width: 128,
-                                  height: 128,
+                                  width: coverSize,
+                                  height: coverSize,
                                   decoration: BoxDecoration(
                                     // Rounder than the album's 20. An album cover
                                     // is a reproduction of a physical sleeve, so
@@ -1098,8 +1308,8 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
                                        // The staged pick previews in place
                                        // of the saved cover until it is confirmed.
                                        path: _pendingCoverPath ?? imagePath,
-                                        width: 128,
-                                        height: 128,
+                                        width: coverSize,
+                                        height: coverSize,
                                         fit: BoxFit.cover),
                                   ),
                                   ),
@@ -1116,7 +1326,7 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
                                       child: GestureDetector(
                                         onTap: () => _chooseCover(title),
                                         child: Container(
-                                          padding: const EdgeInsets.all(7),
+                                          padding: const EdgeInsets.all(8),
                                           decoration: BoxDecoration(
                                               color: themeColor,
                                               shape: BoxShape.circle,
@@ -1133,22 +1343,21 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
                                   )
                               ],
                             ),
-                            const SizedBox(width: 18),
-                            Expanded(
+                            SizedBox(width: 0, height: 16),
+                            // A plain child, not a Flexible: the header's column gives
+                            // this Flex no height bound, where a flex child asserts in
+                            // a debug build (a release build lays it out as this).
+                            SizedBox(
                               child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
+                                crossAxisAlignment: CrossAxisAlignment.center,
                                 mainAxisSize: MainAxisSize.min,
                                 children: [
-                                  // Same small-caps voice as the album's
-                                  // ALBUM / SINGLE / EP overline.
-                                  Text(
-                                    _collectionKind(title).toUpperCase(),
-                                    style: TextStyle(
-                                        color: Colors.white.withOpacity(0.66),
-                                        fontSize: 10,
-                                        fontWeight: FontWeight.w800,
-                                        letterSpacing: 2.4),
-                                  ),
+                                  // The same overline as the album's type
+                                  // (Album, Single, EP), on the phones and the
+                                  // computer alike.
+                                  Text(_collectionKind(title),
+                                      style: AuvyTokens.sectionLabel
+                                          .copyWith(color: AuvyTokens.textSecondary)),
                                   const SizedBox(height: 6),
                                   // In edit mode the name itself is the rename control, with a pencil so it's
                                   // visibly tappable.
@@ -1165,11 +1374,12 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
                                           child: Text(
                                             title,
                                             style: const TextStyle(
-                                                color: Colors.white,
-                                                fontSize: 21,
-                                                fontWeight: FontWeight.w800,
-                                                height: 1.15),
-                                            maxLines: 3,
+                                                    color: Colors.white,
+                                                    fontSize: AuvyTokens.font3xl,
+                                                    fontWeight: FontWeight.w600,
+                                                    height: 1.15),
+                                            textAlign: TextAlign.center,
+                                            maxLines: 2,
                                             overflow: TextOverflow.ellipsis,
                                           ),
                                         ),
@@ -1194,8 +1404,9 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
                                       meta,
                                       style: TextStyle(
                                           color: Colors.white.withOpacity(0.72),
-                                          fontSize: 11.5,
-                                          fontWeight: FontWeight.w600),
+                                          fontSize: AuvyTokens.fontSm,
+                                          fontWeight: FontWeight.w500),
+                                      textAlign: TextAlign.center,
                                       maxLines: 2,
                                       overflow: TextOverflow.ellipsis,
                                     ),
@@ -1215,7 +1426,9 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
                 child: Opacity(
                   opacity: barOpacity,
                   child: Container(
-                    color: Colors.black.withOpacity(0.55),
+                    // The page's own colour, solid: the rows scrolling under the
+                    // pinned bar never show through it.
+                    color: FlowMotion.background(ref),
                     padding: EdgeInsets.only(top: topPad),
                     alignment: Alignment.center,
                     child: Padding(
@@ -1224,8 +1437,8 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
                         title,
                         style: const TextStyle(
                             color: Colors.white,
-                            fontSize: 16,
-                            fontWeight: FontWeight.w700),
+                            fontSize: AuvyTokens.fontLg,
+                            fontWeight: FontWeight.w600),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         textAlign: TextAlign.center,
@@ -1265,8 +1478,8 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
                 Text(n == 0 ? 'Select tracks' : '$n selected',
                     style: TextStyle(
                         color: n == 0 ? Colors.white54 : Colors.white,
-                        fontSize: 15,
-                        fontWeight: FontWeight.w800)),
+                        fontSize: AuvyTokens.fontLg,
+                        fontWeight: FontWeight.w600)),
                 const Spacer(),
                 TextButton(
                   onPressed: () {
@@ -1283,13 +1496,13 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
                   },
                   child: Text(allSelected ? 'Clear' : 'All',
                       style: TextStyle(
-                          color: themeColor, fontWeight: FontWeight.w700)),
+                          color: themeColor, fontWeight: FontWeight.w600)),
                 ),
                 TextButton(
                   onPressed: done,
                   child: const Text('Done',
                       style: TextStyle(
-                          color: Colors.white70, fontWeight: FontWeight.w700)),
+                          color: Colors.white70, fontWeight: FontWeight.w600)),
                 ),
               ],
             ),
@@ -1407,59 +1620,36 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
         .where((i) =>
             !i.isSystemFolder && i.category == LibraryCategory.playlist)
         .toList();
-    return showModalBottomSheet<String>(
-      context: context,
-      useRootNavigator: true,
-      backgroundColor: AppColors.modalPanel,
-      shape: const RoundedRectangleBorder(
-          borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
-      builder: (ctx) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Padding(
-              padding: EdgeInsets.symmetric(vertical: 18),
-              child: Text('Add selection to…',
-                  style: TextStyle(
-                      color: Colors.white,
-                      fontSize: 16,
-                      fontWeight: FontWeight.w800)),
-            ),
-            if (playlists.isEmpty)
-              const Padding(
-                padding: EdgeInsets.fromLTRB(24, 0, 24, 26),
-                child: Text('No playlists yet.',
-                    style: TextStyle(color: Colors.white54)),
-              )
-            else
-              Flexible(
-                child: ListView.builder(
-                  shrinkWrap: true,
-                  itemCount: playlists.length,
-                  itemBuilder: (_, i) {
-                    final p = playlists[i];
-                    return ListTile(
-                      leading: AuvyImage(
-                          path: p.image,
-                          width: densityNow.artwork(42),
-                          height: densityNow.artwork(42),
-                          borderRadius: 8),
-                      title: Text(p.title,
-                          style: const TextStyle(
-                              color: Colors.white, fontWeight: FontWeight.w600)),
-                      onTap: () => Navigator.pop(ctx, p.title),
-                    );
-                  },
+    // A phone: the shared menu, one row per playlist.
+    {
+      return showFlowMenu<String>(context, builder: (sheet) => Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const FlowMenuHeader(title: 'Add selection to…'),
+              if (playlists.isEmpty)
+                const FlowMenuGroup(rows: [])
+              else
+                FlowMenuGroup(rows: [
+                  for (final p in playlists)
+                    FlowMenuRow(
+                      leading: AuvyImage(path: p.image, width: 40, height: 40, borderRadius: 8),
+                      title: p.title,
+                      onTap: () => Navigator.pop(sheet, p.title),
+                    ),
+                ]),
+              if (playlists.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.fromLTRB(32, 0, 32, 8),
+                  child: Text('No playlists yet', style: TextStyle(color: Colors.white54)),
                 ),
-              ),
-          ],
-        ),
-      ),
-    );
+            ],
+          ));
+    }
   }
 
   Future<void> _openKeepFreshSheet(String title, Color themeColor) {
-    return showModalBottomSheet<void>(
+    return showAdaptiveSheet<void>(
       context: context,
       useRootNavigator: true,
       backgroundColor: AppColors.modalPanel,
@@ -1523,22 +1713,39 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
   Widget _buildPremiumActionRow(Color themeColor, List<Song> filteredTracks, bool isShuffleOn, String title, bool isExternal, String image, String subtitle, bool showDownload,
       {bool canKeepFresh = false, bool freshOn = false}) {
     // select(), so this row doesn't rebuild on every PlayerState write.
-    final isThisPlaylistActive =
-        ref.watch(playerProvider.select((s) => s.playbackSource == title));
+    // Match against locationName / contextTitle as well as playbackSource
+    // (playSong sets source: "Playlist", locationName: title).
+    final isThisPlaylistActive = ref.watch(playerProvider.select((s) =>
+        s.locationName == title ||
+        s.contextTitle == title ||
+        s.playbackSource == title));
     final isPlaying =
         ref.watch(playerProvider.select((s) => s.isPlaying)) && isThisPlaylistActive;
-    final isLiked = ref.watch(libraryProvider.select((s) => s.likedPlaylists.any((p) => p.title == title)));
+    final isLiked = ref.watch(libraryProvider.select((s) =>
+        s.likedPlaylists.any((p) => p.title == title) ||
+        s.allItems.any((i) =>
+            i.title == title &&
+            !i.isSystemFolder &&
+            i.category == LibraryCategory.playlist)));
 
     // Layout matches the album page: Play leads as a full-width pill, and secondary
-    // actions follow as equal circles (Play · Shuffle · Queue · Like · Download). The
+    // actions follow as equal circles (Play · Shuffle · Queue · Bookmark · Download). The
     // pill doubles as pause, since a playlist page can be what's playing.
     return SliverToBoxAdapter(
       child: Padding(
         padding: const EdgeInsets.fromLTRB(20, 14, 20, 4),
-        child: Row(
-          children: [
+        child: _layoutActions(
+          [
             Expanded(
-              child: GestureDetector(
+              child: StreamexTiltCard(
+                borderRadius: const BorderRadius.horizontal(
+                    left: Radius.circular(26), right: Radius.circular(8)),
+                maxTiltDeg: 5,
+                hoverScale: 1.025,
+                restBorderAlpha: 0.0,
+                hoverBorderAlpha: 0.24,
+                showRestShadow: false,
+                child: GestureDetector(
                 onTap: () {
                   if (filteredTracks.isNotEmpty) {
                     final player = ref.read(playerProvider.notifier);
@@ -1576,10 +1783,12 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
                   }
                 },
                 child: Container(
-                  height: 46,
+                  height: 52,
                   alignment: Alignment.center,
                   decoration: BoxDecoration(
-                      color: themeColor, borderRadius: BorderRadius.circular(23)),
+                      color: themeColor,
+                      borderRadius: const BorderRadius.horizontal(
+                              left: Radius.circular(26), right: Radius.circular(8))),
                   child: Row(
                     mainAxisSize: MainAxisSize.min,
                     children: [
@@ -1589,10 +1798,11 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
                       Text(isPlaying ? "Pause" : "Play",
                           style: const TextStyle(
                               color: AppColors.matteBlack,
-                              fontWeight: FontWeight.w800,
-                              fontSize: 14)),
+                              fontWeight: FontWeight.w600,
+                              fontSize: AuvyTokens.fontMd)),
                     ],
                   ),
+                ),
                 ),
               ),
             ),
@@ -1690,15 +1900,43 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
             ),
             if (isExternal) ...[
               const SizedBox(width: 10),
-              _ActionIcon(
-                icon: isLiked ? Icons.favorite_rounded : Icons.favorite_border_rounded,
-                color: isLiked ? themeColor : Colors.white.withOpacity(0.85),
-                onTap: () {
-                  HapticService.selection();
-                  final item = widget.libraryPlaylist ?? LibraryItem(title: title, subtitle: subtitle, image: image, category: LibraryCategory.playlist, dateAdded: DateTime.now());
-                  ref.read(libraryProvider.notifier).togglePlaylistLike(item, tracks: filteredTracks);
-                  AnimatedToast.show(context, text: isLiked ? "Removed from Library" : "Added to Library", icon: isLiked ? Icons.favorite_border : Icons.favorite, color: themeColor);
-                },
+              Tooltip(
+                message: isLiked ? 'Remove from Playlists' : 'Save to Playlists',
+                child: _ActionIcon(
+                  icon: isLiked ? Icons.bookmark_rounded : Icons.bookmark_border_rounded,
+                  color: isLiked ? themeColor : Colors.white.withOpacity(0.85),
+                  onTap: () {
+                    final toSave = _lastRenderedTracks.isNotEmpty
+                        ? _lastRenderedTracks
+                        : filteredTracks;
+                    if (!isLiked && toSave.isEmpty) {
+                      AnimatedToast.show(
+                        context,
+                        text: "Wait for tracks to load first",
+                        icon: Icons.hourglass_top_rounded,
+                        color: themeColor,
+                      );
+                      return;
+                    }
+                    HapticService.selection();
+                    final item = widget.libraryPlaylist ??
+                        LibraryItem(
+                          title: title,
+                          subtitle: subtitle,
+                          image: image,
+                          category: LibraryCategory.playlist,
+                          dateAdded: DateTime.now(),
+                          songCount: toSave.length,
+                        );
+                    ref.read(libraryProvider.notifier).togglePlaylistLike(item, tracks: toSave);
+                    AnimatedToast.show(
+                      context,
+                      text: isLiked ? "Removed from Playlists" : "Saved to Playlists",
+                      icon: isLiked ? Icons.bookmark_border_rounded : Icons.bookmark_rounded,
+                      color: themeColor,
+                    );
+                  },
+                ),
               ),
             ],
 
@@ -1772,7 +2010,96 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
     );
   }
 
+  /// Lays out the action row's [items] (Play, a gap, Shuffle, then the
+  /// rest). The computer keeps them on one line. A phone gets Play and
+  /// Shuffle as a wide pair with the other actions on a row beneath, after
+  /// Flow's collection pages.
+  Widget _layoutActions(List<Widget> items) =>
+      DesktopShell.capActions(context, _layoutActionsRow(items));
+
+  Widget _layoutActionsRow(List<Widget> items) {
+    final shuffle = items[2] as _ActionIcon;
+    final rest = [
+      for (final w in items.skip(3))
+        if (w is! SizedBox) w,
+    ];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            items[0],
+            const SizedBox(width: 4),
+            Expanded(
+              child: StreamexTiltCard(
+                borderRadius: const BorderRadius.horizontal(
+                    left: Radius.circular(8), right: Radius.circular(26)),
+                maxTiltDeg: 5,
+                hoverScale: 1.025,
+                restBorderAlpha: 0.0,
+                hoverBorderAlpha: 0.22,
+                showRestShadow: false,
+                child: Material(
+                  color: AuvyTokens.raised,
+                  borderRadius: const BorderRadius.horizontal(
+                      left: Radius.circular(8), right: Radius.circular(26)),
+                  clipBehavior: Clip.antiAlias,
+                  child: InkWell(
+                    hoverColor: Colors.transparent,
+                    highlightColor: Colors.transparent,
+                    onTap: shuffle.onTap,
+                    child: SizedBox(
+                      height: 52,
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Icon(Icons.shuffle_rounded, color: shuffle.color, size: 22),
+                          const SizedBox(width: 8),
+                          Text('Shuffle',
+                              style: TextStyle(
+                                  color: shuffle.color,
+                                  fontWeight: FontWeight.w600,
+                                  fontSize: AuvyTokens.fontMd)),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        if (DesktopShell.computer(context))
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              for (final (i, w) in rest.indexed)
+                Padding(padding: EdgeInsets.only(left: i == 0 ? 0 : 8), child: w),
+              Padding(
+                padding: EdgeInsets.only(left: rest.isEmpty ? 0 : 8),
+                child: _buildSortButton(),
+              ),
+            ],
+          )
+        else
+          Row(
+            children: [
+              for (final w in rest) Padding(padding: const EdgeInsets.only(right: 4), child: w),
+              const Spacer(),
+              _buildSortButton(),
+            ],
+          ),
+      ],
+    );
+  }
+
   Widget _buildPremiumSearchAndSort() {
+    if (!_editMode && !_searchOpen && _searchQuery.isEmpty) {
+      return const SliverToBoxAdapter(child: SizedBox(height: 12));
+    }
+    // On a true outside edit mode the sort chip is on the action row.
+    final sortHere = _editMode;
     return SliverToBoxAdapter(
       child: Padding(
         padding: const EdgeInsets.fromLTRB(20, 14, 20, 12),
@@ -1782,6 +2109,7 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
               // Shared search pill (see [AuvySearchField]).
               child: AuvySearchField(
                 controller: _searchController,
+                autofocus: _searchOpen && _searchQuery.isEmpty,
                 hint: "Find in playlist",
                 height: 42,
                 radius: 13,
@@ -1818,8 +2146,10 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
                     ),
               ),
             ),
-            const SizedBox(width: 10),
-            _buildSortButton(),
+            if (sortHere) ...[
+              const SizedBox(width: 10),
+              _buildSortButton(),
+            ],
           ],
         ),
       ),
@@ -1843,7 +2173,7 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
                 children: [
                   Text(
                     "Suggested Playlists", 
-                    style: TextStyle(color: themeColor, fontSize: 18, fontWeight: FontWeight.bold)
+                    style: TextStyle(color: themeColor, fontSize: AuvyTokens.fontXl, fontWeight: FontWeight.w600)
                   ),
                   IconButton(
                     tooltip: 'Show different suggestions',
@@ -1881,7 +2211,7 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
                           height: densityNow.artwork(50),
                           borderRadius: 8),
                       title: Text(item.title ?? 'Playlist', style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600)),
-                      subtitle: Text(item.subtitle ?? 'Curated for you', style: const TextStyle(color: Colors.white54, fontSize: 13)),
+                      subtitle: Text(item.subtitle ?? 'Curated for you', style: const TextStyle(color: Colors.white54, fontSize: AuvyTokens.fontSm)),
                       onTap: () {
                         AppNavigation.push(
                           context,
@@ -1911,114 +2241,137 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
   /// only the refresh icon shows work. No key on the FutureBuilder (a new key would
   /// destroy the subtree): `_getTrackSuggestions` is memoised on `_suggestionSeed`,
   /// so a new seed already gives a new future.
+  /// "More like this": up to sixteen songs that belong with this playlist, in
+  /// Flow's track lanes (pages of four grouped rows, as Quick Picks on Home).
+  /// Each row adds with one tap and stays where it is, its button turned to a
+  /// tick that undoes the add, so the pages never jump. Under them, Play these
+  /// (a preview queue of the suggestions) and Add all.
   Widget _buildSuggestionsSection(List<Song> existingTracks, String playlistTitle, Color themeColor) {
     return SliverToBoxAdapter(
       child: Padding(
         padding: const EdgeInsets.fromLTRB(0, 28, 0, 36),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            FutureBuilder<List<Song>>(
-              // The point the related-playlists query reads its seeds from (it
-              // isn't handed the tracks). Assigned here rather than in build() so
-              // it can never be a partially-filtered view.
-              future: (() {
-                _lastRenderedTracks = existingTracks;
-                return _getTrackSuggestions(existingTracks);
-              })(),
-              builder: (context, snapshot) {
-                final loading =
-                    snapshot.connectionState == ConnectionState.waiting;
-                // Retain the last good list across a refresh — this is what keeps
-                // the height stable.
-                if (snapshot.hasData) _lastSuggestions = snapshot.data;
-                final source = snapshot.data ?? _lastSuggestions;
+        child: FutureBuilder<List<Song>>(
+          // The point the related-playlists query reads its seeds from (it
+          // isn't handed the tracks). Assigned here rather than in build() so
+          // it can never be a partially-filtered view.
+          future: (() {
+            _lastRenderedTracks = existingTracks;
+            return _getTrackSuggestions(existingTracks);
+          })(),
+          builder: (context, snapshot) {
+            final loading = snapshot.connectionState == ConnectionState.waiting;
+            // Retain the last good list across a refresh — this is what keeps
+            // the height stable.
+            if (snapshot.hasData) _lastSuggestions = snapshot.data;
+            final source = snapshot.data ?? _lastSuggestions;
 
-                final have = existingTracks.map((e) => e.id).toSet();
-                final display = (source ?? const <Song>[])
-                    .where((s) =>
-                        !_addedSuggestionIds.contains(s.id) &&
-                        !have.contains(s.id))
-                    .take(5)
-                    .toList();
+            // A song added from this round stays in place (ticked); one the
+            // playlist already had for another reason is not a suggestion.
+            final have = existingTracks.map((e) => e.id).toSet();
+            final display = (source ?? const <Song>[])
+                .where((s) => _addedSuggestionIds.contains(s.id) || !have.contains(s.id))
+                .toList();
+            final open = display.where((s) => !_addedSuggestionIds.contains(s.id)).toList();
 
-                // Nothing yet and nothing before: stay out of the way entirely
-                // rather than reserving space for an empty section.
-                if (display.isEmpty && !loading) return const SizedBox.shrink();
+            // Nothing yet and nothing before: stay out of the way entirely
+            // rather than reserving space for an empty section.
+            if (display.isEmpty && !loading) return const SizedBox.shrink();
 
-                return Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    // Header
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(20, 0, 12, 0),
-                      child: Row(
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 0, 12, 0),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const Text('More like this', style: AuvyTokens.sectionLabel),
+                            const SizedBox(height: 4),
+                            // Says WHY these are here, from the same blend the
+                            // ranking used.
+                            Text(
+                              _suggestionBasis(existingTracks),
+                              style: TextStyle(
+                                  color: Colors.white.withOpacity(0.72),
+                                  fontSize: AuvyTokens.fontXs,
+                                  fontWeight: FontWeight.w500),
+                            ),
+                          ],
+                        ),
+                      ),
+                      // Spins in place. No layout change, so no scroll jump.
+                      IconButton(
+                        tooltip: 'New suggestions',
+                        icon: loading
+                            ? const SizedBox(
+                                width: 17,
+                                height: 17,
+                                child: CircularProgressIndicator(strokeWidth: 1.8, color: Colors.white38),
+                              )
+                            : Icon(Icons.refresh_rounded,
+                                color: Colors.white.withOpacity(0.55), size: 21),
+                        onPressed: loading
+                            ? null
+                            : () {
+                                HapticService.light();
+                                setState(() => _suggestionSeed++);
+                              },
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 12),
+                if (display.isEmpty)
+                  const SizedBox(height: 254)
+                else
+                  FlowTrackLanes(
+                    songs: display,
+                    onTap: (song, _) => _playSuggestion(song, display),
+                    trailing: (song) => _SuggestionAddButton(
+                      added: _addedSuggestionIds.contains(song.id),
+                      accent: themeColor,
+                      onTap: () => _addedSuggestionIds.contains(song.id)
+                          ? _undoSuggestion(song, playlistTitle, themeColor)
+                          : _addSuggestion(song, playlistTitle, themeColor),
+                    ),
+                  ),
+                if (display.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(20, 14, 20, 0),
+                    child: DesktopShell.capActions(
+                      context,
+                      Row(
                         children: [
                           Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  'MORE LIKE THIS',
-                                  style: TextStyle(
-                                      color: Colors.white.withOpacity(0.66),
-                                      fontSize: 10,
-                                      fontWeight: FontWeight.w800,
-                                      letterSpacing: 2.4),
-                                ),
-                                const SizedBox(height: 5),
-                                // Says WHY these are here, and reflects the ACTUAL
-                                // blend the ranking used. A strip of songs with no
-                                // stated basis reads as filler, and a fixed
-                                // caption would be a small lie now that the
-                                // weighting adapts to the playlist.
-                                Text(
-                                  _suggestionBasis(existingTracks),
-                                  style: TextStyle(
-                                      color: Colors.white.withOpacity(0.72),
-                                      fontSize: 12,
-                                      fontWeight: FontWeight.w500),
-                                ),
-                              ],
+                            child: FlowButton(
+                              label: 'Play these',
+                              icon: Icons.play_arrow_rounded,
+                              tones: AccentTones.of(themeColor),
+                              onTap: () => _playSuggestion(display.first, display),
                             ),
                           ),
-                          // Spins in place. No layout change, so no scroll jump.
-                          IconButton(
-                            tooltip: 'Refresh suggestions',
-                            icon: loading
-                                ? const SizedBox(
-                                    width: 17,
-                                    height: 17,
-                                    child: CircularProgressIndicator(
-                                        strokeWidth: 1.8,
-                                        color: Colors.white38),
-                                  )
-                                : Icon(Icons.refresh_rounded,
-                                    color: Colors.white.withOpacity(0.55),
-                                    size: 21),
-                            onPressed: loading
-                                ? null
-                                : () {
-                                    HapticService.light();
-                                    setState(() => _suggestionSeed++);
-                                  },
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: FlowButton(
+                              label: open.isEmpty ? 'All added' : 'Add all',
+                              icon: open.isEmpty ? Icons.check_rounded : Icons.playlist_add_rounded,
+                              tones: AccentTones.of(themeColor),
+                              filled: open.isNotEmpty,
+                              onTap: open.isEmpty
+                                  ? null
+                                  : () => _addAllSuggestions(open, playlistTitle, themeColor),
+                            ),
                           ),
                         ],
                       ),
                     ),
-                    const SizedBox(height: 12),
-                    for (final song in display)
-                      _SuggestionRow(
-                        song: song,
-                        accent: themeColor,
-                        onAdd: () => _addSuggestion(song, playlistTitle, themeColor),
-                        onPlay: () => _playSuggestion(song, display),
-                      ),
-                  ],
-                );
-              },
-            ),
-          ],
+                  ),
+              ],
+            );
+          },
         ),
       ),
     );
@@ -2056,8 +2409,46 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
       icon: added ? Icons.check : Icons.info_outline,
       color: themeColor,
     );
-    // Dismissed either way: a row you've already got is not a suggestion.
+    // Ticked either way: a row you've already got is not a suggestion.
     setState(() => _addedSuggestionIds.add(song.id));
+  }
+
+  /// Takes back a song added from the suggestions; its row goes back to "add".
+  void _undoSuggestion(Song song, String playlistTitle, Color themeColor) {
+    HapticService.selection();
+    final lib = ref.read(libraryProvider.notifier);
+    if (playlistTitle == "Liked Songs") {
+      if (ref.read(libraryProvider).likedSongIds.contains(song.id)) lib.toggleSongLike(song);
+    } else {
+      lib.removeSongFromPlaylist(playlistTitle, song.id);
+    }
+    AnimatedToast.show(context,
+        text: "Removed from $playlistTitle", icon: Icons.undo_rounded, color: themeColor);
+    setState(() => _addedSuggestionIds.remove(song.id));
+  }
+
+  /// Every suggestion not yet added, in the order shown.
+  void _addAllSuggestions(List<Song> songs, String playlistTitle, Color themeColor) {
+    HapticService.medium();
+    final lib = ref.read(libraryProvider.notifier);
+    var added = 0;
+    // Reversed for Liked Songs, where each like goes to the top, so they end
+    // up in the order shown.
+    for (final song in playlistTitle == "Liked Songs" ? songs.reversed : songs) {
+      if (playlistTitle == "Liked Songs") {
+        if (!ref.read(libraryProvider).likedSongIds.contains(song.id)) {
+          lib.toggleSongLike(song);
+          added++;
+        }
+      } else if (lib.addSongToPlaylist(playlistTitle, song)) {
+        added++;
+      }
+    }
+    AnimatedToast.show(context,
+        text: added == 1 ? "Added 1 song to $playlistTitle" : "Added $added songs to $playlistTitle",
+        icon: Icons.check,
+        color: themeColor);
+    setState(() => _addedSuggestionIds.addAll(songs.map((s) => s.id)));
   }
 
   /// Preview a suggestion without committing it to the playlist.
@@ -2103,7 +2494,7 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
                 CircularProgressIndicator(color: ref.watch(themeProvider), strokeWidth: 3),
                 const SizedBox(height: 16),
                 Text("Loading tracks…",
-                    style: TextStyle(color: Colors.white.withOpacity(0.66), fontSize: 13)),
+                    style: TextStyle(color: Colors.white.withOpacity(0.66), fontSize: AuvyTokens.fontSm)),
               ]),
             ),
           ),
@@ -2132,7 +2523,7 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
             Icon(icon, size: 44, color: Colors.white.withOpacity(0.18)),
             const SizedBox(height: 12),
             Text(text,
-                style: TextStyle(color: Colors.white.withOpacity(0.72), fontSize: 14)),
+                style: TextStyle(color: Colors.white.withOpacity(0.72), fontSize: AuvyTokens.fontMd)),
           ]),
         ),
       ),
@@ -2184,8 +2575,8 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
                 leading: albumCoverArt != null
                     ? AuvyImage(path: albumCoverArt, width: 50, height: 50, borderRadius: 8, fit: BoxFit.cover)
                     : Container(width: 50, height: 50, decoration: BoxDecoration(color: Colors.grey[900], borderRadius: BorderRadius.circular(8)), child: const Icon(Icons.album, color: Colors.white24)),
-                title: Text(entry.key, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold), maxLines: 1, overflow: TextOverflow.ellipsis),
-                subtitle: Text("${entry.value.length} tracks", style: const TextStyle(color: Colors.grey, fontSize: 12)),
+                title: Text(entry.key, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600), maxLines: 1, overflow: TextOverflow.ellipsis),
+                subtitle: Text("${entry.value.length} tracks", style: const TextStyle(color: Colors.grey, fontSize: AuvyTokens.fontXs)),
                 trailing: const Icon(Icons.drag_handle, color: Colors.white24),
                 children: entry.value.asMap().entries.map((e) => _buildTrackTile(context, ref, e.value, tracks.indexOf(e.value), "Downloads", false, isPodcast, queue: tracks)).toList(),
               ),
@@ -2258,6 +2649,7 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
             _isAscending = true;
           }
         });
+        _saveSort();
       },
       // No "Recently added" entry: Default already IS the collection's own order,
       // which for a library playlist is the order tracks were added. It was the
@@ -2269,9 +2661,37 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
         _sortEntry("Artist"),
         _sortEntry("Album"),
       ],
-      child: Container(
+      child: !_editMode
+          ? Container(
+              height: 38,
+              padding: const EdgeInsets.only(left: 14, right: 10),
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(
+                    color: sorted ? themeColor.withOpacity(0.6) : Colors.white.withOpacity(0.22)),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(_currentSort,
+                      style: TextStyle(
+                          color: sorted ? themeColor : AuvyTokens.textPrimary,
+                          fontSize: AuvyTokens.fontSm,
+                          fontWeight: FontWeight.w500)),
+                  if (sorted) ...[
+                    const SizedBox(width: 4),
+                    Icon(_isAscending ? Icons.arrow_upward_rounded : Icons.arrow_downward_rounded,
+                        color: themeColor, size: 14),
+                  ],
+                  const SizedBox(width: 4),
+                  Icon(Icons.keyboard_arrow_down_rounded,
+                      color: sorted ? themeColor : AuvyTokens.textSecondary, size: 18),
+                ],
+              ),
+            )
+          : Container(
         height: 42,
-        padding: const EdgeInsets.symmetric(horizontal: 13),
+        padding: const EdgeInsets.symmetric(horizontal: 12),
         decoration: BoxDecoration(
           color: sorted ? themeColor.withOpacity(0.15) : Colors.white.withOpacity(0.07),
           borderRadius: BorderRadius.circular(13),
@@ -2292,7 +2712,7 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
               const SizedBox(width: 6),
               Text(_currentSort,
                   style: TextStyle(
-                      color: themeColor, fontSize: 12, fontWeight: FontWeight.w700)),
+                      color: themeColor, fontSize: AuvyTokens.fontXs, fontWeight: FontWeight.w600)),
             ],
           ],
         ),
@@ -2306,7 +2726,7 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
       value: val,
       child: Row(
         children: [
-          Text(val, style: TextStyle(color: isSelected ? ref.read(themeProvider) : Colors.white70, fontWeight: isSelected ? FontWeight.bold : FontWeight.normal)),
+          Text(val, style: TextStyle(color: isSelected ? ref.read(themeProvider) : Colors.white70, fontWeight: isSelected ? FontWeight.w600 : FontWeight.normal)),
           const Spacer(),
           // Default has no direction — a checkmark, not an arrow, or the row
           // would advertise a reversal that tapping it doesn't perform.
@@ -2335,9 +2755,10 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
           : null,
       key: ValueKey('tile_${playlistTitle}_${song.id}_$index'),
       index: index,
+      collectionTitle: playlistTitle,
       song: song.copyWith(image: displayImage),
       canReorder: canReorder,
-      isInfoOnly: playlistTitle == "My Top 50" || isPodcast,
+      isInfoOnly: playlistTitle == "My Top 50" || isPodcast || widget.externalId != null,
       selectable: _editMode,
       selected: _selectedIds.contains(song.id),
       onToggleSelect: () {
@@ -2458,7 +2879,7 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
                 const SizedBox(height: 12),
                 Text('Estimated plays: $playCount', style: const TextStyle(color: Colors.white)),
                 Text('In recent history: $timesInHistory times', style: const TextStyle(color: Colors.white70)),
-                Text('Affinity score: ${affinity.toStringAsFixed(1)}', style: const TextStyle(color: Colors.white54, fontSize: 12)),
+                Text('Affinity score: ${affinity.toStringAsFixed(1)}', style: const TextStyle(color: Colors.white54, fontSize: AuvyTokens.fontXs)),
               ],
             ),
             actions: [TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('Close'))],
@@ -2472,84 +2893,45 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
 /// One suggested track. Lighter than the playlist's own rows (smaller artwork, no
 /// index, no swipe actions) because these are candidates. Tapping the row previews
 /// the track; only the ring adds it.
-class _SuggestionRow extends StatelessWidget {
-  final Song song;
+/// A suggestion's action in Flow's tonal style: a round "add" that turns into
+/// a filled tick once the song is in the playlist (tapping the tick takes it
+/// back out).
+class _SuggestionAddButton extends StatelessWidget {
+  final bool added;
   final Color accent;
-  final VoidCallback onAdd;
-  final VoidCallback onPlay;
+  final VoidCallback onTap;
 
-  const _SuggestionRow({
-    required this.song,
-    required this.accent,
-    required this.onAdd,
-    required this.onPlay,
-  });
+  const _SuggestionAddButton({required this.added, required this.accent, required this.onTap});
 
   @override
   Widget build(BuildContext context) {
-    return InkWell(
-      onTap: onPlay,
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 7),
-        child: Row(
-          children: [
-            AuvyImage(path: song.image, width: 44, height: 44, borderRadius: 10),
-            const SizedBox(width: 13),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Text(
-                    song.title,
-                    style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 14.5,
-                        fontWeight: FontWeight.w600),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                  ),
-                  const SizedBox(height: 2),
-                  ExplicitArtistLine(
-                    isExplicit: song.isExplicit == true,
-                    text: song.displayArtist,
-                    style: TextStyle(
-                        color: Colors.white.withOpacity(0.66), fontSize: 12),
-                  ),
-                ],
+    final tones = AccentTones.of(accent);
+    return Tooltip(
+      message: added ? 'Added — tap to undo' : 'Add',
+      child: Material(
+        color: added ? tones.primary : tones.secondaryContainer,
+        shape: added
+            ? RoundedRectangleBorder(borderRadius: BorderRadius.circular(12))
+            : const CircleBorder(),
+        child: InkWell(
+          customBorder: added
+              ? RoundedRectangleBorder(borderRadius: BorderRadius.circular(12))
+              : const CircleBorder(),
+          onTap: onTap,
+          child: SizedBox(
+            width: 38,
+            height: 38,
+            child: AnimatedSwitcher(
+              duration: const Duration(milliseconds: 180),
+              transitionBuilder: (child, a) => ScaleTransition(scale: a, child: child),
+              child: Icon(
+                added ? Icons.check_rounded : Icons.add_rounded,
+                key: ValueKey(added),
+                size: 21,
+                color: added ? tones.onPrimary : tones.onSecondaryContainer,
               ),
             ),
-            const SizedBox(width: 10),
-            // A ring rather than a filled button: adding is available, not urged.
-            //
-            // Builder so the ghost can start from THIS button's own position —
-            // the enclosing context is the whole row, whose centre would put it
-            // over the artwork instead of where the finger was.
-            Builder(
-              builder: (btnContext) => Semantics(
-                label: 'Add to library',
-                button: true,
-                child: GestureDetector(
-                  onTap: () {
-                    ItemTransferOverlay.toLibrary(btnContext,
-                        imageUrl: song.image, accent: accent);
-                    onAdd();
-                  },
-                  behavior: HitTestBehavior.opaque,
-                  child: Container(
-                    width: 32,
-                    height: 32,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      border:
-                          Border.all(color: accent.withOpacity(0.55), width: 1.5),
-                    ),
-                    child: Icon(Icons.add_rounded, color: accent, size: 18),
-                  ),
-                ),
-              ),
-            ),
-          ],
+          ),
         ),
       ),
     );
@@ -2579,7 +2961,7 @@ class _KeepFreshSheet extends ConsumerWidget {
     final notifier = ref.read(keepFreshProvider.notifier);
     final on = entry != null;
     final muted = TextStyle(
-        color: Colors.white.withOpacity(0.7), fontSize: 13, height: 1.35);
+        color: Colors.white.withOpacity(0.7), fontSize: AuvyTokens.fontSm, height: 1.35);
 
     Future<void> toggle(bool value) async {
       HapticService.selection();
@@ -2611,8 +2993,8 @@ class _KeepFreshSheet extends ConsumerWidget {
                   child: Text('Keep fresh',
                       style: TextStyle(
                           color: Colors.white,
-                          fontSize: 18,
-                          fontWeight: FontWeight.w700)),
+                          fontSize: AuvyTokens.fontXl,
+                          fontWeight: FontWeight.w600)),
                 ),
                 Switch(
                   value: on,
@@ -2691,23 +3073,40 @@ class _ActionIcon extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final child = GestureDetector(
+      onTap: disabled ? null : onTap,
+      onLongPress: disabled ? null : onLongPress,
+      behavior: HitTestBehavior.opaque,
+      // A plain glyph on a phone, after Flow's collection pages; the
+      // computer keeps its circles.
+      child: Consumer(builder: (context, ref, _) {
+        final tones = AccentTones.of(ref.watch(themeProvider));
+        final on = color.toARGB32() != Colors.white.withOpacity(0.85).toARGB32();
+        return Container(
+          width: 52,
+          height: 52,
+          decoration: BoxDecoration(
+            color: on ? tones.primary : tones.secondaryContainer,
+            shape: BoxShape.circle,
+          ),
+          child: Icon(icon,
+              color: on ? tones.onPrimary : tones.onSecondaryContainer, size: 24),
+        );
+      }),
+    );
     return Opacity(
       opacity: disabled ? 0.45 : 1.0,
-      child: GestureDetector(
-        onTap: disabled ? null : onTap,
-        onLongPress: disabled ? null : onLongPress,
-        behavior: HitTestBehavior.opaque,
-        child: Container(
-          width: 46,
-          height: 46,
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            color: Colors.white.withOpacity(0.07),
-            border: Border.all(color: Colors.white.withOpacity(0.08)),
-          ),
-          child: Icon(icon, color: color, size: 20),
-        ),
-      ),
+      child: disabled
+          ? child
+          : StreamexTiltCard(
+              borderRadius: BorderRadius.circular(26),
+              maxTiltDeg: 6,
+              hoverScale: 1.06,
+              restBorderAlpha: 0.0,
+              hoverBorderAlpha: 0.24,
+              showRestShadow: false,
+              child: child,
+            ),
     );
   }
 }
@@ -2727,12 +3126,13 @@ class _CircleGlassButton extends StatelessWidget {
         behavior: HitTestBehavior.opaque,
         child: Container(
           width: 38, height: 38,
-          margin: const EdgeInsets.symmetric(horizontal: 5),
+          margin: const EdgeInsets.symmetric(horizontal: 4),
+          // No scrim on a phone: the header there has no artwork behind the bar.
           decoration: BoxDecoration(
-            color: Colors.black.withOpacity(0.30),
+            color: Colors.transparent,
             shape: BoxShape.circle,
           ),
-          child: Icon(icon, color: Colors.white, size: 20),
+          child: Icon(icon, color: Colors.white, size: 24),
         ),
       ),
     );
@@ -2762,16 +3162,35 @@ class _SwipeablePlaylistTile extends ConsumerWidget {
   /// Set when Keep fresh added this song; tapping its sparkle keeps it.
   final VoidCallback? onKeepSuggestion;
 
-  const _SwipeablePlaylistTile({super.key, required this.index, required this.song, required this.onTap, required this.onDelete, required this.onQueue, required this.onInfo, this.isInfoOnly = false, this.canReorder = true, this.selectable = false, this.selected = false, this.onToggleSelect, this.onKeepSuggestion});
+  /// The playlist's name. Some saved tracks carry it as their album, which
+  /// the computer layout's album column leaves blank rather than repeat.
+  final String collectionTitle;
+
+  const _SwipeablePlaylistTile({super.key, required this.index, required this.song, required this.onTap, required this.onDelete, required this.onQueue, required this.onInfo, this.isInfoOnly = false, this.canReorder = true, this.selectable = false, this.selected = false, this.onToggleSelect, this.onKeepSuggestion, this.collectionTitle = ''});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     // Show the audio track's square cover + clean title once resolved; playback
     // still targets the original row (onTap) so queue logic is unchanged.
     final display = conformedForDisplay(ref, song);
+    // On a phone each row is a rounded card, one step above the page, with a
+    // hairline gap to the next (after Flow's track lists).
 
-    return Material(
-      color: Colors.transparent,
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(14, 1, 14, 1),
+      // Flow's press: the corners round out and the row sinks while held.
+      child: FlowRowSurface(
+      enabled: true,
+      child: Material(
+      // The current song's row is lit, the same as everywhere.
+      color: watchIsCurrentRow(ref,
+              rowId: song.id,
+              altId: display.id,
+              title: display.title,
+              artist: song.displayArtist,
+              duration: song.duration)
+          ? nowPlayingRowFill(ref)
+          : AuvyTokens.raised,
       child: SwipeActionTile(
         swipeId: song.id,
         onTap: selectable ? (onToggleSelect ?? onTap) : onTap,
@@ -2792,7 +3211,7 @@ class _SwipeablePlaylistTile extends ConsumerWidget {
         // Swipe actions are withdrawn while selecting, so a stray drag can't delete a
         // track being ticked.
         //
-        // App-wide swipe convention:
+        // App-false swipe convention:
         //
         //   drag right (leftAction) = queue, on any track row on every page (pin on a
         //                             library folder tile, which has no queue action).
@@ -2803,7 +3222,7 @@ class _SwipeablePlaylistTile extends ConsumerWidget {
             ? null
             : SwipeAction(
                 icon: Icons.queue_music,
-                label: "QUEUE",
+                label: "Queue",
                 color: const Color(0xFFFFD740),
                 flyToMiniPlayer: true,
                 onTap: (pos) => onQueue(),
@@ -2812,13 +3231,14 @@ class _SwipeablePlaylistTile extends ConsumerWidget {
             ? null
             : SwipeAction(
                 icon: isInfoOnly ? Icons.info_outline : Icons.delete_outline,
-                label: isInfoOnly ? "INFO" : "DELETE",
+                label: isInfoOnly ? "Info" : "Delete",
                 color: isInfoOnly ? Colors.blueAccent : Colors.redAccent,
                 onTap: (pos) => isInfoOnly ? onInfo() : onDelete(pos),
               ),
         child: Container(
           color: Colors.transparent,
           child: ListTile(
+            contentPadding: const EdgeInsets.only(left: 10, right: 12),
             leading: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -2837,24 +3257,28 @@ class _SwipeablePlaylistTile extends ConsumerWidget {
                               ? ref.watch(themeProvider)
                               : Colors.white.withOpacity(0.35),
                         )
-                      : Text("${index + 1}",
-                          style: TextStyle(
-                              color: Colors.white.withOpacity(0.66),
-                              fontSize: 11,
-                              fontWeight: FontWeight.w600),
-                          textAlign: TextAlign.center),
+                      : Builder(
+                          // A computer: the number under the mouse becomes a
+                          // play button (a click on the row plays it).
+                          builder: (context) => RowHover.of(context)
+                              ? const Icon(Icons.play_arrow_rounded, size: 20, color: Colors.white)
+                              : Text("${index + 1}",
+                                  style: TextStyle(
+                                      color: Colors.white.withOpacity(0.66),
+                                      fontSize: AuvyTokens.fontXs,
+                                      fontWeight: FontWeight.w600),
+                                  textAlign: TextAlign.center),
+                        ),
                 ),
                 const SizedBox(width: 10),
                 Stack(
                   clipBehavior: Clip.none,
                   children: [
-                    Hero(
-                        tag: 'list_artwork_${song.id}',
-                        child: AuvyImage(
-                            path: display.image,
-                            width: densityNow.artwork(48),
-                            height: densityNow.artwork(48),
-                            borderRadius: 8)),
+                    AuvyImage(
+                        path: display.image,
+                        width: densityNow.artwork(48),
+                        height: densityNow.artwork(48),
+                        borderRadius: 8),
                     NowPlayingArtOverlay(
                         rowId: song.id,
                         altId: display.id,
@@ -2879,13 +3303,16 @@ class _SwipeablePlaylistTile extends ConsumerWidget {
               fallback: ExplicitArtistLine(
                 isExplicit: song.isExplicit == true,
                 text: song.displayArtist,
-                style: TextStyle(color: Colors.white.withOpacity(0.72), fontSize: 12),
+                style: TextStyle(color: Colors.white.withOpacity(0.72), fontSize: AuvyTokens.fontXs),
                 badgeSize: 12,
               ),
             ),
             trailing: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
+                // A wide window: the album and the length in columns of their
+                // own, as a computer's track list has them.
+                ..._wideColumns(context, song, shown: display),
                 // A Keep fresh suggestion: rotates out at the next refresh unless kept.
                 if (onKeepSuggestion != null)
                   GestureDetector(
@@ -2900,12 +3327,13 @@ class _SwipeablePlaylistTile extends ConsumerWidget {
                       ),
                     ),
                   ),
+                const SwipeHoverSlot(),
                 // Play count, the same field on every page. See [watchTrackViews].
                 if (watchTrackViews(ref, song.id, song.viewCount) != null)
                   Padding(
                     padding: const EdgeInsets.only(right: 8),
                     child: Text(watchTrackViews(ref, song.id, song.viewCount)!,
-                        style: TextStyle(color: Colors.white.withOpacity(0.72), fontSize: 11)),
+                        style: TextStyle(color: Colors.white.withOpacity(0.72), fontSize: AuvyTokens.fontXs)),
                   ),
                 ValueListenableBuilder<int>(
                   valueListenable: AudioCacheManager.cacheEpoch,
@@ -2925,6 +3353,31 @@ class _SwipeablePlaylistTile extends ConsumerWidget {
           ),
         ),
       ),
-    );
+    )));
   }
+
+}
+
+/// A track row's album and length columns on a computer's wide window
+/// (nothing on a phone): the album where it says something beyond the song
+/// itself, the length always.
+List<Widget> _wideColumns(BuildContext context, Song song, {bool album = true, Song? shown}) {
+  if (!DesktopShell.computer(context) || MediaQuery.sizeOf(context).width < 820) return const [];
+  final style = TextStyle(color: Colors.white.withValues(alpha: 0.6), fontSize: AuvyTokens.fontSm);
+  final name = song.albumTitle.trim();
+  final showAlbum = album && name.isNotEmpty && name != 'null' && name != song.title;
+  return [
+    SizedBox(
+      width: 220,
+      child: showAlbum ? Text(name, maxLines: 1, overflow: TextOverflow.ellipsis, style: style) : null,
+    ),
+    const SizedBox(width: 16),
+    SizedBox(
+      width: 48,
+      // The version shown and played; an unknown length shows nothing.
+      child: Text([shown?.duration ?? '', song.duration].firstWhere(hasKnownLength, orElse: () => ''),
+          textAlign: TextAlign.right, style: style),
+    ),
+    const SizedBox(width: 12),
+  ];
 }

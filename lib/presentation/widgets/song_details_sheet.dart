@@ -1,5 +1,5 @@
-import 'package:auvy/services/listening_policy.dart';
 import 'package:flutter/material.dart';
+import 'package:auvy/services/haptic_service.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:auvy/data/dummy_data.dart';
@@ -12,7 +12,8 @@ import 'package:auvy/providers/search_provider.dart';
 import 'package:auvy/providers/theme_provider.dart';
 import 'package:auvy/presentation/widgets/animated_toast.dart';
 import 'package:auvy/presentation/widgets/auvy_image.dart';
-import 'package:auvy/core/app_colors.dart';
+import 'package:auvy/presentation/desktop/desktop_popup.dart';
+import 'package:auvy/presentation/theme/accent_tones.dart';
 
 /// Song Details sheet, shared by the player menu and the track 3-dot menu.
 ///
@@ -105,13 +106,17 @@ void showSongDetailsSheet(BuildContext context, WidgetRef ref, Song song,
 
   final releaseDate = _formatReleaseDate(song.releaseDate);
   final albumName = (song.albumTitle.isEmpty || song.albumTitle == "null") ? "Single" : song.albumTitle;
+  // A phone: Flow's look (tonal cards, section labels in the accent).
+  final look = AccentTones.of(themeColor);
 
-  showModalBottomSheet(
+  showAdaptiveSheet(
     context: context,
     useRootNavigator: true,
     backgroundColor: Colors.transparent,
     isScrollControlled: true,
-    builder: (context) => _DragToDismiss(
+    builder: (context) => _SheetLook(
+      tones: look,
+      child: _DragToDismiss(
       builder: (scrollCtrl) => Container(
       // 0.78, not 0.85: a cap, not a height — the sheet still sizes to its
       // content. Dropping the Close button and tightening the group gaps took
@@ -119,10 +124,9 @@ void showSongDetailsSheet(BuildContext context, WidgetRef ref, Song song,
       // reaches the cap at all, and the page stays visible above it.
       constraints: BoxConstraints(maxHeight: MediaQuery.of(context).size.height * 0.78),
       decoration: BoxDecoration(
-        color: AppColors.modalPanel,
-        borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
-        border: Border.all(color: Colors.white.withOpacity(0.05), width: 1),
-      ),
+              color: look.scheme.surfaceContainerLow,
+              borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
+            ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -132,36 +136,72 @@ void showSongDetailsSheet(BuildContext context, WidgetRef ref, Song song,
           // needed the back button. Clamping physics keeps the content itself from
           // bouncing over the dismiss gesture too.
           Padding(
-            padding: const EdgeInsets.only(top: 12, bottom: 12),
-            child: Center(child: Container(width: 40, height: 5, decoration: BoxDecoration(color: Colors.white24, borderRadius: BorderRadius.circular(10)))),
-          ),
+                  padding: const EdgeInsets.only(top: 22, bottom: 18),
+                  child: Center(
+                      child: Container(
+                          width: 32,
+                          height: 4,
+                          decoration: BoxDecoration(
+                              color: Colors.white.withValues(alpha: 0.4),
+                              borderRadius: BorderRadius.circular(2)))),
+                ),
           Flexible(
             child: SingleChildScrollView(
               controller: scrollCtrl,
               physics: const ClampingScrollPhysics(),
-              padding: EdgeInsets.fromLTRB(24, 0, 24, MediaQuery.of(context).padding.bottom + 20),
+              padding: EdgeInsets.fromLTRB(
+                  16, 0, 16, MediaQuery.of(context).padding.bottom + 20),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-            Row(
-              children: [
-                ClipRRect(borderRadius: BorderRadius.circular(ListeningPolicy.roundArtwork(10)), child: AuvyImage(path: song.image, width: 56, height: 56, fit: BoxFit.cover)),
-                const SizedBox(width: 14),
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Text("SONG DETAILS", style: TextStyle(color: Colors.white60, fontSize: 11, letterSpacing: 1.6, fontWeight: FontWeight.w800)),
-                      const SizedBox(height: 4),
-                      Text(song.title, style: const TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.bold, height: 1.2), maxLines: 2, overflow: TextOverflow.ellipsis),
-                      const SizedBox(height: 3),
-                      Text(song.displayArtist, style: TextStyle(color: Colors.white.withOpacity(0.72), fontSize: 13, fontWeight: FontWeight.w500), maxLines: 1, overflow: TextOverflow.ellipsis),
-                    ],
+            ...[
+              // Flow's page header: the page's name and a close button.
+              Row(
+                children: [
+                  Expanded(
+                    child: Padding(
+                      padding: const EdgeInsets.only(left: 8),
+                      child: Text('Details',
+                          style: TextStyle(color: look.scheme.onSurface, fontSize: 22, fontWeight: FontWeight.w400)),
+                    ),
                   ),
+                  IconButton(
+                    tooltip: 'Close',
+                    icon: Icon(Icons.close_rounded, color: look.scheme.onSurfaceVariant),
+                    onPressed: () => Navigator.of(context).pop(),
+                  ),
+                ],
+              ),
+              // The song, as the menu's header shows it.
+              Padding(
+                padding: const EdgeInsets.fromLTRB(8, 8, 8, 0),
+                child: Row(
+                  children: [
+                    ClipRRect(
+                        borderRadius: BorderRadius.circular(8),
+                        child: AuvyImage(path: song.image, width: 56, height: 56, fit: BoxFit.cover)),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(song.title,
+                              style: TextStyle(color: look.scheme.onSurface, fontSize: 16, fontWeight: FontWeight.w500, height: 1.25),
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis),
+                          Text(song.displayArtist,
+                              style: TextStyle(color: look.scheme.onSurfaceVariant, fontSize: 14),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis),
+                        ],
+                      ),
+                    ),
+                  ],
                 ),
-              ],
-            ),
+              ),
+            ]
+            ,
             const SizedBox(height: 18),
 
             _TrackInfoGroup(
@@ -174,7 +214,7 @@ void showSongDetailsSheet(BuildContext context, WidgetRef ref, Song song,
             // No "Your plays" row (the count lives in Stats) and no "last played" (opening
             // this sheet is itself a play or tap, so it would almost always read "just
             // now"). First heard is a real fact that nothing else in the app shows.
-            _detailsGroup([
+            _detailsGroup(title: 'Your listening', [
               if (firstPlayedMs != null && firstPlayedMs > 0)
                 _detailRow(Icons.auto_awesome_rounded, "First heard",
                     _relativeTime(firstPlayedMs)),
@@ -187,7 +227,7 @@ void showSongDetailsSheet(BuildContext context, WidgetRef ref, Song song,
             ]),
             const SizedBox(height: 12),
 
-            _detailsGroup([
+            _detailsGroup(title: 'Playback', [
               if (audioQuality != null)
                 _detailRow(Icons.graphic_eq_rounded, "Quality", audioQuality),
               if (codecLabel != null)
@@ -223,8 +263,21 @@ void showSongDetailsSheet(BuildContext context, WidgetRef ref, Song song,
           ),
         ],
       ),
-    )),
+    ))),
   );
+}
+
+/// How the sheet is drawn: the accent's tones on a phone (Flow's look), none
+/// on the computer.
+class _SheetLook extends InheritedWidget {
+  final AccentTones? tones;
+  const _SheetLook({required this.tones, required super.child});
+
+  static AccentTones? of(BuildContext context) =>
+      context.dependOnInheritedWidgetOfExactType<_SheetLook>()?.tones;
+
+  @override
+  bool updateShouldNotify(_SheetLook old) => old.tones != tones;
 }
 
 /// Makes a bottom sheet dismissible by dragging DOWN anywhere on it (not just
@@ -481,7 +534,7 @@ class _TrackInfoGroupState extends ConsumerState<_TrackInfoGroup> {
   @override
   Widget build(BuildContext context) {
     final song = widget.song;
-    return _detailsGroup([
+    return _detailsGroup(title: 'Track', [
       _detailRow(Icons.person_rounded, "Artist", song.displayArtist),
       _detailRow(Icons.album_rounded, "Album", widget.albumName),
       if (_release != null)
@@ -499,8 +552,11 @@ class _TrackInfoGroupState extends ConsumerState<_TrackInfoGroup> {
   }
 }
 
-/// One rounded card of detail rows with hairline dividers between them.
-Widget _detailsGroup(List<Widget> rows) {
+/// One rounded card of detail rows with hairline dividers between them. On a
+/// phone, Flow's tonal card under its [title] in the accent. A group with no
+/// rows draws nothing.
+Widget _detailsGroup(List<Widget> rows, {String? title}) {
+  if (rows.isEmpty) return const SizedBox.shrink();
   final children = <Widget>[];
   for (var i = 0; i < rows.length; i++) {
     children.add(rows[i]);
@@ -508,14 +564,98 @@ Widget _detailsGroup(List<Widget> rows) {
       children.add(const Divider(color: Colors.white10, height: 22));
     }
   }
-  return Container(
-    padding: const EdgeInsets.all(16),
-    decoration: BoxDecoration(color: Colors.white.withOpacity(0.04), borderRadius: BorderRadius.circular(16)),
-    child: Column(children: children),
-  );
+  return Builder(builder: (context) {
+    final tones = _SheetLook.of(context);
+    if (tones == null) {
+      return Container(
+        padding: const EdgeInsets.all(16),
+        decoration: BoxDecoration(color: Colors.white.withOpacity(0.04), borderRadius: BorderRadius.circular(16)),
+        child: Column(children: children),
+      );
+    }
+    const outer = Radius.circular(16), inner = Radius.circular(4);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (title != null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
+            child: Text(title,
+                style: TextStyle(color: tones.scheme.primary, fontSize: 14, fontWeight: FontWeight.w600)),
+          ),
+        for (var i = 0; i < rows.length; i++)
+          Padding(
+            padding: EdgeInsets.only(bottom: i == rows.length - 1 ? 0 : 2),
+            child: Material(
+              color: tones.scheme.surfaceContainerHigh,
+              clipBehavior: Clip.antiAlias,
+              borderRadius: BorderRadius.vertical(
+                top: i == 0 ? outer : inner,
+                bottom: i == rows.length - 1 ? outer : inner,
+              ),
+              child: rows[i],
+            ),
+          ),
+      ],
+    );
+  });
 }
 
-Widget _detailRow(IconData icon, String label, String value, {Color? accent}) {
+Widget _detailRow(IconData icon, String label, String value, {Color? accent}) =>
+    _DetailRow(icon: icon, label: label, value: value, accent: accent);
+
+/// One fact. On a phone, Flow's details row (MediaDetailRows): the value as
+/// the title, what it is under it, a copy icon, and a tap copies the value.
+class _DetailRow extends StatelessWidget {
+  const _DetailRow({required this.icon, required this.label, required this.value, this.accent, this.mono = false});
+  final IconData icon;
+  final String label;
+  final String value;
+  final Color? accent;
+  final bool mono;
+
+  @override
+  Widget build(BuildContext context) {
+    final tones = _SheetLook.of(context);
+    if (tones == null) return _plainDetailRow(icon, label, value, accent: accent);
+    final scheme = tones.scheme;
+    return InkWell(
+      onTap: () {
+        HapticService.selection();
+        Clipboard.setData(ClipboardData(text: value));
+        AnimatedToast.message('$label copied');
+      },
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+        child: Row(
+          children: [
+            Icon(icon, size: 22, color: accent ?? scheme.onSurfaceVariant),
+            const SizedBox(width: 16),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(value,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                          color: accent ?? scheme.onSurface,
+                          fontSize: 16,
+                          fontFamily: mono ? 'monospace' : null)),
+                  Text(label, style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 14)),
+                ],
+              ),
+            ),
+            const SizedBox(width: 12),
+            Icon(Icons.content_copy_rounded, size: 20, color: scheme.onSurfaceVariant),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+Widget _plainDetailRow(IconData icon, String label, String value, {Color? accent}) {
   return Row(
     crossAxisAlignment: CrossAxisAlignment.center,
     children: [
@@ -537,6 +677,9 @@ class _CopyableDetailRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    if (_SheetLook.of(context) != null) {
+      return _DetailRow(icon: Icons.tag_rounded, label: label, value: value, mono: true);
+    }
     return InkWell(
       onTap: () {
         Clipboard.setData(ClipboardData(text: value));

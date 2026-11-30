@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build Auvy for iOS with the keys from .env, the way build_release.ps1 does for
+# Build Auvy for iOS with the keys from .env, the way build_android.sh does for
 # Android. Without them the build SUCCEEDS and the app cannot reach its backend:
 # the Worker host falls back to an unresolvable sentinel and the sign-in gate can
 # never return a verdict.

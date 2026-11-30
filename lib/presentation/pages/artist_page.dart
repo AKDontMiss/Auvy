@@ -1,6 +1,10 @@
 import 'package:auvy/services/listening_policy.dart';
+import 'package:auvy/presentation/desktop/desktop_wide.dart';
+import 'package:auvy/presentation/widgets/flow_motion.dart';
 import 'package:auvy/providers/view_count_provider.dart';
 import 'package:flutter/material.dart';
+import 'package:auvy/presentation/theme/accent_tones.dart';
+import 'package:auvy/presentation/widgets/flow_row_surface.dart';
 import 'package:auvy/presentation/widgets/now_playing_row.dart';
 import 'package:auvy/presentation/widgets/add_to_playlist_sheet.dart';
 import 'package:auvy/presentation/widgets/dynamic_background.dart';
@@ -28,8 +32,11 @@ import 'package:auvy/presentation/pages/playlist_page.dart';
 import 'package:auvy/presentation/widgets/fullscreen_artwork.dart';
 import 'package:auvy/presentation/widgets/page_skeletons.dart';
 import 'package:auvy/providers/density_provider.dart';
+import 'package:auvy/presentation/desktop/desktop_hover.dart';
+import 'package:auvy/presentation/desktop/desktop_shell.dart';
+import 'package:auvy/presentation/desktop/desktop_tokens.dart';
 
-class ArtistPage extends ConsumerWidget {
+class ArtistPage extends ConsumerWidget with DesktopWidePage {
   final Song artist;
   const ArtistPage({super.key, required this.artist});
 
@@ -84,9 +91,51 @@ class ArtistPage extends ConsumerWidget {
     // 1. Optimized Provider Usage
     final artistDataAsync = ref.watch(artistProvider(artist.artistPageKey));
     final themeColor = ref.watch(themeProvider);
-    final isSubscribed = ref.watch(libraryProvider.select((s) => s.subscribedArtists.any((a) => a.title == artist.title)));
-    
     final data = artistDataAsync.valueOrNull;
+    final resolvedName = data?.name;
+    final isSubscribed = ref.watch(libraryProvider.select((s) =>
+        s.subscribedArtists.any((a) =>
+            (artist.id.isNotEmpty && a.id == artist.id) ||
+            a.title == artist.title ||
+            (resolvedName != null && a.title == resolvedName))));
+
+    // In the computer layout the header reads left to right, as Cider's and
+    // the album page's do: the portrait, then the name large beside it.
+    // This artist's radio is playing: the play button stops it.
+    final radioName = data?.name ?? artist.title;
+    final radioOn = ref.watch(playerProvider.select(
+        (s) => s.contextType == 'artist_radio' && s.contextTitle == '$radioName radio'));
+
+    // The round portrait, shared by the phone's centred header and the
+    // computer layout's header (portrait beside the name).
+
+    // A phone's header, after Flow's artist page: the portrait across the
+    // whole width with rounded lower corners, and the name large beneath it.
+    // The page's width; a phone's portrait is nearly square to it. On a
+    // computer the page is wide, and a square would fill the window (every
+    // click on the page opened the portrait), so it is a banner there.
+    final double pageWidth = MediaQuery.sizeOf(context).width;
+    final double heroHeight =
+        DesktopShell.computer(context) ? 340 : pageWidth * 0.92;
+    final Widget heroImage = ClipRRect(
+      borderRadius: const BorderRadius.vertical(bottom: Radius.circular(28)),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: () {
+          HapticService.light();
+          showFullScreenArtwork(context,
+              path: portrait, caption: headerData?.name ?? artist.title);
+        },
+        child: portraitPending
+            ? Shimmer(child: ShimmerBox(width: pageWidth, height: heroHeight))
+            : AuvyImage(
+                path: portrait,
+                width: pageWidth,
+                height: heroHeight,
+                fit: BoxFit.cover,
+              ),
+      ),
+    );
 
     return DynamicBackground(child: Scaffold(
       backgroundColor: Colors.transparent, 
@@ -97,9 +146,15 @@ class ArtistPage extends ConsumerWidget {
               // Artist header: a circular portrait with a themed glow over the ambient
               // backdrop. The name collapses into the pinned bar on scroll.
               SliverAppBar(
-                backgroundColor: Colors.transparent,
+                // The page's own colour: the rows scrolling under the pinned bar
+                  // never show through it.
+                  backgroundColor: FlowMotion.background(ref),
+                  surfaceTintColor: Colors.transparent,
+                  scrolledUnderElevation: 0,
                 pinned: true,
-                expandedHeight: 330,
+                // In the computer layout, the portrait (164), its padding (22) and
+                // the toolbar above it, with no empty band between them.
+                expandedHeight: heroHeight + 64 - MediaQuery.paddingOf(context).top,
                 leading: IconButton(
                   tooltip: 'Back',
                   icon: const Icon(Icons.arrow_back_ios_new_rounded, color: Colors.white, size: 20),
@@ -108,18 +163,36 @@ class ArtistPage extends ConsumerWidget {
                 actions: [
                   IconButton(
                       tooltip: 'Share artist',
-                      icon: const Icon(Icons.ios_share_rounded, color: Colors.white, size: 21),
+                      icon: const Icon(Icons.ios_share_rounded, color: Colors.white, size: 20),
                       onPressed: () => _shareArtist(context, ref)),
                 ],
                 flexibleSpace: FlexibleSpaceBar(
-                  centerTitle: true,
-                  titlePadding: const EdgeInsets.only(left: 54, right: 54, bottom: 14),
-                  title: Text(
-                    data?.name ?? artist.title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w800, fontSize: 17),
-                  ),
+                  centerTitle: false,
+                  titlePadding: const EdgeInsets.only(left: 20, right: 20, bottom: 14),
+                  expandedTitleScale: 1.8,
+                  // On a phone the name sits at the page's edge under the
+                  // portrait and moves in beside the back button as the bar
+                  // collapses.
+                  title: Builder(builder: (context) {
+                    final bar = context
+                        .dependOnInheritedWidgetOfExactType<FlexibleSpaceBarSettings>();
+                    final range = bar == null ? 0.0 : bar.maxExtent - bar.minExtent;
+                    final t = range <= 0
+                        ? 1.0
+                        : ((bar!.currentExtent - bar.minExtent) / range).clamp(0.0, 1.0);
+                    return Padding(
+                      padding: EdgeInsets.only(left: 36 * (1 - t)),
+                      child: Text(
+                        data?.name ?? artist.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            color: Colors.white,
+                            fontWeight: FontWeight.w600,
+                            fontSize: AuvyTokens.fontXl),
+                      ),
+                    );
+                  }),
                   background: Stack(
                     fit: StackFit.expand,
                     children: [
@@ -128,72 +201,31 @@ class ArtistPage extends ConsumerWidget {
                           gradient: RadialGradient(
                             center: const Alignment(0, -0.55),
                             radius: 1.1,
-                            colors: [themeColor.withOpacity(0.20), Colors.transparent],
+                            colors: [themeColor.withValues(alpha: AuvyTokens.headerWash), Colors.transparent],
                           ),
                         ),
                       ),
-                      SafeArea(
-                        child: Column(
-                          children: [
-                            const SizedBox(height: 26),
-                            Container(
-                              width: 164,
-                              height: 164,
-                              decoration: BoxDecoration(
-                                shape: BoxShape.circle,
-                                border: Border.all(color: Colors.white.withOpacity(0.12), width: 1.5),
-                                boxShadow: [
-                                  BoxShadow(color: themeColor.withOpacity(0.30), blurRadius: 54, spreadRadius: 4),
-                                  BoxShadow(color: Colors.black.withOpacity(0.5), blurRadius: 24, offset: const Offset(0, 10)),
+                      Positioned(top: 0, left: 0, right: 0, height: heroHeight, child: heroImage),
+                      // Subtle dark top scrim so status bar & Back/Share icons stay legible
+                      // over bright artist portraits.
+                      Positioned(
+                        top: 0,
+                        left: 0,
+                        right: 0,
+                        height: MediaQuery.paddingOf(context).top + 72,
+                        child: IgnorePointer(
+                          child: DecoratedBox(
+                            decoration: BoxDecoration(
+                              gradient: LinearGradient(
+                                begin: Alignment.topCenter,
+                                end: Alignment.bottomCenter,
+                                colors: [
+                                  Colors.black.withValues(alpha: 0.55),
+                                  Colors.black.withValues(alpha: 0.0),
                                 ],
                               ),
-                              child: ClipOval(
-                                // Portrait, in order of trust (see above); the track's artwork is never used.
-                                // Tap to view it full screen and sharp: the tile only requests a 164 px CDN
-                                // size, so the viewer asks for a bigger URL (see showFullScreenArtwork). A plain
-                                // tap, since the portrait has no other tap action.
-                                child: GestureDetector(
-                                  // Opaque so the whole disc answers, including
-                                  // the transparent corners of the square box
-                                  // the circle is drawn in.
-                                  behavior: HitTestBehavior.opaque,
-                                  onTap: () {
-                                    HapticService.light();
-                                    showFullScreenArtwork(
-                                      context,
-                                      path: portrait,
-                                      caption: headerData?.name ?? artist.title,
-                                    );
-                                  },
-                                  // A shimmer disc while the portrait is still
-                                  // being resolved, rather than AuvyImage's
-                                  // static silhouette — that read as "this
-                                  // artist has no picture" and then swapped.
-                                  child: portraitPending
-                                      ? const Shimmer(
-                                          child: ShimmerBox(
-                                            width: 164,
-                                            height: 164,
-                                            shape: BoxShape.circle,
-                                          ),
-                                        )
-                                      : AuvyImage(
-                                          path: portrait,
-                                          width: 164,
-                                          height: 164,
-                                          fit: BoxFit.cover,
-                                        ),
-                                ),
-                              ),
                             ),
-                            const SizedBox(height: 18),
-                            Text('ARTIST',
-                                style: TextStyle(
-                                    color: Colors.white.withOpacity(0.66),
-                                    fontSize: 10,
-                                    fontWeight: FontWeight.w800,
-                                    letterSpacing: 2.6)),
-                          ],
+                          ),
                         ),
                       ),
                     ],
@@ -202,79 +234,106 @@ class ArtistPage extends ConsumerWidget {
               ),
 
             // ACTION BAR (Instant)
+            // On desktop, keep Shuffle play + Follow together on the left side
+            // rather than centering them; phones keep Flow's Follow-left /
+            // Shuffle-right layout.
             SliverToBoxAdapter(
               child: Padding(
                 padding: const EdgeInsets.fromLTRB(20, 14, 20, 4),
-                child: Row(
-                  children: [
-                    // Primary action: start an endless artist mix.
+                child: _artistActions(
+                  DesktopShell.computer(context),
+                  data?.subscriberCount ?? '',
+                  [
+                    // Primary action: start a radio of this artist alone, and
+                    // stop it while it plays.
                     Expanded(
-                      child: GestureDetector(
-                        onTap: () {
-                          if (data != null && data.topTracks.isNotEmpty) {
-                            HapticService.medium();
-                            // Seed with ALL the artist's top songs shuffled (not
-                            // just the ~5 shown) and set the ARTIST context so
-                            // autoplay top-up keeps weaving in more of this artist
-                            // + similar tracks — a live, growing radio instead of
-                            // a fixed handful.
-                            final pool = data.topTracks.toList()..shuffle();
-                            ref.read(playerProvider.notifier).playSong(
-                              pool.first,
-                              newQueue: pool,
-                              source: 'Artist Mix',
-                              contextType: 'artist',
-                              contextTitle: data.name,
-                              contextId: artist.id,
-                              locationName: '${data.name} Mix',
-                            );
-                          }
-                        },
-                        child: Container(
-                          height: 46,
-                          alignment: Alignment.center,
-                          decoration: BoxDecoration(
-                            color: themeColor,
-                            borderRadius: BorderRadius.circular(23),
-                          ),
-                          child: const Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(Icons.shuffle_rounded, color: Colors.black, size: 18),
-                              SizedBox(width: 8),
-                              Text('Shuffle play',
-                                  style: TextStyle(color: Colors.black, fontWeight: FontWeight.w800, fontSize: 13.5)),
-                            ],
+                      child: StreamexTiltCard(
+                        borderRadius: BorderRadius.circular(23),
+                        maxTiltDeg: 5,
+                        hoverScale: 1.03,
+                        restBorderAlpha: 0.0,
+                        hoverBorderAlpha: 0.24,
+                        showRestShadow: false,
+                        child: GestureDetector(
+                          onTap: () {
+                            if (radioOn) {
+                              HapticService.medium();
+                              ref.read(playerProvider.notifier).stopArtistRadio();
+                              return;
+                            }
+                            if (data != null && data.topTracks.isNotEmpty) {
+                              HapticService.medium();
+                              // Seed with the artist's top songs shuffled, as an
+                              // artist radio (contextType 'artist_radio'): autoplay
+                              // then adds more of this artist's songs and only
+                              // theirs (PlayerNotifier._artistRadioPicks).
+                              final pool = data.topTracks.toList()..shuffle();
+                              ref.read(playerProvider.notifier).playSong(
+                                pool.first,
+                                newQueue: pool,
+                                source: 'Artist radio',
+                                contextType: 'artist_radio',
+                                contextTitle: '${data.name} radio',
+                                contextId: artist.id,
+                                locationName: '${data.name} radio',
+                              );
+                            }
+                          },
+                          child: Container(
+                            height: 46,
+                            alignment: Alignment.center,
+                            decoration: BoxDecoration(
+                              color: themeColor,
+                              borderRadius: BorderRadius.circular(23),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(radioOn ? Icons.stop_rounded : Icons.shuffle_rounded,
+                                    color: Colors.black, size: 18),
+                                const SizedBox(width: 8),
+                                Text(radioOn ? 'Stop radio' : 'Shuffle play',
+                                    style: const TextStyle(color: Colors.black, fontWeight: FontWeight.w600, fontSize: AuvyTokens.fontMd)),
+                              ],
+                            ),
                           ),
                         ),
                       ),
                     ),
                     const SizedBox(width: 10),
-                    GestureDetector(
-                      onTap: () {
-                        HapticService.selection();
-                        ref.read(libraryProvider.notifier).toggleArtistSubscription(
-                            data?.name ?? artist.title, data?.image ?? artist.image, artist.id);
-                      },
-                      child: AnimatedContainer(
-                        duration: const Duration(milliseconds: 220),
-                        height: 46,
-                        padding: const EdgeInsets.symmetric(horizontal: 18),
-                        alignment: Alignment.center,
-                        decoration: BoxDecoration(
-                          color: isSubscribed ? Colors.white.withOpacity(0.10) : Colors.transparent,
-                          borderRadius: BorderRadius.circular(23),
-                          border: Border.all(color: Colors.white.withOpacity(isSubscribed ? 0.10 : 0.30), width: 1.2),
-                        ),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(isSubscribed ? Icons.check_rounded : Icons.person_add_alt_1_rounded,
-                                color: Colors.white, size: 16),
-                            const SizedBox(width: 7),
-                            Text(isSubscribed ? "Following" : "Follow",
-                                style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w700, fontSize: 13)),
-                          ],
+                    StreamexTiltCard(
+                      borderRadius: BorderRadius.circular(23),
+                      maxTiltDeg: 5,
+                      hoverScale: 1.03,
+                      restBorderAlpha: 0.0,
+                      hoverBorderAlpha: 0.28,
+                      showRestShadow: false,
+                      child: GestureDetector(
+                        onTap: () {
+                          HapticService.selection();
+                          ref.read(libraryProvider.notifier).toggleArtistSubscription(
+                              data?.name ?? artist.title, data?.image ?? artist.image, artist.id);
+                        },
+                        child: AnimatedContainer(
+                          duration: const Duration(milliseconds: 220),
+                          height: 46,
+                          padding: const EdgeInsets.symmetric(horizontal: 18),
+                          alignment: Alignment.center,
+                          decoration: BoxDecoration(
+                            color: isSubscribed ? Colors.white.withOpacity(0.10) : Colors.transparent,
+                            borderRadius: BorderRadius.circular(23),
+                            border: Border.all(color: Colors.white.withOpacity(isSubscribed ? 0.10 : 0.30), width: 1.2),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(isSubscribed ? Icons.check_rounded : Icons.person_add_alt_1_rounded,
+                                  color: Colors.white, size: 16),
+                              const SizedBox(width: 8),
+                              Text(isSubscribed ? "Following" : "Follow",
+                                  style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600, fontSize: AuvyTokens.fontSm)),
+                            ],
+                          ),
                         ),
                       ),
                     ),
@@ -302,7 +361,7 @@ class ArtistPage extends ConsumerWidget {
                       const Icon(Icons.cloud_off_rounded, color: Colors.white24, size: 42),
                       const SizedBox(height: 14),
                       const Text("Couldn't load this artist",
-                          style: TextStyle(color: Colors.white70, fontSize: 15, fontWeight: FontWeight.w700)),
+                          style: TextStyle(color: Colors.white70, fontSize: AuvyTokens.fontLg, fontWeight: FontWeight.w600)),
                       const SizedBox(height: 16),
                       OutlinedButton(
                         onPressed: () => ref.invalidate(artistProvider(artist.artistPageKey)),
@@ -311,7 +370,7 @@ class ArtistPage extends ConsumerWidget {
                           side: BorderSide(color: Colors.white.withOpacity(0.25)),
                           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
                         ),
-                        child: const Text("Retry", style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700)),
+                        child: const Text("Retry", style: TextStyle(fontSize: AuvyTokens.fontSm, fontWeight: FontWeight.w600)),
                       ),
                     ],
                   ),
@@ -332,8 +391,16 @@ class ArtistPage extends ConsumerWidget {
                 ),
               ),
 
+              // 0. LATEST RELEASE (a phone, as YouTube Music and Flow show it):
+              // the newer of the newest album and the newest single.
+              if (_latestRelease(data) != null) ...[
+                _buildSectionHeader(context, "Latest release", null),
+                SliverToBoxAdapter(child: _latestReleaseCard(context, _latestRelease(data)!, data.name, themeColor)),
+              ],
+
               // 1. TOP SONGS
-              _buildSectionHeader(context, "Top songs", null),
+              if (data.topTracks.isNotEmpty) ...[
+              _buildSectionHeader(context, "Popular", null),
               SliverList(
                 delegate: SliverChildBuilderDelegate(
                   (context, index) {
@@ -364,6 +431,7 @@ class ArtistPage extends ConsumerWidget {
                   childCount: data.topTracks.length > 5 ? 5 : data.topTracks.length,
                 ),
               ),
+              ],
 
               // 2. ALBUMS
               if (data.albums.isNotEmpty) ...[
@@ -391,29 +459,52 @@ class ArtistPage extends ConsumerWidget {
 
               // 5. ARTIST PLAYLISTS (Restored Section)
               if (data.playlists.isNotEmpty) ...[
-                _buildSectionHeader(context, "Artist Playlists", null),
+                _buildSectionHeader(context, "Artist playlists", null),
                 SliverToBoxAdapter(
-                  child: SizedBox(
-                    height: 210,
-                    child: ListView.builder(
+                  child: DesktopHorizontalRail(
+                    height: DesktopShell.computer(context) ? 228 : 210,
+                    builder: (context, ctrl) => ListView.builder(
+                      controller: ctrl,
                       scrollDirection: Axis.horizontal,
-                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      clipBehavior: DesktopShell.computer(context) ? Clip.none : Clip.hardEdge,
+                      padding: EdgeInsets.fromLTRB(
+                          16, DesktopShell.computer(context) ? 10 : 0, 16, DesktopShell.computer(context) ? 8 : 0),
                       itemCount: data.playlists.length,
                       itemBuilder: (context, index) {
                         final p = data.playlists[index];
-                        return GestureDetector(
-                          onTap: () => AppNavigation.push(
-                            context,
-                            PlaylistPage(
-                              externalId: p.id,
-                              externalTitle: p.title,
-                              externalImage: p.image,
-                              externalSubtitle: p.artist,
-                              isAlbumView: false,
+                        return DesktopHover(
+                          builder: (context, hovered) => GestureDetector(
+                            onTap: () => AppNavigation.push(
+                              context,
+                              PlaylistPage(
+                                externalId: p.id,
+                                externalTitle: p.title,
+                                externalImage: p.image,
+                                externalSubtitle: p.artist,
+                                isAlbumView: false,
+                              ),
+                              name: AppNavigation.playlistTag(p.id),
                             ),
-                            name: AppNavigation.playlistTag(p.id),
+                            child: Container(
+                              width: 140,
+                              margin: const EdgeInsets.only(right: 16),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  StreamexArtworkHover(
+                                    hovered: hovered,
+                                    borderRadius: ListeningPolicy.roundArtwork(14),
+                                    width: 140,
+                                    height: 140,
+                                    artwork: AuvyImage(path: p.image, width: 140, height: 140, fit: BoxFit.cover),
+                                  ),
+                                  const SizedBox(height: 8),
+                                  Text(p.title, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600), maxLines: 1, overflow: TextOverflow.ellipsis),
+                                  Text(p.artist, style: const TextStyle(color: Colors.white54, fontSize: AuvyTokens.fontXs), maxLines: 1, overflow: TextOverflow.ellipsis),
+                                ],
+                              ),
+                            ),
                           ),
-                          child: Container(width: 140, margin: const EdgeInsets.only(right: 16), child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [ClipRRect(borderRadius: BorderRadius.circular(ListeningPolicy.roundArtwork(14)), child: AuvyImage(path: p.image, width: 140, height: 140, fit: BoxFit.cover)), const SizedBox(height: 8), Text(p.title, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold), maxLines: 1, overflow: TextOverflow.ellipsis), Text(p.artist, style: const TextStyle(color: Colors.white54, fontSize: 12))])),
                         );
                       },
                     ),
@@ -425,58 +516,72 @@ class ArtistPage extends ConsumerWidget {
               if (data.relatedArtists.any((a) => a.image.isNotEmpty && a.image != 'null')) ...[
                 _buildSectionHeader(context, "Fans might also like", null),
                 SliverToBoxAdapter(
-                  child: SizedBox(
-                    height: 220, 
-                    child: Builder(
-                      builder: (context) {
-                        // Only show related artists that have an image.
-                        final validRelated = data.relatedArtists.where((a) => a.image.isNotEmpty && a.image != 'null').toList();
-                        
-                        return ListView.builder(
+                  child: Builder(
+                    builder: (context) {
+                      // Only show related artists that have an image.
+                      final validRelated = data.relatedArtists.where((a) => a.image.isNotEmpty && a.image != 'null').toList();
+                      final computer = DesktopShell.computer(context);
+                      return DesktopHorizontalRail(
+                        height: computer ? 236 : 220,
+                        builder: (context, ctrl) => ListView.builder(
+                          controller: ctrl,
                           scrollDirection: Axis.horizontal,
-                          padding: const EdgeInsets.symmetric(horizontal: 16),
+                          clipBehavior: computer ? Clip.none : Clip.hardEdge,
+                          padding: EdgeInsets.fromLTRB(16, computer ? 10 : 0, 16, computer ? 8 : 0),
                           itemCount: validRelated.length,
                           itemBuilder: (context, index) {
                             final relArtist = validRelated[index];
-                            return GestureDetector(
-                              onTap: () => AppNavigation.push(
-                                context,
-                                ArtistPage(artist: relArtist),
-                                name: AppNavigation.artistTag(relArtist),
-                              ),
-                              child: Container(
-                                width: 140, 
-                                margin: const EdgeInsets.only(right: 16),
-                                child: Column(
-                                  children: [
-                                    ClipOval( 
-                                      child: AuvyImage(
-                                        path: relArtist.image, 
-                                        width: 140, 
-                                        height: 140, 
-                                        fit: BoxFit.cover
-                                      )
-                                    ),
-                                    const SizedBox(height: 12),
-                                    Text(
-                                      relArtist.title, 
-                                      style: const TextStyle(
-                                        color: Colors.white, 
-                                        fontWeight: FontWeight.bold,
-                                        fontSize: 14,
-                                      ), 
-                                      maxLines: 2, 
-                                      overflow: TextOverflow.ellipsis, 
-                                      textAlign: TextAlign.center
-                                    )
-                                  ]
+                            return DesktopHover(
+                              builder: (context, hovered) => GestureDetector(
+                                onTap: () => AppNavigation.push(
+                                  context,
+                                  ArtistPage(artist: relArtist),
+                                  name: AppNavigation.artistTag(relArtist),
+                                ),
+                                child: Container(
+                                  width: 140,
+                                  margin: const EdgeInsets.only(right: 16),
+                                  child: Column(
+                                    children: [
+                                      StreamexTiltCard(
+                                        borderRadius: BorderRadius.circular(70),
+                                        width: 140,
+                                        height: 140,
+                                        externalHover: hovered,
+                                        maxTiltDeg: 10.0,
+                                        hoverScale: 1.04,
+                                        restBorderAlpha: 0.0,
+                                        showRestShadow: false,
+                                        child: ClipOval(
+                                          child: AuvyImage(
+                                            path: relArtist.image,
+                                            width: 140,
+                                            height: 140,
+                                            fit: BoxFit.cover,
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(height: 12),
+                                      Text(
+                                        relArtist.title,
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontWeight: FontWeight.w600,
+                                          fontSize: AuvyTokens.fontMd,
+                                        ),
+                                        maxLines: 2,
+                                        overflow: TextOverflow.ellipsis,
+                                        textAlign: TextAlign.center,
+                                      ),
+                                    ],
+                                  ),
                                 ),
                               ),
                             );
                           },
-                        );
-                      }
-                    ),
+                        ),
+                      );
+                    },
                   ),
                 ),
               ],
@@ -490,8 +595,80 @@ class ArtistPage extends ConsumerWidget {
     );
   }
 
-  // Auvy's section voice: quiet small-caps overlines (the app's menu/details
-  // language) instead of the big bold headers every other player uses.
+  /// The artist's newest release: the newer of the first album and the first
+  /// single (YouTube Music lists both newest first). A tie goes to the single,
+  /// the more frequent kind of new release.
+  static Album? _latestRelease(ArtistData data) {
+    final album = data.albums.isEmpty ? null : data.albums.first;
+    final single = data.singles.isEmpty ? null : data.singles.first;
+    if (album == null) return single;
+    if (single == null) return album;
+    int when(Album a) {
+      final m = RegExp(r'(\d{4})(?:-(\d{2}))?(?:-(\d{2}))?').firstMatch('${a.releaseDate} ${a.subtitle}');
+      if (m == null) return 0;
+      return int.parse(m.group(1)!) * 10000 +
+          int.parse(m.group(2) ?? '0') * 100 +
+          int.parse(m.group(3) ?? '0');
+    }
+    return when(album) > when(single) ? album : single;
+  }
+
+  /// The latest release as one tonal card: its cover, title and what it is.
+  Widget _latestReleaseCard(BuildContext context, Album item, String artistName, Color themeColor) {
+    final tones = AccentTones.of(themeColor);
+    final fg = tones.scheme.onSecondaryContainer;
+    // Compact, as a row with its own background: on a computer no wider than
+    // a readable row.
+    return Align(
+      alignment: Alignment.centerLeft,
+      child: ConstrainedBox(
+      constraints: BoxConstraints(maxWidth: DesktopShell.computer(context) ? 560 : double.infinity),
+      child: Padding(
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+      child: Material(
+        color: tones.secondaryContainer,
+        borderRadius: BorderRadius.circular(20),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: () => _openAlbumOrPlaylist(context, item, artistName),
+          child: Padding(
+            padding: const EdgeInsets.all(12),
+            child: Row(
+              children: [
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(10),
+                  child: AuvyImage(path: item.image, width: 64, height: 64, fit: BoxFit.cover),
+                ),
+                const SizedBox(width: 14),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(item.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(color: fg, fontSize: 16, fontWeight: FontWeight.w600, height: 1.2)),
+                      const SizedBox(height: 4),
+                      Text(item.subtitle.isNotEmpty ? item.subtitle : item.releaseDate,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(color: fg.withValues(alpha: 0.8), fontSize: 13)),
+                    ],
+                  ),
+                ),
+                Icon(Icons.chevron_right_rounded, color: fg),
+              ],
+            ),
+          ),
+        ),
+      ),
+      ),
+      ),
+    );
+  }
+
+  // A section is titled as the other pages title theirs (size, not capitals),
+  // on the phones and the computer alike.
   Widget _buildSectionHeader(BuildContext context, String title, VoidCallback? onViewAll) {
     return SliverToBoxAdapter(
       child: Padding(
@@ -499,14 +676,10 @@ class ArtistPage extends ConsumerWidget {
         child: Row(
           children: [
             Expanded(
-              child: Text(title.toUpperCase(),
+              child: Text(title,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                      color: Colors.white.withOpacity(0.66),
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w800,
-                      letterSpacing: 1.8)),
+                  style: AuvyTokens.sectionTitle),
             ),
             if (onViewAll != null)
               GestureDetector(
@@ -516,13 +689,8 @@ class ArtistPage extends ConsumerWidget {
                 },
                 child: Row(
                   children: [
-                    Text('SEE ALL',
-                        style: TextStyle(
-                            color: Colors.white.withOpacity(0.72),
-                            fontSize: 10.5,
-                            fontWeight: FontWeight.w800,
-                            letterSpacing: 1.2)),
-                    const Icon(Icons.chevron_right_rounded, color: Colors.white38, size: 17),
+                    const Text('See all', style: AuvyTokens.textAction),
+                    const Icon(Icons.chevron_right_rounded, color: AuvyTokens.textMuted, size: 18),
                   ],
                 ),
               ),
@@ -533,22 +701,42 @@ class ArtistPage extends ConsumerWidget {
   }
 
   Widget _buildHorizontalList(BuildContext context, List<Album> items, String artistName) {
+    final computer = DesktopShell.computer(context);
     return SliverToBoxAdapter(
-      child: SizedBox(
-        height: 210,
-        child: ListView.builder(
+      child: DesktopHorizontalRail(
+        height: computer ? 228 : 210,
+        builder: (context, ctrl) => ListView.builder(
+          controller: ctrl,
           scrollDirection: Axis.horizontal,
-          padding: const EdgeInsets.symmetric(horizontal: 16),
+          clipBehavior: computer ? Clip.none : Clip.hardEdge,
+          padding: EdgeInsets.fromLTRB(16, computer ? 10 : 0, 16, computer ? 8 : 0),
           // No item cap: sections are newest-first, so any cap silently hides older
           // releases. This is a ListView.builder, so only visible tiles are built anyway.
           itemCount: items.length,
           itemBuilder: (context, index) {
             final item = items[index];
-            return GestureDetector(
-              onTap: () => _openAlbumOrPlaylist(context, item, artistName),
-              child: Container(
-                width: 140, margin: const EdgeInsets.only(right: 16),
-                child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [ClipRRect(borderRadius: BorderRadius.circular(ListeningPolicy.roundArtwork(14)), child: AuvyImage(path: item.image, width: 140, height: 140, fit: BoxFit.cover)), const SizedBox(height: 8), Text(item.title, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold), maxLines: 1, overflow: TextOverflow.ellipsis), Text(item.displaySubtitle, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: Colors.white54, fontSize: 12))]),
+            return DesktopHover(
+              builder: (context, hovered) => GestureDetector(
+                onTap: () => _openAlbumOrPlaylist(context, item, artistName),
+                child: Container(
+                  width: 140,
+                  margin: const EdgeInsets.only(right: 16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      StreamexArtworkHover(
+                        hovered: hovered,
+                        borderRadius: ListeningPolicy.roundArtwork(14),
+                        width: 140,
+                        height: 140,
+                        artwork: AuvyImage(path: item.image, width: 140, height: 140, fit: BoxFit.cover),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(item.title, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600), maxLines: 1, overflow: TextOverflow.ellipsis),
+                      Text(item.displaySubtitle, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: Colors.white54, fontSize: AuvyTokens.fontXs)),
+                    ],
+                  ),
+                ),
               ),
             );
           },
@@ -563,7 +751,48 @@ class ArtistPage extends ConsumerWidget {
 }
 
 // Widget representing the full-list view for a specific discography section.
-class _SectionViewAllPage extends StatelessWidget {
+/// The action row's [items] (the radio button, a gap, Follow). On a computer,
+/// Shuffle play and Follow sit together on the left side beneath the
+/// subscriber line; on a phone, Follow sits left and Shuffle play sits right,
+/// after Flow's artist page.
+Widget _artistActions(bool wide, String subscribers, List<Widget> items) {
+  final subs = subscribers.trim();
+  // YouTube gives this worded ("1.2M subscribers") or as a bare count.
+  final subsLine = subs.isEmpty
+      ? ''
+      : (RegExp(r'[a-zA-Z]{3,}').hasMatch(subs) ? subs : '$subs subscribers');
+  final shuffleButton = SizedBox(width: 176, child: (items[0] as Expanded).child);
+  return Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      if (subsLine.isNotEmpty) ...[
+        Text(subsLine,
+            style: const TextStyle(
+                color: AuvyTokens.textSecondary, fontSize: AuvyTokens.fontMd)),
+        const SizedBox(height: 14),
+      ],
+      if (wide)
+        Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            shuffleButton,
+            const SizedBox(width: 12),
+            items[2],
+          ],
+        )
+      else
+        Row(
+          children: [
+            items[2],
+            const Spacer(),
+            SizedBox(width: 172, child: (items[0] as Expanded).child),
+          ],
+        ),
+    ],
+  );
+}
+
+class _SectionViewAllPage extends StatelessWidget with DesktopWidePage {
   final String title;
   final List<Album> items;
   final String artistName;
@@ -576,10 +805,11 @@ class _SectionViewAllPage extends StatelessWidget {
       backgroundColor: Colors.transparent, 
       appBar: AppBar(
         backgroundColor: Colors.transparent,
-        title: Text(title, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold)),
+        title: Text(title, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600)),
         iconTheme: const IconThemeData(color: Colors.white),
       ),
-      body: ListView.builder(
+      body: DesktopShell.rows(
+        context,
         padding: const EdgeInsets.all(16),
         itemCount: items.length,
         itemBuilder: (context, index) {
@@ -661,8 +891,25 @@ class _SwipeableArtistSongTile extends ConsumerWidget {
     // Show the audio track's square cover + clean title once resolved; playback
     // still targets the original row (onTap) so queue logic is unchanged.
     final display = conformedForDisplay(ref, song);
+    // On a phone each row is a rounded card with a hairline gap to the next
+    // and a menu button at its end (after Flow's artist page).
 
-    return SwipeActionTile(
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(14, 1, 14, 1),
+      // Flow's press: the corners round out and the row sinks while held.
+      child: FlowRowSurface(
+      enabled: true,
+      child: Material(
+      // The current song's row is lit, the same as everywhere.
+      color: watchIsCurrentRow(ref,
+              rowId: song.id,
+              altId: display.id,
+              title: display.title,
+              artist: song.displayArtist,
+              duration: song.duration)
+          ? nowPlayingRowFill(ref)
+          : AuvyTokens.raised,
+      child: SwipeActionTile(
       swipeId: song.id,
       onTap: onTap,
       // Press-and-hold opens the song options menu (same ContentMenu as home).
@@ -672,21 +919,20 @@ class _SwipeableArtistSongTile extends ConsumerWidget {
       // Queue is the LEFT pill on every page. See _SwipeableAlbumTrackTile.
       leftAction: SwipeAction(
         icon: Icons.queue_music_rounded,
-        label: "QUEUE",
+        label: "Queue",
         color: const Color(0xFFFFD740),
         flyToMiniPlayer: true,
         onTap: (pos) => onQueue(pos),
       ),
       rightAction: SwipeAction(
         icon: Icons.playlist_add_rounded,
-        label: "PLAYLIST",
+        label: "Playlist",
         color: themeColor,
         onTap: (pos) => onPlaylist(pos),
       ),
       child: Container(
         color: Colors.transparent,
         child: ListTile(
-          contentPadding: const EdgeInsets.symmetric(horizontal: 16),
           leading: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -698,8 +944,8 @@ class _SwipeableArtistSongTile extends ConsumerWidget {
                     textAlign: TextAlign.center,
                     style: TextStyle(
                         color: Colors.white.withOpacity(0.66),
-                        fontSize: 13,
-                        fontWeight: FontWeight.w800,
+                        fontSize: AuvyTokens.fontSm,
+                        fontWeight: FontWeight.w600,
                         fontFeatures: const [FontFeature.tabularFigures()]),
                   ),
                 ),
@@ -768,23 +1014,33 @@ class _SwipeableArtistSongTile extends ConsumerWidget {
             fallback: ExplicitArtistLine(
               isExplicit: song.isExplicit == true,
               text: song.displayArtist,
-              style: const TextStyle(color: Colors.white54, fontSize: 12),
+              style: const TextStyle(color: Colors.white54, fontSize: AuvyTokens.fontXs),
               badgeSize: 12,
             ),
           ),
-          // Play count, the same field on every page. See [watchTrackViews].
-          trailing: () {
-            final v = watchTrackViews(ref, song.id, song.viewCount);
-            return v == null
-                ? null
-                : Text(v,
+          // Play count, the same field on every page (see [watchTrackViews]),
+          // then the song's menu.
+          contentPadding: const EdgeInsets.only(left: 12, right: 0),
+          trailing: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const SwipeHoverSlot(),
+              if (watchTrackViews(ref, song.id, song.viewCount) case final v?)
+                Text(v,
                     style: TextStyle(
-                        color: Colors.white.withOpacity(0.72), fontSize: 11));
-          }(),
+                        color: Colors.white.withOpacity(0.72), fontSize: AuvyTokens.fontXs)),
+              IconButton(
+                tooltip: 'More',
+                icon: const Icon(Icons.more_vert_rounded, color: AuvyTokens.textSecondary),
+                onPressed: () => ContentMenus.showSongMenu(context, song, ref),
+              ),
+            ],
+          ),
         ),
       ),
-    );
+    ))));
   }
+
 }
 
 /// The artist page's "About" card: subscriber count, an expandable bio, and
@@ -835,143 +1091,52 @@ class _ArtistBioCardState extends ConsumerState<_ArtistBioCard> {
     if (bioText.isEmpty && widget.subscriberCount.trim().isEmpty) {
       return const SizedBox.shrink();
     }
-
-    // Split into the FIGURE and its unit so they can be typeset separately —
-    // "1.2M" large, "subscribers" small underneath. YouTube hands this over
-    // already worded ("1.2M subscribers") or as a bare count, so both shapes
-    // have to be understood rather than assumed.
-    final subs = widget.subscriberCount.trim();
-    final subsCount = subs.isEmpty
-        ? ''
-        : subs.split(RegExp(r'\s+')).first;
-    final subsUnit = subs.isEmpty
-        ? ''
-        : (subs.toLowerCase().contains('subscriber') ? 'SUBSCRIBERS' : 'LISTENERS');
-
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTap: () {
-        HapticService.selection();
-        setState(() => _expanded = !_expanded);
-      },
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 220),
-        curve: Curves.easeOutCubic,
-        margin: const EdgeInsets.fromLTRB(16, 4, 16, 14),
-        padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
-        decoration: BoxDecoration(
-          // A plain surface with a hairline, quieter than a closing panel would be, since it
-          // sits right under the header; the accent is only on the label and chevron.
-          color: Colors.white.withOpacity(_expanded ? 0.055 : 0.035),
-          borderRadius: BorderRadius.circular(16),
-          border: Border.all(
-              color: Colors.white.withOpacity(_expanded ? 0.10 : 0.06)),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            // The audience size is the headline figure, with its label under it.
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.center,
+    // A phone shows the biography as plain text under the buttons, three
+    // lines until tapped (after Flow's artist page); the audience size is
+    // already on the line above the buttons there.
+    {
+      if (bioText.isEmpty) return const SizedBox.shrink();
+      return GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: () {
+          HapticService.selection();
+          setState(() => _expanded = !_expanded);
+        },
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 14, 20, 4),
+          child: AnimatedSize(
+            duration: const Duration(milliseconds: 250),
+            curve: Curves.easeOutCubic,
+            alignment: Alignment.topCenter,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                if (subsCount.isNotEmpty) ...[
-                  Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        subsCount,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 17,
-                          fontWeight: FontWeight.w800,
-                          letterSpacing: -0.2,
-                          height: 1.1,
-                        ),
-                      ),
-                      const SizedBox(height: 1),
-                      Text(
-                        subsUnit,
-                        style: TextStyle(
-                          color: Colors.white.withOpacity(0.50),
-                          fontSize: 10,
-                          fontWeight: FontWeight.w700,
-                          letterSpacing: 0.9,
-                        ),
-                      ),
-                    ],
-                  ),
-                  const SizedBox(width: 14),
-                  Container(
-                      width: 1,
-                      height: 26,
-                      color: Colors.white.withOpacity(0.08)),
-                  const SizedBox(width: 14),
-                ],
-                Icon(Icons.info_outline_rounded,
-                    color: widget.themeColor.withOpacity(0.9), size: 14),
-                const SizedBox(width: 6),
                 Text(
-                  "ABOUT",
-                  style: TextStyle(
-                    color: widget.themeColor.withOpacity(0.9),
-                    fontSize: 10.5,
-                    fontWeight: FontWeight.w800,
-                    letterSpacing: 1.4,
+                  bioText,
+                  maxLines: _expanded ? null : 3,
+                  overflow: _expanded ? null : TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    color: AuvyTokens.textSecondary,
+                    fontSize: AuvyTokens.fontMd,
+                    height: 1.5,
                   ),
                 ),
-                const Spacer(),
-                // A rotating chevron signals that the card expands; the whole card is tappable.
-                if (bioText.isNotEmpty)
-                  AnimatedRotation(
-                    turns: _expanded ? 0.5 : 0.0,
-                    duration: const Duration(milliseconds: 220),
-                    curve: Curves.easeOutCubic,
-                    child: Icon(Icons.keyboard_arrow_down_rounded,
-                        color: Colors.white.withOpacity(0.55), size: 22),
-                  ),
+                if (_expanded) ...[
+                  const SizedBox(height: 8),
+                  Text(source,
+                      style: TextStyle(
+                        color: Colors.white.withOpacity(0.45),
+                        fontSize: AuvyTokens.fontXxs,
+                        fontWeight: FontWeight.w600,
+                        letterSpacing: 0.4,
+                      )),
+                ],
               ],
             ),
-            if (bioText.isNotEmpty) ...[
-              const SizedBox(height: 12),
-
-              // Expandable Text
-              AnimatedSize(
-                duration: const Duration(milliseconds: 250),
-                curve: Curves.easeOutCubic,
-                alignment: Alignment.topCenter,
-                child: Text(
-                  bioText,
-                  // Two lines collapsed, not three: this now sits above the
-                  // music rather than below it, and every line here is a line
-                  // the artist's own tracks move down the screen.
-                  maxLines: _expanded ? null : 2,
-                  overflow: _expanded ? null : TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: Colors.white.withOpacity(0.74),
-                    fontSize: 13.5,
-                    height: 1.55,
-                  ),
-                ),
-              ),
-
-              const SizedBox(height: 10),
-
-              // Attribution only (the chevron and tappable card handle expanding). The source is
-              // named because YouTube Music and Wikipedia biographies read very differently.
-              Text(
-                source,
-                style: TextStyle(
-                  color: Colors.white.withOpacity(0.45),
-                  fontSize: 10,
-                  fontWeight: FontWeight.w600,
-                  letterSpacing: 0.4,
-                ),
-              ),
-            ],
-          ],
+          ),
         ),
-      ),
-    );
+      );
+    }
+
   }
 }

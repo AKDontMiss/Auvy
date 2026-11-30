@@ -175,7 +175,7 @@ class AlarmAudioService : Service() {
                 true
             }
             mp.setOnPreparedListener {
-                if (fadeIn) {
+                if (fadeIn && fadeMs > 0L) {
                     // Below the target, never above it: with the alarm volume set
                     // low, a fixed 0.06 start could be LOUDER than the target and
                     // the "fade in" would audibly fade DOWN.
@@ -530,6 +530,22 @@ class AlarmAudioService : Service() {
         @Volatile
         var isRinging = false
             private set
+
+        /** When this process's alarm receiver last fired (elapsedRealtime ms). */
+        @Volatile
+        var firedAtElapsedMs = 0L
+
+        /**
+         * Whether an "alarm fired" launch is real. MainActivity is exported, so
+         * any app can send it that extra, and it puts Auvy over the lock screen;
+         * only a ringing alarm, or one this process fired a moment ago (the
+         * receiver opens the screen right after starting this service, which
+         * may not have run yet), counts. Kept in memory, out of other apps' reach.
+         */
+        fun alarmIsLive(): Boolean =
+            isRinging ||
+                (firedAtElapsedMs != 0L &&
+                    android.os.SystemClock.elapsedRealtime() - firedAtElapsedMs < 120_000L)
 
         @Volatile
         private var instance: AlarmAudioService? = null

@@ -2,6 +2,20 @@
 // repeat modes, audio effects, podcast bookmarks and live radio.
 part of '../providers/player_provider.dart';
 
+/// The "Based on …" line while autoplay plays: the artist the listener was
+/// playing when autoplay took over, kept as it goes on. It used to name each
+/// suggestion's own artist, which read as if an artist the listener had never
+/// played had chosen it.
+String _autoplayLabel(PlayerState was, Song next) {
+  final before = was.locationName;
+  if (before != null && before.startsWith('Based on ')) return before;
+  final seed = was.currentSong;
+  final artist = seed != null && seed.id != next.id && seed.displayArtist.isNotEmpty
+      ? seed.displayArtist
+      : next.displayArtist;
+  return 'Based on $artist';
+}
+
 // When the play/pause haptic last fired. A stalling stream can flip play state
 // many times a second; this throttles the haptic to one per 300 ms so the phone
 // doesn't buzz constantly. Real taps are always further apart.
@@ -103,7 +117,16 @@ extension PlayerPlaybackController on PlayerNotifier {
     );
   }
 
+  /// Plays from [at]: a tapped lyric line takes the song there and plays on
+  /// from that line, starting it again if it was paused.
+  void playFrom(Duration at) {
+    seek(at);
+    if (!currentState.isPlaying && !currentState.isLoading) togglePlay(haptic: false);
+  }
+
   void seek(dynamic val) {
+    // The precise playhead (lyrics) starts over from where this lands.
+    PrecisePlayhead.instance.reset();
     Duration target;
     if (val is double) {
       // A percentage seek before the duration is known would snap to the start, so
@@ -142,9 +165,9 @@ extension PlayerPlaybackController on PlayerNotifier {
     try {
       NativeAudioEngine.setSpeed(s);
     } catch (_) {}
-    // Podcasts remember their pace: a speed chosen during an episode becomes the
-    // default for future episodes.
-    if (currentState.currentSong?.albumTitle == 'Podcast') {
+    // Spoken word (podcasts and audiobooks) remembers its pace: a speed chosen
+    // during an episode or chapter becomes the default for future ones.
+    if (currentState.currentSong?.isSpokenWord == true) {
       currentState = currentState.copyWith(speed: s, podcastSpeed: s);
       _saveSettingsDebounced();
     } else {
@@ -160,8 +183,9 @@ extension PlayerPlaybackController on PlayerNotifier {
 
   void togglePauseOnZeroVolume() {
     if (!mounted) return;
-    currentState = currentState.copyWith(
-        pauseOnZeroVolume: !currentState.pauseOnZeroVolume);
+    final next = !currentState.pauseOnZeroVolume;
+    currentState = currentState.copyWith(pauseOnZeroVolume: next);
+    unawaited(ListeningPolicy.setPauseOnMute(next));
     _saveSettingsDebounced();
   }
 
@@ -171,7 +195,8 @@ extension PlayerPlaybackController on PlayerNotifier {
   void seekForward() {
     final step = Duration(seconds: currentState.seekJumpSeconds);
     final newPos = currentPositionProvider.value + step;
-    seek(newPos > currentState.duration ? currentState.duration : newPos);
+    final dur = currentState.duration;
+    seek(dur > Duration.zero && newPos > dur ? dur : newPos);
   }
 
   void seekBackward() {
@@ -179,15 +204,27 @@ extension PlayerPlaybackController on PlayerNotifier {
     final newPos = currentPositionProvider.value - step;
     seek(newPos < Duration.zero ? Duration.zero : newPos);
   }
+
+  /// Moves the playhead by [by] (back when negative) from the live clock,
+  /// within the track: an episode's back 10 s and forward 30 s.
+  void seekBy(Duration by) {
+    final newPos = currentPositionProvider.value + by;
+    final dur = currentState.duration;
+    seek(newPos < Duration.zero
+        ? Duration.zero
+        : (dur > Duration.zero && newPos > dur ? dur : newPos));
+  }
   
   void setVolume(double v) {
     if (!mounted) return;
     NativeAudioEngine.setVolume(v);
     currentState = currentState.copyWith(volume: v);
-    if (currentState.pauseOnZeroVolume && v <= 0.001 && currentState.isPlaying) {
+    if ((currentState.pauseOnZeroVolume || ListeningPolicy.pauseOnMute) &&
+        v <= 0.001 &&
+        currentState.isPlaying) {
       togglePlay(haptic: false);
     }
-    _saveSettings();
+    _saveSettingsDebounced();
   }
   
   void toggleAudioNormalization() {
@@ -200,10 +237,17 @@ extension PlayerPlaybackController on PlayerNotifier {
 
   void setLoopRegion(Duration? start, Duration? end) {
     if (!mounted) return;
-    if (start == null || end == null || end <= start) {
+    if (_isLiveRadio(currentState.currentSong) ||
+        start == null ||
+        end == null ||
+        end <= start) {
       clearLoopRegion();
       return;
     }
+    try {
+      NativeAudioEngine.clearUpcoming();
+    } catch (_) {}
+    _preloadedSongId = null;
     currentState = currentState.copyWith(
       clearLoop: false,
       loopStart: start,
@@ -212,23 +256,35 @@ extension PlayerPlaybackController on PlayerNotifier {
   }
 
   void setLoopStart(Duration start) {
-    if (!mounted) return;
+    if (!mounted || _isLiveRadio(currentState.currentSong)) return;
     final curEnd = currentState.loopEnd;
     if (curEnd != null && start >= curEnd) {
       currentState = currentState.copyWith(
         loopStart: start,
         clearLoop: false,
-        loopEnd: null,
+        clearLoopEnd: true,
       );
     } else {
+      if (curEnd != null) {
+        try {
+          NativeAudioEngine.clearUpcoming();
+        } catch (_) {}
+        _preloadedSongId = null;
+      }
       currentState = currentState.copyWith(loopStart: start);
     }
   }
 
   void setLoopEnd(Duration end) {
-    if (!mounted) return;
+    if (!mounted || _isLiveRadio(currentState.currentSong)) return;
     final curStart = currentState.loopStart;
     if (curStart != null && end <= curStart) return;
+    if (curStart != null) {
+      try {
+        NativeAudioEngine.clearUpcoming();
+      } catch (_) {}
+      _preloadedSongId = null;
+    }
     currentState = currentState.copyWith(loopEnd: end);
   }
 
@@ -237,18 +293,28 @@ extension PlayerPlaybackController on PlayerNotifier {
     currentState = currentState.copyWith(clearLoop: true);
   }
 
-  Future<void> playPrevious() async {
+  /// Back one song. Past the first three seconds it restarts this song first,
+  /// as a Previous button does; [restartFirst] false always goes back (a swipe
+  /// on the artwork, whose previous cover is already on screen).
+  Future<void> playPrevious({bool restartFirst = true}) async {
     HapticService.light();
-
-    if (currentPositionProvider.value.inSeconds > 3 && _navIndex == 0) {
-      seek(Duration.zero); // optimistic — the bar snaps to 0:00 instantly
+    // A live station: the previous station, never a restart or history.
+    if (_isLiveRadio(currentState.currentSong)) {
+      await stepStation(-1);
       return;
     }
 
+    if (restartFirst && currentPositionProvider.value.inSeconds > 3 && _navIndex == 0) {
+      seek(Duration.zero); // optimistic — the bar snaps to 0:00 instantly
+      return;
+    }
     final history = currentState.history;
     final targetIndex = _navIndex + 1;
 
     if (targetIndex < history.length) {
+      // Going back to another song by hand ends a one-song loop (a restart of
+      // the same song keeps it).
+      if (currentState.repeatMode == RepeatMode.one) setRepeatMode(RepeatMode.off);
       _navIndex++;
       final previousSong = history[_navIndex];
       await playSong(
@@ -283,7 +349,10 @@ extension PlayerPlaybackController on PlayerNotifier {
     // plays can overlap, and a shared field would let one chain stop another.
     Set<String>? conformChain,
   }) async {
+    // Diagnostic: time from a tap to sound (see PlayTiming).
+    if (isManual && !alreadyPlayingNatively) PlayTiming.tapped(inputSong.id);
     if (!mounted) return;
+    final int playSeq = ++_playSeq;
     // A listener in Listen Together opening something: it changes what everyone
     // hears, so the host plays it. Not the session's own switches, nor this
     // device's queue moving on, nor the second half of an audio-only swap.
@@ -345,7 +414,7 @@ extension PlayerPlaybackController on PlayerNotifier {
       // matches that differ by a suffix like "(Official Audio)".
       final rawAudio = await _searchService.conformToAudioCached(
           inputSong, strict: !(confirmedVideo || videoThumb));
-      if (!mounted) return;
+      if (!mounted || _playSeq != playSeq) return;
       // Take the audio but keep the edition: use the matched audio's id and stream
       // but the original cover and album, so a deluxe track's artwork doesn't switch
       // to the standard edition mid-play.
@@ -407,6 +476,16 @@ extension PlayerPlaybackController on PlayerNotifier {
 
     if (currentState.isLoading && _currentFetchId == song.id) return;
 
+    // A direct tap (same test as the temporary failure block below) gets one
+    // real resolve even during the refusal back-off, judged by that attempt and
+    // not by an old refusal of the song; see _allowOneResolve. The second half
+    // of an audio-only swap (conformChain set) is still the tap: a song tapped
+    // on Home arrives here that way, and excluding it denied the try.
+    if (isManual && !viaQueueAdvance && !isNextOrPrev && !alreadyPlayingNatively) {
+      _allowOneResolve();
+      CatalogApiClient.forgetRefusal(song.id);
+    }
+
     if (effectiveBlacklist.contains(song.id)) {
       final isDisliked = currentState.blacklistedIds.contains(song.id) ||
           ref.read(intelligenceProvider).blacklistedIds.contains(song.id);
@@ -450,7 +529,7 @@ extension PlayerPlaybackController on PlayerNotifier {
       _currentFetchId = null;
     });
 
-    if (!isNextOrPrev && currentState.currentSong?.id == song.id) {
+    if (!isNextOrPrev && !viaQueueAdvance && currentState.currentSong?.id == song.id) {
        togglePlay();
        return;
     }
@@ -491,6 +570,7 @@ extension PlayerPlaybackController on PlayerNotifier {
 
     _preloadedSongId = null;
     _isPreloading = false;
+    _preloadGen++;
 
     List<Song> userQueueSegment = List.from(currentState.userQueue);
     List<Song> contextQueueSegment = [];
@@ -535,6 +615,13 @@ extension PlayerPlaybackController on PlayerNotifier {
         autoplayQueueSegment = currentState.autoplayQueue.sublist(autoIdx + 1);
         advancedIntoAutoplay = true;
       }
+      // A song the player moved on to by itself, or by Next, that no lane
+      // holds (a refill replaced them, or a restart restored none) can only be
+      // autoplay's: label it so, rather than keeping the album or "Queue" line
+      // the listener left behind.
+      else if ((viaQueueAdvance || isNextOrPrev) && ListeningPolicy.autoplay) {
+        advancedIntoAutoplay = true;
+      }
       // Otherwise a brand-new standalone play: keep the user lane, drop context and
       // autoplay (they belonged to the old context).
 
@@ -571,6 +658,34 @@ extension PlayerPlaybackController on PlayerNotifier {
       ...contextQueueSegment,
       ...autoplayQueueSegment
     ];
+
+    // The listener's own pick: a tap, not a skip or an end-of-track advance
+    // (viaQueueAdvance), nor the native player moving on by itself. A skip
+    // can land on a song no longer in the lanes (a refresh replaced them), and
+    // that is still autoplay's, not a choice.
+    final listenerChose = isManual && !viaQueueAdvance && !alreadyPlayingNatively && !isNextOrPrev;
+    final isMusic = song.mediaKind == MediaKind.music;
+
+    // Chosen from outside the queue: autoplay's next refill builds a new
+    // station from it (see _stationSeedId). Moving through the queue, or into
+    // autoplay's own picks, keeps the station.
+    if (listenerChose && !advancedWithinQueue && isMusic) {
+      _stationSeedId = null;
+      _stationSeedArtist = null;
+      _stationAnchors = const [];
+      _stationAnchorsUsed.clear();
+    }
+    // Home's Listen again leaves out what autoplay played until the listener
+    // chooses it, likes it or plays it again (see AutoplayHeard). An advance
+    // that continues autoplay's run counts as autoplay's.
+    if (isMusic && !isNextOrPrev) {
+      if (advancedIntoAutoplay ||
+          (viaQueueAdvance && currentState.playbackSource == 'Recommended')) {
+        AutoplayHeard.mark(song.id);
+      } else if (listenerChose) {
+        AutoplayHeard.clear(song.id);
+      }
+    }
 
     _consecutiveErrors = 0;
     _lastProcessedSongId = song.id;
@@ -633,9 +748,15 @@ extension PlayerPlaybackController on PlayerNotifier {
       // unrelated album title. Every flow that has a collection (album, playlist,
       // library, mood, audiobook) passes locationName, and queue advances carry it
       // forward.
-      locationName: advancedIntoAutoplay
-          ? "Based on ${song.artist}"
-          : locationName,
+      locationName: advancedIntoAutoplay ? _autoplayLabel(currentState, song) : locationName,
+      // A manual start that names no collection clears the old one, on the
+      // same terms as the context below; the label then shows the source.
+      clearLocationName: !advancedIntoAutoplay &&
+          locationName == null &&
+          isManual &&
+          !isNextOrPrev &&
+          !viaQueueAdvance &&
+          !alreadyPlayingNatively,
       contextId: contextId,
       contextType: contextType,
       contextTitle: contextTitle,
@@ -650,6 +771,9 @@ extension PlayerPlaybackController on PlayerNotifier {
       position: Duration.zero,
       duration: Duration.zero,
     );
+    // The lanes moved with this song: saved (debounced), so a restart returns
+    // to the same Up next and the same "playing from" line.
+    _saveSettingsDebounced();
 
     // One log line per track change with the values the home mosaic and the
     // "playing from" label are built from (source, context type/title and the
@@ -668,7 +792,7 @@ extension PlayerPlaybackController on PlayerNotifier {
     print('origin: source=${contextWasCleared ? "(cleared) " : ""}'
         '${advancedIntoAutoplay ? "Recommended" : source} '
         'ctxType=${contextType ?? "-"} ctxTitle=${contextTitle ?? "-"} '
-        'loc=${(advancedIntoAutoplay ? "Based on ${song.artist}" : locationName) ?? "-"}'
+        'loc=${(advancedIntoAutoplay ? _autoplayLabel(currentState, song) : locationName) ?? "-"}'
         '${inheritedLoc ? " (inherited)" : ""} '
         'for "${song.title}"');
     // A new track cancels any in-flight seek, so its stale target isn't held
@@ -715,10 +839,12 @@ extension PlayerPlaybackController on PlayerNotifier {
         skipStorm ? const Duration(milliseconds: 450) : Duration.zero;
 
     // Cancel the previous pending play only now that this one is committed (see
-    // the note near the top of this method).
+    // the note near the top of this method). Reuse playSeq captured at the top of
+    // playSong so any newer playSong call supersedes this timer cleanly.
+    final mySeq = playSeq;
     _playDebounceTimer?.cancel();
     _playDebounceTimer = Timer(debounce, () async {
-      if (!mounted) return;
+      if (!mounted || mySeq != _playSeq) return;
 
       if (_lastProcessedSongId == song.id) {
         try {
@@ -734,9 +860,10 @@ extension PlayerPlaybackController on PlayerNotifier {
             }
           } else {
           // Cache first: if the track is already on disk, play the local file for an
-          // instant start and no network use. Not for live radio streams.
+          // instant start and no network use. Not for live radio streams (podcasts and
+          // audiobooks have http URLs as ids too, so check _isLiveRadio, not startsWith('http')).
           final cachedPath =
-              song.id.startsWith('http') ? null : _cacheManager.getCachedPath(song.id);
+              _isLiveRadio(song) ? null : _cacheManager.getCachedPath(song.id);
 
           if (cachedPath != null) {
             print('Playing from local cache: ${song.title}');
@@ -749,13 +876,13 @@ extension PlayerPlaybackController on PlayerNotifier {
             // Radio / podcast: a direct URL; resolve it.
             print('Resolving direct stream for: ${song.title}');
             final stream = await _audioService
-                .getStreamWithFallback(song.id, song.title, song.artist)
+                .getStreamWithFallback(song.id, song.title, song.artist, knownLength: song.duration)
                 .timeout(const Duration(seconds: 15));
             final directAudioUrl = stream?['url'];
             if (directAudioUrl == null || directAudioUrl.isEmpty) {
               throw Exception("No playable stream found for ${song.title}");
             }
-            if (_lastProcessedSongId != song.id) return;
+            if (!mounted || mySeq != _playSeq || _lastProcessedSongId != song.id) return;
             await NativeAudioEngine.playTrack(
               song.id, directAudioUrl,
               userAgent: stream?['user_agent'],
@@ -773,6 +900,7 @@ extension PlayerPlaybackController on PlayerNotifier {
               autoPlay: playImmediately,
             );
           }
+          if (!mounted || mySeq != _playSeq) return;
 
           // The player now holds this track, so a later play tap can resume instead of
           // reloading (see togglePlay's cold-start check).
@@ -782,8 +910,10 @@ extension PlayerPlaybackController on PlayerNotifier {
           // listener left off. Music always starts from the top.
           if (song.isSpokenWord) {
             final resume = await _getPodcastResumePosition(song);
+            if (!mounted || mySeq != _playSeq) return;
             if (resume != null && resume > const Duration(seconds: 10)) {
               await NativeAudioEngine.seek(resume);
+              if (!mounted || mySeq != _playSeq) return;
               currentPositionProvider.value = resume;
               print('Resuming ${song.mediaKind == MediaKind.audiobook ? "chapter" : "podcast"} '
                   'at ${resume.inMinutes}m${resume.inSeconds % 60}s');
@@ -796,10 +926,12 @@ extension PlayerPlaybackController on PlayerNotifier {
             }
           }
 
-          if (playImmediately) {
+          if (playImmediately && mySeq == _playSeq) {
             _fadeIn(currentState.volume);
           }
           } // end !alreadyPlayingNatively (gapless: skip the native reload)
+
+          if (!mounted || mySeq != _playSeq) return;
 
           // Refill with recommendations only when the queue is about to run out, never
           // over a queue the user built. The refresh button in the queue sheet
@@ -815,13 +947,16 @@ extension PlayerPlaybackController on PlayerNotifier {
           if (upcoming <= 2 &&
               song.mediaKind == MediaKind.music &&
               currentState.repeatMode == RepeatMode.off) {
-            Timer(const Duration(milliseconds: 300), () => _topUpQueue());
+            Timer(const Duration(milliseconds: 300), () {
+              if (mounted) _topUpQueue();
+            });
           }
 
           _startCacheTimer(song);
           _preloadNextTrack();
           _saveSettingsDebounced();
         } catch (e) {
+          if (mySeq != _playSeq) return;
           print("ALERT: [Auvy Loader Error] Native stream compilation failed: $e");
           // Nothing usable is loaded, so a later play tap must reload rather than resume.
           _nativeLoadedSongId = null;
@@ -829,7 +964,7 @@ extension PlayerPlaybackController on PlayerNotifier {
           // the track paused.
           _handlePlaybackError(e, intendedPlaying: playImmediately);
         } finally {
-          if (mounted) {
+          if (mounted && mySeq == _playSeq) {
             _isProcessingTransition = false;
             currentState = currentState.copyWith(isLoading: false);
           }
@@ -916,6 +1051,8 @@ extension PlayerPlaybackController on PlayerNotifier {
   }
 
   Future<void> _loadAndPlay(Song song, {Duration? startFrom, bool playImmediately = true}) async {
+    _playDebounceTimer?.cancel();
+    final mySeq = ++_playSeq;
     try {
       if (!mounted) return;
       print('_loadAndPlay: "${song.title}" (${song.id}) from $startFrom, playImmediately=$playImmediately');
@@ -930,9 +1067,10 @@ extension PlayerPlaybackController on PlayerNotifier {
         ref.read(playerColorProvider.notifier).updateFromImage(song.image);
       }
 
-      // Cache first: play the local file when the track is cached.
+      // Cache first: play the local file when the track is cached (including
+      // downloaded podcasts and audiobooks, whose ids are http URLs).
       final cachedPath =
-          song.id.startsWith('http') ? null : _cacheManager.getCachedPath(song.id);
+          _isLiveRadio(song) ? null : _cacheManager.getCachedPath(song.id);
       if (cachedPath != null) {
         await NativeAudioEngine.playTrack(
           song.id, cachedPath,
@@ -942,8 +1080,9 @@ extension PlayerPlaybackController on PlayerNotifier {
       } else if (song.id.startsWith('http')) {
         // Radio / podcast direct stream: resolve the playable URL.
         final stream = await _audioService
-            .getStreamWithFallback(song.id, song.title, song.artist)
+            .getStreamWithFallback(song.id, song.title, song.artist, knownLength: song.duration)
             .timeout(const Duration(seconds: 15));
+        if (!mounted || mySeq != _playSeq) return;
         final url = stream?['url'];
         if (url == null || url.isEmpty) {
           throw Exception("No valid stream URLs found");
@@ -959,6 +1098,7 @@ extension PlayerPlaybackController on PlayerNotifier {
         // itself (with retries), keeping the Dart lookup off the critical path.
         await NativeAudioEngine.playTrack(song.id, '', autoPlay: playImmediately);
       }
+      if (!mounted || mySeq != _playSeq) return;
 
       // The player now holds this track, so a later togglePlay can resume instead of
       // reloading.
@@ -966,21 +1106,26 @@ extension PlayerPlaybackController on PlayerNotifier {
 
       if (startFrom != null && startFrom > Duration.zero) {
         await NativeAudioEngine.seek(startFrom);
+        if (!mounted || mySeq != _playSeq) return;
       }
       
-      if (playImmediately && mounted) {
+      if (playImmediately && mounted && mySeq == _playSeq) {
         if (startFrom == null || startFrom == Duration.zero) {
           NativeAudioEngine.setVolume(0.0);
           await NativeAudioEngine.resume();
+          if (!mounted || mySeq != _playSeq) return;
           _fadeInAudio(); 
         } else {
           await NativeAudioEngine.resume();
         }
       }
       
-      if (mounted) currentState = currentState.copyWith(isLoading: false, isPlaying: playImmediately);
+      if (mounted && mySeq == _playSeq) {
+        currentState = currentState.copyWith(isLoading: false, isPlaying: playImmediately);
+      }
 
     } catch (e) {
+      if (mySeq != _playSeq) return;
       // The load failed and the player holds nothing usable, so a later play tap
       // must not try to resume.
       _nativeLoadedSongId = null;
@@ -1048,7 +1193,7 @@ extension PlayerPlaybackController on PlayerNotifier {
     currentState = currentState.copyWith(
       historyCursor: 0,
       isPlaying: false,
-      currentSong: null,
+      clearCurrentSong: true,
       position: Duration.zero,
       miniPlayerVisible: false,
     );
@@ -1126,8 +1271,8 @@ extension PlayerPlaybackController on PlayerNotifier {
     final next = !currentState.eqEnabled;
     currentState = currentState.copyWith(eqEnabled: next);
     _saveSettingsDebounced();
-    // Push to the native equalizer (bound to the player's audio session). When off,
-    // native disables the effect but keeps the bands, so re-enabling restores them.
+    // Push to the native equalizer (in the player's own audio chain). When off, it
+    // passes audio through but keeps the bands, so re-enabling restores them.
     NativeAudioEngine.setEqualizer(next, currentState.eqBands);
   }
 
@@ -1287,6 +1432,43 @@ extension PlayerPlaybackController on PlayerNotifier {
   /// id, because podcast episodes and audiobook chapters have URL ids too and
   /// must not get radio behaviour (gap tracking, "go live").
   bool _isLiveRadio(Song? s) => s != null && s.mediaKind == MediaKind.liveStream;
+
+  /// The stations previous and next move between: the list the current
+  /// station was started from.
+  List<Song> get radioStations => _radioDial;
+
+  /// Plays [station], picked from [list] (the stations shown with it), which
+  /// becomes the dial previous and next move along.
+  Future<void> playStation(Song station, List<Song> list) async {
+    _radioDial = [for (final s in list) if (s.mediaKind == MediaKind.liveStream) s];
+    final at = _radioDial.indexWhere((s) => s.id == station.id);
+    if (at < 0) _radioDial = const [];
+    await playSong(station,
+        newQueue: at < 0 ? null : _radioDial,
+        index: at < 0 ? null : at,
+        isManual: true,
+        source: 'Live Radio');
+  }
+
+  /// Live radio: moves [direction] (+1 next, -1 previous) through the
+  /// stations of the list the current one was started from, round the ends
+  /// as a dial does. Does nothing, and returns false, when there is no other
+  /// station: it never falls through to song autoplay.
+  Future<bool> stepStation(int direction) async {
+    final current = currentState.currentSong;
+    if (!_isLiveRadio(current)) return false;
+    final stations = radioStations;
+    if (stations.length < 2) return false;
+    // A station started some other way (the car, history, a link) is on no
+    // dial: there is nothing to move to.
+    final at = stations.indexWhere((s) => s.id == current!.id);
+    if (at < 0) return false;
+    final target = (at + direction) % stations.length;
+    final i = target < 0 ? target + stations.length : target;
+    await playSong(stations[i],
+        newQueue: stations, index: i, isManual: true, source: 'Live Radio');
+    return true;
+  }
 
   /// Rejoins the broadcast at the live edge, discarding the accumulated gap.
   /// Reconnects rather than seeks, since a live stream usually has no window to

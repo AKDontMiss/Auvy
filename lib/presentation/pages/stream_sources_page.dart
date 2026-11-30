@@ -69,7 +69,7 @@ class _StreamSourcesPageState extends ConsumerState<StreamSourcesPage> {
           children: [
             const Text('Resolve order',
                 style: TextStyle(
-                    color: Colors.white, fontWeight: FontWeight.w700, fontSize: 14.5)),
+                    color: Colors.white, fontWeight: FontWeight.w600, fontSize: 14.5)),
             const SizedBox(height: 4),
             Text(
               'Auvy asks each of these for a playable audio URL and takes the '
@@ -99,7 +99,7 @@ class _StreamSourcesPageState extends ConsumerState<StreamSourcesPage> {
                             style: const TextStyle(
                                 color: Colors.white,
                                 fontSize: 11.5,
-                                fontWeight: FontWeight.w700)),
+                                fontWeight: FontWeight.w600)),
                       ),
                     ),
                 ],

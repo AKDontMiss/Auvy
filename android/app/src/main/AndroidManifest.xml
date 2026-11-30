@@ -62,6 +62,16 @@
         android:allowBackup="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
         tools:replace="android:allowBackup">
+        <!-- Keeps the portrait lock on tablets and foldables. From Android 16 the
+             system ignores orientation and resizability limits on large screens
+             (smallest width 600 dp and up) for an app that targets SDK 36, and
+             Auvy has no landscape or tablet layout: rotated, the phone layout is
+             stretched across the screen. This is the opt-out Android 16 offers;
+             an app targeting SDK 37 loses it, so a target bump needs a layout
+             that works in landscape first. -->
+        <property
+            android:name="android.window.PROPERTY_COMPAT_ALLOW_RESTRICTED_RESIZABILITY"
+            android:value="true" />
         <!-- Android Auto browsing. -->
         <meta-data
             android:name="com.google.android.gms.car.application"
@@ -217,6 +227,10 @@
                 <action android:name="com.auvy.app.ALARM" />
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
                 <action android:name="android.intent.action.QUICKBOOT_POWERON" />
+                <!-- The clock or the time zone changed: the next ring is worked
+                     out again in local time, as a system alarm clock does. -->
+                <action android:name="android.intent.action.TIME_SET" />
+                <action android:name="android.intent.action.TIMEZONE_CHANGED" />
             </intent-filter>
         </receiver>
 

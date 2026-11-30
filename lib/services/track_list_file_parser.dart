@@ -74,11 +74,12 @@ class TrackListFileParser {
       final lower = file.path.toLowerCase();
       final isCsv = lower.endsWith('.csv') || lower.endsWith('.tsv');
       final isM3u = lower.endsWith('.m3u') || lower.endsWith('.m3u8') || text.startsWith('#EXTM3U');
+      final fileName = file.path.split(RegExp(r'[/\\]')).last;
       final parsed = isM3u
-          ? _parseM3u(text, file.path.split('/').last)
+          ? _parseM3u(text, fileName)
           : (isCsv
-              ? _parseCsv(text, file.path.split('/').last)
-              : _parseJsonText(text, file.path.split('/').last));
+              ? _parseCsv(text, fileName)
+              : _parseJsonText(text, fileName));
       if (parsed == null || parsed.groups.isEmpty) return null;
       return ParsedTrackFile(
           sourceApp: parsed.sourceApp, groups: _merge(parsed.groups));
@@ -156,7 +157,13 @@ class TrackListFileParser {
       pendingExtInf = null;
 
       if (trackDesc.isEmpty) {
-        var base = line.split(Platform.isWindows ? '\\' : '/').last;
+        // Split on both `/` and `\` so Windows-exported M3U paths parse cleanly
+        // on macOS/iOS/Android (and vice versa), and strip URL query/fragments.
+        var cleaned = line.split('#').first.split('?').first;
+        var base = cleaned.split(RegExp(r'[/\\]')).last;
+        try {
+          base = Uri.decodeComponent(base);
+        } catch (_) {}
         if (base.contains('.')) {
           base = base.substring(0, base.lastIndexOf('.'));
         }
@@ -491,7 +498,7 @@ class TrackListFileParser {
   }
 
   static String _nameFromFilename(String filename) {
-    var n = filename.split('/').last;
+    var n = filename.split(RegExp(r'[/\\]')).last;
     final dot = n.lastIndexOf('.');
     if (dot > 0) n = n.substring(0, dot);
     n = n.replaceAll('_', ' ').replaceAll('-', ' ').trim();

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -6,7 +7,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:auvy/presentation/widgets/visible_clock_hold.dart';
 import 'package:auvy/providers/theme_provider.dart';
 
-/// The three bouncing bars marking the row that's currently playing.
+/// The three bars marking the song that's playing: the app's signature, the
+/// same on the phones and the computer (DesktopLiveBars wraps this).
 ///
 /// Paint-only by design; don't turn it back into animated widgets. Animating the
 /// height of three Containers is a layout change every tick (which a
@@ -16,13 +18,21 @@ import 'package:auvy/providers/theme_provider.dart';
 class PlayingEqualizer extends ConsumerStatefulWidget {
   final double size;
   final Color? color;
+
+  /// Whether the song is playing now (callers pass the player's state):
+  /// paused, the bars rest at fixed heights and hold no clock.
   final bool playing;
+
+  /// The box the bars fill: by default 15 wide and [size] + 4 tall, as the
+  /// phones' rows lay out for.
+  final Size? box;
 
   const PlayingEqualizer({
     super.key,
     this.size = 12,
     this.color,
     this.playing = true,
+    this.box,
   });
 
   @override
@@ -30,9 +40,9 @@ class PlayingEqualizer extends ConsumerStatefulWidget {
 }
 
 /// A Timer, not an AnimationController: a Ticker requests a frame every vsync (120
-/// a second on a 120 Hz screen) for as long as a track is loaded. Stepping every
-/// 60 ms (~16 fps) looks the same for this indicator and produces frames only when
-/// the value changes. The timer is shared; see [_EqualizerClock].
+/// a second on a 120 Hz screen) for as long as a track is loaded. Stepping five
+/// times a second reads as live and produces frames only when the value
+/// changes. The timer is shared; see [_EqualizerClock].
 class _PlayingEqualizerState extends ConsumerState<PlayingEqualizer>
     with VisibleClockHold {
   @override
@@ -55,17 +65,14 @@ class _PlayingEqualizerState extends ConsumerState<PlayingEqualizer>
   @override
   Widget build(BuildContext context) {
     final Color themeColor = widget.color ?? ref.watch(themeProvider);
-    // Fixed box: 3 bars of 3px with 1px margins each side, and the tallest a bar
-    // can ever be. Nothing inside can change these bounds, so nothing above ever
-    // relayouts.
-    final double maxBarHeight = 4 + widget.size;
+    // A fixed box, the tallest the bars can ever be: nothing inside can change
+    // these bounds, so nothing above ever relayouts.
     return RepaintBoundary(
       child: CustomPaint(
-        size: Size(15, maxBarHeight),
+        size: widget.box ?? Size(15, 4 + widget.size),
         painter: _EqualizerPainter(
-          phase: _EqualizerClock.instance.phase,
+          step: _EqualizerClock.instance.step,
           color: themeColor,
-          size: widget.size,
           playing: widget.playing,
         ),
       ),
@@ -74,35 +81,35 @@ class _PlayingEqualizerState extends ConsumerState<PlayingEqualizer>
 }
 
 class _EqualizerPainter extends CustomPainter {
-  final ValueListenable<double> phase;
+  final ValueListenable<int> step;
   final Color color;
-  final double size;
   final bool playing;
 
   _EqualizerPainter({
-    required this.phase,
+    required this.step,
     required this.color,
-    required this.size,
     required this.playing,
-  }) : super(repaint: phase); // repaint ONLY — no rebuild, no layout
+  }) : super(repaint: step); // repaint ONLY — no rebuild, no layout
+
+  // Each bar's height at rest, and its own pace while moving: unequal paces
+  // keep the three from moving as one.
+  static const _rest = [0.55, 0.9, 0.7];
+  static const _pace = [0.9, 1.27, 1.64];
 
   @override
-  void paint(Canvas canvas, Size canvasSize) {
+  void paint(Canvas canvas, Size box) {
     final paint = Paint()..color = color;
-    for (int i = 0; i < 3; i++) {
-      // Same shape as before: the middle bar runs opposite to the outer two, and
-      // a paused indicator sits at a low, static height.
-      final double value = playing
-          ? ((i == 1) ? phase.value : (1 - phase.value))
-          : 0.2;
-      final double barHeight = 4 + (value * size);
-      final double left = i * 5.0 + 1.0;
-      // Vertically centred, as the original Row was.
-      final double top = (canvasSize.height - barHeight) / 2;
+    final gap = box.width * 0.18;
+    final bar = (box.width - gap * 2) / 3;
+    final s = step.value;
+    for (var i = 0; i < 3; i++) {
+      final h = playing ? 0.3 + 0.7 * math.sin(s * _pace[i] + i).abs() : _rest[i];
+      final height = box.height * h;
+      // Standing on the box's floor, as a level meter's bars do.
       canvas.drawRRect(
         RRect.fromRectAndRadius(
-          Rect.fromLTWH(left, top, 3, barHeight),
-          const Radius.circular(2),
+          Rect.fromLTWH(i * (bar + gap), box.height - height, bar, height),
+          Radius.circular(bar / 2),
         ),
         paint,
       );
@@ -111,17 +118,17 @@ class _EqualizerPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(_EqualizerPainter old) =>
-      old.color != color || old.size != size || old.playing != playing;
+      old.color != color || old.playing != playing || old.step != step;
 }
 
 /// One clock for every equalizer on screen.
 ///
-/// Each equalizer used to run its own 60 ms timer. The playing song often shows
-/// in several places at once (a home shelf, Quick Picks, the mosaic, rows kept
-/// loaded just off screen), and unsynchronised timers meant a frame for each:
-/// measured on Android at ~25 frames a second on the home page,
-/// and each frame there is a whole-screen render (5-7 ms). Shared, they all step
-/// in the same frame, ~16 a second however many are showing.
+/// The playing song often shows in several places at once (a home shelf,
+/// Quick Picks, the mosaic, rows kept loaded just off screen); a timer each
+/// would mean a frame for each, about 25 a second on the home page, each a
+/// whole-screen render. Shared, they all step in the same frame. Five steps a
+/// second: a 60 fps animation takes a merely visible window from about 3% to
+/// 11% of a core.
 ///
 /// It also stops while the app isn't in the foreground, where nobody can see
 /// it: the timers kept waking the app ~16 times a second each with the screen
@@ -130,10 +137,10 @@ class _EqualizerClock with WidgetsBindingObserver {
   _EqualizerClock._();
   static final _EqualizerClock instance = _EqualizerClock._();
 
-  static const Duration _step = Duration(milliseconds: 60);
-  static const int _stepsPerHalfCycle = 8; // 8 × 60ms ≈ the old 500ms half cycle
+  static const Duration _step = Duration(milliseconds: 200);
 
-  final ValueNotifier<double> phase = ValueNotifier<double>(0.0);
+  /// Counts up while the clock runs; the painters turn it into heights.
+  final ValueNotifier<int> step = ValueNotifier<int>(0);
   Timer? _timer;
   int _tick = 0;
   int _users = 0;
@@ -169,13 +176,7 @@ class _EqualizerClock with WidgetsBindingObserver {
   void _sync() {
     final want = _users > 0 && _foreground;
     if (want && _timer == null) {
-      _timer = Timer.periodic(_step, (_) {
-        _tick++;
-        // Ping-pong 0→1→0, matching repeat(reverse: true).
-        const span = _stepsPerHalfCycle * 2;
-        final p = _tick % span;
-        phase.value = (p < _stepsPerHalfCycle ? p : span - p) / _stepsPerHalfCycle;
-      });
+      _timer = Timer.periodic(_step, (_) => step.value = ++_tick);
     } else if (!want && _timer != null) {
       _timer!.cancel();
       _timer = null;

@@ -133,6 +133,10 @@ class SearchNotifier extends StateNotifier<SearchState> {
       // offline is not the same thing; and neither is "no matches".
       final msg = e.toString();
       state = state.copyWith(
+        tracks: const [],
+        albums: const [],
+        artists: const [],
+        playlists: const [],
         isLoading: false,
         error: msg.contains('Throttled')
             ? 'YouTube is rate-limiting right now — try again in a moment'

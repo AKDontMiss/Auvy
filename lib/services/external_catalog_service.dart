@@ -64,7 +64,7 @@ class ExternalCatalogService {
   }
 
   /// False when no credentials were supplied, which is normal in a release build
-  /// (`.env` isn't bundled; see tool/build_release.ps1). The guards below then return an empty
+  /// (`.env` isn't bundled; see tool/build_android.sh). The guards below then return an empty
   /// answer immediately instead of making a request that can only fail
   /// authentication.
   bool _configured = false;

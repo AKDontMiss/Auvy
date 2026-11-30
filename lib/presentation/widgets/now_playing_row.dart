@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:auvy/presentation/theme/accent_tones.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:auvy/logic/track_identity.dart';
 import 'package:auvy/presentation/widgets/playing_equalizer.dart';
@@ -85,7 +86,7 @@ class NowPlayingTitle extends ConsumerWidget {
       title,
       style: isCurrent
           ? base.copyWith(
-              color: ref.watch(themeProvider), fontWeight: FontWeight.w700)
+              color: ref.watch(themeProvider), fontWeight: FontWeight.w600)
           : base,
       maxLines: maxLines,
       overflow: TextOverflow.ellipsis,
@@ -94,10 +95,12 @@ class NowPlayingTitle extends ConsumerWidget {
   }
 }
 
-/// The scrim + equalizer that sits on top of a row's artwork while it plays.
+/// The scrim over a row's artwork while it is the current item: a spinner
+/// while it loads, moving bars while it plays, still bars while paused, so
+/// the row picked is marked from the tap on.
 ///
 /// Stack this over the artwork at the same size; it collapses to nothing when
-/// the row is not the playing one, so it costs a `SizedBox.shrink()` per row.
+/// the row is not the current one, so it costs a `SizedBox.shrink()` per row.
 class NowPlayingArtOverlay extends ConsumerWidget {
   final String rowId;
   final String? altId;
@@ -123,11 +126,14 @@ class NowPlayingArtOverlay extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final bool isRowPlaying = ref.watch(playerProvider.select((ps) {
-      if (!ps.isPlaying) return false;
-      return _isCurrent(ps, _RowRef(rowId, altId, title, artist, duration));
+    // 0 not current, 1 loading, 2 playing, 3 paused.
+    final int state = ref.watch(playerProvider.select((ps) {
+      if (!_isCurrent(ps, _RowRef(rowId, altId, title, artist, duration))) return 0;
+      if (ps.isLoading) return 1;
+      return ps.isPlaying ? 2 : 3;
     }));
-    if (!isRowPlaying) return const SizedBox.shrink();
+    if (state == 0) return const SizedBox.shrink();
+    final accent = ref.watch(themeProvider);
     return Container(
       width: size,
       height: size,
@@ -136,9 +142,69 @@ class NowPlayingArtOverlay extends ConsumerWidget {
         borderRadius: BorderRadius.circular(borderRadius),
       ),
       child: Center(
-        child: PlayingEqualizer(
-            size: barSize, color: ref.watch(themeProvider), playing: true),
+        child: state == 1
+            ? SizedBox(
+                width: barSize * 1.4,
+                height: barSize * 1.4,
+                child: CircularProgressIndicator(strokeWidth: 2, color: accent),
+              )
+            : PlayingEqualizer(size: barSize, color: accent, playing: state == 2),
       ),
     );
   }
 }
+
+/// A row's background while it is the current item, the same tonal fill
+/// everywhere (Flow marks the playing track this way): from the tap on,
+/// whether it is loading, playing or paused. Wrap a track row in it.
+class NowPlayingRowBackground extends ConsumerWidget {
+  final String rowId;
+  final String? altId;
+  final String title;
+  final String artist;
+  final String duration;
+  final double radius;
+  final Widget child;
+
+  const NowPlayingRowBackground({
+    super.key,
+    required this.rowId,
+    this.altId,
+    this.title = '',
+    this.artist = '',
+    this.duration = '',
+    this.radius = 12,
+    required this.child,
+  });
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final bool isCurrent = ref.watch(playerProvider
+        .select((ps) => _isCurrent(ps, _RowRef(rowId, altId, title, artist, duration))));
+    final fill = AccentTones.of(ref.watch(themeProvider)).scheme.secondaryContainer;
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 200),
+      curve: Curves.easeOutCubic,
+      decoration: BoxDecoration(
+        color: isCurrent ? fill : fill.withValues(alpha: 0),
+        borderRadius: BorderRadius.circular(radius),
+      ),
+      child: child,
+    );
+  }
+}
+
+/// Whether a row is the current item (loading, playing or paused), by the
+/// same match as [NowPlayingTitle]. For rows that light their own surface.
+bool watchIsCurrentRow(WidgetRef ref,
+        {required String rowId,
+        String? altId,
+        String title = '',
+        String artist = '',
+        String duration = ''}) =>
+    ref.watch(playerProvider
+        .select((ps) => _isCurrent(ps, _RowRef(rowId, altId, title, artist, duration))));
+
+/// The fill of the current item's row, the same everywhere.
+Color nowPlayingRowFill(WidgetRef ref) =>
+    AccentTones.of(ref.watch(themeProvider)).scheme.secondaryContainer;

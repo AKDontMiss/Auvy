@@ -92,7 +92,7 @@ enum AuvyMP4Repair {
                 // is nothing after it to find.
                 return name == "moov" ? (offset, end - offset, Int(headerSize)) : nil
             }
-            guard size >= headerSize, offset + size <= end else { return nil }
+            guard size >= headerSize, size <= end - offset else { return nil }
 
             // A file that does not START with ftyp is not the MP4 family at all
             // (an MP3 download, a WebM cache entry), and walking it as one would
@@ -143,7 +143,10 @@ enum AuvyMP4Repair {
                     // follows the timescale (mvhd/mdhd) or the reserved word (tkhd).
                     let field: Int
                     if name == "tkhd" {
-                        field = body + (version == 1 ? 32 : 20)
+                        // ISO/IEC 14496-12 §8.3.2.2:
+                        // v1: version+flags(4) + creation(8) + modification(8) + track_ID(4) + reserved(4) = 28
+                        // v0: version+flags(4) + creation(4) + modification(4) + track_ID(4) + reserved(4) = 20
+                        field = body + (version == 1 ? 28 : 20)
                     } else {
                         field = body + (version == 1 ? 24 : 16)
                     }
@@ -166,12 +169,14 @@ enum AuvyMP4Repair {
             var body = offset + 8
             if size == 1 {
                 guard offset + 16 <= end else { return }
-                size = Int(be64(box, offset + 8))
+                let raw64 = be64(box, offset + 8)
+                guard raw64 <= UInt64(Int.max) else { return }
+                size = Int(raw64)
                 body = offset + 16
             } else if size == 0 {
                 size = end - offset
             }
-            guard size >= body - offset, offset + size <= end else { return }
+            guard size >= body - offset, size <= end - offset else { return }
             visit(name, body, offset + size)
             offset += size
         }

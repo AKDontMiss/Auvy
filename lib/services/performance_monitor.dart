@@ -2,6 +2,9 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/scheduler.dart';
+import 'package:flutter/widgets.dart'
+    show WidgetsBinding, NavigatorObserver, Route, PopupRoute, TransitionRoute;
+import 'package:flutter/semantics.dart' show SemanticsBinding;
 
 import 'package:auvy/services/activity_log.dart';
 
@@ -57,6 +60,19 @@ class PerformanceMonitor {
   /// sample.
   String Function()? contextProbe;
 
+  /// Which screen is showing, asked only when a frame is badly late, so the
+  /// log can say where the lag is ("player 12, home 3"). Registered by
+  /// MainLayout like [contextProbe].
+  String Function()? whereProbe;
+
+  // Badly late frames by screen, and whether building or drawing them was the
+  // slow part, for the current interval.
+  final Map<String, int> _badWhere = {};
+  int _badBuildBound = 0;
+  int _badRasterBound = 0;
+  int _worstBuildUs = 0;
+  int _worstRasterUs = 0;
+
   // Frame aggregation for the current interval.
   int _frames = 0;
   int _janky = 0;
@@ -107,18 +123,106 @@ class PerformanceMonitor {
     _buildUs = _rasterUs = 0;
   }
 
+  // ---- Motion windows: one summary line per transition. ----
+  //
+  // The 30 s interval hides a 300 ms tab slide inside hundreds of idle frames,
+  // so a transition opens its own window and the frames drawn in it are summed
+  // apart: how many, the worst build and raster, and how many missed the
+  // display's own budget (8.3 ms at 120 Hz, which the 17 ms jank line above
+  // can't see). One line when it closes, never one per frame.
+  String? _motionKind;
+  int _motionFrames = 0;
+  int _motionOver = 0;
+  int _motionWorstBuildUs = 0;
+  int _motionWorstRasterUs = 0;
+  int _motionWorstTotalUs = 0;
+  Timer? _motionTimer;
+
+  /// The frame budget of the display the app is on, in microseconds.
+  static int _budgetUs() {
+    try {
+      final hz = WidgetsBinding.instance.platformDispatcher.displays.first.refreshRate;
+      if (hz > 20) return (1e6 / hz).round();
+    } catch (_) {}
+    return 16667;
+  }
+
+  /// Opens a window for a transition of [kind] lasting about [length]. A new
+  /// one closes the one before (a tap mid-slide is its own transition).
+  void markMotion(String kind, Duration length) {
+    if (!_started) return;
+    _closeMotion();
+    _motionKind = kind;
+    // The frames of a transition arrive in batches about 100 ms late.
+    _motionTimer = Timer(length + const Duration(milliseconds: 250), _closeMotion);
+  }
+
+  void _closeMotion() {
+    _motionTimer?.cancel();
+    _motionTimer = null;
+    final kind = _motionKind;
+    if (kind == null) return;
+    _motionKind = null;
+    if (_motionFrames > 0) {
+      final budget = _budgetUs();
+      print('motion $kind: $_motionFrames frames, $_motionOver over '
+          '${(budget / 1000).toStringAsFixed(1)}ms, worst '
+          '${(_motionWorstTotalUs / 1000).toStringAsFixed(1)}ms '
+          '(build ${(_motionWorstBuildUs / 1000).toStringAsFixed(1)}, '
+          'raster ${(_motionWorstRasterUs / 1000).toStringAsFixed(1)})');
+    }
+    _motionFrames = _motionOver = 0;
+    _motionWorstBuildUs = _motionWorstRasterUs = _motionWorstTotalUs = 0;
+  }
+
+  void _foldMotion(FrameTiming t) {
+    if (_motionKind == null) return;
+    // (Frame timestamps are on the engine's monotonic clock, not wall time,
+    // so they can't be compared with the moment the window opened. Frames
+    // drawn just before it are idle frames: an idle app draws none.)
+    final b = t.buildDuration.inMicroseconds;
+    final r = t.rasterDuration.inMicroseconds;
+    final total = t.totalSpan.inMicroseconds;
+    _motionFrames++;
+    // Build and raster run on separate threads, so a frame misses its vsync
+    // when either one alone runs past the budget.
+    final budget = _budgetUs();
+    if (b > budget || r > budget) _motionOver++;
+    if (b > _motionWorstBuildUs) _motionWorstBuildUs = b;
+    if (r > _motionWorstRasterUs) _motionWorstRasterUs = r;
+    if (total > _motionWorstTotalUs) _motionWorstTotalUs = total;
+  }
+
   /// Aggregate only. Deliberately does no work proportional to jank, so a bad
   /// frame is never made worse by being measured.
   void _onFrames(List<FrameTiming> timings) {
     for (final t in timings) {
+      _foldMotion(t);
       final totalUs = t.totalSpan.inMicroseconds;
       final ms = totalUs ~/ 1000;
       _frames++;
       _buildUs += t.buildDuration.inMicroseconds;
       _rasterUs += t.rasterDuration.inMicroseconds;
       if (ms > _worstMs) _worstMs = ms;
+      final buildUs = t.buildDuration.inMicroseconds;
+      final rasterUs = t.rasterDuration.inMicroseconds;
+      if (buildUs > _worstBuildUs) _worstBuildUs = buildUs;
+      if (rasterUs > _worstRasterUs) _worstRasterUs = rasterUs;
       if (ms >= _badJankMs) {
         _badJanky++;
+        if (buildUs >= rasterUs) {
+          _badBuildBound++;
+        } else {
+          _badRasterBound++;
+        }
+        String where = '?';
+        try {
+          where = whereProbe?.call() ?? '?';
+        } catch (_) {}
+        // Bounded: a handful of screens per interval at most.
+        if (_badWhere.length < 12 || _badWhere.containsKey(where)) {
+          _badWhere[where] = (_badWhere[where] ?? 0) + 1;
+        }
       } else if (ms >= _jankMs) {
         _janky++;
       }
@@ -175,13 +279,15 @@ class PerformanceMonitor {
     return null;
   }
 
-  /// "screen off" and "another app is in front" both produce no frames, and
-  /// they are different complaints. The lifecycle state separates them: an app
-  /// that is `resumed` with nothing drawing has the screen off in front of it.
+  /// "Nothing on screen changed" and "another app is in front" both produce no
+  /// frames, and they are different complaints. The lifecycle state separates
+  /// them. A `resumed` app with no frames is either showing a still screen
+  /// (Flutter draws only on a change; the ideal for a paused player) or
+  /// sitting under a switched-off screen: the two look the same from here.
   static String _lifecycleName(AppLifecycleState? s) {
     switch (s) {
       case AppLifecycleState.resumed:
-        return 'resumed, screen off';
+        return 'resumed, still or screen off';
       case AppLifecycleState.inactive:
         return 'inactive';
       case AppLifecycleState.hidden:
@@ -241,7 +347,14 @@ class PerformanceMonitor {
       final avgRaster = (_rasterUs / _frames / 1000);
       parts.add('$_frames frames, $_janky janky, $_badJanky bad, '
           'worst ${_worstMs}ms, avg build ${avgBuild.toStringAsFixed(1)}ms '
-          'raster ${avgRaster.toStringAsFixed(1)}ms');
+          'raster ${avgRaster.toStringAsFixed(1)}ms, worst build '
+          '${(_worstBuildUs / 1000).toStringAsFixed(0)}ms raster '
+          '${(_worstRasterUs / 1000).toStringAsFixed(0)}ms');
+      if (_badWhere.isNotEmpty) {
+        final at = _badWhere.entries.toList()..sort((a, b) => b.value.compareTo(a.value));
+        parts.add('bad at ${at.map((e) => '${e.key} ${e.value}').join(', ')} '
+            '(build-bound $_badBuildBound, raster-bound $_badRasterBound)');
+      }
     } else {
       // No frames means the UI was not drawing. It does NOT mean the app was
       // idle, which is why the lifecycle state is named here and the context
@@ -251,6 +364,13 @@ class PerformanceMonitor {
     }
     _frames = _janky = _badJanky = _worstMs = 0;
     _buildUs = _rasterUs = 0;
+    _badWhere.clear();
+    _badBuildBound = _badRasterBound = _worstBuildUs = _worstRasterUs = 0;
+
+    // Whether the accessibility tree is being kept: a screen reader or any
+    // other accessibility client turns it on, and keeping it costs time on
+    // every frame (on Windows also on the thread that runs the window).
+    if (SemanticsBinding.instance.semanticsEnabled) parts.add('a11y tree on');
 
     // What the app was doing.
     final probe = contextProbe;
@@ -266,4 +386,44 @@ class PerformanceMonitor {
 
     if (parts.isNotEmpty) print('perf: ${parts.join(' · ')}');
   }
+}
+
+/// Opens a [PerformanceMonitor.markMotion] window for each push and pop, named
+/// by what moved: a page (by its widget type when MainLayout's routes carry
+/// it), the player, a sheet or a popup. Costs nothing while the monitor is off.
+class MotionProbeObserver extends NavigatorObserver {
+  MotionProbeObserver(this.where);
+
+  /// Which navigator: `root` or the tab's name.
+  final String where;
+
+  static String _what(Route<dynamic> route) {
+    final name = route.settings.name;
+    if (route is PopupRoute) {
+      return route.runtimeType.toString().contains('BottomSheet') ? 'sheet' : 'popup';
+    }
+    if (name != null && name.isNotEmpty) return name.split(':').first;
+    final args = route.settings.arguments;
+    // MainLayout's routes carry their page, whose toString is its type.
+    return args == null ? 'page' : args.toString();
+  }
+
+  void _mark(String verb, Route<dynamic> route) {
+    final pm = PerformanceMonitor.instance;
+    if (!pm._started) return;
+    final length = route is TransitionRoute
+        ? (verb == 'pop' ? route.reverseTransitionDuration : route.transitionDuration)
+        : const Duration(milliseconds: 300);
+    pm.markMotion('$verb ${_what(route)} ($where)', length);
+  }
+
+  @override
+  void didPush(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    if (previousRoute == null) return; // a navigator's first page: no motion
+    _mark('push', route);
+  }
+
+  @override
+  void didPop(Route<dynamic> route, Route<dynamic>? previousRoute) =>
+      _mark('pop', route);
 }

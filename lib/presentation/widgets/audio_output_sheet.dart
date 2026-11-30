@@ -10,8 +10,10 @@ import 'package:auvy/services/cloud_sync_service.dart';
 import 'package:auvy/services/device_presence_service.dart';
 import 'package:auvy/services/listening_policy.dart';
 import 'package:auvy/services/haptic_service.dart';
-import 'package:auvy/core/app_colors.dart';
 import 'package:auvy/presentation/widgets/animated_toast.dart';
+import 'package:auvy/presentation/desktop/desktop_popup.dart';
+import 'package:auvy/presentation/theme/accent_tones.dart';
+import 'package:auvy/presentation/widgets/flow_sheet.dart';
 
 /// The in-app output picker: attached devices by name, tap to send Auvy's audio
 /// to one.
@@ -26,7 +28,7 @@ import 'package:auvy/presentation/widgets/animated_toast.dart';
 /// Below them, the account's other phones (see DevicePresenceService): what each
 /// is playing, its controls, and moving playback between them.
 Future<void> showAudioOutputSheet(BuildContext context) {
-  return showModalBottomSheet<void>(
+  return showAdaptiveSheet<void>(
     context: context,
     backgroundColor: Colors.transparent,
     isScrollControlled: true,
@@ -125,205 +127,195 @@ class _AudioOutputSheetState extends ConsumerState<_AudioOutputSheet>
                 ? devices.where((d) => d.kind != 'speaker').firstOrNull
                 : null);
 
-    return ClipRRect(
-      borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
-      child: Container(
-        color: AppColors.modalPanel,
-        padding: EdgeInsets.only(
-          top: 10,
-          bottom: MediaQuery.of(context).padding.bottom + 12,
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Container(
-              width: 38,
-              height: 4,
-              decoration: BoxDecoration(
-                color: Colors.white.withOpacity(0.22),
-                borderRadius: BorderRadius.circular(2),
-              ),
-            ),
-            const SizedBox(height: 16),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 20),
+    {
+      return _flowSheet(themeColor, devices, pinned, carTarget);
+    }
+
+  }
+}
+
+extension on _AudioOutputSheetState {
+  /// Flow's sheet: the header, a line on what tapping does, the car offer
+  /// as a tonal card, the outputs as one grouped block (the one sound comes
+  /// out of filled in the accent's container colour, with a tick), the
+  /// account's other devices, and the system's own picker as a last row.
+  Widget _flowSheet(Color themeColor, List<AudioOutput>? devices, bool pinned,
+      AudioOutput? carTarget) {
+    final tones = AccentTones.of(themeColor);
+
+    Widget groupRow({
+      required IconData icon,
+      required String title,
+      String? subtitle,
+      bool active = false,
+      Widget? trailing,
+      required VoidCallback onTap,
+    }) {
+      final fg = active ? tones.scheme.onSecondaryContainer : Colors.white;
+      return Material(
+        color: active ? tones.scheme.secondaryContainer : tones.surfaceHigh,
+        child: InkWell(
+          onTap: () {
+            HapticService.selection();
+            onTap();
+          },
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 60),
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(18, 10, 14, 10),
               child: Row(
                 children: [
-                  Icon(Icons.speaker_group_rounded, color: themeColor, size: 20),
-                  const SizedBox(width: 10),
-                  const Text(
-                    'Play audio on',
-                    style: TextStyle(
-                        color: Colors.white,
-                        fontSize: 16,
-                        fontWeight: FontWeight.w700),
+                  Icon(icon, size: 22, color: active ? fg : Colors.white.withValues(alpha: 0.75)),
+                  const SizedBox(width: 16),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                                color: fg,
+                                fontSize: 16,
+                                fontWeight: active ? FontWeight.w600 : FontWeight.w500)),
+                        if (subtitle != null)
+                          Text(subtitle,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                  color: fg.withValues(alpha: active ? 0.8 : 0.6), fontSize: 12)),
+                      ],
+                    ),
+                  ),
+                  if (trailing != null) trailing,
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    final rows = <Widget>[
+      if (devices != null)
+        for (final d in devices)
+          Builder(builder: (_) {
+            final active = d.isPreferred || (!pinned && d.isDefault);
+            return groupRow(
+              icon: d.icon,
+              title: d.displayName,
+              subtitle: d.isPreferred
+                  ? 'Auvy only · tap to release'
+                  : (d.isDefault && !pinned ? 'System default' : null),
+              active: active,
+              trailing: active
+                  ? Icon(Icons.check_rounded, color: tones.scheme.onSecondaryContainer, size: 22)
+                  : null,
+              onTap: () => _pick(d),
+            );
+          }),
+      groupRow(
+        icon: Platform.isIOS ? Icons.airplay_rounded : Icons.settings_outlined,
+        title: Platform.isIOS ? 'AirPlay & Bluetooth' : 'System sound settings',
+        trailing: Icon(Icons.open_in_new_rounded,
+            size: 18, color: Colors.white.withValues(alpha: 0.5)),
+        onTap: () => AudioOutputService.openSystemPicker(),
+      ),
+    ];
+
+    return FlowSheetScaffold(
+      icon: Icons.speaker_group_outlined,
+      title: 'Play audio on',
+      accent: tones.primary,
+      body: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            pinned
+                ? 'Auvy is pinned to one device. Tap it again to follow the system.'
+                : 'Following the system. Tap a device to send only Auvy there.',
+            style: TextStyle(color: Colors.white.withValues(alpha: 0.7), fontSize: 14, height: 1.35),
+          ),
+          const SizedBox(height: 16),
+          // Offered, not done automatically (see the computer's layout).
+          if (carTarget != null && !carTarget.isPreferred) ...[
+            Container(
+              padding: const EdgeInsets.fromLTRB(16, 12, 12, 12),
+              decoration: BoxDecoration(
+                color: tones.primaryContainer,
+                borderRadius: BorderRadius.circular(20),
+              ),
+              child: Row(
+                children: [
+                  Icon(Icons.directions_car_rounded,
+                      color: tones.scheme.onPrimaryContainer, size: 24),
+                  const SizedBox(width: 14),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text('Car audio detected',
+                            style: TextStyle(
+                                color: tones.scheme.onPrimaryContainer,
+                                fontSize: 15,
+                                fontWeight: FontWeight.w600)),
+                        Text(carTarget.displayName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                                color: tones.scheme.onPrimaryContainer.withValues(alpha: 0.8),
+                                fontSize: 12)),
+                      ],
+                    ),
+                  ),
+                  FilledButton(
+                    style: FilledButton.styleFrom(
+                      backgroundColor: tones.primary,
+                      foregroundColor: tones.onPrimary,
+                      shape: const StadiumBorder(),
+                    ),
+                    onPressed: () => _pick(carTarget),
+                    child: const Text('Play here'),
                   ),
                 ],
               ),
             ),
-            const SizedBox(height: 6),
+            const SizedBox(height: 16),
+          ],
+          if (devices == null)
             Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 20),
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: Text(
-                  pinned
-                      ? 'Auvy is pinned to one device. Tap it again to follow the system.'
-                      : 'Following the system. Tap a device to send only Auvy there.',
-                  style: TextStyle(
-                      color: Colors.white.withOpacity(0.66), fontSize: 12),
-                ),
+              padding: const EdgeInsets.symmetric(vertical: 24),
+              child: Center(
+                child: CircularProgressIndicator(strokeWidth: 2, color: tones.primary),
               ),
-            ),
-            // Offered, not done automatically. Moving audio without being asked
-            // is the kind of "helpful" that plays music into a car the user only
-            // sat down in, so this states what was found and waits for a tap.
-            if (carTarget != null && !carTarget.isPreferred)
+            )
+          else ...[
+            if (devices.isEmpty)
               Padding(
-                padding: const EdgeInsets.fromLTRB(20, 12, 20, 0),
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-                  decoration: BoxDecoration(
-                    color: themeColor.withOpacity(0.12),
-                    borderRadius: BorderRadius.circular(14),
-                    border: Border.all(color: themeColor.withOpacity(0.35)),
-                  ),
-                  child: Row(
-                    children: [
-                      Icon(Icons.directions_car_rounded, color: themeColor, size: 22),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            const Text('Car audio detected',
-                                style: TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 13.5,
-                                    fontWeight: FontWeight.w700)),
-                            const SizedBox(height: 2),
-                            Text(carTarget.displayName,
-                                style: TextStyle(
-                                    color: Colors.white.withOpacity(0.72),
-                                    fontSize: 11.5),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis),
-                          ],
-                        ),
-                      ),
-                      TextButton(
-                        onPressed: () => _pick(carTarget),
-                        style: TextButton.styleFrom(foregroundColor: themeColor),
-                        child: const Text('Play here'),
-                      ),
-                    ],
-                  ),
-                ),
+                padding: const EdgeInsets.only(bottom: 12),
+                child: Text("Couldn't read the connected devices on this phone.",
+                    style: TextStyle(color: Colors.white.withValues(alpha: 0.7), fontSize: 14)),
               ),
-            const SizedBox(height: 8),
-            if (devices == null)
-              const Padding(
-                padding: EdgeInsets.symmetric(vertical: 28),
-                child: CircularProgressIndicator(strokeWidth: 2),
-              )
-            else ...[
-              // No devices at all means the platform call failed — a phone always
-              // has a speaker. Say so rather than showing an empty list.
-              if (devices.isEmpty)
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(20, 18, 20, 6),
-                  child: Text(
-                    "Couldn't read the connected devices on this phone.",
-                    style: TextStyle(
-                        color: Colors.white.withOpacity(0.72), fontSize: 13),
-                  ),
-                ),
-              ...devices.map((d) => _DeviceRow(
-                    device: d,
-                    themeColor: themeColor,
-                    anyPinned: pinned,
-                    onTap: () => _pick(d),
-                  )),
-            ],
-            _OtherDevicesSection(themeColor: themeColor),
-            Divider(color: Colors.white.withOpacity(0.07), height: 22),
-            // On Android the last row opens the system panel, whose contents differ by
-            // version and skin, so its wording promises nothing specific. On iOS it raises
-            // AVRoutePickerView, the AirPlay/Bluetooth chooser itself, which switches the
-            // route directly (see the `open` case in AuvySystemChannels).
-            ListTile(
-              leading: Icon(
-                  Platform.isIOS
-                      ? Icons.airplay_rounded
-                      : Icons.settings_rounded,
-                  color: Colors.white.withOpacity(0.75)),
-              title: Text(
-                  Platform.isIOS
-                      ? 'AirPlay & Bluetooth'
-                      : 'System sound settings',
-                  style: const TextStyle(color: Colors.white, fontSize: 14.5)),
-              trailing: Icon(Icons.open_in_new_rounded,
-                  size: 16, color: Colors.white.withOpacity(0.4)),
-              onTap: () async {
-                HapticService.light();
-                await AudioOutputService.openSystemPicker();
-              },
+            ClipRRect(
+              borderRadius: BorderRadius.circular(20),
+              child: Column(
+                children: [
+                  for (var i = 0; i < rows.length; i++) ...[
+                    if (i > 0) const SizedBox(height: 2),
+                    rows[i],
+                  ],
+                ],
+              ),
             ),
           ],
-        ),
+          _OtherDevicesSection(themeColor: themeColor),
+        ],
       ),
     );
   }
 }
 
-class _DeviceRow extends StatelessWidget {
-  final AudioOutput device;
-  final Color themeColor;
-  final bool anyPinned;
-  final VoidCallback onTap;
-
-  const _DeviceRow({
-    required this.device,
-    required this.themeColor,
-    required this.anyPinned,
-    required this.onTap,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    // Highlighted when Auvy is pinned here, or — with nothing pinned — when this
-    // is where the system is sending audio. Both mean "sound is coming out of
-    // this", which is the question the row answers.
-    final active = device.isPreferred || (!anyPinned && device.isDefault);
-
-    return ListTile(
-      onTap: onTap,
-      leading: Icon(device.icon,
-          color: active ? themeColor : Colors.white.withOpacity(0.75)),
-      title: Text(
-        device.displayName,
-        style: TextStyle(
-          color: active ? themeColor : Colors.white,
-          fontSize: 14.5,
-          fontWeight: active ? FontWeight.w700 : FontWeight.w500,
-        ),
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-      ),
-      subtitle: device.isPreferred
-          ? Text('Auvy only · tap to release',
-              style: TextStyle(color: themeColor.withOpacity(0.75), fontSize: 11.5))
-          : (device.isDefault && !anyPinned
-              ? Text('System default',
-                  style: TextStyle(
-                      color: Colors.white.withOpacity(0.66), fontSize: 11.5))
-              : null),
-      trailing: active
-          ? Icon(Icons.check_circle_rounded, color: themeColor, size: 20)
-          : null,
-    );
-  }
-}
 
 /// The account's other phones, live: what each is playing, play/pause and skip
 /// for it, and moving playback here or there. Only with cloud sync signed in;
@@ -422,17 +414,17 @@ class _OtherDevicesSectionState extends ConsumerState<_OtherDevicesSection> {
           mainAxisSize: MainAxisSize.min,
           children: [
             Padding(
-              padding: const EdgeInsets.fromLTRB(20, 14, 20, 4),
-              child: Text('YOUR OTHER DEVICES',
+              padding: const EdgeInsets.fromLTRB(4, 24, 4, 8),
+              // A phone: Flow's section label, in the accent.
+              child: Text('Your other devices',
                   style: TextStyle(
-                      color: Colors.white.withOpacity(0.5),
-                      fontSize: 11,
-                      fontWeight: FontWeight.w700,
-                      letterSpacing: 1.1)),
+                          color: AccentTones.of(widget.themeColor).primary,
+                          fontSize: 14,
+                          fontWeight: FontWeight.w500)),
             ),
             if (devices.isEmpty)
               Padding(
-                padding: const EdgeInsets.fromLTRB(20, 2, 20, 6),
+                padding: const EdgeInsets.fromLTRB(4, 0, 4, 6),
                 child: Text(
                     'Phones signed in to this account show up here when Auvy is open on them.',
                     style: TextStyle(color: dim, fontSize: 12)),
@@ -471,17 +463,16 @@ class _OtherDevicesSectionState extends ConsumerState<_OtherDevicesSection> {
     final busy = _busy;
     final iconColor = playing ? theme : Colors.white.withOpacity(0.75);
     final isPhone = d.platform == 'ios' || d.platform == 'android';
+    final tones = AccentTones.of(theme);
 
     return Padding(
-      padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
+      padding: const EdgeInsets.only(bottom: 8),
       child: Container(
-        padding: const EdgeInsets.fromLTRB(12, 10, 6, 8),
+        padding: const EdgeInsets.fromLTRB(16, 12, 8, 8),
         decoration: BoxDecoration(
-          color: playing ? theme.withOpacity(0.10) : Colors.white.withOpacity(0.04),
-          borderRadius: BorderRadius.circular(14),
-          border: Border.all(
-              color: playing ? theme.withOpacity(0.30) : Colors.white.withOpacity(0.06)),
-        ),
+                color: playing ? tones.scheme.secondaryContainer : tones.surfaceHigh,
+                borderRadius: BorderRadius.circular(20),
+              ),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -504,7 +495,7 @@ class _OtherDevicesSectionState extends ConsumerState<_OtherDevicesSection> {
                           style: TextStyle(
                               color: playing ? theme : Colors.white,
                               fontSize: 14,
-                              fontWeight: FontWeight.w700)),
+                              fontWeight: FontWeight.w600)),
                       const SizedBox(height: 2),
                       Text(status,
                           maxLines: 1,

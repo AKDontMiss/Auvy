@@ -8,7 +8,14 @@
 
      The deny list below is the important half: every host that carries auth,
      API keys or user data is encrypted-only, so a downgrade to http:// is
-     refused by the platform. Add any new backend to that list. -->
+     refused by the platform. Add any new backend to that list.
+
+     What this file does NOT govern: Flutter's own HTTP client (dart:io),
+     which carries the cookies and tokens, ignores it, and so does the same
+     list in ios/Runner/Info.plist. Those requests are encrypted because every
+     address in the Dart code is an https:// literal;
+     test/no_plain_http_test.dart keeps it that way. This file covers ExoPlayer,
+     the WebViews and the rest of the platform's networking. -->
 <network-security-config>
 
 

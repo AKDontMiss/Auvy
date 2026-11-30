@@ -56,6 +56,10 @@ class AlarmService {
   /// switch it off, as the alarm itself is gone (see [syncRungOnce]).
   static const String kOnceAt = 'auvy_alarm_once_at';
 
+  /// When a snoozed alarm rings again (written by the native alarm service,
+  /// AlarmAudioService.PREF_SNOOZE_AT); absent with no snooze waiting.
+  static const String kSnoozeAt = 'auvy_alarm_snooze_at';
+
   /// Re-pick the track once a day, so waking up is not Groundhog Day. Long
   /// enough that a normal morning always finds a file already there.
   static const Duration _trackFreshFor = Duration(hours: 20);
@@ -180,9 +184,11 @@ class AlarmService {
     bool clearPick = false,
   }) async {
     enabled = isEnabled ?? enabled;
-    hour = atHour ?? hour;
-    minute = atMinute ?? minute;
-    days = onDays ?? days;
+    hour = (atHour ?? hour).clamp(0, 23);
+    minute = (atMinute ?? minute).clamp(0, 59);
+    if (onDays != null) {
+      days = onDays.where((d) => d >= 1 && d <= 7).toSet();
+    }
     source = playSource ?? source;
     fadeIn = withFadeIn ?? fadeIn;
     if (atVolume != null) volume = atVolume.clamp(0.05, 1.0);
@@ -194,6 +200,9 @@ class AlarmService {
     if (withPulse != null) pulse = withPulse;
     if (clearPick) {
       pickedSong = null;
+      // Keep source consistent with reloadFrom(): a 'song' alarm without a
+      // picked track would wake the user to silence, so degrade to 'liked'.
+      if (source == 'song') source = 'liked';
     } else if (pickSong != null) {
       pickedSong = pickSong;
       // Choosing a track IS choosing the source. Making the user also flip a
@@ -245,6 +254,16 @@ class AlarmService {
         // Convert here so the native side can use Calendar constants directly.
         'days': days.map(_toCalendarDay).toList(),
       };
+      // When a one-off alarm rings, so it can be switched off once it has
+      // (see [syncRungOnce]); a repeating one keeps no such time.
+      {
+        final prefs = await SharedPreferences.getInstance();
+        if (days.isEmpty) {
+          await prefs.setInt(kOnceAt, _nextOccurrence(DateTime.now()).millisecondsSinceEpoch);
+        } else {
+          await prefs.remove(kOnceAt);
+        }
+      }
       if (Platform.isIOS) {
         // iOS rings through the system (AlarmKit), which plays a clip of the
         // prepared track made natively, with the volume and fade-in baked in.
@@ -258,11 +277,6 @@ class AlarmService {
         args['title'] = prefs.getString(kTrackTitle) ?? pickedSong?.title;
         args['fadeSeconds'] = fadeIn ? fadeSeconds : 0;
         args['volume'] = volume;
-        if (days.isEmpty) {
-          await prefs.setInt(kOnceAt, _nextOccurrence(DateTime.now()).millisecondsSinceEpoch);
-        } else {
-          await prefs.remove(kOnceAt);
-        }
       }
       await _ch.invokeMethod('schedule', args);
     } on PlatformException catch (_) {
@@ -282,10 +296,10 @@ class AlarmService {
     return today.isAfter(now) ? today : today.add(const Duration(days: 1));
   }
 
-  /// False on iPhones before iOS 26, which can't ring an alarm from an app;
-  /// the alarm is hidden there. Always true on Android.
+  /// False on iPhones before iOS 26, which can't ring an alarm from an app,
+  /// and on computers; the alarm is hidden there. Always true on Android.
   static Future<bool> isSupported() async {
-    if (!Platform.isIOS) return true;
+    if (Platform.isAndroid) return true;
     try {
       return await _ch.invokeMethod<bool>('isSupported') ?? false;
     } catch (_) {
@@ -293,16 +307,28 @@ class AlarmService {
     }
   }
 
-  /// iOS: a one-off alarm that has rung is gone from the system, so turn it
-  /// off here too. Otherwise the next save or new track would set it again for
-  /// the following day. Android re-arms nothing for a one-off either.
+  /// A one-off alarm that has rung is switched off, as a phone's own alarm
+  /// clock does: the system has dropped it, and leaving it on meant the next
+  /// save or the daily new track set it again for the following day, so
+  /// "Once" rang every day.
   static Future<void> syncRungOnce() async {
-    if (!Platform.isIOS || !enabled || days.isNotEmpty) return;
+    if (!enabled || days.isNotEmpty) return;
     try {
       final prefs = await SharedPreferences.getInstance();
+      // The snooze time is written natively; read what is on disk now.
+      await prefs.reload();
       final at = prefs.getInt(kOnceAt);
-      if (at == null || DateTime.now().millisecondsSinceEpoch < at + 60000) return;
-      if (await _ch.invokeMethod<bool>('isArmed') == true) return;
+      final now = DateTime.now().millisecondsSinceEpoch;
+      if (at == null) return;
+      if (Platform.isIOS) {
+        if (now < at + 60000) return;
+        if (await _ch.invokeMethod<bool>('isArmed') == true) return;
+      } else {
+        // Well past its time (it may still be ringing just after), and no
+        // snooze waiting: switching off cancels a pending snooze too.
+        if (now < at + 10 * 60000) return;
+        if ((prefs.getInt(kSnoozeAt) ?? 0) > now) return;
+      }
       enabled = false;
       await prefs.setBool(kEnabled, false);
       await prefs.remove(kOnceAt);

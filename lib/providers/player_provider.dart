@@ -1,8 +1,12 @@
+import 'package:auvy/logic/play_timing.dart';
+import 'package:auvy/logic/precise_playhead.dart';
 import 'dart:async';
 // cos/sin/pi are for the equal-power volume ramp. See _rampVolume.
 import 'dart:math' show Random, min, max, pow, cos, sin, pi, log, ln2;
 import 'dart:convert';
 import 'package:auvy/logic/media_kind.dart';
+import 'package:auvy/logic/autoplay_heard.dart';
+import 'package:auvy/logic/station_planner.dart';
 // File — the wake-up alarm pre-caches one track to disk (prepareAlarmTrack).
 import 'dart:io' show File, Platform;
 import 'package:auvy/services/alarm_service.dart';
@@ -18,6 +22,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:auvy/data/dummy_data.dart';
 import 'package:auvy/services/audio_service.dart' as auvy_audio;
 import 'package:auvy/services/search_service.dart';
+import 'package:auvy/services/catalog_api_client.dart' show CatalogApiClient;
 import 'package:auvy/services/haptic_service.dart';
 import 'package:auvy/services/scrobble_service.dart';
 import 'package:auvy/services/listening_policy.dart';
@@ -39,12 +44,15 @@ import 'package:auvy/logic/playback_handoff.dart';
 import 'package:auvy/providers/listen_together_provider.dart';
 import 'package:auvy/logic/adaptive_bitrate.dart';
 import 'package:auvy/presentation/widgets/auvy_image.dart';
+import 'package:auvy/presentation/widgets/animated_toast.dart';
 import 'package:auvy/core/image_cache_manager.dart';
 import 'package:auvy/services/event_log.dart';
 import 'package:auvy/services/http_pool.dart';
 import 'package:auvy/services/icy_metadata_service.dart';
 import 'package:auvy/services/radio_schedule_service.dart';
 import 'package:auvy/services/device_info_service.dart';
+import 'package:auvy/core/desktop/desktop_platform.dart';
+import 'package:auvy/core/desktop/windows_media_session.dart';
 
 // Declare the parts
 part '../logic/player_playback.dart';
@@ -78,6 +86,7 @@ class RemovedQueueItem {
   final List<Song> userQueue;
   final List<Song> contextQueue;
   final List<Song> autoplayQueue;
+  final List<Song> originalQueue;
   
   RemovedQueueItem({
     required this.song,
@@ -86,6 +95,7 @@ class RemovedQueueItem {
     required this.userQueue,
     required this.contextQueue,
     required this.autoplayQueue,
+    this.originalQueue = const [],
   });
 }
 
@@ -259,6 +269,7 @@ class PlayerState {
     /// Wipes the three context fields instead of inheriting them. See the
     /// assignment below for why a null cannot do this on its own.
     bool clearContext = false,
+    bool clearLocationName = false,
     bool? crossfadeEnabled, Duration? crossfadeDuration, bool? audioNormalizationEnabled,
     AudioQuality? audioQuality, bool? gaplessPlayback, bool? explicitContentPreferred,
     bool? autoPlayOnConnect,
@@ -269,12 +280,13 @@ class PlayerState {
     bool? sleepAtEndOfTrack,
     bool? silenceSkippingEnabled, double? pitch, bool? eqEnabled, List<double>? eqBands,
     int? seekJumpSeconds, bool? pauseOnZeroVolume,
-    Duration? loopStart, Duration? loopEnd, bool clearLoop = false,
+    Duration? loopStart, Duration? loopEnd, bool clearLoop = false, bool clearLoopEnd = false,
+    bool clearCurrentSong = false,
   }) {
     return PlayerState(
       isPlaying: isPlaying ?? this.isPlaying, 
       miniPlayerVisible: miniPlayerVisible?? this.miniPlayerVisible,
-      currentSong: currentSong ?? this.currentSong, 
+      currentSong: clearCurrentSong ? null : (currentSong ?? this.currentSong), 
       position: position ?? this.position, 
       duration: duration ?? this.duration, 
       isLoading: isLoading ?? this.isLoading,
@@ -299,7 +311,9 @@ class PlayerState {
       volume: volume ?? this.volume,
       speed: speed ?? this.speed,
       podcastSpeed: podcastSpeed ?? this.podcastSpeed,
-      locationName: locationName ?? this.locationName,
+      // [clearLocationName]: a new play that names no collection shows its
+      // source instead of the previous play's collection.
+      locationName: clearLocationName ? null : (locationName ?? this.locationName),
       playbackSource: playbackSource ?? this.playbackSource,
       // [clearContext] exists because `?? this.x` can't set these back to null. A play
       // from Search, Quick Picks or a radio row passes no context, and without an
@@ -327,7 +341,7 @@ class PlayerState {
       seekJumpSeconds: seekJumpSeconds ?? this.seekJumpSeconds,
       pauseOnZeroVolume: pauseOnZeroVolume ?? this.pauseOnZeroVolume,
       loopStart: clearLoop ? null : (loopStart ?? this.loopStart),
-      loopEnd: clearLoop ? null : (loopEnd ?? this.loopEnd),
+      loopEnd: (clearLoop || clearLoopEnd) ? null : (loopEnd ?? this.loopEnd),
     );
   }
 
@@ -357,6 +371,11 @@ class PlayerNotifier extends StateNotifier<PlayerState> {
   final LyricsService _lyricsService; 
   int _consecutiveSkips = 0;
   int _navIndex = 0;
+
+  /// The stations a live station was started from, in their list's order:
+  /// previous and next move along it (see stepStation). Kept apart from the
+  /// queue, which holds only what comes after the current item.
+  List<Song> _radioDial = const [];
   String? _currentFetchId; 
   Timer? _fetchDebounceTimer; 
   Timer? _playDebounceTimer;
@@ -431,6 +450,9 @@ class PlayerNotifier extends StateNotifier<PlayerState> {
   final Map<String, DateTime> _failureBlocks = {};
   String? _lastProcessedSongId;
   String? _preloadedSongId;
+  // Monotonic counter bumped at the start of every playSong() call so an
+  // in-flight audio-only conform await cannot hijack a newer manual play.
+  int _playSeq = 0;
 
   // Settle window for pre-warming. Warming the next track costs a stream lookup
   // (the native player fetches its audio only in the current track's last 25
@@ -471,6 +493,16 @@ class PlayerNotifier extends StateNotifier<PlayerState> {
   // The autoplay refill in flight, shared so the emergency path in playNext can
   // await it instead of giving up with an empty queue.
   Future<void>? _refillInFlight;
+  // Autoplay's station, after Flow's MusicRadioPlanner: the song the listener
+  // chose, and the songs YouTube's radio placed closest to it. Refills draw
+  // from these in turn, never from the suggestion playing now: chaining each
+  // radio off the last pick walked the station off the seed within a few
+  // refills (a pop song led to unknown deep-house uploads). Cleared when the
+  // listener plays something from outside the queue (see playSong).
+  String? _stationSeedId;
+  String? _stationSeedArtist;
+  List<String> _stationAnchors = const [];
+  final Set<String> _stationAnchorsUsed = {};
   // Throttles how often the high-frequency native position tick is folded into
   // the full PlayerState. The live position drives the UI via
   // currentPositionProvider (a ValueListenable), so PlayerState.position only
@@ -520,7 +552,12 @@ class PlayerNotifier extends StateNotifier<PlayerState> {
   Timer? _cacheCleanupTimer;
   Timer? _preloadTimer;
   Timer? _recoveryTimer;
+  Timer? _skipAdvanceTimer;
   Timer? _sleepTimer; // armed by setSleepTimer (player_system.dart)
+  // Monotonic sequence counters that guard async preload/skip paths
+  // against stale completions when the user skips rapidly.
+  int _preloadGen = 0;
+  bool _advancingNext = false;
   /// Fires shortly BEFORE _sleepTimer to start the volume ramp-down.
   Timer? _sleepFadeTimer;
   /// The fade ramp, once _sleepFadeTimer has fired: one cancellable timer, so
@@ -532,6 +569,14 @@ class PlayerNotifier extends StateNotifier<PlayerState> {
   // Reset to false as each new track loads (player_playback.playSong), so a
   // track only ever credits once per play and tap-then-skip credits nothing.
   bool _currentPlayRecorded = false;
+
+  // The last play credited: which song, and when (by wall clock, and how far
+  // into it). The same song starting again part-way through (a reload after a
+  // stall or an error resumes at the old position) is the same listen, not a
+  // second one, so it is not credited again. See the position handler.
+  String? _lastCreditedId;
+  int _lastCreditedAtMs = 0;
+  int _lastCreditedPosMs = 0;
 
   // Which song the NATIVE engine currently holds a media item for, or null when
   // it holds nothing. Dart state and the engine are NOT the same thing: a cold
@@ -804,6 +849,7 @@ class PlayerNotifier extends StateNotifier<PlayerState> {
     _connectivitySubscription?.cancel();
     _preloadTimer?.cancel();
     _recoveryTimer?.cancel();
+    _skipAdvanceTimer?.cancel();
     _queueSyncTimer?.cancel(); 
     _persistenceTimer?.cancel();
     _cacheTimer?.cancel(); 

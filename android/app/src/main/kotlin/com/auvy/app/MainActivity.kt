@@ -322,11 +322,12 @@ class MainActivity : AudioServiceActivity() {
                     )
                 )
             }
-            val tapIntent = Intent(this, MainActivity::class.java)
+            // Stamped: only Auvy's own "song found" tap may open and play a result.
+            val tapIntent = AuvyCommands.stamp(this, Intent(this, MainActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
                 // Joined with a space: Dart passes this straight to search() as a query, so
                 // "title artist" is exactly what a track search wants.
-                .putExtra(EXTRA_FOUND, "$title $artist")
+                .putExtra(EXTRA_FOUND, "$title $artist"))
             // Posts the answer on the capture service's notification id, so the
             // "Listening…" → "Identifying…" → result flow is one notification that
             // updates in place (same as the headless path).
@@ -668,10 +669,9 @@ class MainActivity : AudioServiceActivity() {
                     } else {
                         val ok = AlternateIconManager.apply(applicationContext, variant, launchedAlias)
                         // Update the recents card too. Dart writes the pref before
-                        // calling this, so applyTaskIcon reads the new variant — and
-                        // without it the task switcher kept the OLD icon until the
-                        // next cold start, which is exactly the mismatch the
-                        // launcher aliases were fixed for.
+                        // calling this, so applyTaskIcon reads the new variant;
+                        // without it the task switcher would keep the old icon
+                        // until the next cold start.
                         if (ok) applyTaskIcon(variant)
                         result.success(ok)
                     }
@@ -798,9 +798,8 @@ class MainActivity : AudioServiceActivity() {
             when (call.method) {
                 // List audio in a public folder, without "all files access".
                 //
-                // Importing tracks the user copied into /Music/Auvy used to need
-                // MANAGE_EXTERNAL_STORAGE to list shared storage. MediaStore does it with
-                // READ_MEDIA_AUDIO alone. Queried by RELATIVE_PATH so it finds files
+                // Listing tracks the user copied into /Music/Auvy through MediaStore
+                // needs only READ_MEDIA_AUDIO, not MANAGE_EXTERNAL_STORAGE. Queried by RELATIVE_PATH so it finds files
                 // whichever app wrote them.
                 "listAudioIn" -> {
                     val rel = (call.argument<String>("relativePath") ?: "Music/Auvy/")
@@ -1048,6 +1047,21 @@ class MainActivity : AudioServiceActivity() {
                 else -> result.notImplemented()
             }
         }
+
+        // The updater asks this before handing a downloaded APK to the installer:
+        // is it this app, signed with the installed app's own key? Android itself
+        // only refuses a different key for the SAME package; an APK of another
+        // package would install beside Auvy under its "install unknown apps" grant.
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.auvy.app/updater")
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "checkApk" -> {
+                        val path = call.argument<String>("path")
+                        result.success(if (path == null) "no file was given" else apkProblem(path))
+                    }
+                    else -> result.notImplemented()
+                }
+            }
 
         // Wake-up alarm. Scheduling is native (AlarmManager survives Doze and app
         // death; a Dart Timer doesn't). Dart supplies the time/days and asks on
@@ -1299,6 +1313,77 @@ class MainActivity : AudioServiceActivity() {
      * would expose the whole app on a locked phone. Cleared again by
      * [releaseLockscreen] once the alarm is dismissed.
      */
+    /**
+     * MainActivity is exported, so another app can send it any extras. Below
+     * Android 13 reading one extra unpacks them all, and a malformed one would
+     * crash Auvy (Flutter's own start-up reads extras too): an intent whose
+     * extras can't be read loses them, before anything reads one.
+     */
+    private fun dropUnreadableExtras(intent: Intent?) {
+        try {
+            intent?.extras?.isEmpty
+        } catch (_: Exception) {
+            intent?.replaceExtras(null as android.os.Bundle?)
+            android.util.Log.w("AuvyCommands", "dropped the unreadable extras of an incoming intent")
+        }
+    }
+
+    /** The found song an Auvy notification carries; null from anyone else. */
+    private fun foundTapFrom(intent: Intent?): String? = try {
+        intent?.getStringExtra(EXTRA_FOUND)?.takeIf { AuvyCommands.isOwn(this, intent) }
+    } catch (_: Exception) {
+        null
+    }
+
+    /**
+     * Null when the APK at [path] is this app (same package) signed with the
+     * installed app's key, read at run time; otherwise why it isn't. A rotated
+     * key passes when the APK's certificate history includes the current one.
+     */
+    private fun apkProblem(path: String): String? = try {
+        val pm = packageManager
+        val flags = if (android.os.Build.VERSION.SDK_INT >= 28) {
+            android.content.pm.PackageManager.GET_SIGNING_CERTIFICATES
+        } else {
+            @Suppress("DEPRECATION")
+            android.content.pm.PackageManager.GET_SIGNATURES
+        }
+        val archive = pm.getPackageArchiveInfo(path, flags)
+        when {
+            archive == null -> "it is not a readable app package"
+            archive.packageName != packageName -> "it is a different app"
+            else -> {
+                val installed = signerDigests(pm.getPackageInfo(packageName, flags), currentOnly = true)
+                val offered = signerDigests(archive, currentOnly = false)
+                if (installed.isEmpty() || !offered.containsAll(installed)) {
+                    "it is not signed with this app's key"
+                } else {
+                    null
+                }
+            }
+        }
+    } catch (e: Exception) {
+        "it could not be checked"
+    }
+
+    /** SHA-256 of a package's signing certificates: its current ones, or all it may use. */
+    private fun signerDigests(info: android.content.pm.PackageInfo, currentOnly: Boolean): Set<String> {
+        val certs: Array<android.content.pm.Signature>? = if (android.os.Build.VERSION.SDK_INT >= 28) {
+            val si = info.signingInfo ?: return emptySet()
+            when {
+                si.hasMultipleSigners() -> si.apkContentsSigners
+                currentOnly -> si.signingCertificateHistory?.takeLast(1)?.toTypedArray()
+                else -> si.signingCertificateHistory
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            info.signatures
+        }
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        return certs?.map { sig -> md.digest(sig.toByteArray()).joinToString("") { "%02x".format(it) } }
+            ?.toSet() ?: emptySet()
+    }
+
     private fun showOverLockscreen(on: Boolean) {
         try {
             if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1) {
@@ -1323,6 +1408,7 @@ class MainActivity : AudioServiceActivity() {
     }
 
     override fun onCreate(savedInstanceState: android.os.Bundle?) {
+        dropUnreadableExtras(intent)
         super.onCreate(savedInstanceState)
         // Counted from onCreate, which runs the instant the Activity is created —
         // long before Dart is up. See [liveActivities] for why that timing matters.
@@ -1335,20 +1421,26 @@ class MainActivity : AudioServiceActivity() {
         // The recents card is drawn from the task root, so this has to run here —
         // see applyTaskIcon.
         applyTaskIcon()
-        // Opened by the quick-settings tile because the mic has never been granted.
+        // Opened by a ringing alarm: show over the lock screen. Any app can send
+        // this extra, so it counts only while an alarm really rings.
         if (intent?.getBooleanExtra(AlarmScheduler.EXTRA_ALARM, false) == true) {
-            alarmFired = true
-            alarmLaunchedApp = true
-            showOverLockscreen(true)
+            if (AlarmAudioService.alarmIsLive()) {
+                alarmFired = true
+                alarmLaunchedApp = true
+                showOverLockscreen(true)
+            } else {
+                android.util.Log.w("AuvyAlarm", "ignored an alarm launch with no alarm ringing")
+            }
         }
-        // Arrived by tapping a "song found" notification → Dart opens that album.
-        intent?.getStringExtra(EXTRA_FOUND)?.let { pendingFoundTap = it }
+        // Arrived by tapping a "song found" notification → Dart opens that album and
+        // plays the song, so only from Auvy's own notification (AuvyCommands.isOwn).
+        foundTapFrom(intent)?.let { pendingFoundTap = it }
         if (intent?.getBooleanExtra(WhatsNewJobService.EXTRA_OPEN, false) == true) {
             pendingWhatsNewTap = true
         }
         // A shortcut, a shared or opened link, or a voice search. Held natively
         // until Dart is ready (see AuvyCommands).
-        AuvyCommands.handleIntent(intent)
+        AuvyCommands.handleIntent(this, intent)
         AuvyCommands.publishShortcuts(applicationContext)
     }
 
@@ -1405,15 +1497,20 @@ class MainActivity : AudioServiceActivity() {
     // launchMode is singleTask, so an alarm arriving while Auvy is already open
     // comes through here rather than onCreate.
     override fun onNewIntent(intent: Intent) {
+        dropUnreadableExtras(intent)
         super.onNewIntent(intent)
         if (intent.getBooleanExtra(AlarmScheduler.EXTRA_ALARM, false)) {
-            alarmFired = true
-            showOverLockscreen(true)
+            if (AlarmAudioService.alarmIsLive()) {
+                alarmFired = true
+                showOverLockscreen(true)
+            } else {
+                android.util.Log.w("AuvyAlarm", "ignored an alarm launch with no alarm ringing")
+            }
         }
         // Same reason: a notification tap while Auvy is already running arrives
         // HERE rather than in onCreate — the trap that made the second alarm
         // silently do nothing.
-        intent.getStringExtra(EXTRA_FOUND)?.let { pendingFoundTap = it }
+        foundTapFrom(intent)?.let { pendingFoundTap = it }
         if (intent.getBooleanExtra(WhatsNewJobService.EXTRA_OPEN, false)) {
             pendingWhatsNewTap = true
             try { whatsNewChannel?.invokeMethod("openWhatsNew", null) } catch (_: Exception) {}
@@ -1421,7 +1518,7 @@ class MainActivity : AudioServiceActivity() {
         // Shortcuts, shares and links while Auvy is already open. Not setIntent():
         // launchedAlias reads the ORIGINAL intent to know which icon alias must
         // stay enabled, and replacing it could disable the one this task runs from.
-        AuvyCommands.handleIntent(intent)
+        AuvyCommands.handleIntent(this, intent)
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {

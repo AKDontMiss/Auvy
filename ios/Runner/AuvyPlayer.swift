@@ -45,8 +45,9 @@ final class AuvyPlayer: NSObject {
     /// again (two writers on one path corrupt it).
     private var prefetchingVideoId = ""
     private var prefetchWaiters: [(URL?) -> Void] = []
-    /// Tracks fetched ahead, by video id. Small: only the next one matters.
+    /// Tracks fetched ahead, by video id, with FIFO insertion order for bounded eviction.
     private var prefetchedFiles: [String: URL] = [:]
+    private var prefetchedOrder: [String] = []
     /// The track Dart named as next (setUpcoming). A fetch ahead that finishes
     /// after Dart named another is kept, but not announced (onFetched).
     private var nextVideoId = ""
@@ -62,6 +63,9 @@ final class AuvyPlayer: NSObject {
 
     /// Last reported values, so Dart hears only what actually changed.
     private var lastIsPlaying = false
+    /// Set while Auvy itself pauses the previous song for a song change (see
+    /// silencePreviousSong): that pause isn't the listener's, so Dart isn't told.
+    private var quietPause = false
     private var lastBuffering = false
     /// The user's play/pause INTENT, which survives an error — unlike `isPlaying`,
     /// which has already gone false by the time a buffer underrun surfaces.
@@ -135,41 +139,37 @@ final class AuvyPlayer: NSObject {
             queue: .main) { [weak self] _ in self?.emitPosition() }
 
         statusObservation = player.observe(\.timeControlStatus, options: [.new]) { [weak self] p, _ in
-            guard let self = self else { return }
-            let playing = p.timeControlStatus == .playing
-            if playing != self.lastIsPlaying {
-                self.lastIsPlaying = playing
-                AuvyPlayer.log("timeControlStatus -> \(p.timeControlStatus.rawValue) isPlaying=\(playing)")
-                self.send("onIsPlayingChanged",
-                          ["isPlaying": playing, "playWhenReady": self.playWhenReady])
-            }
-            // AVPlayer reports a stall as "waiting to play at the specified rate",
-            // which is the same signal ExoPlayer calls BUFFERING. The raw edge goes
-            // to Dart; how long a stall must last to be worth mentioning is the
-            // listener's decision, not the player's.
-            let buffering = p.timeControlStatus == .waitingToPlayAtSpecifiedRate
-            if buffering != self.lastBuffering {
-                self.lastBuffering = buffering
-                // Only a MID-TRACK stall counts, as in NativePlayerManager: track
-                // starts and item ends pass through this state too, and counting
-                // them walked the bitrate ladder down a rung per track change.
-                let position = p.currentTime().seconds
-                let duration = p.currentItem?.duration.seconds ?? .nan
-                let atEnd = duration.isFinite && position >= duration - 1
-                // A seek re-buffers too, and says nothing about the network.
-                // Listen Together seeks a guest often, so without this each
-                // correction cost a rung of audio quality.
-                let afterSeek = ProcessInfo.processInfo.systemUptime - self.lastSeekUptime < 2
-                // Starting or resuming passes through the same wait while AVPlayer
-                // prerolls (a few hundred ms, from a local file); without this, each
-                // resume after a pause would count as a stall and cost a rung.
-                let afterPlay = ProcessInfo.processInfo.systemUptime - self.lastPlayUptime < 2
-                if buffering && self.playWhenReady && position.isFinite && position > 3
-                    && !atEnd && !afterSeek && !afterPlay {
-                    self.stallCount += 1
+            let status = p.timeControlStatus
+            let position = p.currentTime().seconds
+            let duration = p.currentItem?.duration.seconds ?? .nan
+            let handleStatus: () -> Void = { [weak self] in
+                guard let self = self else { return }
+                let playing = status == .playing
+                if playing != self.lastIsPlaying {
+                    self.lastIsPlaying = playing
+                    AuvyPlayer.log("timeControlStatus -> \(status.rawValue) isPlaying=\(playing)")
+                    if !playing && self.quietPause {
+                        // The previous song, stopped for the song change: not a pause.
+                        self.quietPause = false
+                    } else {
+                        self.send("onIsPlayingChanged",
+                                  ["isPlaying": playing, "playWhenReady": self.playWhenReady])
+                    }
                 }
-                self.send("onBuffering", ["buffering": buffering])
+                let buffering = status == .waitingToPlayAtSpecifiedRate
+                if buffering != self.lastBuffering {
+                    self.lastBuffering = buffering
+                    let atEnd = duration.isFinite && position >= duration - 1
+                    let afterSeek = ProcessInfo.processInfo.systemUptime - self.lastSeekUptime < 2
+                    let afterPlay = ProcessInfo.processInfo.systemUptime - self.lastPlayUptime < 2
+                    if buffering && self.playWhenReady && position.isFinite && position > 3
+                        && !atEnd && !afterSeek && !afterPlay {
+                        self.stallCount += 1
+                    }
+                    self.send("onBuffering", ["buffering": buffering])
+                }
             }
+            if Thread.isMainThread { handleStatus() } else { DispatchQueue.main.async(execute: handleStatus) }
         }
 
         NotificationCenter.default.addObserver(
@@ -180,10 +180,12 @@ final class AuvyPlayer: NSObject {
             name: .AVPlayerItemFailedToPlayToEndTime, object: nil)
 
         // Media volume reaching zero, for the "pause when muted" setting. Only the
-        // change to 0 is sent, not repeats while muted.
-        volumeObservation = AVAudioSession.sharedInstance().observe(\.outputVolume, options: [.new]) {
-            [weak self] session, _ in
-            if session.outputVolume <= 0.0001 { self?.send("onVolumeMuted", nil) }
+        // transition from >0 to 0 is sent, not repeats while already muted.
+        volumeObservation = AVAudioSession.sharedInstance().observe(\.outputVolume, options: [.old, .new]) {
+            [weak self] _, change in
+            let prev = change.oldValue ?? 1.0
+            let curr = change.newValue ?? 1.0
+            if prev > 0.0001 && curr <= 0.0001 { self?.send("onVolumeMuted", nil) }
         }
     }
 
@@ -264,6 +266,7 @@ final class AuvyPlayer: NSObject {
             player.removeAllItems()
             currentVideoId = ""
             itemVideoId = ""
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
             send("onBuffering", ["buffering": false])
             result(nil)
 
@@ -278,7 +281,9 @@ final class AuvyPlayer: NSObject {
             }
             lastSeekUptime = ProcessInfo.processInfo.systemUptime
             player.seek(to: CMTime(value: ms, timescale: 1000),
-                        toleranceBefore: .zero, toleranceAfter: .zero)
+                        toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                DispatchQueue.main.async { self?.emitPosition() }
+            }
             result(nil)
 
         case "setSpeed":
@@ -331,18 +336,18 @@ final class AuvyPlayer: NSObject {
             return
 
         case "clearUrlCache":
-            loader.clearAll(); result(nil)
+            loader.clearAll()
+            upcomingSource = nil
+            result(nil)
 
         case "repairAudioFile":
-            // Repair a file Dart downloaded as soon as it lands, not only at first play
-            // (playVideo repairs too). A download is a file the user keeps and may open
-            // in other apps, so the file itself should carry the correct duration, and
-            // the tag writer and later duration probes then see the repaired version.
-            //
-            // Answers `false` for "nothing needed doing" (e.g. a podcast or an
-            // already-repaired file), which is not an error.
+            // Run file I/O off the Main Thread so large download repairs never hitch UI.
             if let path = args["path"] as? String, !path.isEmpty {
-                result(AuvyMP4Repair.repairIfFragmented(at: URL(fileURLWithPath: path)))
+                let url = URL(fileURLWithPath: path)
+                DispatchQueue.global(qos: .utility).async {
+                    let repaired = AuvyMP4Repair.repairIfFragmented(at: url)
+                    DispatchQueue.main.async { result(repaired) }
+                }
             } else {
                 result(false)
             }
@@ -430,10 +435,17 @@ final class AuvyPlayer: NSObject {
 
     private func source(from args: [String: Any]) -> AuvyStreamSource? {
         guard let urlString = args["url"] as? String, let url = URL(string: urlString) else { return nil }
+        var len = AuvyPlayer.int64(args["contentLength"])
+        if len <= 0,
+           let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+           let clenStr = comps.queryItems?.first(where: { $0.name == "clen" })?.value,
+           let parsed = Int64(clenStr), parsed > 0 {
+            len = parsed
+        }
         return AuvyStreamSource(
             url: url,
             userAgent: args["userAgent"] as? String,
-            contentLength: AuvyPlayer.int64(args["contentLength"]))
+            contentLength: len)
     }
 
     /// contentLength arrives as an int from `playVideo` but as a String ("0" by
@@ -474,14 +486,16 @@ final class AuvyPlayer: NSObject {
         // enough to run inline.
         if let localPath = args["localPath"] as? String, !localPath.isEmpty {
             let fileURL = URL(fileURLWithPath: localPath)
-            AuvyMP4Repair.repairIfFragmented(at: fileURL)
-            // A fetch for the previous track may still be in flight; its completion is
-            // discarded by the generation check and won't send this, so send it here or
-            // the UI keeps spinning.
-            send("onBuffering", ["buffering": false])
-            start(AVPlayerItem(url: fileURL), autoPlay: autoPlay)
-            // Its whole file is here, as for a fetched song (Dart reads its waveform then).
-            send("onFetched", ["videoId": videoId])
+            // Offload box-header repair off Main Thread so local playback never janks UI.
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                _ = AuvyMP4Repair.repairIfFragmented(at: fileURL)
+                DispatchQueue.main.async {
+                    guard let self = self, self.playGeneration == generation else { return }
+                    self.send("onBuffering", ["buffering": false])
+                    self.start(AVPlayerItem(url: fileURL), autoPlay: autoPlay)
+                    self.send("onFetched", ["videoId": videoId])
+                }
+            }
             return
         }
         guard let src = source(from: args) else {
@@ -489,9 +503,9 @@ final class AuvyPlayer: NSObject {
             fetchThenPlay(videoId: videoId, source: nil, generation: generation, autoPlay: autoPlay)
             return
         }
-        if src.contentLength <= 0 {
-            // Live radio: no length, nothing to fetch ahead, stream it.
-            AuvyPlayer.log("playVideo \(videoId): direct stream (no length)")
+        if videoId.hasPrefix("http") {
+            // Live radio or direct podcast URL: stream directly.
+            AuvyPlayer.log("playVideo \(videoId): direct stream")
             send("onBuffering", ["buffering": false])
             start(AVPlayerItem(url: src.url), autoPlay: autoPlay)
             return
@@ -519,9 +533,10 @@ final class AuvyPlayer: NSObject {
             return
         }
         // From here the item arrives later: until then the player still holds the
-        // previous song (see awaitingItem), and the play intent may change, so
-        // the item starts with playWhenReady as it is by then.
+        // previous song (see awaitingItem), stopped, and the play intent may
+        // change, so the item starts with playWhenReady as it is by then.
         awaitingItem = true
+        silencePreviousSong()
         if videoId == prefetchingVideoId {
             send("onBuffering", ["buffering": true])
             prefetchWaiters.append { [weak self] url in
@@ -532,7 +547,7 @@ final class AuvyPlayer: NSObject {
                     self.send("onFetched", ["videoId": videoId])
                 } else {
                     self.fetchThenPlay(videoId: videoId, source: source,
-                                       generation: generation, autoPlay: autoPlay)
+                                       generation: generation, autoPlay: self.playWhenReady)
                 }
             }
             return
@@ -554,8 +569,17 @@ final class AuvyPlayer: NSObject {
                     // make Dart heal the new track (restarting it and distrusting its
                     // good local copy).
                     guard let self = self, self.playGeneration == generation else { return }
+                    self.awaitingItem = false
                     self.send("onBuffering", ["buffering": false])
-                    self.send("onPlayerError", ["playWhenReady": autoPlay])
+                    self.send("onPlayerError", ["playWhenReady": self.playWhenReady])
+                }
+                return
+            }
+            if self.loader.isLong(videoId) {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self, self.playGeneration == generation else { return }
+                    self.send("onBuffering", ["buffering": false])
+                    self.start(AVPlayerItem(url: src.url), autoPlay: self.playWhenReady)
                 }
                 return
             }
@@ -567,6 +591,10 @@ final class AuvyPlayer: NSObject {
                     guard let self = self, self.playGeneration == generation else { return }
                     self.send("onBuffering", ["buffering": false])
                     guard let fileURL = fileURL else {
+                        if self.loader.isLong(videoId) {
+                            self.start(AVPlayerItem(url: src.url), autoPlay: self.playWhenReady)
+                            return
+                        }
                         self.awaitingItem = false
                         self.send("onPlayerError", ["playWhenReady": self.playWhenReady])
                         return
@@ -578,10 +606,22 @@ final class AuvyPlayer: NSObject {
         }
     }
 
+    /// The previous song stops the moment another is chosen, rather than playing
+    /// on under the new song's title until that one's file is in. Only when it is
+    /// playing; marked as Auvy's own pause (quietPause), so nothing tells Dart the
+    /// music stopped.
+    private func silencePreviousSong() {
+        guard player.timeControlStatus == .playing else { return }
+        quietPause = true
+        player.pause()
+        AuvyPlayer.log("previous song stopped for the song change")
+    }
+
     private func start(_ item: AVPlayerItem, autoPlay: Bool) {
-        // Log the duration read straight from the asset (before any player touches
-        // it), to tell whether a wrong duration comes from the file, the
-        // AVPlayerItem, or the session.
+        // A quiet pause whose report never came must not swallow a real one later.
+        quietPause = false
+        // Log the duration read straight from the asset in DEBUG builds.
+        #if DEBUG
         if let url = (item.asset as? AVURLAsset)?.url {
             let session = AVAudioSession.sharedInstance()
             AuvyPlayer.log(String(format: "session: rate=%.0fHz ioBuf=%.4fs out=%d route=%@",
@@ -595,22 +635,19 @@ final class AuvyPlayer: NSObject {
                 }
             }
         }
+        #endif
         // Use the spectral time-pitch algorithm, set before the item plays.
-        // `.timeDomain` is tuned for speech and warbles on music at any rate other
-        // than 1.0 (Listen Together nudges guests to 0.97–1.06x). Setting it here
-        // means it never changes mid-playback, which could click.
         item.audioTimePitchAlgorithm = .spectral
         player.removeAllItems()
         player.insert(item, after: nil)
         itemVideoId = currentVideoId
         observeItem(item)
-        // The equaliser and loudness trim, when either is on.
-        AuvyAudioTap.shared.attachIfNeeded(to: item)
         playWhenReady = autoPlay
         awaitingItem = false
         let startAt = heldStartMs
         heldStartMs = 0
         if startAt > 0 {
+            AuvyAudioTap.shared.attachIfNeeded(to: item)
             // A position asked for while the file was fetched: applied once the item
             // is ready (a seek before that can be dropped), and only then does it
             // play, so the start of the song is never heard first.
@@ -639,9 +676,16 @@ final class AuvyPlayer: NSObject {
             return
         }
         if autoPlay {
-            activatePlaybackSession()
-            lastPlayUptime = ProcessInfo.processInfo.systemUptime
-            player.playImmediately(atRate: currentSpeed)
+            // Attach the EQ/normalization/meter tap BEFORE playImmediately when needed
+            // so the opening frames don't play unprocessed.
+            AuvyAudioTap.shared.attachIfNeeded(to: item) { [weak self] in
+                guard let self = self, self.player.currentItem === item, self.playWhenReady else { return }
+                self.activatePlaybackSession()
+                self.lastPlayUptime = ProcessInfo.processInfo.systemUptime
+                self.player.playImmediately(atRate: self.currentSpeed)
+            }
+        } else {
+            AuvyAudioTap.shared.attachIfNeeded(to: item)
         }
     }
 
@@ -672,9 +716,7 @@ final class AuvyPlayer: NSObject {
             guard seconds.isFinite, seconds > 0, seconds != reported else { return }
             reported = seconds
             AuvyPlayer.log(String(format: "item duration resolved: %.1fs", seconds))
-            // Log what the container says (sample rate, timescale), which tells an
-            // HE-AAC/SBR misparse (decoder running at twice the core rate) apart from a
-            // file that really is that long.
+            #if DEBUG
             Task {
                 guard let track = try? await i.asset.loadTracks(withMediaType: .audio).first
                 else { return }
@@ -693,8 +735,6 @@ final class AuvyPlayer: NSObject {
                         }
                     }
                 }
-                // mFormatID identifies the codec; mFramesPerPacket reveals SBR: LC-AAC packs
-                // 1024 frames per packet, HE-AAC 2048.
                 let codec = String(format: "%c%c%c%c",
                                    (formatID >> 24) & 0xff, (formatID >> 16) & 0xff,
                                    (formatID >> 8) & 0xff, formatID & 0xff)
@@ -702,6 +742,7 @@ final class AuvyPlayer: NSObject {
                     format: "  track: codec=%@ framesPerPacket=%u sampleRate=%.0fHz timescale=%d dataRate=%.0fbps trackDur=%.1fs",
                     codec, framesPerPacket, sampleRate, scale, rate, CMTimeGetSeconds(range.duration)))
             }
+            #endif
         }
         itemStatusObservation = item.observe(\.status, options: [.new]) { [weak self] i, _ in
             guard let self = self, i.status == .failed else { return }
@@ -777,7 +818,7 @@ final class AuvyPlayer: NSObject {
     private func prefetchIfDue(position: Double, duration: Double) {
         guard let up = upcomingSource, prefetchingVideoId.isEmpty,
               position.isFinite, duration.isFinite, duration > 0,
-              duration - position < AuvyPlayer.prefetchLeadSeconds,
+              duration - position < AuvyPlayer.prefetchLeadSeconds * Double(max(1.0, currentSpeed)),
               player.timeControlStatus == .playing else { return }
         upcomingSource = nil
         if let file = prefetchedFiles[up.videoId], FileManager.default.fileExists(atPath: file.path) {
@@ -787,12 +828,19 @@ final class AuvyPlayer: NSObject {
         prefetchingVideoId = videoId
         let token = loader.newToken(videoId: videoId, source: up.source)
         loader.downloadToFile(token: token, videoId: videoId, source: up.source,
-                              cancelled: { false }) { [weak self] url in
+                              cancelled: { [weak self] in
+                                  self?.nextVideoId != videoId && self?.currentVideoId != videoId
+                              }) { [weak self] url in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 if let url = url {
-                    if self.prefetchedFiles.count >= 4 { self.prefetchedFiles.removeAll() }
+                    self.prefetchedOrder.removeAll { $0 == videoId }
+                    self.prefetchedOrder.append(videoId)
                     self.prefetchedFiles[videoId] = url
+                    while self.prefetchedOrder.count > 4 {
+                        let oldest = self.prefetchedOrder.removeFirst()
+                        self.prefetchedFiles.removeValue(forKey: oldest)
+                    }
                 }
                 AuvyPlayer.log(url != nil
                     ? "prefetch: \(videoId) on disk before its turn"
@@ -843,15 +891,24 @@ final class AuvyPlayer: NSObject {
 
     @objc private func itemDidEnd(_ notification: Notification) {
         guard let ended = notification.object as? AVPlayerItem else { return }
-
-        // Nothing is ever armed in the queue, so every end is a plain end and Dart
-        // decides what happens next.
-        AuvyPlayer.log("item ended -> onTrackEnded")
-        send("onTrackEnded", nil)
+        let handleEnd: () -> Void = { [weak self] in
+            guard let self = self, !self.awaitingItem, ended === self.player.currentItem else { return }
+            // Nothing is ever armed in the queue, so every end is a plain end and Dart
+            // decides what happens next.
+            AuvyPlayer.log("item ended -> onTrackEnded")
+            self.send("onTrackEnded", nil)
+        }
+        if Thread.isMainThread { handleEnd() } else { DispatchQueue.main.async(execute: handleEnd) }
     }
 
     @objc private func itemFailed(_ notification: Notification) {
-        send("onPlayerError", ["playWhenReady": playWhenReady])
+        let failed = notification.object as? AVPlayerItem
+        let handleFail: () -> Void = { [weak self] in
+            guard let self = self else { return }
+            if let failed = failed, failed !== self.player.currentItem { return }
+            self.send("onPlayerError", ["playWhenReady": self.playWhenReady])
+        }
+        if Thread.isMainThread { handleFail() } else { DispatchQueue.main.async(execute: handleFail) }
     }
 
 
@@ -921,7 +978,7 @@ final class AuvyPlayer: NSObject {
         guard let names = try? fm.contentsOfDirectory(atPath: dir.path) else {
             return ["promoted": false, "reason": "not fetched"]
         }
-        let prefix = "\(videoId)-"
+        let prefix = "\(auvySafeFileStem(videoId))-"
         var best: (url: URL, length: Int64)?
         for name in names where name.hasPrefix(prefix) && name.hasSuffix(".m4a") {
             let lengthText = name.dropFirst(prefix.count).dropLast(".m4a".count)
@@ -959,7 +1016,9 @@ final class AuvyPlayer: NSObject {
     static func log(_ message: String) {
         console(message)
         logQueue.async { appendToLogFile(message) }
+        #if DEBUG
         shared?.note(message)
+        #endif
     }
 
     /// NSLog in DEBUG, stderr otherwise. NSLog writes to the persistent unified
@@ -1066,22 +1125,27 @@ extension AuvyPlayer: AuvyStreamResolving {
         send("onNativeNote", ["msg": message])
     }
 
-    /// Whether this file URL is currently loaded or queued in AVPlayer.
-    func isURLInUse(_ url: URL) -> Bool {
-        let check = { () -> Bool in
+    /// Snapshot of all file URLs currently held by AVPlayer (single main-thread hop).
+    func inUseURLs() -> Set<URL> {
+        let collect = { () -> Set<URL> in
+            var result = Set<URL>()
             for item in self.player.items() {
-                if let assetURL = (item.asset as? AVURLAsset)?.url,
-                   assetURL.standardizedFileURL == url.standardizedFileURL {
-                    return true
+                if let assetURL = (item.asset as? AVURLAsset)?.url {
+                    result.insert(assetURL.standardizedFileURL)
                 }
             }
-            return false
+            return result
         }
         if Thread.isMainThread {
-            return check()
+            return collect()
         } else {
-            return DispatchQueue.main.sync(execute: check)
+            return DispatchQueue.main.sync(execute: collect)
         }
+    }
+
+    /// Whether this file URL is currently loaded or queued in AVPlayer.
+    func isURLInUse(_ url: URL) -> Bool {
+        return inUseURLs().contains(url.standardizedFileURL)
     }
 }
 

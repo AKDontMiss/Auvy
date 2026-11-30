@@ -1,6 +1,10 @@
 import 'dart:async';
 import 'dart:ui';
 import 'package:flutter/material.dart';
+import 'package:auvy/presentation/widgets/snapshot_fade.dart';
+import 'dart:math' as math;
+import 'package:auvy/presentation/widgets/flow_karaoke_line.dart';
+import 'package:auvy/presentation/widgets/flow_lyrics_prefs.dart';
 import 'package:flutter/rendering.dart';
 import 'package:scrollable_positioned_list/scrollable_positioned_list.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -10,6 +14,7 @@ import 'package:auvy/providers/player_provider.dart';
 import 'package:auvy/providers/theme_provider.dart';
 import 'package:auvy/services/haptic_service.dart';
 import 'package:auvy/presentation/widgets/animated_toast.dart';
+import 'package:auvy/presentation/theme/auvy_tokens.dart';
 import 'package:auvy/presentation/widgets/share_postcard.dart';
 import 'package:auvy/services/listening_policy.dart';
 import 'package:auvy/services/romanization_service.dart';
@@ -28,12 +33,37 @@ class SyncedLyricsList extends ConsumerStatefulWidget {
   /// mount's index, causing a jump there and back.
   final int activeIndex;
 
+  /// Flow's lyrics page: Flow's type, the lines tinted with [accent] and
+  /// dimmed, shrunk and blurred by their distance from the sung one, the sung
+  /// one filling word by word, and no floating share button (the page's menu
+  /// has it, through [shareRequest]).
+  final bool flowStyle;
+  final Color? accent;
+
+  /// Notified to start choosing lines to share (the page's menu).
+  final Listenable? shareRequest;
+
+  /// The menu's "Adjust sync" is open: a tap on a line says "this is playing
+  /// now", and the lyrics shift to match (a tap, not a hold, which would be
+  /// too easy to do by accident). Otherwise a tap plays from the line.
+  final bool syncMode;
+
   const SyncedLyricsList({
     Key? key,
     required this.linesToDisplay,
     required this.onLineTapped,
     this.activeIndex = -1,
+    this.flowStyle = false,
+    this.accent,
+    this.shareRequest,
+    this.syncMode = false,
+    this.edgeColor,
   }) : super(key: key);
+
+  /// The solid colour behind the list, when it has one: the edge fade is then
+  /// drawn as that colour over the lines, not as a mask, which would render
+  /// the whole list offscreen on every frame it moves.
+  final Color? edgeColor;
 
   @override
   ConsumerState<SyncedLyricsList> createState() => _SyncedLyricsListState();
@@ -44,7 +74,16 @@ class _SyncedLyricsListState extends ConsumerState<SyncedLyricsList> {
   /// middle, because the anchor positions a line's leading edge (a two-line lyric
   /// hangs below it) and more upcoming text is visible. All four anchor sites read
   /// this so the pane doesn't lurch when line one starts.
-  static const double _anchor = 0.3;
+  double get _anchor => widget.flowStyle ? 0.38 : 0.3;
+
+  /// The floating controls over the list's top edge (the quote button, the
+  /// Sync chip): how far in they sit and how tall they are. The fade hides the
+  /// lines under them.
+  static const double _controlInset = 8;
+  static const double _controlExtent = 38;
+
+  /// How much of the height a line takes to fade in or out at an edge.
+  static const double _edgeFade = 0.15;
 
   final ItemScrollController _isc = ItemScrollController();
   bool _isUserScrolling = false;
@@ -88,6 +127,7 @@ class _SyncedLyricsListState extends ConsumerState<SyncedLyricsList> {
   @override
   void dispose() {
     _holdAutoScroll();
+    widget.shareRequest?.removeListener(_onShareRequest);
     super.dispose();
   }
 
@@ -164,6 +204,10 @@ class _SyncedLyricsListState extends ConsumerState<SyncedLyricsList> {
   @override
   void didUpdateWidget(SyncedLyricsList old) {
     super.didUpdateWidget(old);
+    if (old.shareRequest != widget.shareRequest) {
+      old.shareRequest?.removeListener(_onShareRequest);
+      widget.shareRequest?.addListener(_onShareRequest);
+    }
     // Before the early returns below — the interesting case is lyrics arriving
     // or the toggle changing, and both can leave activeIndex untouched.
     _reportRomanization();
@@ -217,15 +261,149 @@ class _SyncedLyricsListState extends ConsumerState<SyncedLyricsList> {
   }
 
   // Lyric sharing. Selection lives in this widget because the page rebuilds this
-  // subtree on every flip back to lyrics. It's entered from its own button, not
-  // long-press (which is the sync nudge, used one-handed mid-listen); while
-  // selecting, a tap selects instead of seeking.
+  // subtree on every flip back to lyrics. It's entered from the menu's Share, or
+  // by holding a line (which starts with that line picked); while selecting, a
+  // tap selects instead of seeking.
   bool _selecting = false;
   final Set<int> _selected = {};
+
+  void _onShareRequest() {
+    if (!mounted) return;
+    setState(() {
+      _selecting = true;
+      _selected.clear();
+    });
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    widget.shareRequest?.addListener(_onShareRequest);
+  }
+
+  /// One line in Flow's style (see [SyncedLyricsList.flowStyle]).
+  Widget _flowBody(int index, LyricLine line, String displayText, String? subLine,
+      bool isActive, int activeIndex) {
+    final accent = widget.accent ?? Colors.white;
+    return ValueListenableBuilder<String>(
+      valueListenable: FlowLyricsPrefs.align,
+      builder: (context, _, __) => ValueListenableBuilder<bool>(
+        valueListenable: FlowLyricsPrefs.blurOthers,
+        builder: (context, blurOthers, __) {
+          final dist = activeIndex < 0 ? 99 : (index - activeIndex).abs();
+          final double alpha = isActive
+              ? 1.0
+              : (_isUserScrolling || activeIndex < 0)
+                  ? 0.45
+                  : switch (dist) {
+                      1 => 0.4,
+                      2 => 0.35,
+                      3 => 0.3,
+                      _ => 0.45,
+                    };
+          final size = adaptiveLyricSize(36 * ListeningPolicy.lyricTextScale, displayText.length);
+          final style = TextStyle(
+            fontSize: size,
+            fontWeight: FontWeight.w700,
+            height: 1.3,
+            letterSpacing: 0,
+          );
+          final align = FlowLyricsPrefs.textAlign;
+          final cross = switch (align) {
+            TextAlign.left => CrossAxisAlignment.start,
+            TextAlign.right => CrossAxisAlignment.end,
+            _ => CrossAxisAlignment.center,
+          };
+          final lines = widget.linesToDisplay;
+          Widget body = Column(
+            crossAxisAlignment: cross,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              SizedBox(
+                width: double.infinity,
+                child: isActive
+                    ? FlowKaraokeLine(
+                        text: displayText,
+                        // Word timings index the original words, so a romanised or
+                        // translated line spreads its time over its own words.
+                        timedWords: displayText == line.words ? line.timedWords : null,
+                        lineStart: line.startTime,
+                        lineEnd: index + 1 < lines.length ? lines[index + 1].startTime : null,
+                        style: style,
+                        sung: accent,
+                        unsung: accent.withValues(alpha: 0.45),
+                        align: align,
+                      )
+                    : Text(displayText,
+                        textAlign: align, style: style.copyWith(color: accent.withValues(alpha: alpha))),
+              ),
+              if (subLine != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 6),
+                  child: SizedBox(
+                    width: double.infinity,
+                    child: Text(
+                      subLine,
+                      textAlign: align,
+                      style: TextStyle(
+                        fontSize: math.max(size * 0.52, 15),
+                        height: 1.3,
+                        fontWeight: FontWeight.w600,
+                        color: accent.withValues(
+                            alpha: isActive ? 0.72 : (alpha * 0.78).clamp(0.08, 0.6)),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          );
+          body = AnimatedScale(
+            scale: isActive ? 1.05 : 0.92,
+            alignment: FlowLyricsPrefs.alignment,
+            duration: const Duration(milliseconds: 350),
+            curve: Curves.easeOutCubic,
+            child: body,
+          );
+          final sigma = (!blurOthers || isActive || activeIndex < 0)
+              ? 0.0
+              : math.min(dist, 4) * 2.0;
+          // Baked: each line's blur is drawn once, not on every frame the
+          // list moves (see BakedBlur).
+          return BakedBlur(sigma: sigma, child: body);
+        },
+      ),
+    );
+  }
 
   /// User-configurable in Settings → Playback. Default 6 — a chorus or a couplet;
   /// the card is a fixed 9:16, so every extra line shrinks the type.
   int get _maxLines => ListeningPolicy.lyricShareMaxLines;
+
+  /// "This line is what's playing right now": the sync offset is worked out
+  /// from it in one tap (sync mode only). For podcasts (ad insertion shifts
+  /// timing) and music lyrics whose timing is off against the stream.
+  void _syncLineToNow(LyricLine line, int index) {
+    final song = ref.read(playerProvider).currentSong;
+    if (song == null) return;
+    final isPodcast = song.albumTitle == 'Podcast';
+    HapticService.medium();
+    final pos = currentPositionProvider.value;
+    final oldOffset = ref.read(podcastLyricsOffsetProvider);
+    // Rendered time = original + oldOffset − 200ms advance; recover the
+    // original, then pin it to the playhead.
+    final original = line.startTime - oldOffset + const Duration(milliseconds: 200);
+    final newOffset = pos - original;
+    ref.read(podcastLyricsOffsetProvider.notifier).state = newOffset;
+    // Remembered for this song, so the next listen starts in sync.
+    saveLyricOffsetForSong(song.id, newOffset);
+    print('lyrics offset: ${newOffset.inMilliseconds}ms (synced '
+        'to line $index at ${pos.inMilliseconds}ms)');
+    setState(() => _isUserScrolling = false);
+    AnimatedToast.show(context,
+        text: isPodcast ? 'Transcript synced to this line' : 'Lyrics synced to this line',
+        icon: Icons.my_location,
+        color: ref.read(themeProvider));
+  }
 
   void _exitSelection() {
     setState(() {
@@ -287,21 +465,21 @@ class _SyncedLyricsListState extends ConsumerState<SyncedLyricsList> {
     return Stack(
       children: [
         // Fading Gradient Mask
-        ShaderMask(
-          shaderCallback: (Rect rect) {
-            return const LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: [
-                Colors.transparent, 
-                Colors.black,       
-                Colors.black,       
-                Colors.transparent, 
-              ],
-              stops: [0.0, 0.15, 0.85, 1.0], 
-            ).createShader(rect);
+        _EdgeFade(
+          color: widget.edgeColor,
+          stopsFor: (double height) {
+            // Lines are hidden under the floating controls (the quote button,
+            // the Sync chip) and fade in below them, so no line is read through
+            // a button. Never as far as the playing line, which rests at
+            // [_anchor] of the height, and no band while selecting, when the
+            // quote button is gone.
+            final h = height > 0 ? height : 1.0;
+            final band = _selecting
+                ? 0.0
+                : ((_controlInset + _controlExtent) / h).clamp(0.0, _anchor * 0.5).toDouble();
+            final shown = (band + _edgeFade).clamp(band, _anchor * 0.9).toDouble();
+            return [0.0, band, shown, 1 - _edgeFade, 1.0];
           },
-          blendMode: BlendMode.dstIn,
           child: NotificationListener<ScrollNotification>(
             onNotification: (scrollInfo) {
               if (scrollInfo is UserScrollNotification) {
@@ -339,7 +517,7 @@ class _SyncedLyricsListState extends ConsumerState<SyncedLyricsList> {
               initialScrollIndex: widget.activeIndex
                   .clamp(0, widget.linesToDisplay.isEmpty ? 0 : widget.linesToDisplay.length - 1),
               initialAlignment: _anchor,
-              padding: const EdgeInsets.symmetric(vertical: 250, horizontal: 24),
+              padding: EdgeInsets.symmetric(vertical: 250, horizontal: widget.flowStyle ? 0 : 24),
               itemCount: widget.linesToDisplay.length,
               itemBuilder: (context, index) {
                 final isActive = index == activeIndex;
@@ -391,49 +569,34 @@ class _SyncedLyricsListState extends ConsumerState<SyncedLyricsList> {
                         _toggleLine(index);
                         return;
                       }
+                      if (widget.syncMode) {
+                        _syncLineToNow(line, index);
+                        return;
+                      }
+                      HapticService.selection();
                       widget.onLineTapped(line.startTime);
                       setState(() {
                         _isUserScrolling = false;
                       });
                     },
-                    // Long-press a line to say "this is what's playing right now"; the sync
-                    // offset is computed from it in one gesture. Works for podcasts (ad insertion
-                    // shifts timing) and for music lyrics whose LRC timing is off against the
-                    // stream.
+                    // Hold a line to share it: the selection starts with that
+                    // line picked, and more can be added by tapping.
                     onLongPress: () {
-                      // Sync-to-this-line is meaningless while choosing a quote,
-                      // and would move the playhead under the user mid-selection.
                       if (_selecting) return;
-                      final song = ref.read(playerProvider).currentSong;
-                      if (song == null) return;
-                      final isPodcast = song.albumTitle == 'Podcast';
                       HapticService.medium();
-                      final pos = currentPositionProvider.value;
-                      final oldOffset = ref.read(podcastLyricsOffsetProvider);
-                      // Rendered time = original + oldOffset − 200ms advance;
-                      // recover the original, then pin it to the playhead.
-                      final original = line.startTime -
-                          oldOffset +
-                          const Duration(milliseconds: 200);
-                      final newOffset = pos - original;
-                      ref.read(podcastLyricsOffsetProvider.notifier).state =
-                          newOffset;
-                      // Remember the nudge for THIS song so the next listen
-                      // starts in sync instead of resetting to zero.
-                      saveLyricOffsetForSong(song.id, newOffset);
-                      print('lyrics offset: ${newOffset.inMilliseconds}ms (synced '
-                          'to line $index at ${pos.inMilliseconds}ms)');
-                      setState(() => _isUserScrolling = false);
-                      AnimatedToast.show(context,
-                          text: isPodcast
-                              ? 'Transcript synced to this line'
-                              : 'Lyrics synced to this line',
-                          icon: Icons.my_location,
-                          color: ref.read(themeProvider));
+                      setState(() {
+                        _selecting = true;
+                        _selected
+                          ..clear()
+                          ..add(index);
+                        _isUserScrolling = false;
+                      });
                     },
                     borderRadius: BorderRadius.circular(8),
                     child: Container(
-                      padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 8),
+                      padding: widget.flowStyle
+                          ? const EdgeInsets.symmetric(vertical: 12, horizontal: 24)
+                          : const EdgeInsets.symmetric(vertical: 12, horizontal: 8),
                       // Selected lines get a tinted plate. Only drawn while
                       // selecting, so normal reading is unchanged.
                       decoration: _selecting && _selected.contains(index)
@@ -448,6 +611,19 @@ class _SyncedLyricsListState extends ConsumerState<SyncedLyricsList> {
                                       .withOpacity(0.55)),
                             )
                           : null,
+                      // Lines other than the one playing sit slightly smaller,
+                      // growing from their own edge (after Flow's lyrics). A
+                      // paint-time scale: the column's layout never changes, so
+                      // the "one size for every line" rule below still holds.
+                      child: widget.flowStyle
+                          ? _flowBody(index, line, displayText, subLine, isActive, activeIndex)
+                          : AnimatedScale(
+                        scale: isActive ? 1.0 : 0.92,
+                        alignment: ListeningPolicy.lyricsCentered
+                            ? Alignment.center
+                            : Alignment.centerLeft,
+                        duration: const Duration(milliseconds: 300),
+                        curve: Curves.easeOutCubic,
                       child: TweenAnimationBuilder<double>(
                         duration: const Duration(milliseconds: 300),
                         curve: Curves.easeOutCubic,
@@ -466,12 +642,13 @@ class _SyncedLyricsListState extends ConsumerState<SyncedLyricsList> {
                               // line makes the whole column re-lay-out on every
                               // beat, which is the morphing jump. Emphasis comes
                               // from weight, colour and blur instead.
-                              fontSize: 24 * ListeningPolicy.lyricTextScale,
-                              fontWeight: isActive ? FontWeight.w800 : FontWeight.w600,
+                              fontSize: AuvyTokens.font3xl * ListeningPolicy.lyricTextScale,
+                              // One weight for every line, and no shadow: the active
+                              // line stands out by brightness alone. A heavier weight
+                              // (w800 over w600) with a 12 px shadow read as bloated,
+                              // and the type visibly changed as each line came on.
+                              fontWeight: FontWeight.w700,
                               height: 1.4, // Keeping height constant is vital for stability
-                              shadows: isActive
-                                  ? [Shadow(color: Colors.black.withOpacity(0.5), blurRadius: 12, offset: const Offset(0, 2))]
-                                  : [],
                             ),
                             child: subLine == null
                                 ? (isActive && line.hasWordTiming &&
@@ -522,15 +699,11 @@ class _SyncedLyricsListState extends ConsumerState<SyncedLyricsList> {
                                     ],
                                   ),
                           );
-                          // Skip the filter entirely at (near-)zero blur — a
-                          // 0-sigma ImageFiltered still forces a saveLayer per
-                          // line, i.e. dozens per frame while lyrics scroll.
-                          if (blur < 0.05) return text;
-                          return ImageFiltered(
-                            imageFilter: ImageFilter.blur(sigmaX: blur, sigmaY: blur),
-                            child: text,
-                          );
+                          // Baked: drawn once per blur level, not on every
+                          // frame the lyrics scroll (see BakedBlur).
+                          return BakedBlur(sigma: blur, child: text);
                         },
+                      ),
                       ),
                     ),
                   ),
@@ -544,8 +717,10 @@ class _SyncedLyricsListState extends ConsumerState<SyncedLyricsList> {
         // doesn't cover the lyrics. Hidden while selecting, when taps pick lines.
         if (_isUserScrolling && !_selecting)
           Positioned(
-            top: 8,
-            right: 8,
+            // Flow's re-sync button sits at the bottom right; the chip at the top.
+            top: widget.flowStyle ? null : _controlInset,
+            bottom: widget.flowStyle ? 16 : null,
+            right: widget.flowStyle ? 16 : _controlInset,
             child: TweenAnimationBuilder<double>(
               tween: Tween(begin: 0.0, end: 1.0),
               duration: const Duration(milliseconds: 220),
@@ -556,9 +731,10 @@ class _SyncedLyricsListState extends ConsumerState<SyncedLyricsList> {
                     offset: Offset(0, -6 * (1 - val)), child: child),
               ),
               child: _GhostChip(
-                icon: Icons.my_location_rounded,
+                icon: widget.flowStyle ? Icons.sync_rounded : Icons.my_location_rounded,
                 label: 'Sync',
-                accent: ref.read(themeProvider),
+                round: widget.flowStyle,
+                accent: widget.flowStyle ? (widget.accent ?? Colors.white) : ref.read(themeProvider),
                 onTap: () {
                   HapticService.light();
                   setState(() {
@@ -583,10 +759,10 @@ class _SyncedLyricsListState extends ConsumerState<SyncedLyricsList> {
 
         // Enter selection: top-left, so it never swaps places with the Sync chip. Stays
         // visible while scrolling, which is how people find the line to quote.
-        if (!_selecting)
+        if (!_selecting && !widget.flowStyle)
           Positioned(
-            top: 8,
-            left: 8,
+            top: _controlInset,
+            left: _controlInset,
             child: _GlassIconButton(
               icon: Icons.format_quote_rounded,
               tooltip: 'Share lyrics',
@@ -629,36 +805,51 @@ class _GhostChip extends StatelessWidget {
   final Color accent;
   final VoidCallback onTap;
 
+  /// Flow's re-sync button: a round dark button with the icon in the accent.
+  final bool round;
+
   const _GhostChip({
     required this.icon,
     required this.label,
     required this.accent,
     required this.onTap,
+    this.round = false,
   });
 
   @override
   Widget build(BuildContext context) {
+    if (round) {
+      return Semantics(
+        label: 'Back to the line being sung',
+        button: true,
+        child: Material(
+          color: Colors.black.withValues(alpha: 0.42),
+          borderRadius: BorderRadius.circular(28),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: onTap,
+            child: SizedBox(width: 56, height: 56, child: Icon(icon, color: accent)),
+          ),
+        ),
+      );
+    }
     return GestureDetector(
       onTap: onTap,
       behavior: HitTestBehavior.opaque,
       child: Container(
-        height: 38,
-        padding: const EdgeInsets.symmetric(horizontal: 13),
+        height: _SyncedLyricsListState._controlExtent,
+        padding: const EdgeInsets.symmetric(horizontal: 12),
         decoration: BoxDecoration(
-          color: Colors.black.withOpacity(0.35),
-          borderRadius: BorderRadius.circular(19),
-          border: Border.all(color: accent.withOpacity(0.55)),
+          color: Colors.black.withValues(alpha: 0.35),
+          borderRadius: BorderRadius.circular(_SyncedLyricsListState._controlExtent / 2),
+          border: Border.all(color: accent.withValues(alpha: 0.55)),
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(icon, size: 15, color: accent),
+            Icon(icon, size: 16, color: accent),
             const SizedBox(width: 6),
-            Text(label,
-                style: TextStyle(
-                    color: accent,
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w700)),
+            Text(label, style: AuvyTokens.rowMeta.copyWith(color: accent, fontWeight: FontWeight.w500)),
           ],
         ),
       ),
@@ -688,14 +879,14 @@ class _GlassIconButton extends StatelessWidget {
         onTap: onTap,
         behavior: HitTestBehavior.opaque,
         child: Container(
-          width: 38,
-          height: 38,
+          width: _SyncedLyricsListState._controlExtent,
+          height: _SyncedLyricsListState._controlExtent,
           decoration: BoxDecoration(
-            color: Colors.black.withOpacity(0.35),
+            color: Colors.black.withValues(alpha: 0.35),
             shape: BoxShape.circle,
-            border: Border.all(color: Colors.white.withOpacity(0.14)),
+            border: Border.all(color: AuvyTokens.hairline),
           ),
-          child: Icon(icon, color: Colors.white.withOpacity(0.85), size: 19),
+          child: Icon(icon, color: Colors.white.withOpacity(0.85), size: 20),
         ),
       ),
     );
@@ -746,7 +937,7 @@ class _SelectionBar extends StatelessWidget {
                   : '$count of $max selected',
               style: TextStyle(
                 color: count == 0 ? Colors.white.withOpacity(0.78) : Colors.white,
-                fontSize: 13,
+                fontSize: AuvyTokens.fontSm,
                 fontWeight: FontWeight.w600,
               ),
             ),
@@ -759,7 +950,7 @@ class _SelectionBar extends StatelessWidget {
               child: Text('Cancel',
                   style: TextStyle(
                       color: Colors.white.withOpacity(0.78),
-                      fontSize: 13,
+                      fontSize: AuvyTokens.fontSm,
                       fontWeight: FontWeight.w700)),
             ),
           ),
@@ -770,7 +961,7 @@ class _SelectionBar extends StatelessWidget {
               behavior: HitTestBehavior.opaque,
               child: Container(
                 padding:
-                    const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
+                    const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
                 decoration: BoxDecoration(
                   color: accent,
                   borderRadius: BorderRadius.circular(13),
@@ -780,11 +971,11 @@ class _SelectionBar extends StatelessWidget {
                   children: [
                     Icon(Icons.ios_share_rounded,
                         size: 15, color: Colors.black),
-                    SizedBox(width: 7),
+                    SizedBox(width: 8),
                     Text('Share',
                         style: TextStyle(
                             color: Colors.black,
-                            fontSize: 13,
+                            fontSize: AuvyTokens.fontSm,
                             fontWeight: FontWeight.w800)),
                   ],
                 ),
@@ -846,6 +1037,62 @@ class _KaraokeLine extends StatelessWidget {
           textAlign: centered ? TextAlign.center : TextAlign.left,
         );
       },
+    );
+  }
+}
+
+/// The lyrics' edge fade: hidden at the top, shown in the middle, fading out
+/// at the bottom, at the five [stopsFor] stops. Over a solid [color] it is that
+/// colour drawn over the lines (one gradient); otherwise a mask, which renders
+/// the list offscreen on every frame it moves.
+class _EdgeFade extends StatelessWidget {
+  const _EdgeFade({required this.color, required this.stopsFor, required this.child});
+  final Color? color;
+  final List<double> Function(double height) stopsFor;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = color;
+    if (c == null) {
+      return ShaderMask(
+        shaderCallback: (rect) => LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: const [
+            Colors.transparent,
+            Colors.transparent,
+            Colors.black,
+            Colors.black,
+            Colors.transparent,
+          ],
+          stops: stopsFor(rect.height),
+        ).createShader(rect),
+        blendMode: BlendMode.dstIn,
+        child: child,
+      );
+    }
+    final clear = c.withValues(alpha: 0);
+    return LayoutBuilder(
+      builder: (context, box) => Stack(
+        children: [
+          child,
+          Positioned.fill(
+            child: IgnorePointer(
+              child: DecoratedBox(
+                decoration: BoxDecoration(
+                  gradient: LinearGradient(
+                    begin: Alignment.topCenter,
+                    end: Alignment.bottomCenter,
+                    colors: [c, c, clear, clear, c],
+                    stops: stopsFor(box.maxHeight),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 }

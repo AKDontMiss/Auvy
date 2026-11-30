@@ -1,4 +1,6 @@
 import 'dart:convert';
+import 'dart:io' show Platform;
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:webview_flutter/webview_flutter.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -20,16 +22,19 @@ import 'package:crypto/crypto.dart';
 ///  • migrateOnAlgorithmChange: true, so a mismatch migrates data rather than
 ///    failing or wiping it.
 ///
-/// Do not set `iOptions.accessibility`; doing so signs the user out.
+/// iPhone: items are "this device only" (`unlocked_this_device`), so the sign-in
+/// key never travels in an iCloud or encrypted backup to another device.
 ///
-/// The plugin puts `kSecAttrAccessible` into the query for reads as well as
-/// writes, and the keychain treats it as a matching attribute. An item stored
-/// under the old accessibility then no longer matches, the read returns null,
-/// and `_getEncrypter` takes that as an empty key slot and generates a new key.
-/// Every stored `v2:` blob becomes unreadable and the user lands back on
-/// sign-in. Changing it would need a real migration (read with the old
-/// attribute, then re-write). It isn't needed today: the key is read once at
-/// startup, in the foreground, and cached in `_encrypter`.
+/// Before flutter_secure_storage_darwin 0.4.3 the plugin put
+/// `kSecAttrAccessible` into the read query too, so changing the accessibility
+/// would sign everyone out: an item stored under the old level would not
+/// match, the read would return null, and `_getEncrypter` would make a new
+/// key, leaving every stored `v2:` blob unreadable. From 0.4.3 (pinned in
+/// pubspec.yaml for exactly this) reads and `containsKey` find an item at any
+/// level, `delete` removes
+/// it at every level, and a write re-stores it at the new one. Items that are
+/// never written again (the cookie key is written once) are moved by
+/// [migrateKeychainToThisDevice]. Never lower that pin.
 const FlutterSecureStorage appSecureStorage = FlutterSecureStorage(
   aOptions: AndroidOptions(
     resetOnError: false,
@@ -38,7 +43,42 @@ const FlutterSecureStorage appSecureStorage = FlutterSecureStorage(
         KeyCipherAlgorithm.RSA_ECB_OAEPwithSHA_256andMGF1Padding,
     storageCipherAlgorithm: StorageCipherAlgorithm.AES_GCM_NoPadding,
   ),
+  iOptions: IOSOptions(accessibility: KeychainAccessibility.unlocked_this_device),
+  // The public Mac release does not use the keychain at all: its storage is
+  // swapped for a private file at startup (MacFileSecureStorage).
 );
+
+/// Set once every item has been re-stored as "this device only".
+const String _kKeychainThisDeviceKey = 'auvy_keychain_this_device_v1';
+
+/// iPhone, once: re-stores every secure-storage item as "this device only"
+/// (see [appSecureStorage]). Run at startup before anything else reads or
+/// writes secure storage, so nothing races it.
+///
+/// Each item is written back and read back. Only while protected data is
+/// available (a background launch on a locked iPhone can't write "when
+/// unlocked" items, and a write is a delete then an add). If an item doesn't
+/// read back, it is written again; if it still doesn't, the flag stays unset
+/// and the next launch tries again. Never logs a key or a value.
+Future<void> migrateKeychainToThisDevice() async {
+  if (!Platform.isIOS) return;
+  final prefs = await SharedPreferences.getInstance();
+  if (prefs.getBool(_kKeychainThisDeviceKey) == true) return;
+  if (await appSecureStorage.isCupertinoProtectedDataAvailable() != true) return;
+  final all = await appSecureStorage.readAll();
+  for (final entry in all.entries) {
+    for (var attempt = 0; attempt < 2; attempt++) {
+      await appSecureStorage.write(key: entry.key, value: entry.value);
+      if (await appSecureStorage.read(key: entry.key) == entry.value) break;
+      if (attempt == 1) {
+        print('WARN: keychain: an item did not read back after re-storing; trying again next launch');
+        return;
+      }
+    }
+  }
+  await prefs.setBool(_kKeychainThisDeviceKey, true);
+  print('keychain: ${all.length} item(s) now this device only');
+}
 
 /// Stores the YouTube sign-in cookies, encrypted, and answers "is there still a
 /// session?".
@@ -416,8 +456,17 @@ class SessionCookieManager {
     // Also clear the platform cookie store, which holds the real HttpOnly auth
     // cookies (SID / __Secure-3PSID). Otherwise logout or account deletion wiped
     // only Auvy's copy, and ensureSession() re-imported the surviving session.
+    //
+    // On Windows that store is the sign-in window's WebView2 profile, which
+    // only the runner reaches (auvy_login.cpp); webview_flutter has no Windows
+    // cookie manager and throws. Left uncleared, a device signed out from
+    // another one signs back in from the account chooser with one click.
     try {
-      await WebViewCookieManager().clearCookies();
+      if (Platform.isWindows) {
+        await const MethodChannel('com.auvy.app/cookies').invokeMethod<bool>('clearCookies');
+      } else {
+        await WebViewCookieManager().clearCookies();
+      }
     } catch (e) {
       print("WARN: WebView cookie jar clear failed: $e");
     }

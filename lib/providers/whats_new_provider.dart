@@ -223,6 +223,16 @@ class WhatsNewNotifier extends StateNotifier<WhatsNewState> {
     } catch (e) {
       print('WARN: whats new: stored state unreadable ($e)');
     }
+    // Release alerts are always on (there is no switch). A phone that has
+    // never had them on asks for the notification permission once, a moment
+    // after launch; refused, they wait for the permission in the OS settings.
+    // A computer asks nothing: its alerts come from the tray icon (Windows) or
+    // the Notification Centre (the Mac).
+    if (mounted && state.notify != true) {
+      unawaited(Future<void>.delayed(const Duration(seconds: 4), () async {
+        if (mounted && state.notify != true) await enableNotifications();
+      }));
+    }
   }
 
   Future<void> _save() async {
@@ -694,10 +704,16 @@ class WhatsNewNotifier extends StateNotifier<WhatsNewState> {
 
   Future<void> refreshPermission() async {
     try {
+      // The saved switch first: what's shown for a refusal depends on it.
+      await _ready;
       final String p;
       if (Platform.isAndroid) {
         final s = await Permission.notification.status;
-        p = s.isGranted ? 'granted' : (s.isPermanentlyDenied ? 'denied' : 'undecided');
+        p = androidNotificationPermission(
+          granted: s.isGranted,
+          permanentlyDenied: s.isPermanentlyDenied,
+          alertsWanted: state.notify == true,
+        );
       } else {
         p = await _channel.invokeMethod<String>('permission') ?? 'undecided';
       }

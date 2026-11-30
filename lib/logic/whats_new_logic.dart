@@ -416,3 +416,22 @@ List<({String id, String title, String body})> notificationsFor(List<WhatsNewIte
       : '${sources.take(2).join(', ')} and ${sources.length - 2} more';
   return [(id: 'summary:${due.first.key}', title: '${due.length} $what', body: names)];
 }
+
+/// What the alerts switch shows for Android's notification permission:
+/// 'granted', 'denied' (blocked: the switch says so and tapping asks again) or
+/// 'undecided'.
+///
+/// Android doesn't say whether a refusal is permanent, so `status` can't
+/// either (permission_handler_android 14 never reports [permanentlyDenied]
+/// from it; only a request's answer can). Either way nothing is delivered, so
+/// once the listener wants alerts, anything short of granted is shown as
+/// blocked rather than as on.
+String androidNotificationPermission({
+  required bool granted,
+  required bool permanentlyDenied,
+  required bool alertsWanted,
+}) {
+  if (granted) return 'granted';
+  if (permanentlyDenied || alertsWanted) return 'denied';
+  return 'undecided';
+}

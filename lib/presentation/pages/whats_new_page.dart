@@ -1,10 +1,15 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:auvy/presentation/pages/section_page.dart';
+import 'package:auvy/presentation/widgets/hub_kit.dart';
+import 'package:auvy/presentation/theme/accent_tones.dart';
+import 'package:auvy/presentation/theme/auvy_tokens.dart';
 import 'package:auvy/presentation/widgets/auvy_pill.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:auvy/core/app_navigation.dart';
+import 'package:auvy/data/dummy_data.dart';
 import 'package:auvy/data/artist_model.dart';
 import 'package:auvy/data/podcast_model.dart';
 import 'package:auvy/logic/whats_new_logic.dart';
@@ -126,8 +131,6 @@ class _WhatsNewPageState extends ConsumerState<WhatsNewPage> {
               physics: const BouncingScrollPhysics(parent: AlwaysScrollableScrollPhysics()),
               slivers: [
                 SliverToBoxAdapter(child: _header(s, theme)),
-                if (s.notify == null)
-                  SliverToBoxAdapter(child: _offer(theme)),
                 if (kinds.length > 1)
                   SliverToBoxAdapter(child: _filters(kinds, theme)),
                 if (s.checking && s.items.isEmpty)
@@ -143,7 +146,9 @@ class _WhatsNewPageState extends ConsumerState<WhatsNewPage> {
                   if (fresh.isNotEmpty) ..._section('New', fresh, theme, now, isNew: true),
                   if (soon.isNotEmpty) ..._section('Coming soon', soon, theme, now),
                   if (mightLike.isNotEmpty) ..._section('You might like', mightLike, theme, now),
-                  if (earlier.isNotEmpty) ..._section('Earlier', earlier, theme, now),
+                  if (earlier.isNotEmpty)
+                    for (final (title, group) in _byWhen(earlier, now))
+                      ..._section(title, group, theme, now),
                 ],
                 // Clears the mini-player and nav bar.
                 const SliverToBoxAdapter(child: SizedBox(height: 180)),
@@ -156,7 +161,6 @@ class _WhatsNewPageState extends ConsumerState<WhatsNewPage> {
   }
 
   Widget _header(WhatsNewState s, Color theme) {
-    final on = s.notify == true;
     return Padding(
       padding: const EdgeInsets.fromLTRB(8, 8, 8, 4),
       child: Row(
@@ -171,8 +175,7 @@ class _WhatsNewPageState extends ConsumerState<WhatsNewPage> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text("What's New",
-                    style: TextStyle(fontSize: 26, fontWeight: FontWeight.w800, color: Colors.white)),
+                const Text("What's New", style: AuvyTokens.pageTitle),
                 Text(_checkedLine(s),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
@@ -192,25 +195,6 @@ class _WhatsNewPageState extends ConsumerState<WhatsNewPage> {
                   icon: Icon(Icons.refresh_rounded, color: Colors.white.withValues(alpha: 0.8)),
                   onPressed: _refresh,
                 ),
-          IconButton(
-            tooltip: on ? 'Notifications on' : 'Notifications off',
-            icon: Icon(
-              on ? Icons.notifications_active_rounded : Icons.notifications_off_outlined,
-              color: on ? theme : Colors.white.withValues(alpha: 0.6),
-            ),
-            onPressed: () async {
-              HapticService.selection();
-              if (on) {
-                await _notifier.disableNotifications();
-                AnimatedToast.message('New release notifications off');
-              } else {
-                final ok = await _notifier.enableNotifications();
-                AnimatedToast.message(ok
-                    ? "You'll be notified about new releases"
-                    : 'Allow notifications for Auvy in Settings to get them');
-              }
-            },
-          ),
         ],
       ),
     );
@@ -232,58 +216,6 @@ class _WhatsNewPageState extends ConsumerState<WhatsNewPage> {
     return 'Checked $when · ${n(s.artists, 'artist')} · ${n(s.podcasts, 'podcast')}';
   }
 
-  Widget _offer(Color theme) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
-      child: Container(
-        padding: const EdgeInsets.fromLTRB(14, 14, 14, 6),
-        decoration: BoxDecoration(
-          color: Colors.white.withValues(alpha: 0.06),
-          borderRadius: BorderRadius.circular(18),
-          border: Border.all(color: theme.withValues(alpha: 0.35)),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Icon(Icons.notifications_active_outlined, color: theme, size: 20),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    'Get a notification when artists and podcasts you follow '
-                    'release something new, even when Auvy is closed.',
-                    style: TextStyle(
-                        color: Colors.white.withValues(alpha: 0.8), fontSize: 13, height: 1.4),
-                  ),
-                ),
-              ],
-            ),
-            Row(
-              mainAxisAlignment: MainAxisAlignment.end,
-              children: [
-                TextButton(
-                  onPressed: _notifier.disableNotifications,
-                  child: Text('Not now',
-                      style: TextStyle(color: Colors.white.withValues(alpha: 0.6))),
-                ),
-                TextButton(
-                  onPressed: () async {
-                    final ok = await _notifier.enableNotifications();
-                    if (ok) AnimatedToast.message("You'll be notified about new releases");
-                  },
-                  child: Text('Turn on',
-                      style: TextStyle(color: theme, fontWeight: FontWeight.w700)),
-                ),
-              ],
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
   Widget _filters(Set<WhatsNewKind> kinds, Color theme) {
     final options = [
       (_Filter.all, 'All'),
@@ -294,10 +226,10 @@ class _WhatsNewPageState extends ConsumerState<WhatsNewPage> {
         (_Filter.auvy, 'For you'),
     ];
     return SizedBox(
-      height: 44,
+      height: 52,
       child: ListView(
         scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
+        padding: EdgeInsets.symmetric(horizontal: 16, vertical: 8),
         children: [
           for (final (f, label) in options)
             Padding(
@@ -315,121 +247,175 @@ class _WhatsNewPageState extends ConsumerState<WhatsNewPage> {
   }
 
   Widget _empty(bool followsNobody) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(32, 60, 32, 0),
-      child: Column(
-        children: [
-          Icon(Icons.notifications_none_rounded,
-              size: 48, color: Colors.white.withValues(alpha: 0.35)),
-          const SizedBox(height: 14),
-          Text(
-            followsNobody
-                ? 'Follow artists and podcasts, and their new releases show up here.'
-                : 'Nothing new from the artists and podcasts you follow in the last few weeks.',
-            textAlign: TextAlign.center,
-            style: TextStyle(color: Colors.white.withValues(alpha: 0.65), fontSize: 14, height: 1.45),
-          ),
-        ],
-      ),
-    );
+    {
+      // Flow's empty state: the icon on a large rounded tile, then the line.
+      final tones = AccentTones.of(ref.read(themeProvider));
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(32, 60, 32, 0),
+        child: Column(
+          children: [
+            Container(
+              width: 96,
+              height: 96,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: tones.surfaceHigh,
+                borderRadius: BorderRadius.circular(28),
+              ),
+              child: Icon(Icons.notifications_none_rounded,
+                  size: 44, color: Colors.white.withValues(alpha: 0.7)),
+            ),
+            const SizedBox(height: 12),
+            Text(
+              followsNobody
+                  ? 'Follow artists and podcasts, and their new releases show up here.'
+                  : 'Nothing new from the artists and podcasts you follow in the last few weeks.',
+              textAlign: TextAlign.center,
+              style: TextStyle(color: Colors.white.withValues(alpha: 0.7), fontSize: 16, height: 1.4),
+            ),
+          ],
+        ),
+      );
+    }
+  }
+
+  /// Seen items in Flow's inbox groups: Today, Yesterday, Last week, Earlier.
+  List<(String, List<WhatsNewItem>)> _byWhen(List<WhatsNewItem> items, DateTime now) {
+    final today = DateTime(now.year, now.month, now.day);
+    final groups = <String, List<WhatsNewItem>>{};
+    for (final i in items) {
+      final d = DateTime.fromMillisecondsSinceEpoch(i.dateMs);
+      final days = today.difference(DateTime(d.year, d.month, d.day)).inDays;
+      final key = days <= 0
+          ? 'Today'
+          : days == 1
+              ? 'Yesterday'
+              : days <= 6
+                  ? 'Last week'
+                  : 'Earlier';
+      groups.putIfAbsent(key, () => []).add(i);
+    }
+    return [
+      for (final k in const ['Today', 'Yesterday', 'Last week', 'Earlier'])
+        if (groups[k] != null) (k, groups[k]!),
+    ];
   }
 
   List<Widget> _section(String title, List<WhatsNewItem> items, Color theme, DateTime now,
       {bool isNew = false}) {
-    return [
-      SliverToBoxAdapter(
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(20, 18, 20, 6),
-          child: Text(title,
-              style: const TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.w800)),
+    {
+      // Flow's inbox: one segmented surface per group, 12 in from the sides.
+      return [
+        SliverToBoxAdapter(child: HubTitle(title)),
+        SliverPadding(
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          sliver: SliverList.builder(
+            itemCount: items.length,
+            itemBuilder: (_, i) => _flowRow(items[i], theme, now, isNew, i, items.length),
+          ),
         ),
-      ),
-      SliverList.builder(
-        itemCount: items.length,
-        itemBuilder: (_, i) => _row(items[i], theme, now, isNew),
-      ),
-    ];
+      ];
+    }
   }
 
-  Widget _row(WhatsNewItem item, Color theme, DateTime now, bool isNew) {
+
+  /// Flow's inbox row: a segment of the group's surface (16 outside, 4 inside,
+  /// 2 between), the artwork, the title (bolder while new), and who and when
+  /// under it, after a badge while new.
+  Widget _flowRow(WhatsNewItem item, Color theme, DateTime now, bool isNew, int index, int count) {
+    final scheme = AccentTones.of(theme).scheme;
+    const outer = Radius.circular(16), inner = Radius.circular(4);
+    final radius = BorderRadius.vertical(
+      top: index == 0 ? outer : inner,
+      bottom: index == count - 1 ? outer : inner,
+    );
     final upcoming = item.isUpcoming(now);
-    final subtitle = [
-      if (item.label.isNotEmpty) item.label,
+    final meta = [
       if (item.source.isNotEmpty && item.kind != WhatsNewKind.app) item.source,
-    ].join(' · ');
-    return InkWell(
-      onTap: () => _open(item),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-        child: Row(
-          children: [
-            SizedBox(
-              width: 10,
-              child: isNew
-                  ? Container(
-                      width: 7, height: 7,
-                      decoration: BoxDecoration(color: theme, shape: BoxShape.circle))
-                  : null,
-            ),
-            const SizedBox(width: 4),
-            SizedBox(
-              width: 56,
-              height: 56,
-              child: item.image.isNotEmpty
-                  ? AuvyImage(path: item.image, width: 56, height: 56, borderRadius: 8, decodeWidth: 168)
-                  : Container(
-                      decoration: BoxDecoration(
-                          color: Colors.white.withValues(alpha: 0.08),
-                          borderRadius: BorderRadius.circular(8)),
-                      child: Icon(
-                          item.kind == WhatsNewKind.app
-                              ? Icons.system_update_alt_rounded
-                              : Icons.auto_awesome_rounded,
-                          color: theme),
+      if (item.label.isNotEmpty) item.label,
+      _when(item, now, upcoming),
+    ].join(' • ');
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 2),
+      child: Material(
+        color: scheme.surfaceContainerHigh,
+        borderRadius: radius,
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: () => _open(item),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+            child: Row(
+              children: [
+                SizedBox.square(
+                  dimension: 56,
+                  child: item.image.isNotEmpty
+                      ? AuvyImage(path: item.image, width: 56, height: 56, borderRadius: 8, decodeWidth: 168)
+                      : DecoratedBox(
+                          decoration: BoxDecoration(
+                              color: scheme.secondaryContainer, borderRadius: BorderRadius.circular(8)),
+                          child: Icon(
+                              item.kind == WhatsNewKind.app
+                                  ? Icons.system_update_alt_rounded
+                                  : Icons.notifications_outlined,
+                              color: scheme.onSecondaryContainer),
+                        ),
+                ),
+                const SizedBox(width: 16),
+                Expanded(
+                  child: Semantics(
+                    value: isNew ? 'New' : null,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(item.title,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                                color: scheme.onSurface,
+                                fontSize: 16,
+                                height: 1.25,
+                                fontWeight: isNew ? FontWeight.w600 : FontWeight.w400)),
+                        const SizedBox(height: 2),
+                        Row(
+                          children: [
+                            if (isNew) ...[
+                              Container(
+                                width: 6,
+                                height: 6,
+                                decoration: BoxDecoration(color: scheme.primary, shape: BoxShape.circle),
+                              ),
+                              const SizedBox(width: 6),
+                            ],
+                            Expanded(
+                              child: Text(meta,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                      color: upcoming ? scheme.primary : scheme.onSurfaceVariant,
+                                      fontSize: 14)),
+                            ),
+                          ],
+                        ),
+                        if (item.note.isNotEmpty)
+                          Text(item.note,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(color: scheme.primary, fontSize: 12, fontWeight: FontWeight.w500)),
+                      ],
                     ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(item.title,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                          color: Colors.white, fontSize: 14.5, fontWeight: FontWeight.w600)),
-                  if (subtitle.isNotEmpty) ...[
-                    const SizedBox(height: 2),
-                    Text(subtitle,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(color: Colors.white.withValues(alpha: 0.6), fontSize: 12.5)),
-                  ],
-                  if (item.note.isNotEmpty) ...[
-                    const SizedBox(height: 2),
-                    Text(item.note,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                            color: theme.withValues(alpha: 0.85),
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w600)),
-                  ],
+                  ),
+                ),
+                if (_opening == item.key) ...[
+                  const SizedBox(width: 12),
+                  SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2, color: scheme.primary)),
                 ],
-              ),
+              ],
             ),
-            const SizedBox(width: 8),
-            if (_opening == item.key)
-              SizedBox(
-                  width: 16, height: 16,
-                  child: CircularProgressIndicator(strokeWidth: 2, color: theme))
-            else
-              Text(_when(item, now, upcoming),
-                  style: TextStyle(
-                      color: upcoming ? theme : Colors.white.withValues(alpha: 0.5),
-                      fontSize: 12,
-                      fontWeight: upcoming ? FontWeight.w700 : FontWeight.w500)),
-          ],
+          ),
         ),
       ),
     );
@@ -518,43 +504,147 @@ class _WhatsNewPageState extends ConsumerState<WhatsNewPage> {
 
   /// A release is opened on YouTube Music: from the followed artist's page when
   /// it is listed there (the page is cached), else by searching for it.
-  Future<void> _openRelease(WhatsNewItem item) async {
+  Future<void> _openRelease(WhatsNewItem item) => openWhatsNewRelease(context, ref, item);
+}
+
+/// Opens a release from What's New (also used by Home's New releases): the
+/// artist's own entry for it when their page has it, else the best search hit.
+Future<void> openWhatsNewRelease(BuildContext context, WidgetRef ref, WhatsNewItem item) async {
+  final album = await _releaseOnArtistPage(ref, item);
+  if (!context.mounted) return;
+  if (album != null) {
+    await AppNavigation.push(context, AlbumPage(album: album, artistName: item.source),
+        name: AppNavigation.albumTag(album));
+    return;
+  }
+  try {
+    final search = ref.read(searchServiceProvider);
     final want = normalizeArtistName(item.title);
-    final artist = ref
-        .read(libraryProvider)
-        .subscribedArtists
-        .where((a) => a.id == item.target || a.title == item.target)
-        .firstOrNull;
-    Album? album;
-    if (artist != null) {
-      try {
-        final data = await ref.read(artistProvider(artist.artistPageKey).future);
-        album = [...?data?.singles, ...?data?.albums]
-            .where((a) => normalizeArtistName(a.title) == want)
-            .firstOrNull;
-      } catch (_) {}
-    }
-    if (!mounted) return;
-    if (album != null) {
+    final query = '${item.source} ${item.title}';
+    // The release by its own title: a search's first hit can be another
+    // record with a similar name (another soundtrack from the same composer).
+    final albums = await search.search(query, 'album');
+    if (!context.mounted) return;
+    final match = albums.where((a) => normalizeArtistName(a.title) == want).firstOrNull;
+    if (match != null) {
+      final album = Album(
+        id: match.id,
+        title: match.title,
+        image: match.image,
+        releaseDate: match.releaseDate,
+        recordType: 'album',
+        subtitle: match.artist,
+      );
       await AppNavigation.push(context, AlbumPage(album: album, artistName: item.source),
           name: AppNavigation.albumTag(album));
       return;
     }
-    try {
-      final songs =
-          await ref.read(searchServiceProvider).search('${item.source} ${item.title}', 'track');
-      if (!mounted) return;
-      if (songs.isEmpty) {
-        AnimatedToast.message("${item.title} isn't on YouTube Music yet");
-        return;
-      }
-      final song = songs.first;
-      final found = ContentMenus.buildAlbumForSong(song);
-      await AppNavigation.push(
-          context, AlbumPage(album: found, artistName: song.artist, fallbackTrack: song),
-          name: AppNavigation.albumTag(found));
-    } catch (_) {
-      AnimatedToast.message("Couldn't open ${item.title}");
+    // A single: a track of that name, or one from a record of that name.
+    final songs = await search.search(query, 'track');
+    if (!context.mounted) return;
+    final song = songs
+        .where((s) =>
+            normalizeArtistName(s.albumTitle) == want || normalizeArtistName(s.title) == want)
+        .firstOrNull;
+    if (song == null) {
+      AnimatedToast.message("Couldn't find ${item.title} on YouTube Music");
+      return;
     }
+    final found = ContentMenus.buildAlbumForSong(song);
+    await AppNavigation.push(
+        context, AlbumPage(album: found, artistName: song.artist, fallbackTrack: song),
+        name: AppNavigation.albumTag(found));
+  } catch (_) {
+    AnimatedToast.message("Couldn't open ${item.title}");
+  }
+}
+
+/// The followed artist's own entry for a release, from their (cached) page,
+/// or null when the page doesn't list it.
+Future<Album?> _releaseOnArtistPage(WidgetRef ref, WhatsNewItem item) async {
+  final want = normalizeArtistName(item.title);
+  final artist = ref
+      .read(libraryProvider)
+      .subscribedArtists
+      .where((a) => a.id == item.target || a.title == item.target)
+      .firstOrNull;
+  if (artist == null) return null;
+  try {
+    final data = await ref.read(artistProvider(artist.artistPageKey).future);
+    return [...?data?.singles, ...?data?.albums]
+        .where((a) => normalizeArtistName(a.title) == want)
+        .firstOrNull;
+  } catch (_) {
+    return null;
+  }
+}
+
+/// A release's tracks: its tracklist when the artist's page lists it, else
+/// the best search match for it as a single track. Empty when neither is found.
+Future<List<Song>> whatsNewReleaseTracks(WidgetRef ref, WhatsNewItem item) async {
+  final search = ref.read(searchServiceProvider);
+  try {
+    final album = await _releaseOnArtistPage(ref, item);
+    if (album != null) {
+      final tracks = await search.getAlbumTracksSmart(album.id, album.title, item.source);
+      if (tracks.isNotEmpty) return tracks;
+    }
+    final songs = await search.search('${item.source} ${item.title}', 'track');
+    return songs.isEmpty ? const [] : [songs.first];
+  } catch (_) {
+    return const [];
+  }
+}
+
+/// Home's New releases opened: every recent release's tracks in one list,
+/// newest release first, as a mix opens (see SectionPage).
+class NewReleasesPage extends ConsumerStatefulWidget {
+  const NewReleasesPage({super.key, required this.releases});
+  final List<WhatsNewItem> releases;
+
+  @override
+  ConsumerState<NewReleasesPage> createState() => _NewReleasesPageState();
+}
+
+class _NewReleasesPageState extends ConsumerState<NewReleasesPage> {
+  late final Future<List<Song>> _songs = _load();
+
+  Future<List<Song>> _load() async {
+    final lists = await Future.wait([
+      for (final r in widget.releases) whatsNewReleaseTracks(ref, r),
+    ]);
+    final seen = <String>{};
+    return [
+      for (final l in lists)
+        for (final s in l)
+          if (seen.add(s.id)) s
+    ];
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<List<Song>>(
+      future: _songs,
+      builder: (context, snap) {
+        if (snap.connectionState == ConnectionState.done) {
+          final songs = snap.data ?? const <Song>[];
+          if (songs.isNotEmpty) return SectionPage(title: 'New releases', songs: songs);
+        }
+        final done = snap.connectionState == ConnectionState.done;
+        return Scaffold(
+          backgroundColor: AccentTones.of(ref.watch(themeProvider)).page,
+          appBar: AppBar(
+            backgroundColor: Colors.transparent,
+            title: const Text('New releases'),
+          ),
+          body: Center(
+            child: done
+                ? const Text("Couldn't load the new releases",
+                    style: TextStyle(color: Colors.white70))
+                : const CircularProgressIndicator(),
+          ),
+        );
+      },
+    );
   }
 }

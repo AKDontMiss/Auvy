@@ -230,7 +230,9 @@ class LoginActivity : Activity() {
     private fun maybeAutoAdvanceIdentifier(url: String) {
         val hint = emailHint ?: return
         if (identifierAutoAdvanced || finished) return
-        if (!url.startsWith("https://accounts.google.com")) return
+        // The exact host: a prefix test would also pass accounts.google.com.example,
+        // and this hands the page the account's email.
+        if (httpsHost(url) != "accounts.google.com") return
         if (!(url.contains("/signin/identifier") || url.contains("/signin/v2/identifier") ||
               url.contains("/ServiceLogin"))) return
         if (hint.contains('\'') || hint.contains('\\')) return // never break the JS string
@@ -258,6 +260,13 @@ class LoginActivity : Activity() {
         webView.evaluateJavascript(js, null)
     }
 
+    /// The host of an https URL, lower-cased; null for anything else.
+    private fun httpsHost(url: String): String? = try {
+        android.net.Uri.parse(url).takeIf { it.scheme == "https" }?.host?.lowercase()
+    } catch (_: Exception) {
+        null
+    }
+
     /// Success check. The signin handoff sets the session cookies on
     /// .youtube.com (shared by every subdomain) and then sometimes parks the
     /// user on WWW.youtube.com instead of continuing to music.youtube.com —
@@ -265,9 +274,7 @@ class LoginActivity : Activity() {
     /// home page while ALREADY signed in. Treat ANY youtube.com page as a
     /// checkpoint: the moment the shared session cookie exists, sign-in is done.
     private fun maybeFinish(url: String) {
-        val onMusicHost = url.startsWith("https://music.youtube.com") ||
-            url.startsWith("https://www.youtube.com") ||
-            url.startsWith("https://m.youtube.com")
+        val onMusicHost = httpsHost(url) in setOf("music.youtube.com", "www.youtube.com", "m.youtube.com")
         if (!onMusicHost) return
         // Query against music.youtube.com — domain cookies (.youtube.com)
         // are returned for it, and it's exactly what the Dart side reads.

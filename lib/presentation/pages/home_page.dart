@@ -1,8 +1,15 @@
 import 'dart:math' show Random;
+import 'package:auvy/presentation/desktop/desktop_wide.dart';
 
 import 'package:auvy/services/listening_policy.dart';
 import 'package:flutter/material.dart';
-import 'package:auvy/presentation/widgets/auvy_pill.dart';
+import 'package:auvy/presentation/widgets/flow_motion.dart';
+import 'package:auvy/logic/autoplay_heard.dart';
+import 'package:auvy/presentation/widgets/flow_track_lanes.dart';
+import 'package:auvy/presentation/desktop/desktop_hover.dart';
+import 'package:auvy/presentation/desktop/desktop_shell.dart';
+import 'package:auvy/logic/whats_new_logic.dart';
+import 'package:auvy/presentation/widgets/hub_kit.dart';
 import 'package:auvy/logic/media_kind.dart';
 import 'package:auvy/logic/library_integrity.dart';
 import 'package:auvy/providers/library_provider.dart';
@@ -24,13 +31,13 @@ import 'package:auvy/providers/player_provider.dart';
 import 'package:auvy/core/app_navigation.dart';
 import 'package:auvy/services/haptic_service.dart';
 import 'package:auvy/providers/search_provider.dart';
-import 'package:auvy/presentation/widgets/playing_equalizer.dart';
-import 'package:auvy/logic/track_identity.dart';
 import 'package:auvy/presentation/widgets/now_playing_row.dart';
 import 'package:auvy/providers/theme_provider.dart';
 import 'package:auvy/providers/listen_together_provider.dart';
 import 'package:auvy/presentation/widgets/listen_together_sheet.dart';
 import 'package:auvy/presentation/pages/artist_page.dart';
+import 'package:auvy/presentation/widgets/expressive_shapes.dart';
+import 'package:auvy/presentation/theme/accent_tones.dart';
 import 'package:auvy/presentation/pages/album_page.dart';
 import 'package:auvy/presentation/pages/section_page.dart';
 import 'package:auvy/presentation/pages/playlist_page.dart';
@@ -41,16 +48,15 @@ import 'package:auvy/providers/intelligence_provider.dart';
 import 'package:auvy/presentation/widgets/auvy_image.dart';
 import 'package:auvy/presentation/widgets/animated_toast.dart';
 import 'package:auvy/presentation/widgets/skeleton_loader.dart';
-import 'package:auvy/providers/account_provider.dart';
 import 'package:auvy/providers/scroll_control_provider.dart';
 import 'package:auvy/providers/conform_provider.dart';
 import 'package:auvy/presentation/widgets/hold_to_open.dart';
 import 'package:auvy/providers/artwork_override_provider.dart';
-import 'package:auvy/providers/density_provider.dart';
 import 'package:auvy/presentation/widgets/explicit_badge.dart';
 import 'package:auvy/presentation/widgets/signing_reminder_card.dart';
 import 'package:auvy/presentation/pages/whats_new_page.dart';
 import 'package:auvy/providers/whats_new_provider.dart';
+import 'package:auvy/presentation/desktop/desktop_tokens.dart';
 
 /// The home screen: a vertical list of horizontally scrolling rails.
 ///
@@ -62,7 +68,7 @@ import 'package:auvy/providers/whats_new_provider.dart';
 /// The feed pages in as it scrolls, so build runs often: prefer const
 /// children and keep work out of `build`.
 
-class HomePage extends ConsumerStatefulWidget {
+class HomePage extends ConsumerStatefulWidget with DesktopWidePage {
   const HomePage({super.key});
   @override
   ConsumerState<HomePage> createState() => _HomePageState();
@@ -73,8 +79,6 @@ class _HomePageState extends ConsumerState<HomePage> with TickerProviderStateMix
   late final AnimationController _dieCtrl;
   late final Animation<double> _dieScale;
   late final Animation<double> _dieRotation;
-  final Map<String, PageController> _pageCtrl = {};
-  final Map<String, ValueNotifier<int>> _pageCurrent = {};
   // Pull-to-refresh: trigger the reload on a modest overscroll (~90px) instead
   // of Flutter's stock ~25%-of-viewport threshold, so it's easy to reach.
   final GlobalKey<RefreshIndicatorState> _refreshKey =
@@ -192,19 +196,7 @@ class _HomePageState extends ConsumerState<HomePage> with TickerProviderStateMix
     }
   }
 
-  String _greeting() {
-    final h = DateTime.now().hour;
-    if (h < 5) return 'Up late';
-    if (h < 12) return 'Good morning';
-    if (h < 17) return 'Good afternoon';
-    return 'Good evening';
-  }
 
-  // "Good evening · Friday" — the personal touch under the big title.
-  String _greetingSubtitle() {
-    const days = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
-    return days[DateTime.now().weekday - 1];
-  }
 
   void _onScroll() {
     final homeState = ref.read(homeProvider);
@@ -217,102 +209,27 @@ class _HomePageState extends ConsumerState<HomePage> with TickerProviderStateMix
     }
   }
 
-  PageController _ctrl(String key) =>
-      _pageCtrl.putIfAbsent(key, () => PageController());
-
-  ValueNotifier<int> _page(String key) =>
-      _pageCurrent.putIfAbsent(key, () => ValueNotifier(0));
-
   Widget _buildGridSection(String key, String title, String subtitle, List<Song> songs) {
     if (songs.isEmpty) return const SizedBox.shrink();
-    
-    // Show only the REAL (already-deduped) tracks — never pad by repeating them.
-    // Padding a short list up to a fixed 28 is exactly why a single played track
-    // was duplicated 28× across every section for new users. The page count now
-    // follows the actual number of tracks (4 per page), so a section with 1 track
-    // renders 1 tile on 1 page instead of 28 copies.
+    // The real (already-deduped) tracks only, never padded by repeating them.
     final limited = songs.take(28).toList();
-    final pageCount = (limited.length / 4).ceil().clamp(1, 7);
-    final themeColor = ref.read(themeProvider);
     final notifier = ref.read(playerProvider.notifier);
 
+    // The whole section as a queue, from its first song.
+    final playAll = _PlayAllPill(onTap: () {
+      HapticService.medium();
+      notifier.playSong(limited.first,
+          newQueue: limited, source: 'Home', locationName: title);
+    });
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(20, 28, 20, 10),
-          child: Row(
-            children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(subtitle.toUpperCase(),
-                        style: TextStyle(
-                            color: Colors.white.withOpacity(0.66),
-                            fontSize: 11,
-                            fontWeight: FontWeight.w700,
-                            letterSpacing: 1.1)),
-                    const SizedBox(height: 3),
-                    Text(title,
-                        style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 21,
-                            fontWeight: FontWeight.bold,
-                            letterSpacing: -0.3)),
-                  ],
-                ),
-              ),
-            ],
-          ),
+        _sectionHeader(title, trailing: playAll),
+        FlowTrackLanes(
+          key: PageStorageKey(key),
+          songs: limited,
+          onTap: (s, _) => notifier.playSong(s, source: "Home"),
         ),
-        SizedBox(
-          height: 250,
-          child: PageView.builder(
-            controller: _ctrl(key),
-            itemCount: pageCount,
-            onPageChanged: (p) => _page(key).value = p,
-            itemBuilder: (context, pageIdx) {
-              final start = pageIdx * 4;
-              final end = (start + 4).clamp(0, limited.length);
-              final pageSongs = limited.sublist(start, end);
-              return Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 20),
-                child: Column(
-                  children: pageSongs
-                      .map((s) => _TrackListTile(
-                            song: s,
-                            onTap: () => notifier.playSong(s, source: "Home"),
-                          ))
-                      .toList(),
-                ),
-              );
-            },
-          ),
-        ),
-        if (pageCount > 1)
-          ValueListenableBuilder<int>(
-            valueListenable: _page(key),
-            builder: (_, cur, __) => Padding(
-              padding: const EdgeInsets.only(top: 4),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: List.generate(
-                  pageCount,
-                  (i) => AnimatedContainer(
-                    duration: const Duration(milliseconds: 220),
-                    margin: const EdgeInsets.symmetric(horizontal: 3),
-                    width: cur == i ? 18 : 6,
-                    height: 6,
-                    decoration: BoxDecoration(
-                      color: cur == i ? themeColor : Colors.white24,
-                      borderRadius: BorderRadius.circular(3),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
         const SizedBox(height: 8),
       ],
     );
@@ -323,8 +240,6 @@ class _HomePageState extends ConsumerState<HomePage> with TickerProviderStateMix
   void dispose() {
     _scrollController.dispose();
     _dieCtrl.dispose();
-    for (final c in _pageCtrl.values) c.dispose();
-    for (final n in _pageCurrent.values) n.dispose();
     super.dispose();
   }
 
@@ -435,20 +350,41 @@ class _HomePageState extends ConsumerState<HomePage> with TickerProviderStateMix
                       SliverToBoxAdapter(child: _buildRailSkeleton()),
                       SliverToBoxAdapter(child: _buildRailSkeleton()),
                     ] else ...[
-                      // Jump back in: 2-column mosaic
+                      // Jump back in: a mosaic on the computer, Flow's
+                      // "Listen again" shelf of cards on a phone.
                       SliverToBoxAdapter(child: _buildMosaicGrid(keepListening)),
 
-                      // QUICK ACTIONS (Die, Podcast, Radio)
-                      SliverToBoxAdapter(child: _buildQuickActions(context)),
+                      // QUICK ACTIONS (Die, Podcast, Radio): the computer's
+                      // row; a phone has them at the start of the chip row.
 
                       // When a mood chip is active its results come FIRST —
                       // that's what the user just asked for.
                       if (moodActive)
                         ..._buildFeedSlivers(feedSections, isFetchingMore, themeColor),
 
+                      // A phone follows Flow's order: Speed dial, Rediscover
+                      // and the artists come before Quick picks.
+                      ...[
+                        SliverToBoxAdapter(
+                          child: Consumer(
+                            builder: (_, ref, __) =>
+                                _buildSpeedDial(ref.watch(homeProvider.select((s) => s.speedDial))),
+                          ),
+                        ),
+                        // New releases from artists the listener follows.
+                        const SliverToBoxAdapter(child: _NewReleasesShelf()),
+                        SliverToBoxAdapter(
+                          child: Consumer(
+                            builder: (_, ref, __) => _buildCardRail('Rediscover', '',
+                                ref.watch(homeProvider.select((s) => s.forgottenFavorites))),
+                          ),
+                        ),
+                        const SliverToBoxAdapter(child: _YourArtistsShelf()),
+                      ],
+
                       // QUICK PICKS: made-for-you pager
                       SliverToBoxAdapter(
-                        child: _buildGridSection('quickpicks', 'Quick Picks', 'Made for you', quickPicks),
+                        child: _buildGridSection('quickpicks', 'Quick picks', 'Made for you', quickPicks),
                       ),
 
                       // Weekly Discovery: the built-in playlist rebuilt every Monday
@@ -481,23 +417,8 @@ class _HomePageState extends ConsumerState<HomePage> with TickerProviderStateMix
                         ),
                       ),
 
-                      // RAILS: most played / rediscover
-                      SliverToBoxAdapter(
-                        child: Consumer(
-                          builder: (_, ref, __) {
-                            final speedDial = ref.watch(homeProvider.select((s) => s.speedDial));
-                            return _buildCardRail('Speed Dial', 'Your most played', speedDial);
-                          },
-                        ),
-                      ),
-                      SliverToBoxAdapter(
-                        child: Consumer(
-                          builder: (_, ref, __) {
-                            final forgotten = ref.watch(homeProvider.select((s) => s.forgottenFavorites));
-                            return _buildCardRail('Forgotten Favorites', 'Rediscover your past', forgotten);
-                          },
-                        ),
-                      ),
+                      // RAILS: most played / rediscover (the computer's place
+                      // for them; a phone has them above Quick picks).
 
                       // On this day: songs first played on today's date in an earlier year.
                       // Computed locally from existing history (no request), and renders nothing
@@ -522,6 +443,31 @@ class _HomePageState extends ConsumerState<HomePage> with TickerProviderStateMix
                   ],
                 ),
               ),
+              // Keep status-bar clock/icons legible as content scrolls beneath
+              // the transparent system bar on phones.
+              if (!DesktopShell.computer(context) && MediaQuery.paddingOf(context).top > 0)
+                Positioned(
+                  top: 0,
+                  left: 0,
+                  right: 0,
+                  height: MediaQuery.paddingOf(context).top + 14,
+                  child: IgnorePointer(
+                    child: DecoratedBox(
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(
+                          begin: Alignment.topCenter,
+                          end: Alignment.bottomCenter,
+                          colors: [
+                            FlowMotion.background(ref).withValues(alpha: 0.94),
+                            FlowMotion.background(ref).withValues(alpha: 0.65),
+                            FlowMotion.background(ref).withValues(alpha: 0.0),
+                          ],
+                          stops: const [0.0, 0.55, 1.0],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
             ],
           ),
         ),
@@ -534,33 +480,35 @@ class _HomePageState extends ConsumerState<HomePage> with TickerProviderStateMix
     // Explicit status-bar inset: a SafeArea inside a scroll view sliver sees the
     // top padding already consumed, so the inset is measured outside the scroll
     // view and passed in.
+    // The computer layout keeps the greeting as one quiet line and no large
+    // name: the sidebar already names the page and the account.
     return Padding(
-        padding: EdgeInsets.fromLTRB(20, topInset + 12, 12, 0),
+        padding: EdgeInsets.fromLTRB(20, topInset + (4), 8, 0),
         child: Row(
           children: [
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text('${_greeting()} · ${_greetingSubtitle()}',
-                      style: TextStyle(color: Colors.white.withOpacity(0.72), fontSize: 13, fontWeight: FontWeight.w500)),
-                  const SizedBox(height: 2),
-                  // First name when signed in — "Home" for guests.
-                  Consumer(builder: (_, ref, __) {
-                    final name = ref.watch(accountProvider.select((a) {
-                      final n = (a.displayName ?? '').trim();
-                      return n.isEmpty ? '' : n.split(' ').first;
-                    }));
-                    return Text(
-                      name.isEmpty ? 'Home' : name,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(color: Colors.white, fontSize: 28, fontWeight: FontWeight.w800, letterSpacing: -0.5),
-                    );
-                  }),
-                ],
+            const Expanded(
+                child: Text('HOME',
+                    style: TextStyle(
+                        color: AuvyTokens.textPrimary,
+                        fontSize: 22,
+                        fontWeight: FontWeight.w400)),
               ),
-            ),
+
+            // Computers have no pull-to-refresh gesture: offer a quiet refresh
+            // button in the header instead.
+            if (DesktopShell.computer(context))
+              IconButton(
+                tooltip: 'Refresh Home',
+                onPressed: () {
+                  HapticService.selection();
+                  ref.read(homeProvider.notifier).refreshHome();
+                },
+                icon: Icon(
+                  Icons.refresh_rounded,
+                  color: Colors.white.withValues(alpha: 0.72),
+                  size: 22,
+                ),
+              ),
 
             // What's New: releases and episodes from what the listener follows. The
             // dot says something arrived since the page was last opened.
@@ -633,37 +581,82 @@ class _HomePageState extends ConsumerState<HomePage> with TickerProviderStateMix
     );
   }
 
-  // Mood chips
-  static const List<(String, IconData?)> _moods = [
-    ('All', null),
-    ('Energize', Icons.bolt_rounded),
-    ('Relax', Icons.spa_rounded),
-    ('Focus', Icons.center_focus_strong_rounded),
-    ('Workout', Icons.fitness_center_rounded),
-    ('Party', Icons.celebration_rounded),
-    ('Sad', Icons.water_drop_rounded),
-    ('Random', Icons.shuffle_rounded),
-  ];
 
   Widget _buildMoodChips(String currentMood, Color themeColor) {
-    return SizedBox(
-      height: 52,
-      child: ListView.separated(
-        scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.fromLTRB(20, 14, 20, 4),
-        physics: const BouncingScrollPhysics(),
-        itemCount: _moods.length,
-        separatorBuilder: (_, __) => const SizedBox(width: 8),
-        itemBuilder: (context, i) {
-          final (label, icon) = _moods[i];
-          return AuvyPill(
-            label: label,
-            icon: icon,
-            selected: currentMood == label,
-            accent: themeColor,
-            onTap: () => ref.read(homeProvider.notifier).setMood(label),
-          );
-        },
+    // On a computer the row fades and offers an arrow where it runs past the
+    // window, rather than cutting a chip through at the edge.
+    // A phone: the places Auvy has beyond Flow's music tab (Podcasts, Radio,
+    // Audiobooks) as three joined tiles in the accent's container colour, so
+    // they are hard to miss. No mood filters on a phone.
+    final tones = AccentTones.of(themeColor);
+    // Shared out across a phone's width; a fixed width each on a computer,
+    // where an equal share of the window stretched them into long bars.
+    final computer = DesktopShell.computer(context);
+    Widget place(String label, IconData icon, BorderRadius radius, VoidCallback onTap) =>
+        _hubSlot(computer,
+          StreamexTiltCard(
+            borderRadius: radius,
+            maxTiltDeg: 6.0,
+            hoverScale: 1.025,
+            restBorderAlpha: 0.0,
+            showRestShadow: false,
+            child: Semantics(
+              button: true,
+              label: label,
+              excludeSemantics: true,
+              child: Material(
+                color: tones.secondaryContainer,
+                borderRadius: radius,
+                clipBehavior: Clip.antiAlias,
+                child: InkWell(
+                  hoverColor: computer ? Colors.transparent : null,
+                  highlightColor: computer ? Colors.transparent : null,
+                  onTap: () {
+                    HapticService.selection();
+                    onTap();
+                  },
+                  child: SizedBox(
+                    height: 44,
+                    child: Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Icon(icon, color: tones.onSecondaryContainer, size: 18),
+                        const SizedBox(width: 6),
+                        Flexible(
+                          child: Text(label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                  color: tones.onSecondaryContainer,
+                                  fontSize: AuvyTokens.fontSm,
+                                  fontWeight: FontWeight.w600)),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+    const full = Radius.circular(22);
+    const edge = Radius.circular(8);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
+      child: Row(
+        children: [
+          place('Podcasts', Icons.podcasts_rounded,
+              const BorderRadius.horizontal(left: full, right: edge),
+              () => AppNavigation.push(context, const PodcastPage(), name: AppNavigation.podcastTag)),
+          const SizedBox(width: 4),
+          place('Radio', Icons.radio_rounded, const BorderRadius.all(edge),
+              () => AppNavigation.push(context, const RadioPage(), name: AppNavigation.radioTag)),
+          const SizedBox(width: 4),
+          place('Audiobooks', Icons.menu_book_rounded,
+              const BorderRadius.horizontal(left: edge, right: full),
+              () => AppNavigation.push(context, const AudiobooksPage(),
+                  name: AppNavigation.audiobooksTag)),
+        ],
       ),
     );
   }
@@ -726,7 +719,16 @@ class _HomePageState extends ConsumerState<HomePage> with TickerProviderStateMix
       pool.add(s);
     }
 
+    // What the listener came back to: a song autoplay put on in the
+    // background counts once it is chosen, liked or played again (see
+    // AutoplayHeard).
+    final liked = ref.read(libraryProvider).likedSongIds;
+    bool onlyAutoplayed(Song s) =>
+        AutoplayHeard.contains(s.id) &&
+        !liked.contains(s.id) &&
+        (intel.playCounts[s.id] ?? 0) < 2;
     for (final s in recents) {
+      if (onlyAutoplayed(s)) continue;
       addCandidate(s);
       if (pool.length >= 8) break;
     }
@@ -958,201 +960,134 @@ class _HomePageState extends ConsumerState<HomePage> with TickerProviderStateMix
           }).toList();
 
     final entries = _buildMosaicEntries(recents, live);
-    if (entries.isEmpty) return const SizedBox.shrink();
-
-    // Asked over the entries that were actually EMITTED, not over the library:
-    // a song tile should only stand down for a collection tile the user can
-    // see. Narrowed to a bool by select(), so this rebuilds when the answer
-    // flips rather than on every position tick.
-    final claimed = ref.watch(playerProvider.select((ps) => entries.any(
-        (e) => (e.isAlbum || e.isPlaylist) && _collectionIsPlaying(ps, e))));
-
-    // ≤6 entries (fresh installs): the original static grid — no pager, no dots.
-    if (entries.length <= 6) {
-      return Padding(
-        padding: const EdgeInsets.fromLTRB(20, 16, 20, 0),
-        child: _buildMosaicPage(entries, claimed),
-      );
-    }
-
-    final pageCount = (entries.length / 6).ceil();
-    final themeColor = ref.read(themeProvider);
-    // Tallest page: 3 rows × 56 + 2 × 10 spacing. Fixed so swiping between a
-    // full and a partial page never shifts the layout; short pages top-align.
-    const pageHeight = 3 * 56.0 + 2 * 10.0;
-
-    return Column(
-      children: [
-        Padding(
-          padding: const EdgeInsets.only(top: 16),
-          child: SizedBox(
-            height: pageHeight,
-            child: PageView.builder(
-              controller: _ctrl('mosaic'),
-              itemCount: pageCount,
-              onPageChanged: (p) => _page('mosaic').value = p,
-              itemBuilder: (context, pageIdx) {
-                final start = pageIdx * 6;
-                final end = (start + 6).clamp(0, entries.length);
-                return Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 20),
-                  child: _buildMosaicPage(entries.sublist(start, end), claimed),
-                );
-              },
-            ),
-          ),
-        ),
-        if (pageCount > 1)
-          ValueListenableBuilder<int>(
-            valueListenable: _page('mosaic'),
-            builder: (_, cur, __) => Padding(
-              padding: const EdgeInsets.only(top: 4),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: List.generate(
-                  pageCount,
-                  (i) => AnimatedContainer(
-                    duration: const Duration(milliseconds: 220),
-                    margin: const EdgeInsets.symmetric(horizontal: 3),
-                    width: cur == i ? 18 : 6,
-                    height: 6,
-                    decoration: BoxDecoration(
-                      color: cur == i ? themeColor : Colors.white24,
-                      borderRadius: BorderRadius.circular(3),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-      ],
-    );
-  }
-
-  // One 2×3 grid page of the mosaic — shared by the static (≤6) layout and
-  // every pager page so the tiles and tap wiring stay identical.
-  Widget _buildMosaicPage(
-      List<_MosaicEntry> entries, bool collectionClaimsPlayback) {
-    final notifier = ref.read(playerProvider.notifier);
-    return GridView.builder(
-      shrinkWrap: true,
-      physics: const NeverScrollableScrollPhysics(),
-      padding: EdgeInsets.zero,
-      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: 2,
-        mainAxisExtent: 56,
-        crossAxisSpacing: 10,
-        mainAxisSpacing: 10,
-      ),
-      itemCount: entries.length,
-      itemBuilder: (context, i) {
-        final entry = entries[i];
-        return _MosaicTile(
-          entry: entry,
-          collectionClaimsPlayback: collectionClaimsPlayback,
-          onTap: () {
-            if (entry.isAlbum) {
-              HapticService.light();
-              AppNavigation.push(
-                context,
-                AlbumPage(
-                  album: entry.album!,
-                  artistName: entry.artistName,
-                  fallbackTrack: entry.seed,
-                ),
-                name: AppNavigation.albumTag(entry.album!),
-              );
-            } else if (entry.isPlaylist) {
-              HapticService.light();
-              // Reopen the EXACT original playlist it was played from — an
-              // external browse id, or a library playlist re-resolved by title.
-              final p = entry.playlist!;
-              AppNavigation.push(
-                context,
-                p.externalId != null
-                    ? PlaylistPage(
-                        externalId: p.externalId,
-                        externalTitle: p.title,
-                        externalImage: p.image,
-                        externalSubtitle: p.subtitle,
-                      )
-                    : PlaylistPage(
-                        libraryPlaylist: LibraryItem(
-                          title: p.libraryTitle ?? p.title,
-                          subtitle: p.subtitle,
-                          image: p.image,
-                          dateAdded: DateTime.now(),
-                        ),
-                      ),
-                name: AppNavigation.playlistTag(
-                    p.externalId ?? p.libraryTitle ?? p.title),
-              );
-            } else {
-              notifier.playSong(entry.song!, source: 'Home');
-            }
-          },
-        );
-      },
-    );
-  }
-
-  // Quick actions
-  Widget _buildQuickActions(BuildContext context) {
-    // Four equal cells, each a glyph over a label, so every label fits at a
-    // quarter of the row width. The die is marked only by an accent-coloured
-    // glyph, so it doesn't outshine the three destinations.
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 18, 20, 0),
-      child: Row(
+    // A phone shows them as Flow's "Listen again": a shelf of cards, led by
+    // the Surprise card (a random pick).
+    {
+      final computer = DesktopShell.computer(context);
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Expanded(
-            child: _QuickAction(
-              icon: Icons.podcasts_rounded,
-              label: 'Podcasts',
-              onTap: () => AppNavigation.push(context, const PodcastPage(),
-                  name: AppNavigation.podcastTag),
-            ),
-          ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: _QuickAction(
-              icon: Icons.radio_rounded,
-              // Shortened from "Live Radio" so the label fits; the page title and glyph
-              // already say it.
-              label: 'Radio',
-              onTap: () => AppNavigation.push(context, const RadioPage(),
-                  name: AppNavigation.radioTag),
-            ),
-          ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: _QuickAction(
-              icon: Icons.menu_book_rounded,
-              label: 'Audiobooks',
-              onTap: () => AppNavigation.push(context, const AudiobooksPage(),
-                  name: AppNavigation.audiobooksTag),
-            ),
-          ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: AnimatedBuilder(
-              animation: _dieCtrl,
-              builder: (_, child) => Transform.scale(
-                scale: _dieScale.value,
-                child: Transform.rotate(angle: _dieRotation.value, child: child),
-              ),
-              child: _QuickAction(
-                icon: Icons.casino_rounded,
-                label: 'Surprise',
-                accent: true,
-                onTap: _rollDie,
-              ),
+          _sectionHeader('Listen again'),
+          DesktopHorizontalRail(
+            height: computer ? _kCardRailHeight + 18 : _kCardRailHeight,
+            builder: (context, ctrl) => ListView.builder(
+              controller: ctrl,
+              scrollDirection: Axis.horizontal,
+              clipBehavior: computer ? Clip.none : Clip.hardEdge,
+              padding: EdgeInsets.fromLTRB(16, computer ? 10 : 0, 16, computer ? 8 : 0),
+              physics: const BouncingScrollPhysics(),
+              itemCount: entries.length + 1,
+              itemBuilder: (context, i) => i == 0
+                  ? _surpriseCard()
+                  : _ListenAgainCard(
+                      entry: entries[i - 1], onTap: () => _openMosaicEntry(entries[i - 1])),
             ),
           ),
         ],
+      );
+    }
+  }
+
+
+  /// The Surprise card: shaped like a song card, a die on the accent's
+  /// container colour; a tap rolls it and plays something random.
+  Widget _surpriseCard() {
+    final tones = AccentTones.of(ref.read(themeProvider));
+    const art = 136.0;
+    return Container(
+      width: art,
+      margin: const EdgeInsets.only(right: 12),
+      child: DesktopHover(
+        builder: (context, hovered) => Semantics(
+          button: true,
+          label: 'Surprise me',
+          child: GestureDetector(
+            onTap: _rollDie,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                StreamexArtworkHover(
+                  hovered: hovered,
+                  borderRadius: ListeningPolicy.roundArtwork(16),
+                  width: art,
+                  height: art,
+                  artwork: Container(
+                    width: art,
+                    height: art,
+                    color: tones.primaryContainer,
+                    child: AnimatedBuilder(
+                      animation: _dieCtrl,
+                      builder: (_, child) => Transform.scale(
+                        scale: _dieScale.value,
+                        child: Transform.rotate(angle: _dieRotation.value, child: child),
+                      ),
+                      child: Icon(Icons.casino_rounded, color: tones.onPrimaryContainer, size: 56),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                const Text('Surprise me',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(color: Colors.white, fontSize: AuvyTokens.fontLg)),
+                const SizedBox(height: 2),
+                const Text('Something random',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(color: AuvyTokens.textSecondary, fontSize: AuvyTokens.fontMd)),
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }
+
+  /// Opens what a "Jump back in" entry stands for: an album page, the exact
+  /// playlist it was played from, or the song itself.
+  void _openMosaicEntry(_MosaicEntry entry) {
+    final notifier = ref.read(playerProvider.notifier);
+    if (entry.isAlbum) {
+      HapticService.light();
+      AppNavigation.push(
+        context,
+        AlbumPage(
+          album: entry.album!,
+          artistName: entry.artistName,
+          fallbackTrack: entry.seed,
+        ),
+        name: AppNavigation.albumTag(entry.album!),
+      );
+    } else if (entry.isPlaylist) {
+      HapticService.light();
+      // Reopen the EXACT original playlist it was played from — an
+      // external browse id, or a library playlist re-resolved by title.
+      final p = entry.playlist!;
+      AppNavigation.push(
+        context,
+        p.externalId != null
+            ? PlaylistPage(
+                externalId: p.externalId,
+                externalTitle: p.title,
+                externalImage: p.image,
+                externalSubtitle: p.subtitle,
+              )
+            : PlaylistPage(
+                libraryPlaylist: LibraryItem(
+                  title: p.libraryTitle ?? p.title,
+                  subtitle: p.subtitle,
+                  image: p.image,
+                  dateAdded: DateTime.now(),
+                ),
+              ),
+        name: AppNavigation.playlistTag(
+            p.externalId ?? p.libraryTitle ?? p.title),
+      );
+    } else {
+      notifier.playSong(entry.song!, source: 'Home');
+    }
+  }
+
 
   // Discovery feed: sections from the provider (fetchNextSection, moods,
   // curated mixes).
@@ -1185,6 +1120,13 @@ class _HomePageState extends ConsumerState<HomePage> with TickerProviderStateMix
   /// Both the header and the artist tap handler ([_handleTitleTap]) read this
   /// table, so a new shelf format can't be handled by one and missed by the
   /// other (which makes every artist tap fail with "Artist not found").
+  /// The feed's kickers a phone still shows above a title: they say whose
+  /// music a shelf is ("More from", "Best of"), which the title alone does not.
+  static const Set<String> _feedKickers = {
+    'For you', 'Best of', 'Your mix', 'Explore', 'More from', 'Daily mix',
+    'Right now', 'Charts', 'New releases',
+  };
+
   static const Map<String, String> _kSectionPrefixes = {
     'For You: ': 'For you',
     'Best of ': 'Best of',
@@ -1216,66 +1158,142 @@ class _HomePageState extends ConsumerState<HomePage> with TickerProviderStateMix
     return (raw, 'Curated for you');
   }
 
-  // Horizontal card rail
-  Widget _buildCardRail(String title, String subtitle, List<Song> songs, {VoidCallback? onHeaderTap}) {
+  /// The most played songs as three rows of compact tiles that scroll
+  /// sideways, led by a tile that shuffles them all (after Flow's speed dial).
+  Widget _buildSpeedDial(List<Song> songs) {
     if (songs.isEmpty) return const SizedBox.shrink();
     final notifier = ref.read(playerProvider.notifier);
+    final themeColor = ref.watch(themeProvider);
+    const rowHeight = 64.0, gap = 8.0;
+    final tiles = songs.take(17).toList();
+    // Two tiles across on a phone, more in a wide window; the next column
+    // peeks in so the row reads as scrollable.
+    final width = MediaQuery.sizeOf(context).width;
+    final columns = (width / 300).floor().clamp(2, 4);
+    // Up to three rows, but only as many as the tiles fill across: a short
+    // history lies in one row instead of leaving empty rows below it.
+    final rows = ((tiles.length + 1) / columns).ceil().clamp(1, 3);
+    final cell = (width - 32 - gap * columns) / columns - 12 / columns;
 
+    final computer = DesktopShell.computer(context);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Padding(
-          padding: const EdgeInsets.fromLTRB(20, 28, 20, 12),
-          child: GestureDetector(
-            onTap: onHeaderTap,
-            behavior: HitTestBehavior.opaque,
-            child: Row(
-              children: [
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(subtitle.toUpperCase(),
-                          style: TextStyle(
-                              color: Colors.white.withOpacity(0.66),
-                              fontSize: 11,
-                              fontWeight: FontWeight.w700,
-                              letterSpacing: 1.1)),
-                      const SizedBox(height: 3),
-                      Text(title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                              color: Colors.white,
-                              fontSize: 21,
-                              fontWeight: FontWeight.bold,
-                              letterSpacing: -0.3)),
-                    ],
-                  ),
-                ),
-                if (onHeaderTap != null)
-                  Icon(Icons.chevron_right_rounded, color: Colors.white.withOpacity(0.35), size: 24),
-              ],
-            ),
-          ),
-        ),
-        SizedBox(
-          // 132 art + 8 + 2 gaps + two text lines; extra slack for device font
-          // metrics (Samsung renders the pair 1px taller than stock).
-          height: 186,
-          child: ListView.builder(
+        _sectionHeader('Speed dial'),
+        DesktopHorizontalRail(
+          height: rowHeight * rows + gap * (rows - 1) + (computer ? 16 : 0),
+          arrowVerticalAlignment: 0.0,
+          builder: (context, ctrl) => GridView.builder(
+            controller: ctrl,
             scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.symmetric(horizontal: 20),
+            clipBehavior: computer ? Clip.none : Clip.hardEdge,
+            padding: EdgeInsets.fromLTRB(16, computer ? 8 : 0, 16, computer ? 8 : 0),
             physics: const BouncingScrollPhysics(),
-            itemCount: songs.length,
-            itemBuilder: (context, i) => _HomeSongTile(
-              song: songs[i],
-              onTap: () => notifier.playSong(songs[i], source: 'Home'),
+            gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+              crossAxisCount: rows,
+              mainAxisExtent: cell,
+              mainAxisSpacing: gap,
+              crossAxisSpacing: gap,
             ),
+            itemCount: tiles.length + 1,
+            itemBuilder: (context, i) {
+              if (i == 0) {
+                return _SpeedDialShuffle(
+                  accent: themeColor,
+                  onTap: () {
+                    HapticService.medium();
+                    final shuffled = songs.toList()..shuffle();
+                    notifier.playSong(shuffled.first,
+                        newQueue: shuffled, source: 'Home', locationName: 'Speed Dial');
+                  },
+                );
+              }
+              final song = tiles[i - 1];
+              return _SpeedDialTile(
+                song: song,
+                onTap: () => notifier.playSong(song, source: 'Home'),
+              );
+            },
           ),
         ),
       ],
     );
+  }
+
+  /// A phone's section header, Flow's: the title alone at 22, an optional
+  /// small line above it, an optional action at the end.
+  Widget _sectionHeader(String title, {String kicker = '', Widget? trailing, VoidCallback? onTap}) {
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 22, 12, 10),
+      child: Semantics(
+        button: onTap != null,
+        label: title,
+        child: GestureDetector(
+          onTap: onTap,
+          behavior: HitTestBehavior.opaque,
+          child: Row(
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (kicker.isNotEmpty) ...[
+                      Text(kicker,
+                          style: const TextStyle(
+                              color: AuvyTokens.textSecondary, fontSize: AuvyTokens.fontSm)),
+                      const SizedBox(height: 2),
+                    ],
+                    Text(title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            color: AuvyTokens.textPrimary,
+                            fontSize: 22,
+                            fontWeight: FontWeight.w500)),
+                  ],
+                ),
+              ),
+              if (trailing != null) trailing,
+              if (onTap != null && trailing == null)
+                const Icon(Icons.arrow_forward_rounded, color: AuvyTokens.textPrimary, size: 24),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  // Horizontal card rail
+  Widget _buildCardRail(String title, String subtitle, List<Song> songs, {VoidCallback? onHeaderTap}) {
+    if (songs.isEmpty) return const SizedBox.shrink();
+    final notifier = ref.read(playerProvider.notifier);
+    {
+      final computer = DesktopShell.computer(context);
+      // Flow's shelf: the title, then square cards.
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _sectionHeader(title,
+              kicker: _feedKickers.contains(subtitle) ? subtitle : '', onTap: onHeaderTap),
+          DesktopHorizontalRail(
+            height: computer ? _kCardRailHeight + 18 : _kCardRailHeight,
+            builder: (context, ctrl) => ListView.builder(
+              controller: ctrl,
+              scrollDirection: Axis.horizontal,
+              clipBehavior: computer ? Clip.none : Clip.hardEdge,
+              padding: EdgeInsets.fromLTRB(16, computer ? 10 : 0, 16, computer ? 8 : 0),
+              physics: const BouncingScrollPhysics(),
+              itemCount: songs.length,
+              itemBuilder: (context, i) => _HomeSongTile(
+                song: songs[i],
+                onTap: () => notifier.playSong(songs[i], source: 'Home'),
+              ),
+            ),
+          ),
+        ],
+      );
+    }
+
   }
 
   // SKELETONS (cold start / feed loading)
@@ -1287,9 +1305,9 @@ class _HomePageState extends ConsumerState<HomePage> with TickerProviderStateMix
           padding: const EdgeInsets.only(bottom: 10),
           child: Row(
             children: const [
-              Expanded(child: SkeletonLoader(width: double.infinity, height: 56, borderRadius: 10)),
+              Expanded(child: SkeletonLoader(width: double.infinity, height: 64, borderRadius: 14)),
               SizedBox(width: 10),
-              Expanded(child: SkeletonLoader(width: double.infinity, height: 56, borderRadius: 10)),
+              Expanded(child: SkeletonLoader(width: double.infinity, height: 64, borderRadius: 14)),
             ],
           ),
         )),
@@ -1298,6 +1316,9 @@ class _HomePageState extends ConsumerState<HomePage> with TickerProviderStateMix
   }
 
   Widget _buildRailSkeleton() {
+    // The rail's own sizes (see _buildCardRail), so the feed doesn't jump when
+    // it arrives.
+    final art = 156.0;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -1306,15 +1327,15 @@ class _HomePageState extends ConsumerState<HomePage> with TickerProviderStateMix
           child: SkeletonLoader(width: 160, height: 20, borderRadius: 6),
         ),
         SizedBox(
-          height: 186,
+          height: 212,
           child: ListView.builder(
             scrollDirection: Axis.horizontal,
             padding: const EdgeInsets.symmetric(horizontal: 20),
             physics: const NeverScrollableScrollPhysics(),
             itemCount: 4,
-            itemBuilder: (_, __) => const Padding(
-              padding: EdgeInsets.only(right: 14),
-              child: SkeletonLoader(width: 132, height: 132, borderRadius: 14),
+            itemBuilder: (_, __) => Padding(
+              padding: const EdgeInsets.only(right: 14),
+              child: SkeletonLoader(width: art, height: art, borderRadius: 14),
             ),
           ),
         ),
@@ -1326,46 +1347,6 @@ class _HomePageState extends ConsumerState<HomePage> with TickerProviderStateMix
 
 enum _MosaicKind { song, album, playlist }
 
-/// Whether [entry] is the collection playback is coming FROM.
-///
-/// Shared by the tile (to light itself) and the grid (to know whether any
-/// collection already claims the playback, so a member song's tile can stand
-/// down). One predicate keeps the two from disagreeing.
-bool _collectionIsPlaying(PlayerState ps, _MosaicEntry entry) {
-  if (!ps.isPlaying || ps.currentSong == null) return false;
-
-  // Origin, not membership: a collection tile is lit because playback started
-  // from it, not because the current track happens to belong to it. Once
-  // playback rolls into autoplay ("Recommended") or an automatic jump
-  // ("Discovery"), the collection is no longer the origin (see
-  // player_playback.dart).
-  if (ps.playbackSource == 'Recommended' || ps.playbackSource == 'Discovery') {
-    return false;
-  }
-
-  if (entry.isAlbum) {
-    // The album must be the CONTEXT, not merely the track's album tag. That tag
-    // matches whenever any track from the album plays, including one reached
-    // from a playlist or a recommendation — the same false claim in a different
-    // disguise.
-    final t = entry.album!.title.trim().toLowerCase();
-    return ps.contextType == 'album' &&
-        (ps.contextTitle?.trim().toLowerCase() == t ||
-            // Older sessions recorded no contextTitle for albums; fall back to
-            // the track's album tag rather than losing the highlight entirely
-            // for anyone mid-session on an upgrade.
-            (ps.contextTitle == null &&
-                ps.currentSong!.albumTitle.trim().toLowerCase() == t));
-  }
-  if (entry.isPlaylist) {
-    final p = entry.playlist!;
-    return ps.contextType == 'playlist' &&
-        ps.contextTitle != null &&
-        (ps.contextTitle == p.title ||
-            (p.libraryTitle != null && ps.contextTitle == p.libraryTitle));
-  }
-  return false;
-}
 
 /// A mosaic tile's cover, with a user-chosen override applied.
 ///
@@ -1448,156 +1429,8 @@ class _MosaicEntry {
   }
 }
 
-// Compact "Jump Back In" mosaic tile — image + bold title on a translucent
-// card. Cheap: one image, no blur, select-based playing state. Album entries
-// carry an "ALBUM" caption and highlight while any of their tracks plays.
-class _MosaicTile extends ConsumerWidget {
-  final _MosaicEntry entry;
-  final VoidCallback onTap;
 
-  /// True when some album or playlist tile in this mosaic is the origin of
-  /// what is playing, so a member song's tile must not claim it as well.
-  final bool collectionClaimsPlayback;
-
-  const _MosaicTile({
-    required this.entry,
-    required this.onTap,
-    required this.collectionClaimsPlayback,
-  });
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    // Song entries: show the audio track's square cover + clean title once
-    // resolved; playback still targets the original row so queue logic is
-    // unchanged. Album/playlist entries are left unchanged (display == null).
-    final Song? display =
-        entry.isSong ? conformedForDisplay(ref, entry.song!) : null;
-    final bool isThisPlaying = ref.watch(playerProvider.select((ps) {
-      if (!ps.isPlaying || ps.currentSong == null) return false;
-      if (entry.isAlbum || entry.isPlaylist) {
-        return _collectionIsPlaying(ps, entry);
-      }
-
-      // Only one tile may claim the playback. When a collection tile is lit for
-      // this playback, the song tile stands down, since the collection is what
-      // you'd tap to get back to it. (Albums already fold their songs into one
-      // tile; playlists can't, because a recent playlist has no track list.)
-      //
-      // Only then: a track reached by autoplay has no claiming collection, so its
-      // own tile keeps the equalizer.
-      if (collectionClaimsPlayback) return false;
-
-      // Identity, not the raw id — the same recording carries different ids in
-      // different places (see isSameTrack).
-      //
-      // requireArtist: a mosaic entry can be a radio station or a playlist stored
-      // AS a song, so a collection named after a track would otherwise light up
-      // whenever that track played — two tiles both claiming to be what is on.
-      final row = display ?? entry.song!;
-      return isSameTrack(
-        playingId: ps.currentSong!.id,
-        playingTitle: ps.currentSong!.title,
-        playingArtist: ps.currentSong!.displayArtist,
-        rowId: entry.song!.id,
-        rowAltId: row.id,
-        rowTitle: row.title,
-        rowArtist: row.displayArtist,
-        requireArtist: true,
-      );
-    }));
-    final themeColor = isThisPlaying ? ref.watch(themeProvider) : null;
-
-    // The hold is CHARGED rather than silent. See HoldToOpen. It wraps the
-    // gesture detector rather than replacing it, so onTap keeps behaving as it
-    // did; HoldToOpen uses a raw Listener and claims no gesture.
-    return HoldToOpen(
-      borderRadius:
-          BorderRadius.circular(ListeningPolicy.roundArtwork(10)),
-      // Only single-song tiles get the track menu; album/playlist tiles
-      // open/resume the collection instead, so they arm nothing.
-      onHold: entry.isSong
-          ? () => ContentMenus.showSongMenu(context, entry.song!, ref)
-          : null,
-      child: GestureDetector(
-      onTap: onTap,
-      child: Container(
-        decoration: BoxDecoration(
-          color: Colors.white.withOpacity(0.07),
-          borderRadius: BorderRadius.circular(ListeningPolicy.roundArtwork(10)),
-        ),
-        clipBehavior: Clip.antiAlias,
-        child: Row(
-          children: [
-            // Collection tiles resolve their cover through [_entryImage], which watches
-            // the cover override for this tile only, so a newly chosen cover appears
-            // without a reload and without any request.
-            AuvyImage(
-                path: display?.image ?? _entryImage(ref, entry),
-                width: 56,
-                height: 56,
-                fit: BoxFit.cover),
-            const SizedBox(width: 10),
-            Expanded(
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    display?.title ?? entry.title,
-                    maxLines: entry.isSong ? 2 : 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: isThisPlaying ? themeColor : Colors.white,
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w700,
-                      height: 1.15,
-                    ),
-                  ),
-                  // Type caption so a collection is never mislabelled: a real
-                  // album says ALBUM; a title-only bundle says PLAYLIST.
-                  if (entry.isAlbum || entry.isPlaylist) ...[
-                    const SizedBox(height: 2),
-                    Row(
-                      children: [
-                        Icon(
-                          entry.isAlbum ? Icons.album_rounded : Icons.queue_music_rounded,
-                          size: 9,
-                          color: Colors.white.withOpacity(0.4),
-                        ),
-                        const SizedBox(width: 3),
-                        Text(
-                          entry.isAlbum ? 'ALBUM' : 'PLAYLIST',
-                          style: TextStyle(
-                            color: Colors.white.withOpacity(0.66),
-                            fontSize: 8.5,
-                            fontWeight: FontWeight.w800,
-                            letterSpacing: 1.0,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ],
-                ],
-              ),
-            ),
-            // The equalizer means "this is the audio", so only a song tile shows it. A
-            // lit collection tile shows an accent-coloured title instead, meaning
-            // "playing from here".
-            if (isThisPlaying && entry.isSong)
-              const Padding(
-                padding: EdgeInsets.only(right: 8),
-                child: PlayingEqualizer(size: 10),
-              )
-            else
-              const SizedBox(width: 8),
-          ],
-        ),
-      ),
-    ));
-  }
-}
-
-// Discovery-rail card: 132px artwork, title + artist. Select-based playing
+// Discovery-rail card: 156px artwork, title + artist. Select-based playing
 // state so a card only rebuilds when ITS song starts/stops.
 class _HomeSongTile extends ConsumerWidget {
   final Song song;
@@ -1609,35 +1442,57 @@ class _HomeSongTile extends ConsumerWidget {
     // Show the audio track's square cover + clean title once resolved; playback
     // still targets the original row (onTap) so queue logic is unchanged.
     final display = conformedForDisplay(ref, song);
+    final isCurrent = watchIsCurrentRow(
+      ref,
+      rowId: song.id,
+      altId: display.id,
+      title: display.title,
+      artist: song.displayArtist,
+      duration: song.duration,
+    );
+    final isPlaying = isCurrent && ref.watch(playerProvider.select((p) => p.isPlaying));
+    // In the computer layout the covers are larger, the size of the shelves
+    // in Liner and Cider; on a phone 156.
+    final art = 136.0;
 
     return Container(
-      width: 132,
+      width: art,
       margin: const EdgeInsets.only(right: 14),
-      child: HoldToOpen(
-        borderRadius: BorderRadius.circular(ListeningPolicy.roundArtwork(10)),
-        onHold: () => ContentMenus.showSongMenu(context, song, ref),
-        child: GestureDetector(
-        onTap: onTap,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            ClipRRect(
-              borderRadius: BorderRadius.circular(ListeningPolicy.roundArtwork(14)),
-              child: Stack(
-                children: [
-                  AuvyImage(path: display.image, width: 132, height: 132, fit: BoxFit.cover),
-                  NowPlayingArtOverlay(
-                      rowId: song.id,
-                      altId: display.id,
-                      title: display.title,
-                      artist: song.displayArtist,
-                      duration: song.duration,
-                      size: 132,
-                      borderRadius: 0,
-                      barSize: 16),
-                ],
-              ),
-            ),
+      child: DesktopHover(
+        builder: (context, hovered) => HoldToOpen(
+          borderRadius: BorderRadius.circular(ListeningPolicy.roundArtwork(14)),
+          onHold: () => ContentMenus.showSongMenu(context, song, ref),
+          child: GestureDetector(
+            onTap: () {
+              if (isCurrent && DesktopShell.computer(context)) {
+                ref.read(playerProvider.notifier).togglePlay();
+                return;
+              }
+              onTap();
+            },
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                StreamexArtworkHover(
+                  hovered: hovered,
+                  borderRadius: ListeningPolicy.roundArtwork(16),
+                  width: art,
+                  height: art,
+                  showPlayOverlay: true,
+                  isPlaying: isPlaying,
+                  artwork: AuvyImage(path: display.image, width: art, height: art, fit: BoxFit.cover),
+                  overlay: DesktopShell.computer(context)
+                      ? null
+                      : NowPlayingArtOverlay(
+                          rowId: song.id,
+                          altId: display.id,
+                          title: display.title,
+                          artist: song.displayArtist,
+                          duration: song.duration,
+                          size: art,
+                          borderRadius: 0,
+                          barSize: 16),
+                ),
             const SizedBox(height: 8),
             NowPlayingTitle(
               title: display.title,
@@ -1645,7 +1500,10 @@ class _HomeSongTile extends ConsumerWidget {
               altId: display.id,
               artist: song.displayArtist,
               duration: song.duration,
-              style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600, fontSize: 13),
+              style: TextStyle(
+                  color: Colors.white,
+                  fontWeight: FontWeight.w400,
+                  fontSize: AuvyTokens.fontLg),
             ),
             const SizedBox(height: 2),
             // Flexible so oversized system font scales compress instead of
@@ -1654,150 +1512,318 @@ class _HomeSongTile extends ConsumerWidget {
               child: ExplicitArtistLine(
                 isExplicit: song.isExplicit == true,
                 text: song.displayArtist,
-                style: TextStyle(color: Colors.white.withOpacity(0.72), fontSize: 11.5),
+                style: TextStyle(
+                    color: Colors.white.withOpacity(0.72),
+                    fontSize: AuvyTokens.fontMd),
                 badgeSize: 11,
               ),
             ),
           ],
         ),
-      )),
+      ))),
     );
   }
 }
 
-class _TrackListTile extends ConsumerWidget {
-  final Song song;
+/// A phone's shelf height: a 136 card, its gap and two lines of text, with
+/// slack for device font metrics.
+const double _kCardRailHeight = 196;
+
+/// A "Listen again" card: the entry's cover, its name, and what it is.
+class _ListenAgainCard extends ConsumerWidget {
+  const _ListenAgainCard({required this.entry, required this.onTap});
+  final _MosaicEntry entry;
   final VoidCallback onTap;
-  const _TrackListTile({required this.song, required this.onTap});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    // Show the audio track's square cover + clean title once resolved; playback
-    // still targets the original row (onTap) so queue logic is unchanged.
-    final display = conformedForDisplay(ref, song);
-
-    // Press-and-hold opens the song options menu (replaces the ⋮ button), and
-    // the hold is visible while it charges. See HoldToOpen. This InkWell's own
-    // ripple is the hold animation every other tile copies, so it draws none.
-    return HoldToOpen(
-      borderRadius: BorderRadius.circular(10),
-      ripple: false,
-      onHold: () => ContentMenus.showSongMenu(context, song, ref),
-      child: InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(10),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 6),
-        child: Row(
-          children: [
-            ClipRRect(
-              borderRadius: BorderRadius.circular(ListeningPolicy.roundArtwork(8)),
-              child: Stack(children: [
-                AuvyImage(
-                    path: display.image,
-                    width: densityNow.artwork(48),
-                    height: densityNow.artwork(48),
+    final Song? display = entry.isSong ? conformedForDisplay(ref, entry.song!) : null;
+    final bool isCurrent = entry.isSong &&
+        watchIsCurrentRow(
+          ref,
+          rowId: entry.song!.id,
+          altId: display?.id,
+          title: display?.title ?? entry.song!.title,
+          artist: entry.song!.displayArtist,
+          duration: entry.song!.duration,
+        );
+    final bool isPlaying =
+        isCurrent && ref.watch(playerProvider.select((p) => p.isPlaying));
+    const art = 136.0;
+    final kind = entry.isAlbum
+        ? 'Album'
+        : entry.isPlaylist
+            ? 'Playlist'
+            : (entry.song?.displayArtist ?? '');
+    return Container(
+      width: art,
+      margin: const EdgeInsets.only(right: 12),
+      child: DesktopHover(
+        builder: (context, hovered) => GestureDetector(
+          onTap: () {
+            HapticService.light();
+            if (isCurrent && DesktopShell.computer(context)) {
+              ref.read(playerProvider.notifier).togglePlay();
+              return;
+            }
+            onTap();
+          },
+          onLongPress: entry.isSong
+              ? () => ContentMenus.showSongMenu(context, entry.song!, ref)
+              : null,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              StreamexArtworkHover(
+                hovered: hovered,
+                borderRadius: ListeningPolicy.roundArtwork(16),
+                width: art,
+                height: art,
+                showPlayOverlay: entry.isSong,
+                isPlaying: isPlaying,
+                artwork: AuvyImage(
+                    path: display?.image ?? _entryImage(ref, entry),
+                    width: art,
+                    height: art,
                     fit: BoxFit.cover),
-                NowPlayingArtOverlay(
-                    rowId: song.id,
-                    altId: display.id,
-                    title: display.title,
-                    artist: song.displayArtist,
-                    duration: song.duration,
-                    borderRadius: 0,
-                    barSize: 12),
-              ]),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  NowPlayingTitle(
-                      title: display.title,
-                      rowId: song.id,
-                      altId: display.id,
-                      artist: song.displayArtist,
-                      duration: song.duration,
-                      style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 14,
-                          fontWeight: FontWeight.w600)),
-                  ExplicitArtistLine(
-                    isExplicit: song.isExplicit == true,
-                    text: song.displayArtist,
-                    style: TextStyle(
-                        color: Colors.white.withOpacity(0.72), fontSize: 12),
-                    badgeSize: 11,
-                  ),
-                ],
+                overlay: (entry.isSong && !DesktopShell.computer(context))
+                    ? NowPlayingArtOverlay(
+                        rowId: entry.song!.id,
+                        altId: display?.id,
+                        title: display?.title ?? entry.song!.title,
+                        artist: entry.song!.displayArtist,
+                        duration: entry.song!.duration,
+                        size: art,
+                        borderRadius: 0,
+                        barSize: 16,
+                      )
+                    : null,
               ),
-            ),
-          ],
+              const SizedBox(height: 8),
+              if (entry.isSong)
+                NowPlayingTitle(
+                  title: display?.title ?? entry.title,
+                  rowId: entry.song!.id,
+                  altId: display?.id,
+                  artist: entry.song!.displayArtist,
+                  duration: entry.song!.duration,
+                  style: const TextStyle(color: Colors.white, fontSize: AuvyTokens.fontLg),
+                )
+              else
+                Text(display?.title ?? entry.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(color: Colors.white, fontSize: AuvyTokens.fontLg)),
+              const SizedBox(height: 2),
+              Text(kind,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                      color: AuvyTokens.textSecondary, fontSize: AuvyTokens.fontMd)),
+            ],
+          ),
         ),
       ),
-    ));
+    );
   }
 }
-/// One cell of the home quick-actions row (Podcasts, Radio, Audiobooks,
-/// Surprise): a tinted glyph over a small label, kept quiet so it doesn't
-/// outshine the feed below.
-///
-/// [accent] marks the one action among the destinations (the die) by
-/// colouring its glyph only.
-class _QuickAction extends ConsumerWidget {
-  final IconData icon;
-  final String label;
-  final VoidCallback onTap;
-  final bool accent;
 
-  const _QuickAction({
-    required this.icon,
-    required this.label,
-    required this.onTap,
-    this.accent = false,
-  });
+/// The artists the listener follows, as Flow's artist shelf: round, softly
+/// scalloped portraits with the name under each. Nothing when none are
+/// followed.
+/// Home's New releases: what artists the listener follows have put out
+/// lately, newest first, from What's New (which also notifies about them).
+/// Unseen ones carry a dot; the title opens What's New.
+class _NewReleasesShelf extends ConsumerWidget {
+  const _NewReleasesShelf();
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final themeColor = ref.watch(themeProvider);
-    return Semantics(
-      label: label,
-      button: true,
-      child: GestureDetector(
-        onTap: () {
-          HapticService.light();
-          onTap();
-        },
-        behavior: HitTestBehavior.opaque,
-        child: Container(
-          height: 62,
-          padding: const EdgeInsets.symmetric(horizontal: 4),
-          decoration: BoxDecoration(
-            // ONE treatment, not two. Fill AND border on a low-emphasis control
-            // draws twice the attention it has earned.
-            color: Colors.white.withValues(alpha: 0.05),
-            borderRadius: BorderRadius.circular(14),
+    final s = ref.watch(whatsNewProvider);
+    final now = DateTime.now();
+    final releases = [
+      for (final i in s.items)
+        if (i.kind == WhatsNewKind.release && !i.isUpcoming(now)) i
+    ]..sort((a, b) => b.dateMs.compareTo(a.dateMs));
+    if (releases.isEmpty) return const SizedBox.shrink();
+    return HubRail(
+      title: 'New releases',
+      accent: ref.watch(themeProvider),
+      // Opens every release's tracks as one list, as a mix opens.
+      onSeeAll: () => AppNavigation.push(
+          context, NewReleasesPage(releases: releases.take(12).toList()),
+          name: 'new-releases'),
+      items: [
+        for (final r in releases.take(12))
+          HubRailItem(
+            art: hubArt(r.image),
+            title: r.title,
+            subtitle: '${r.source} • ${r.label}',
+            dot: !s.seen.contains(r.key),
+            onTap: () => openWhatsNewRelease(context, ref, r),
           ),
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(icon,
-                  size: 19,
-                  color: accent ? themeColor : Colors.white.withValues(alpha: 0.88)),
-              const SizedBox(height: 5),
-              Text(
-                label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  color: Colors.white.withValues(alpha: 0.62),
-                  fontSize: 10,
-                  height: 1.0,
-                  letterSpacing: 0.1,
-                  fontWeight: FontWeight.w600,
+      ],
+    );
+  }
+}
+
+class _YourArtistsShelf extends ConsumerWidget {
+  const _YourArtistsShelf();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final artists = ref.watch(libraryProvider.select((s) => s.subscribedArtists));
+    if (artists.isEmpty) return const SizedBox.shrink();
+    const size = 96.0;
+    final computer = DesktopShell.computer(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Padding(
+          padding: EdgeInsets.fromLTRB(16, 22, 12, 10),
+          child: Text('Your artists',
+              style: TextStyle(
+                  color: AuvyTokens.textPrimary, fontSize: 22, fontWeight: FontWeight.w500)),
+        ),
+        DesktopHorizontalRail(
+          height: size + (computer ? 48 : 34),
+          builder: (context, ctrl) => ListView.separated(
+            controller: ctrl,
+            scrollDirection: Axis.horizontal,
+            clipBehavior: computer ? Clip.none : Clip.hardEdge,
+            padding: EdgeInsets.fromLTRB(16, computer ? 8 : 0, 16, computer ? 6 : 0),
+            physics: const BouncingScrollPhysics(),
+            itemCount: artists.length,
+            separatorBuilder: (_, __) => const SizedBox(width: 14),
+            itemBuilder: (context, i) {
+              final a = artists[i];
+              return DesktopHover(
+                builder: (context, hovered) => GestureDetector(
+                  onTap: () {
+                    HapticService.light();
+                    AppNavigation.push(context, ArtistPage(artist: a),
+                        name: AppNavigation.artistTag(a));
+                  },
+                  child: SizedBox(
+                    width: size,
+                    child: Column(
+                      children: [
+                        StreamexTiltCard(
+                          borderRadius: BorderRadius.circular(size / 2),
+                          width: size,
+                          height: size,
+                          externalHover: hovered,
+                          maxTiltDeg: 10.0,
+                          hoverScale: 1.05,
+                          restBorderAlpha: 0.0,
+                          hoverBorderAlpha: 0.28,
+                          showRestShadow: false,
+                          clip: false,
+                          child: ClipPath(
+                            clipper: ExpressiveShapeClipper(ExpressiveShape.cookie12),
+                            child: AuvyImage(path: a.image, width: size, height: size, fit: BoxFit.cover),
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        Text(a.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(color: Colors.white, fontSize: AuvyTokens.fontLg)),
+                      ],
+                    ),
+                  ),
                 ),
+              );
+            },
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+/// "Play all" beside a section's title: a quiet pill.
+class _PlayAllPill extends StatelessWidget {
+  const _PlayAllPill({required this.onTap});
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final computer = DesktopShell.computer(context);
+    return StreamexTiltCard(
+      borderRadius: BorderRadius.circular(24),
+      maxTiltDeg: 5.0,
+      hoverScale: 1.03,
+      restBorderAlpha: 0.0,
+      hoverBorderAlpha: 0.22,
+      showRestShadow: false,
+      child: Material(
+        color: AuvyTokens.raised,
+        shape: const StadiumBorder(),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          hoverColor: computer ? Colors.transparent : null,
+          highlightColor: computer ? Colors.transparent : null,
+          onTap: onTap,
+          child: const Padding(
+            padding: EdgeInsets.fromLTRB(12, 8, 16, 8),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.play_arrow_rounded, size: 20, color: AuvyTokens.textPrimary),
+                SizedBox(width: 6),
+                Text('Play all',
+                    style: TextStyle(
+                        color: AuvyTokens.textPrimary,
+                        fontSize: AuvyTokens.fontMd,
+                        fontWeight: FontWeight.w600)),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The speed dial's first tile: shuffles everything in it.
+class _SpeedDialShuffle extends StatelessWidget {
+  const _SpeedDialShuffle({required this.accent, required this.onTap});
+  final Color accent;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final computer = DesktopShell.computer(context);
+    return StreamexTiltCard(
+      borderRadius: BorderRadius.circular(14),
+      maxTiltDeg: 6.0,
+      hoverScale: 1.02,
+      restBorderAlpha: 0.0,
+      showRestShadow: false,
+      child: Material(
+        color: Color.alphaBlend(accent.withValues(alpha: 0.22), const Color(0xFF1C1C1F)),
+        borderRadius: BorderRadius.circular(14),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          hoverColor: computer ? Colors.transparent : null,
+          highlightColor: computer ? Colors.transparent : null,
+          onTap: onTap,
+          child: Row(
+            children: [
+              const SizedBox(
+                width: 64,
+                child: Icon(Icons.shuffle_rounded, size: 26, color: AuvyTokens.textPrimary),
+              ),
+              const Expanded(
+                child: Text('Shuffle play',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                        color: AuvyTokens.textPrimary,
+                        fontSize: AuvyTokens.fontMd,
+                        fontWeight: FontWeight.w600)),
               ),
             ],
           ),
@@ -1806,3 +1832,110 @@ class _QuickAction extends ConsumerWidget {
     );
   }
 }
+
+/// One song in the speed dial: its cover filling the tile's height, then the
+/// title and artist. A hold opens the song's menu.
+class _SpeedDialTile extends ConsumerWidget {
+  const _SpeedDialTile({required this.song, required this.onTap});
+  final Song song;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final display = conformedForDisplay(ref, song);
+    final computer = DesktopShell.computer(context);
+    return StreamexTiltCard(
+      borderRadius: BorderRadius.circular(14),
+      maxTiltDeg: 6.0,
+      hoverScale: 1.02,
+      restBorderAlpha: 0.0,
+      showRestShadow: false,
+      child: HoldToOpen(
+        borderRadius: BorderRadius.circular(14),
+        onHold: () => ContentMenus.showSongMenu(context, song, ref),
+        child: Material(
+          // The current song's tile is lit, the same as every row.
+          color: watchIsCurrentRow(ref,
+                rowId: song.id,
+                altId: display.id,
+                title: display.title,
+                artist: song.displayArtist,
+                duration: song.duration)
+              ? nowPlayingRowFill(ref)
+              : AuvyTokens.raised,
+          borderRadius: BorderRadius.circular(14),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            hoverColor: computer ? Colors.transparent : null,
+            highlightColor: computer ? Colors.transparent : null,
+            onTap: onTap,
+            child: Row(
+              children: [
+                AspectRatio(
+                  aspectRatio: 1,
+                  child: Stack(
+                    fit: StackFit.expand,
+                    children: [
+                      AuvyImage(path: display.image, width: 64, height: 64, fit: BoxFit.cover),
+                      NowPlayingArtOverlay(
+                          rowId: song.id,
+                          altId: display.id,
+                          title: display.title,
+                          artist: song.displayArtist,
+                          duration: song.duration,
+                          size: 64,
+                          borderRadius: 0,
+                          barSize: 14),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      NowPlayingTitle(
+                        title: display.title,
+                        rowId: song.id,
+                        altId: display.id,
+                        artist: song.displayArtist,
+                        duration: song.duration,
+                        style: const TextStyle(
+                            color: AuvyTokens.textPrimary,
+                            fontWeight: FontWeight.w600,
+                            fontSize: AuvyTokens.fontMd),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(song.displayArtist,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                              color: AuvyTokens.textSecondary, fontSize: AuvyTokens.fontXs)),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 10),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+
+
+
+/// One of Home's place buttons (Podcasts, Radio, Audiobooks): an equal share
+/// of a phone's width, capped at 180 px on a computer while shrinking cleanly
+/// when the window narrows or the side pane opens (no RenderFlex overflow).
+Widget _hubSlot(bool computer, Widget child) => computer
+    ? Flexible(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 180),
+          child: child,
+        ),
+      )
+    : Expanded(child: child);

@@ -1,68 +1,33 @@
 import 'package:flutter/material.dart';
+import 'package:auvy/presentation/desktop/desktop_wide.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:auvy/data/mood_shelf.dart';
 import 'package:auvy/presentation/pages/playlist_page.dart';
-import 'package:auvy/presentation/pages/search_page.dart';
 import 'package:auvy/presentation/main_layout.dart';
-import 'package:auvy/presentation/widgets/auvy_search_field.dart';
 import 'package:auvy/presentation/widgets/browse_hub_scaffold.dart';
 import 'package:auvy/presentation/widgets/hub_kit.dart';
 import 'package:auvy/providers/intelligence_provider.dart';
-import 'package:auvy/presentation/widgets/dynamic_background.dart';
+import 'package:auvy/presentation/widgets/flow_track_lanes.dart';
 import 'package:auvy/providers/player_provider.dart';
 import 'package:auvy/providers/search_provider.dart';
 import 'package:auvy/providers/theme_provider.dart';
 import 'package:auvy/services/haptic_service.dart';
 
-/// YouTube Music's own mood & genre browser (`FEmusic_moods_and_genres`): its
-/// real categories, in its colours, each opening its curated playlists.
+/// YouTube Music's mood and genre categories (`FEmusic_moods_and_genres`),
+/// fetched once and kept for the session. Empty when they could not be
+/// loaded; invalidating it tries again.
+final moodCategoriesProvider = FutureProvider<List<Map<String, dynamic>>>(
+    (ref) => ref.read(searchServiceProvider).getMoodCategories());
+
+/// YouTube Music's own mood & genre browser, shown where the Search page has
+/// nothing typed: its real categories, in its colours, each opening its curated
+/// playlists. Two picks for right now (the time of day and the day of the
+/// week), the genres the listener actually plays, then YouTube's own sections
+/// ("Moods & moments", "Genres", …) as tiles.
 ///
-/// Laid out to be worth opening: two picks for right now (the time of day and
-/// the day of the week), the genres the listener actually plays, then YouTube's
-/// own sections ("Moods & moments", "Genres", …) as tiles with an icon each.
-/// The search box filters the categories as you type.
-class MoodsPage extends ConsumerStatefulWidget {
-  const MoodsPage({super.key});
-
-  @override
-  ConsumerState<MoodsPage> createState() => _MoodsPageState();
-}
-
-class _MoodsPageState extends ConsumerState<MoodsPage> {
-  List<Map<String, dynamic>>? _categories;
-  bool _failed = false;
-
-  /// Moods and genres aren't free text: each category is a browse id plus params
-  /// minted by the service, so a typed word can't become one. The search box
-  /// filters the real categories as you type, and when nothing matches it offers
-  /// an ordinary catalogue search, clearly labelled as such.
-  String _query = '';
-  final TextEditingController _searchController = TextEditingController();
-
-  @override
-  void initState() {
-    super.initState();
-    _load();
-  }
-
-  @override
-  void dispose() {
-    _searchController.dispose();
-    super.dispose();
-  }
-
-  Future<void> _load() async {
-    try {
-      final cats = await ref.read(searchServiceProvider).getMoodCategories();
-      if (!mounted) return;
-      setState(() {
-        _categories = cats;
-        _failed = cats.isEmpty;
-      });
-    } catch (_) {
-      if (mounted) setState(() => _failed = true);
-    }
-  }
+/// Slivers, for the Search page's scroll view.
+class MoodsBrowse extends ConsumerWidget with DesktopWidePage {
+  const MoodsBrowse({super.key});
 
   /// YouTube ships an ARGB int; darkened a little so white text stays readable.
   static Color? _color(Map<String, dynamic> cat) {
@@ -74,7 +39,8 @@ class _MoodsPageState extends ConsumerState<MoodsPage> {
   /// [withPreview]: show covers from inside it. Only for the highlighted tiles
   /// at the top: the preview is the category's own page (which opening it then
   /// reuses), and fetching all ~70 would cost megabytes.
-  HubTile _tile(Map<String, dynamic> cat, {bool withPreview = false}) {
+  static HubTile _tile(BuildContext context, WidgetRef ref, Map<String, dynamic> cat,
+      {bool withPreview = false}) {
     final title = cat['title'].toString();
     final browseId = cat['browseId'].toString();
     final params = (cat['params'] ?? '').toString();
@@ -100,82 +66,24 @@ class _MoodsPageState extends ConsumerState<MoodsPage> {
   }
 
   @override
-  Widget build(BuildContext context) {
-    final theme = ref.watch(themeProvider);
-    final cats = _categories;
-
-    return DynamicBackground(
-      child: Scaffold(
-        backgroundColor: Colors.transparent,
-        // The keyboard must not resize this page: DynamicBackground sits outside
-        // the Scaffold, so a resized body would leave a visible strip.
-        resizeToAvoidBottomInset: false,
-        appBar: AppBar(
-          backgroundColor: Colors.transparent,
-          elevation: 0,
-          leading: IconButton(
-            icon: const Icon(Icons.arrow_back_rounded, color: Colors.white),
-            tooltip: 'Back',
-            onPressed: () => Navigator.of(context).maybePop(),
+  Widget build(BuildContext context, WidgetRef ref) {
+    final async = ref.watch(moodCategoriesProvider);
+    final cats = async.asData?.value;
+    if (async.isLoading && cats == null) {
+      return const SliverToBoxAdapter(child: HubRowsSkeleton(rows: 4));
+    }
+    if (cats == null || cats.isEmpty) {
+      return SliverToBoxAdapter(
+        child: Padding(
+          padding: const EdgeInsets.only(top: 40),
+          child: BrowseHubStatus(
+            icon: Icons.cloud_off_rounded,
+            title: "Couldn't load moods and genres",
+            subtitle: 'Check your connection and try again.',
+            actionLabel: 'Retry',
+            onAction: () => ref.invalidate(moodCategoriesProvider),
           ),
-          title: const Text('Moods & genres',
-              style: TextStyle(color: Colors.white, fontSize: 19, fontWeight: FontWeight.w800)),
         ),
-        body: cats == null && !_failed
-            ? const HubRowsSkeleton()
-            : _failed
-                ? BrowseHubStatus(
-                    icon: Icons.cloud_off_rounded,
-                    title: "Couldn't load moods and genres",
-                    subtitle: 'Check your connection and try again.',
-                    actionLabel: 'Retry',
-                    onAction: () {
-                      setState(() {
-                        _failed = false;
-                        _categories = null;
-                      });
-                      _load();
-                    },
-                  )
-                : Column(children: [
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
-                      child: AuvySearchField(
-                        controller: _searchController,
-                        hint: 'What are you in the mood for?',
-                        height: 48,
-                        textInputAction: TextInputAction.search,
-                        onChanged: (v) => setState(() => _query = v),
-                        onSubmitted: _searchCatalogue,
-                      ),
-                    ),
-                    Expanded(child: _body(cats!, theme)),
-                  ]),
-      ),
-    );
-  }
-
-  Widget _body(List<Map<String, dynamic>> cats, Color theme) {
-    final q = _query.trim().toLowerCase();
-    if (q.isNotEmpty) {
-      final matches = cats.where((c) => c['title'].toString().toLowerCase().contains(q)).toList();
-      if (matches.isEmpty) {
-        // No category matches: offered as what it is, an ordinary search.
-        return BrowseHubStatus(
-          icon: Icons.travel_explore_rounded,
-          title: 'No category called “${_query.trim()}”',
-          subtitle: 'Moods and genres are a fixed set. You can search everything else instead.',
-          actionLabel: 'Search “${_query.trim()}”',
-          onAction: () => _searchCatalogue(_query),
-        );
-      }
-      return CustomScrollView(
-        physics: const BouncingScrollPhysics(),
-        slivers: [
-          const SliverToBoxAdapter(child: SizedBox(height: 8)),
-          HubCategoryGrid(tiles: [for (final c in matches) _tile(c)]),
-          const SliverToBoxAdapter(child: SizedBox(height: 140)),
-        ],
       );
     }
 
@@ -229,38 +137,29 @@ class _MoodsPageState extends ConsumerState<MoodsPage> {
       sections.putIfAbsent((c['section'] ?? 'More').toString(), () => []).add(c);
     }
 
-    return CustomScrollView(
-      physics: const BouncingScrollPhysics(),
+    return SliverMainAxisGroup(
       slivers: [
         if (picks.isNotEmpty) ...[
           SliverToBoxAdapter(child: HubTitle(caption)),
-          HubCategoryGrid(aspectRatio: 1.45, tiles: [for (final c in picks) _tile(c, withPreview: true)]),
+          HubCategoryGrid(
+              aspectRatio: 1.45,
+              tiles: [for (final c in picks) _tile(context, ref, c, withPreview: true)]),
         ],
         if (yours.isNotEmpty) ...[
           const SliverToBoxAdapter(child: HubTitle('Your genres')),
-          HubCategoryGrid(tiles: [for (final c in yours) _tile(c, withPreview: true)]),
+          HubCategoryGrid(tiles: [for (final c in yours) _tile(context, ref, c, withPreview: true)]),
         ],
         for (final e in sections.entries) ...[
           SliverToBoxAdapter(child: HubTitle(e.key)),
-          HubCategoryGrid(tiles: [for (final c in e.value) _tile(c)]),
+          HubCategoryGrid(tiles: [for (final c in e.value) _tile(context, ref, c)]),
         ],
-        const SliverToBoxAdapter(child: SizedBox(height: 140)),
       ],
     );
-  }
-
-  /// Hand the typed words to the ordinary search, which is the only thing that
-  /// can act on free text.
-  void _searchCatalogue(String raw) {
-    final q = raw.trim();
-    if (q.isEmpty) return;
-    HapticService.selection();
-    Navigator.push(context, MainLayout.smoothRoute(SearchPage(initialQuery: q)));
   }
 }
 
 /// The playlists inside one mood/genre category.
-class _MoodCategoryPage extends ConsumerStatefulWidget {
+class _MoodCategoryPage extends ConsumerStatefulWidget with DesktopWidePage {
   final String title;
   final String browseId;
   final String params;
@@ -274,6 +173,7 @@ class _MoodCategoryPage extends ConsumerStatefulWidget {
 
 class _MoodCategoryPageState extends ConsumerState<_MoodCategoryPage> {
   List<MoodShelf>? _shelves;
+  bool _failed = false;
 
   @override
   void initState() {
@@ -282,79 +182,92 @@ class _MoodCategoryPageState extends ConsumerState<_MoodCategoryPage> {
   }
 
   Future<void> _load() async {
-    final s = await ref
-        .read(searchServiceProvider)
-        .getMoodCategoryShelves(widget.browseId, widget.params);
-    if (!mounted) return;
-    setState(() => _shelves = s);
+    if (_failed) setState(() => _failed = false);
+    try {
+      final s = await ref.read(searchServiceProvider).getMoodCategoryShelves(
+          widget.browseId, widget.params,
+          rethrowErrors: true);
+      if (!mounted) return;
+      setState(() => _shelves = s);
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _failed = true);
+    }
   }
 
+  /// Flow's browse page (YouTubeBrowseScreen): the small top bar, then each
+  /// shelf of only songs as track lanes and any other shelf as a row of
+  /// cards; a shimmer while loading, Retry when it could not load.
   @override
   Widget build(BuildContext context) {
     final theme = ref.watch(themeProvider);
     final shelves = _shelves;
 
-    return DynamicBackground(
-      child: Scaffold(
-        backgroundColor: Colors.transparent,
-        body: CustomScrollView(
-          physics: const BouncingScrollPhysics(),
-          slivers: [
-            // A large collapsing title: the category is the subject of the page.
-            SliverAppBar(
-              backgroundColor: Colors.transparent,
-              surfaceTintColor: Colors.transparent,
-              elevation: 0,
-              pinned: true,
-              expandedHeight: 132,
-              leading: IconButton(
-                tooltip: 'Back',
-                icon: const Icon(Icons.arrow_back_rounded, color: Colors.white),
-                onPressed: () => Navigator.of(context).maybePop(),
-              ),
-              flexibleSpace: FlexibleSpaceBar(
-                titlePadding: const EdgeInsets.fromLTRB(20, 0, 20, 15),
-                expandedTitleScale: 1.7,
-                title: Text(widget.title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                        color: Colors.white, fontSize: 19, fontWeight: FontWeight.w800)),
-              ),
-            ),
-            if (shelves == null)
-              const SliverToBoxAdapter(child: HubRailSkeleton(title: '', size: 140))
-            else if (shelves.isEmpty)
-              const SliverToBoxAdapter(
-                child: BrowseHubStatus(icon: Icons.queue_music_rounded, title: 'Nothing here right now'),
-              )
-            else
-              // Each shelf a rail of covers: a playlist is chosen by its cover, and
-              // rails show every shelf's heading within a scroll or two.
-              for (final shelf in shelves)
-                SliverToBoxAdapter(
-                  child: HubRail(
-                    title: shelf.title,
-                    accent: theme,
-                    size: 140,
-                    items: [
-                      for (final item in shelf.items)
-                        HubRailItem(
-                          art: hubArt(item.image, size: 140),
-                          title: item.title,
-                          subtitle: item.subtitle.isNotEmpty
-                              ? item.subtitle
-                              : (item.isTrack ? 'Track' : item.isAlbum ? 'Album' : 'Playlist'),
-                          onTap: () => _openItem(shelf, item),
-                        ),
-                    ],
-                  ),
-                ),
-            const SliverToBoxAdapter(child: SizedBox(height: 140)),
-          ],
+    final Widget body;
+    if (_failed && shelves == null) {
+      body = Center(
+        child: BrowseHubStatus(
+          icon: Icons.cloud_off_rounded,
+          title: "Couldn't load ${widget.title}",
+          subtitle: 'Check your connection and try again.',
+          actionLabel: 'Retry',
+          onAction: _load,
         ),
-      ),
-    );
+      );
+    } else if (shelves == null) {
+      body = ListView(
+        padding: const EdgeInsets.only(bottom: 140),
+        children: const [
+          HubRailSkeleton(title: '', size: 140),
+          HubRailSkeleton(title: '', size: 140),
+          HubRailSkeleton(title: '', size: 140),
+        ],
+      );
+    } else if (shelves.isEmpty) {
+      body = const Center(
+        child: BrowseHubStatus(icon: Icons.queue_music_rounded, title: 'Nothing here right now'),
+      );
+    } else {
+      body = ListView.builder(
+        padding: const EdgeInsets.only(bottom: 140),
+        itemCount: shelves.length,
+        itemBuilder: (context, i) {
+          final shelf = shelves[i];
+          if (shelf.items.every((e) => e.isTrack)) {
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                HubTitle(shelf.title, accent: theme),
+                FlowTrackLanes(
+                  key: PageStorageKey('mood-lane-$i'),
+                  songs: [for (final e in shelf.items) e.song!],
+                  onTap: (song, _) => _openItem(
+                      shelf, shelf.items.firstWhere((e) => e.song?.id == song.id)),
+                ),
+              ],
+            );
+          }
+          return HubRail(
+            title: shelf.title,
+            accent: theme,
+            size: 140,
+            items: [
+              for (final item in shelf.items)
+                HubRailItem(
+                  art: hubArt(item.image, size: 140),
+                  title: item.title,
+                  subtitle: item.subtitle.isNotEmpty
+                      ? item.subtitle
+                      : (item.isTrack ? 'Track' : item.isAlbum ? 'Album' : 'Playlist'),
+                  onTap: () => _openItem(shelf, item),
+                ),
+            ],
+          );
+        },
+      );
+    }
+
+    return HubListPage(title: widget.title, body: body);
   }
 
   /// What a tap on an entry does.

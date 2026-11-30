@@ -1,0 +1,10 @@
+# Flutter-related
+**/Flutter/ephemeral/
+**/Pods/
+
+# Xcode-related
+**/dgph
+**/xcuserdata/
+
+# This Mac's signing team and bundle id (tool/build_macos.sh writes it).
+Runner/Configs/AppInfo.local.xcconfig

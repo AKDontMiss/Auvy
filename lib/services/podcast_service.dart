@@ -1,5 +1,5 @@
 import 'dart:convert';
-import 'package:flutter/foundation.dart' show compute;
+import 'package:flutter/foundation.dart' show compute, visibleForTesting;
 import 'package:http/http.dart' as http;
 import '../data/podcast_model.dart';
 import 'package:auvy/services/updater_service.dart' show UpdaterService;
@@ -29,7 +29,7 @@ class RssParseRequest {
 // Compiled once at top level rather than on every feed parse. Top-level (not
 // static on the class) because the isolate entry point below is top-level too
 // and touches no instance state.
-final RegExp _rssItem = RegExp(r'<item>([\s\S]*?)<\/item>', caseSensitive: false);
+final RegExp _rssItem = RegExp(r'<item(?:\s[^>]*)?>([\s\S]*?)<\/item>', caseSensitive: false);
 final RegExp _rssTitle = RegExp(
     r'<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>',
     caseSensitive: false);
@@ -81,7 +81,7 @@ List<PodcastEpisode> parseRssEpisodes(RssParseRequest req) {
     // Prefer an SRT/VTT transcript when the item offers several formats.
     String transcriptUrl = '';
     for (final t in _rssTranscript.allMatches(itemXml)) {
-      final u = t.group(1) ?? '';
+      final u = (t.group(1) ?? '').trim().replaceAll('&amp;', '&');
       if (transcriptUrl.isEmpty) transcriptUrl = u;
       final tag = t.group(0)!.toLowerCase();
       if (tag.contains('srt') || tag.contains('vtt') || tag.contains('subrip')) {
@@ -91,7 +91,9 @@ List<PodcastEpisode> parseRssEpisodes(RssParseRequest req) {
     }
 
     final episodeImageMatch = _rssItunesImage.firstMatch(itemXml);
-    final episodeImage = episodeImageMatch?.group(1)?.trim();
+    final episodeImage = episodeImageMatch?.group(1)?.trim().replaceAll('&amp;', '&');
+    final chaptersUrl =
+        (_rssChapters.firstMatch(itemXml)?.group(1) ?? '').trim().replaceAll('&amp;', '&');
 
     episodes.add(PodcastEpisode(
       title: PodcastService.cleanHtml(titleMatch.group(1) ?? 'Unknown Episode'),
@@ -104,7 +106,7 @@ List<PodcastEpisode> parseRssEpisodes(RssParseRequest req) {
       duration: durationStr,
       description: notes,
       transcriptUrl: transcriptUrl,
-      chaptersUrl: _rssChapters.firstMatch(itemXml)?.group(1) ?? '',
+      chaptersUrl: chaptersUrl,
       feedUrl: req.feedUrl,
     ));
   }
@@ -352,7 +354,7 @@ class PodcastService {
     try {
       final chart = await _itunes(Uri.parse(
           'https://itunes.apple.com/$country/rss/toppodcasts/limit=$limit/genre=$id/json'));
-      if (chart == null) return searchPodcasts(genre);
+      if (chart == null) return await searchPodcasts(genre);
 
       final feed = chart['feed'];
       final List entries = (feed?['entry'] as List?) ?? const [];
@@ -361,7 +363,7 @@ class PodcastService {
         final idAttr = e['id']?['attributes']?['im:id'];
         if (idAttr != null) ids.add(idAttr.toString());
       }
-      if (ids.isEmpty) return searchPodcasts(genre);
+      if (ids.isEmpty) return await searchPodcasts(genre);
 
       // lookup caps the id list per request; chunk to stay well inside it.
       final out = <PodcastShow>[];
@@ -461,7 +463,7 @@ class PodcastService {
     try {
       final res = await HttpPool().getClient().get(url).timeout(timeout);
       if (res.statusCode == 200) {
-        return jsonDecode(res.body) as Map<String, dynamic>;
+        return jsonDecode(utf8.decode(res.bodyBytes, allowMalformed: true)) as Map<String, dynamic>;
       }
     } catch (_) {}
     return null;
@@ -475,7 +477,7 @@ class PodcastService {
           '&limit=${limit.clamp(1, 300)}');
       final res = await HttpPool().getClient().get(uri).timeout(const Duration(seconds: 12));
       if (res.statusCode != 200) return null;
-      final body = jsonDecode(res.body) as Map<String, dynamic>;
+      final body = jsonDecode(utf8.decode(res.bodyBytes, allowMalformed: true)) as Map<String, dynamic>;
       final list = (body['episodes'] as List?) ?? const [];
       if (list.isEmpty) return null;
       return list.map((e) {
@@ -533,7 +535,7 @@ class PodcastService {
         return [];
       }
       {
-        final xmlString = response.body;
+        final xmlString = feedText(response.bodyBytes);
         // Parsed off the main isolate (via `compute`, like other heavy parses), since a
         // regex pass over a multi-MB feed would freeze the UI. Also size-limited,
         // because a feed is untrusted input; refusing is fine because the Worker path
@@ -602,4 +604,26 @@ class PodcastService {
         });
     return t.trim();
   }
+}
+
+/// A feed's text from its bytes. `Response.body` reads them in the charset the
+/// server names and in Latin-1 when it names none, which garbles the many UTF-8
+/// feeds served without one (’ — é shown as â€™ â€” Ã©). XML says what it is in
+/// its own declaration and is UTF-8 when it says nothing, so that is followed.
+@visibleForTesting
+String feedText(List<int> bytes) {
+  var body = bytes;
+  // A UTF-8 byte-order mark is not part of the text.
+  if (body.length >= 3 && body[0] == 0xEF && body[1] == 0xBB && body[2] == 0xBF) {
+    body = body.sublist(3);
+  }
+  final head = latin1.decode(body.length > 200 ? body.sublist(0, 200) : body);
+  final declared = RegExp(r'''<\?xml[^>]*encoding\s*=\s*["']([\w.-]+)["']''', caseSensitive: false)
+      .firstMatch(head)
+      ?.group(1)
+      ?.toLowerCase();
+  if (declared == 'iso-8859-1' || declared == 'latin1' || declared == 'windows-1252' || declared == 'us-ascii') {
+    return latin1.decode(body, allowInvalid: true);
+  }
+  return utf8.decode(body, allowMalformed: true);
 }

@@ -177,7 +177,8 @@ class ArtworkOverrideNotifier extends StateNotifier<Map<String, String>> {
   }
 
   Future<Directory> _ensureDir() async {
-    final base = Platform.isIOS
+    // Computers too: their "documents" is the user's own Documents folder.
+    final base = Platform.isIOS || Platform.isWindows || Platform.isMacOS
         ? await getApplicationSupportDirectory()
         : await getApplicationDocumentsDirectory();
     final dir = Directory('${base.path}/$_dirName');
@@ -357,12 +358,19 @@ class ArtworkOverrideNotifier extends StateNotifier<Map<String, String>> {
     }
   }
 
+  /// A path as Windows compares them: either slash, any case. The stored paths
+  /// are built with '/' while a directory listing joins names with '\', so the
+  /// same file read as two paths and the sweep deleted every cover it had just
+  /// rebuilt. Elsewhere a path is left as it is.
+  static String _samePath(String path) =>
+      Platform.isWindows ? path.replaceAll('/', r'\').toLowerCase() : path;
+
   /// Deletes override files nothing points at any more (left by a versioned write
   /// whose predecessor couldn't be deleted, or by a rebuild after a restore).
   Future<void> _sweepOrphans() async {
     try {
       final dir = await _ensureDir();
-      final keep = state.values.toSet();
+      final keep = state.values.map(_samePath).toSet();
       // Log what was deleted and against how many kept entries. This keeps only
       // files listed in `state`, so running it on an empty or half-loaded map would
       // delete every cover; the load path prevents that today, and the log would make
@@ -371,7 +379,7 @@ class ArtworkOverrideNotifier extends StateNotifier<Map<String, String>> {
       for (final entity in dir.listSync()) {
         if (entity is! File) continue;
         if (!entity.path.endsWith('.png')) continue;
-        if (keep.contains(entity.path)) continue;
+        if (keep.contains(_samePath(entity.path))) continue;
         try {
           await entity.delete();
           auvyImageForgetFile(entity.path);

@@ -1,4 +1,4 @@
-# Installing Auvy on iPhone
+# Installing Auvy on iPhone, Windows and Mac
 
 Auvy isn't on the App Store. On iPhone it's installed with **SideStore**, which
 signs the app with your own Apple ID.
@@ -6,7 +6,9 @@ signs the app with your own Apple ID.
 > Auvy plays from your own YouTube account. It isn't affiliated with, endorsed
 > by, or connected to YouTube or Google.
 
-On Android none of this is needed: the app installs and updates itself.
+On Android none of this is needed: the app installs and updates itself. On a
+computer it's an ordinary download: see [Windows](#windows) and [Mac](#mac) at
+the end.
 
 ---
 
@@ -186,3 +188,156 @@ and try again.
 
 **"Already on the latest version" when you expect an update**
 The published version isn't newer than the one you have yet.
+
+---
+
+## Windows
+
+Needs 64-bit Windows 10 or 11.
+
+### Installing
+
+1. Open [Releases](https://github.com/AKDontMiss/Auvy/releases), and under
+   **Assets** of the newest release download `Auvy-Setup-<version>.exe`.
+2. Run it. The installer isn't code-signed yet, so Windows SmartScreen may say
+   **"Windows protected your PC"**. Click **More info**, check that the file is
+   the one you downloaded, and click **Run anyway**. SmartScreen warns about
+   any program it hasn't seen many people install; it is not a detection.
+3. Choose whether you want a desktop shortcut, and finish. Auvy installs for
+   your user account only, into `%LOCALAPPDATA%\Programs\Auvy`, with no
+   administrator prompt, and adds itself to the Start menu.
+
+To confirm a download is exactly the published file, compare its SHA-256 with
+the digest GitHub shows beside it on the release page:
+
+```powershell
+Get-FileHash .\Auvy-Setup-<version>.exe
+```
+
+### First launch
+
+Sign in as on the phone (see [First launch](#first-launch)); the same approval
+applies. Signing in opens YouTube Music in a Microsoft Edge **WebView2** window.
+Windows 11 includes WebView2, and so do most up-to-date Windows 10 PCs; if
+yours doesn't, the installer offers Microsoft's download page, or get the
+"Evergreen Bootstrapper" from
+<https://developer.microsoft.com/microsoft-edge/webview2/>.
+
+With cloud backup on, the library, history and settings from your phone
+arrive after signing in.
+
+### Updating
+
+Auvy doesn't update itself on Windows. Download the newer setup from Releases
+and run it. If Auvy is open, the setup asks you to close it first; it then
+replaces the program and keeps your library, sign-in and settings.
+
+### Uninstalling
+
+**Settings → Apps → Installed apps → Auvy → Uninstall.** That removes the
+program and its shortcuts, then asks whether to remove your Auvy data from
+this PC as well:
+
+- **No** (the default) keeps it, so a reinstall picks up where you left off.
+- **Yes** signs Auvy out on this PC and deletes the library, settings, audio
+  cache and crash reports it keeps here. Use it on a shared PC or one you're
+  passing on.
+
+| What | Where | Removed by **Yes** |
+| --- | --- | --- |
+| Library, sign-in, settings | `%APPDATA%\Auvy` | yes |
+| Audio cache, crash reports | `%LOCALAPPDATA%\Auvy` | yes |
+| Downloads | `Music\Auvy` | no: your files |
+| Backups and exports you saved | `Downloads\Auvy` | no: your files |
+
+To erase what Auvy's service holds about your account, use **Settings →
+Privacy → Terms & data** before uninstalling.
+
+### Troubleshooting
+
+**Sign-in shows nothing, or says WebView2 is missing**
+Install the WebView2 runtime (link above) and start Auvy again.
+
+**A setting I expected isn't there**
+Song recognition, the wake-up alarm, widgets and skip silence have no computer
+version yet (nor does key shift on the Mac), so Settings leaves them out.
+
+---
+
+## Mac
+
+Needs macOS 12 or newer, on Apple silicon or Intel.
+
+### Installing
+
+1. Open [Releases](https://github.com/AKDontMiss/Auvy/releases), and under
+   **Assets** of the newest release download `Auvy-<version>-mac.dmg`.
+2. Open it and drag **Auvy** onto **Applications**.
+3. Open Auvy from Applications. The first time, macOS says it can't check
+   Auvy for malicious software and won't open it. That's because Auvy isn't
+   notarized by Apple, which needs a paid developer account; it isn't a
+   detection. Go to **System Settings → Privacy & Security**, scroll down to
+   the message about Auvy, click **Open Anyway** and confirm. macOS asks once
+   for each new version.
+
+To confirm a download is exactly the published file, compare its SHA-256 with
+the digest GitHub shows beside it on the release page:
+
+```sh
+shasum -a 256 ~/Downloads/Auvy-<version>-mac.dmg
+```
+
+Every release is signed with the same Auvy certificate, so macOS can tell a
+later version comes from the same place, and anything changed after signing
+won't open.
+
+### First launch
+
+Sign in as on the phone (see [First launch](#first-launch)); the same approval
+applies. With cloud backup on, the library, history and settings from your
+phone arrive after signing in.
+
+Auvy never asks for your Mac password. Its sign-in is kept in a private file
+that only your Mac user account can open (see the table below), not in the
+keychain.
+
+Closing the window keeps the music playing; click Auvy in the Dock to bring the
+window back, or quit it from the menu bar (**Auvy → Quit**, ⌘Q).
+
+### Updating
+
+When there's a new version, Auvy says so and its **Download** button opens the
+new disk image in your browser. Quit Auvy, open the image and drag Auvy onto
+Applications again, choosing **Replace**. Your library, sign-in and settings
+stay. Then **Open Anyway** once more, as above.
+
+### Uninstalling
+
+Quit Auvy and move it from Applications to the Bin. To remove your data too
+(on a shared Mac, or one you're passing on), delete these as well:
+
+| What | Where |
+| --- | --- |
+| Library, sign-in, settings | `~/Library/Application Support/com.auvy.app` |
+| Cloud backup's local copy | `~/Library/Application Support/firestore` |
+| Settings store | `~/Library/Preferences/com.auvy.app.plist` |
+| Audio cache | `~/Library/Caches/com.auvy.app` |
+| Downloads | `~/Music/Auvy` (your files; keep them if you like) |
+
+In Finder, **Go → Go to Folder…** and paste a path to reach it. To erase what
+Auvy's service holds about your account, use **Settings → Privacy → Terms &
+data** before uninstalling.
+
+### Troubleshooting
+
+**"Auvy is damaged and can't be opened"**
+The download didn't finish or was changed. Delete it, download it again and
+compare the SHA-256 as above.
+
+**Auvy quits as soon as it opens**
+Another copy of Auvy is already running (two can't share the local backup
+store). Quit the other one first.
+
+**No "Open Anyway" button**
+It appears for about an hour after macOS refused to open Auvy. Open Auvy again,
+then go straight to **Privacy & Security**.

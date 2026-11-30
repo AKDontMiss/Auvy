@@ -4,6 +4,15 @@ part of '../providers/player_provider.dart';
 // ticker).
 DateTime? _lastPositionPersist;
 
+/// The saved pitch, as a frequency ratio. The pitch panel offers ±6 semitones
+/// (0.707 to 1.414); anything outside that was saved by a build whose panel
+/// passed semitones as a ratio (0 st and Reset became 0.25, two octaves down),
+/// so it starts at normal pitch instead.
+double _savedPitch(SharedPreferences prefs) {
+  final saved = prefs.getDouble('auvy_pitch') ?? 1.0;
+  return saved >= 0.70 && saved <= 1.42 ? saved : 1.0;
+}
+
 // The alarm-track preparation in flight, if any, and the pool of a call made
 // meanwhile. See prepareAlarmTrack.
 Future<void>? _alarmPrepInFlight;
@@ -144,6 +153,9 @@ extension PlayerSystemController on PlayerNotifier {
       );
       print('OK: Media controls initialised (Native Bridge)');
       unawaited(MediaArtworkCache.dropLegacyStore());
+      // Well after launch, when nothing is waiting on the disk.
+      unawaited(Future<void>.delayed(
+          const Duration(seconds: 45), CustomImageCacheManager.dropUntrackedOnce));
 
       // Check again: in a headless engine the "native platform missing" verdict
       // usually arrives before the handler exists, so _onNativePlatformLost had
@@ -154,8 +166,13 @@ extension PlayerSystemController on PlayerNotifier {
         return;
       }
 
+      // Windows has no audio_service backend: the same media item and state
+      // reach Windows' media panel and media keys through WindowsMediaSession.
+      // The Mac has one (Now Playing, Control Center and the media keys).
+      if (DesktopPlatform.isWindows) WindowsMediaSession.attach(_audioHandler!);
+
       // A Bluetooth headset's PAUSE pauses and its PLAY plays, instead of both
-      // toggling (a stray PAUSE used to start Auvy). Android only.
+      // toggling, so a stray PAUSE never starts Auvy. Android only.
       if (Platform.isAndroid) {
         final literal = await NativeAudioEngine.useLiteralMediaKeys();
         print(literal
@@ -243,6 +260,14 @@ extension PlayerSystemController on PlayerNotifier {
   Future<int> _refreshBitrateCeiling() async {
     try {
       final stats = await NativeAudioEngine.getNetworkStats();
+      final dataSaver = ref.read(connectivityProvider).shouldUseLowQualityAudio ||
+          currentState.audioQuality == AudioQuality.low;
+      // Honour explicit High quality (unless Data Saver is active): stay at
+      // uncapped rung 0 instead of silently stepping down.
+      if (currentState.audioQuality == AudioQuality.high && !dataSaver) {
+        bitrateDecision = const BitrateDecision(rung: 0);
+        return 0;
+      }
       int? qualityCeiling;
       if (currentState.audioQuality == AudioQuality.low) {
         qualityCeiling = 96000;
@@ -254,8 +279,7 @@ extension PlayerSystemController on PlayerNotifier {
         stalls: stats.stalls,
         estimateBps: stats.bitrateEstimate,
         nowMs: DateTime.now().millisecondsSinceEpoch,
-        dataSaver: ref.read(connectivityProvider).shouldUseLowQualityAudio ||
-            currentState.audioQuality == AudioQuality.low,
+        dataSaver: dataSaver,
         userQualityCeiling: qualityCeiling,
       );
       if (next.rung != bitrateDecision.rung) {
@@ -268,11 +292,9 @@ extension PlayerSystemController on PlayerNotifier {
         print('adaptive bitrate: ${stats.stalls} stall(s) at rung '
             '${next.rung} — holding, last step was under '
             '${kDowngradeCooldownMs ~/ 1000}s ago');
-      } else if (next.rung > 0) {
-        // Log a rung that stays above 0 (degraded audio) with the estimate and how
-        // far through its clean streak it is, so a ladder stuck low is visible.
-        // `needs` is what the estimate must beat to climb. Rung 0 is the healthy
-        // default and stays silent.
+      } else if (next.rung > 0 && next.cleanRuns > 0) {
+        // Log a rung that stays degraded while trying to climb back (skip when
+        // pinned by Data Saver or user quality ceiling, where cleanRuns == 0).
         final target = kBitrateLadder[next.rung - 1];
         final needs = ((target == 0 ? 160000 : target) * kHeadroom).round();
         print('adaptive bitrate: HELD at rung ${next.rung} '
@@ -693,12 +715,6 @@ extension PlayerSystemController on PlayerNotifier {
     NativeAudioEngine.setStreamResolver((videoId,
         {int expectContentLength = 0}) async {
       try {
-        // Native only calls back when it needs a fresh URL (its own cache serves
-        // replay, seek and re-buffer). Drop any Dart-side cached URL for this id first:
-        // stream URLs are bound to the IP address, so after a network switch the old
-        // one would keep failing for its whole TTL. Re-resolving signs the URL for the
-        // current network, even if connectivity_plus missed the switch.
-        _audioService.invalidateMemoryCache(videoId);
         // Don't rotate clients mid-track. A different client returns a different
         // format, which is a different file with its own length, while the player is
         // about to request the byte offset it reached in the old file. So a mid-track
@@ -712,7 +728,7 @@ extension PlayerSystemController on PlayerNotifier {
         // The cooldown check for a refusing account (see _maxNoStreamStreak) comes
         // first, so a refusal costs one comparison instead of a sweep of every client.
         final nowMs = DateTime.now().millisecondsSinceEpoch;
-        if (_resolveCooldownUntilMs > nowMs) {
+        if (_resolvesBackedOff()) {
           print('STOP: resolve suppressed for '
               '${((_resolveCooldownUntilMs - nowMs) / 1000).round()}s — every '
               'client refused $_noStreamStreak time(s) in a row; NOT hitting '
@@ -747,6 +763,14 @@ extension PlayerSystemController on PlayerNotifier {
         final rot = midTrack
             ? (_streamClientRotation[videoId] ?? 0)
             : _nextStreamClientRotation(videoId);
+        // Only drop the Dart-side cached URL on a mid-track re-resolve or retry
+        // rotation (rot > 0). On a fresh play (expectContentLength == 0 && rot == 0)
+        // the 5-hour StreamResolver URL cache and preloaded URL stay hot instead of
+        // burning InnerTube + Range-probe round-trips on every tap. Network switches
+        // already call invalidateAllStreams() via the connectivity listener.
+        if (midTrack || rot > 0) {
+          _audioService.invalidateMemoryCache(videoId);
+        }
         // Log that the pin engaged; a lack of 403s alone doesn't prove it ran.
         // Release builds drop print().
         print(midTrack
@@ -755,15 +779,18 @@ extension PlayerSystemController on PlayerNotifier {
             : 'fresh resolve — client rotation $rot');
         String title = '';
         String artist = '';
+        String length = '';
         final cur = currentState.currentSong;
         if (cur != null && cur.id == videoId) {
           title = cur.title;
           artist = cur.artist;
+          length = cur.duration;
         } else {
           for (final s in currentState.queue) {
             if (s.id == videoId) {
               title = s.title;
               artist = s.artist;
+              length = s.duration;
               break;
             }
           }
@@ -797,6 +824,7 @@ extension PlayerSystemController on PlayerNotifier {
         }
         final stream = await _audioService.getStreamWithFallback(
           videoId, title, artist,
+          knownLength: length,
           // Data saver and manual Low quality are user-set caps on data use, so a fast
           // network doesn't override them. Everything else is decided by measurement.
           lowQuality: lowQuality,
@@ -853,6 +881,7 @@ extension PlayerSystemController on PlayerNotifier {
                 .clamp(_resolveCooldownBaseMs, _resolveCooldownMaxMs);
             _resolveCooldownUntilMs =
                 DateTime.now().millisecondsSinceEpoch + backoff;
+            _resolveCooldownEpoch = CatalogApiClient.refusalEpoch;
             print('STOP: $_noStreamStreak resolves in a row found no playable '
                 'stream — this is a refusal, not a network fault. Backing off '
                 'for ${backoff ~/ 1000}s instead of re-asking every 5s');
@@ -930,6 +959,7 @@ extension PlayerSystemController on PlayerNotifier {
           _pinFailCount = 0;
           _pinCooldownUntilMs = 0;
         }
+        PlayTiming.resolved(videoId);
         return {
           'url': url,
           'userAgent': stream?['user_agent'] ?? '',
@@ -1043,7 +1073,29 @@ extension PlayerSystemController on PlayerNotifier {
                 ListeningPolicy.thresholdMsFor(knownDuration.inMilliseconds);
             if (position.inMilliseconds >= thresholdMs) {
               _currentPlayRecorded = true;
+              // The same listen resumed (a reload picks up where it was): the
+              // song was credited, the playhead is now further on than it was
+              // then, and less than a whole play's worth of time has passed. A
+              // repeat or a restart starts over, so it is credited at the same
+              // point as before (the threshold), never further on.
+              final sinceMs = nowMs - _lastCreditedAtMs;
+              final posMs = position.inMilliseconds;
+              final durMs = knownDuration.inMilliseconds;
+              final resumed = _lastCreditedId == cs.id &&
+                  posMs > _lastCreditedPosMs + 2000 &&
+                  (durMs <= 0 || sinceMs < durMs - _lastCreditedPosMs + posMs - 10000);
+              _lastCreditedId = cs.id;
+              _lastCreditedAtMs = nowMs;
+              _lastCreditedPosMs = position.inMilliseconds;
+              if (resumed) {
+                print('play not credited again: ${cs.title} resumed at '
+                    '${position.inSeconds}s, already counted');
+                return;
+              }
               ref.read(intelligenceProvider.notifier).recordPlay(cs);
+              // Saved copies of this song with no length get the one measured
+              // here, the only source for a song the catalogue no longer lists.
+              ref.read(libraryProvider.notifier).recordMeasuredLength(cs, knownDuration);
               // ListenBrainz uses the same threshold and the same pause-history switch, so
               // "heard" means one thing and pausing history also stops uploads. Does
               // nothing unless a token has been entered.
@@ -1076,9 +1128,10 @@ extension PlayerSystemController on PlayerNotifier {
         }
         // A live stream never really ends; "ended" means the connection dropped.
         // Reconnect the same station instead of advancing. isNextOrPrev bypasses the
-        // same-song guard so the stream actually reloads.
-        if (cs != null && cs.id.startsWith('http') && cs.albumTitle != 'Podcast') {
-          playSong(cs,
+        // same-song guard so the stream actually reloads. Spoken word (podcasts and
+        // audiobooks) also have http ids, so check _isLiveRadio instead of raw http.
+        if (_isLiveRadio(cs)) {
+          playSong(cs!,
               isManual: false,
               isNextOrPrev: true,
               source: currentState.playbackSource);
@@ -1107,7 +1160,7 @@ extension PlayerSystemController on PlayerNotifier {
             : (currentState.position > Duration.zero ? currentState.position : Duration.zero);
 
         final endedEarly = cs != null &&
-            !cs.id.startsWith('http') &&
+            !_isLiveRadio(cs) &&
             ((knownDur > const Duration(seconds: 15) &&
               effectivePos < knownDur - const Duration(seconds: 4)) ||
              (knownDur <= Duration.zero &&
@@ -1139,6 +1192,7 @@ extension PlayerSystemController on PlayerNotifier {
         // (playWhenReady true) must not flip isPlaying off, or the play button,
         // notification and equalizer flicker. Real pauses have playWhenReady false.
         final effectivePlaying = playWhenReady ?? isPlaying;
+        if (isPlaying) PlayTiming.sounding();
         if (currentState.isPlaying != effectivePlaying) {
           currentState = currentState.copyWith(isPlaying: effectivePlaying);
         }
@@ -1147,7 +1201,10 @@ extension PlayerSystemController on PlayerNotifier {
       // Android keeps playing into silence. Opt-in, and routed through
       // togglePlay(haptic: false) like other automatic pauses.
       onVolumeMuted: () {
-        if (!mounted || !ListeningPolicy.pauseOnMute) return;
+        if (!mounted ||
+            (!ListeningPolicy.pauseOnMute && !currentState.pauseOnZeroVolume)) {
+          return;
+        }
         if (!currentState.isPlaying) return;
         print('media volume hit zero — pausing');
         togglePlay(haptic: false);
@@ -1159,6 +1216,10 @@ extension PlayerSystemController on PlayerNotifier {
       onBuffering: (buffering) {
         _stallTimer?.cancel();
         if (!buffering) {
+          // Playback recovered from buffering: cancel any pending 12s stall reload
+          // so it cannot interrupt healthy audio later.
+          _recoveryTimer?.cancel();
+          _pendingNetworkRetry = null;
           if (currentState.isStalled) {
             currentState = currentState.copyWith(isStalled: false);
           }
@@ -1166,6 +1227,7 @@ extension PlayerSystemController on PlayerNotifier {
         }
         _stallTimer = Timer(_kStallGrace, () {
           if (!mounted) return;
+          if (!currentState.isPlaying && !currentState.isLoading) return;
           currentState = currentState.copyWith(isStalled: true);
           print('playback stalled — buffering for '
               '${_kStallGrace.inSeconds}s with no audio');
@@ -1179,28 +1241,40 @@ extension PlayerSystemController on PlayerNotifier {
           final wasPlaying = currentState.isPlaying;
 
           // A track already on disk doesn't need to wait for the network: heal from the
-          // local copy right away.
-          if (!stalledSong.id.startsWith('http') &&
+          // local copy right away (including downloaded podcasts and audiobooks).
+          if (!_isLiveRadio(stalledSong) &&
               _cacheManager.getCachedPath(stalledSong.id) != null) {
             print('stall recovery — "${stalledSong.title}" is already cached; '
                 'healing from disk now instead of waiting out the '
                 '12s network floor');
             handleStreamLeaseExpiration(
               intendedPlaying: wasPlaying,
-              resumeFrom: currentState.position,
+              resumeFrom: currentPositionProvider.value,
             );
+            return;
+          }
+          // Nor does a song YouTube refused, or one that can't be asked for while
+          // resolves are backed off: no network wait will change either.
+          if (!_isProcessingTransition && _cannotResolveNow(stalledSong.id)) {
+            _giveUpOnRefusedSong(stalledSong, wasPlaying);
             return;
           }
           void resumeAfterStall() {
             if (!mounted) return;
             if (currentState.currentSong?.id != stalledSong.id) return;
             if (_isProcessingTransition) return;
+            if (_cannotResolveNow(stalledSong.id)) {
+              _giveUpOnRefusedSong(stalledSong, wasPlaying);
+              return;
+            }
+            final liveResumePos = currentPositionProvider.value;
             print('stall recovery — reloading "${stalledSong.title}" '
-                'at ${currentState.position.inSeconds}s');
-            // Resolve fresh: the stalled URL belongs to the network path that went away,
-            // and the reconnect handler has already dropped it.
+                'at ${liveResumePos.inSeconds}s');
+            // Drop the stalled URL before reloading so we resolve fresh instead of
+            // retrying a dead CDN edge.
+            _audioService.markVideoAsFailed(stalledSong.id);
             _loadAndPlay(stalledSong,
-                playImmediately: wasPlaying, startFrom: currentState.position);
+                playImmediately: wasPlaying, startFrom: liveResumePos);
           }
 
           _pendingNetworkRetry = resumeAfterStall;
@@ -1320,12 +1394,14 @@ extension PlayerSystemController on PlayerNotifier {
   void _resetInactivityTimer() {
     _inactivityTimer?.cancel();
     _inactivityTimer = Timer(const Duration(hours: 3), () async {
+      if (!mounted) return;
       if (!currentState.isPlaying) {
         print('3h inactivity — releasing background resources');
         await NativeAudioEngine.stop();
+        if (!mounted) return;
         _nativeLoadedSongId = null;
         currentState = currentState.copyWith(
-          currentSong: null,
+          clearCurrentSong: true,
           queue: [],
           miniPlayerVisible: false,
         );
@@ -1381,10 +1457,11 @@ extension PlayerSystemController on PlayerNotifier {
     unawaited(SearchService.loadConformCache());
 
     final silenceSkip = prefs.getBool('auvy_silence_skipping') ?? false;
-    final pitch       = prefs.getDouble('auvy_pitch') ?? 1.0;
+    final pitch       = _savedPitch(prefs);
     final podcastSpd  = prefs.getDouble('auvy_podcast_speed') ?? 1.0;
     final seekJumpSec = prefs.getInt('auvy_seek_jump_seconds') ?? 10;
-    final pauseOnMute = prefs.getBool('auvy_pause_on_zero_volume') ?? false;
+    final pauseOnMute = (prefs.getBool('auvy_pause_on_zero_volume') ?? false) ||
+        ListeningPolicy.pauseOnMute;
     final eqEnabled   = prefs.getBool('auvy_eq_enabled') ?? false;
     final eqBandsRaw  = prefs.getStringList('auvy_eq_bands');
     final eqBands     = eqBandsRaw != null
@@ -1459,7 +1536,8 @@ extension PlayerSystemController on PlayerNotifier {
       crossfadeEnabled: crossfade,
       crossfadeDuration: Duration(seconds: crossfadeSec),
       audioNormalizationEnabled: normalization,
-      audioQuality: AudioQuality.values[qualityIdx],
+      audioQuality: AudioQuality.values[
+        qualityIdx.clamp(0, AudioQuality.values.length - 1)],
       gaplessPlayback: gapless,
       autoPlayOnConnect: autoPlayConnect,
       processVideosEnabled: processVideos,
@@ -1521,10 +1599,12 @@ extension PlayerSystemController on PlayerNotifier {
     });
 
     _persistenceLoaded = true;
+    // Which played songs were only autoplay's picks (Home's Listen again).
+    unawaited(AutoplayHeard.load());
     // A handoff that arrived during the load is taken only once this device's
-    // own restore has loaded AND its delayed seek has run (below). It used to
-    // wait a fixed second, and a restore slower than that could seek the
-    // handed-off song to this device's old position.
+    // own restore has loaded AND its delayed seek has run (below). A fixed
+    // wait would let a slower restore seek the handed-off song to this
+    // device's old position.
     final pendingHandoff = _pendingHandoff;
     _pendingHandoff = null;
 
@@ -1975,7 +2055,7 @@ extension PlayerSystemController on PlayerNotifier {
       }
 
       final stream = await _audioService
-          .getStreamWithFallback(song.id, song.title, song.artist)
+          .getStreamWithFallback(song.id, song.title, song.artist, knownLength: song.duration)
           .timeout(const Duration(seconds: 25));
       final url = stream?['url'];
       if (url == null || url.isEmpty) return;
@@ -2053,10 +2133,15 @@ extension PlayerSystemController on PlayerNotifier {
 
     // Retries check failedId, so a late fire after the user moved on does nothing.
     // Also set as _pendingNetworkRetry so a restored network fires it immediately.
-    void scheduleRetry(Duration delay) {
+    // [oneRealTry]: the retry asks YouTube even during the refusal back-off
+    // (see _allowOneResolve). The hold uses it: its slow retries are what
+    // notice that the refusals are over, and a back-off of up to 5 minutes
+    // would otherwise keep them from asking long after the cause is gone.
+    void scheduleRetry(Duration delay, {bool oneRealTry = false}) {
       void retry() {
         if (mounted && currentState.currentSong != null && currentState.currentSong?.id == failedId && !_isProcessingTransition) {
           print('Retrying "${currentState.currentSong?.title}" (attempt $_consecutiveErrors)');
+          if (oneRealTry) _allowOneResolve();
           // Resume only if playback was running when the error hit (keeps a paused
           // launch paused, resumes after a mid-song drop).
           _loadAndPlay(currentState.currentSong!, playImmediately: wasPlaying);
@@ -2093,15 +2178,26 @@ extension PlayerSystemController on PlayerNotifier {
           // yet. Hold this track (paused, spinner) and retry slowly and on reconnect,
           // instead of skipping through the queue.
           print('STOP: $_autoAdvanceFailStreak consecutive tracks failed to resolve — treating as network outage, holding "${currentState.currentSong?.title}"');
+          // Once per outage, not on every slow retry of it.
+          if (_autoAdvanceFailStreak == 3) {
+            AnimatedToast.message(
+                "Songs can't be loaded right now. Auvy keeps trying; "
+                'downloaded songs still play.',
+                long: true);
+          }
           NativeAudioEngine.pause();
           currentState = currentState.copyWith(isLoading: true);
           _consecutiveErrors = 0;
-          scheduleRetry(const Duration(seconds: 30));
+          scheduleRetry(const Duration(seconds: 30), oneRealTry: true);
           return;
         }
         // Resolve failures don't prove the track is bad: advance without the 5-minute
         // block, so it plays normally next time.
         print('Resolve failed ${_consecutiveErrors}× for "${currentState.currentSong?.title}" — skipping (no block)');
+        final skipped = currentState.currentSong?.title;
+        if (skipped != null && skipped.isNotEmpty) {
+          AnimatedToast.message("Couldn't play “$skipped”. Skipped it.");
+        }
         _consecutiveErrors = 0;
         playNext(autoAdvance: true);
         return;
@@ -2348,8 +2444,23 @@ extension PlayerSystemController on PlayerNotifier {
           !_cacheManager.isExplicitlyDownloaded(song.id)) {
         unawaited(Future(() async {
           try {
-            await _cacheManager.cacheTrack(song, '', isExplicitDownload: true);
-            print('Auto-downloaded on like: ${song.title}');
+            String streamUrl = '';
+            String? ua;
+            // Resolve an MP4 stream URL if the track isn't already on disk so
+            // cacheTrack can download & tag it instead of bailing on promote-only.
+            if (!_cacheManager.isCached(song.id)) {
+              final stream = await _audioService
+                  .getStreamWithFallback(song.id, song.title, song.artist,
+                      preferMp4: true)
+                  .timeout(const Duration(seconds: 15));
+              streamUrl = stream?['url'] ?? '';
+              ua = stream?['user_agent'];
+            }
+            final ok = await _cacheManager.cacheTrack(song, streamUrl,
+                userAgent: ua, isExplicitDownload: true);
+            if (ok) {
+              print('Auto-downloaded on like: ${song.title}');
+            }
           } catch (e) {
             print('WARN: Auto-download on like failed: $e');
           }
@@ -2462,7 +2573,7 @@ extension PlayerSystemController on PlayerNotifier {
     // load).
     const processVideos = false;
     final silenceSkip   = prefs.getBool('auvy_silence_skipping') ?? false;
-    final pitch         = prefs.getDouble('auvy_pitch') ?? 1.0;
+    final pitch         = _savedPitch(prefs);
     final podcastSpd    = prefs.getDouble('auvy_podcast_speed') ?? 1.0;
     final eqEnabled     = prefs.getBool('auvy_eq_enabled') ?? false;
     final eqBandsRaw    = prefs.getStringList('auvy_eq_bands');
@@ -2475,7 +2586,8 @@ extension PlayerSystemController on PlayerNotifier {
       crossfadeEnabled: crossfade,
       crossfadeDuration: Duration(seconds: crossfadeSec),
       audioNormalizationEnabled: normalization,
-      audioQuality: AudioQuality.values[qualityIdx],
+      audioQuality: AudioQuality.values[
+        qualityIdx.clamp(0, AudioQuality.values.length - 1)],
       gaplessPlayback: gapless,
       autoPlayOnConnect: autoPlayConn,
       processVideosEnabled: processVideos,
@@ -2541,11 +2653,26 @@ extension PlayerSystemController on PlayerNotifier {
       sleepTimerEndsAt: endsAt, // …then arm fresh
       sleepTimerMinutes: duration.inMinutes,
     );
-    _sleepTimer = Timer(duration, () {
+    _sleepTimer = Timer(duration, () async {
       if (!mounted) return;
       print('Sleep timer expired — pausing playback');
-      if (currentState.isPlaying) togglePlay(haptic: false);
+      // Cancel the fade timers right away so they stop writing volume, but wait
+      // until the pause actually completes before restoring full volume so the
+      // last few ms before pause never blast back to 100%.
+      _sleepFadeTimer?.cancel();
+      _sleepFadeTimer = null;
+      _sleepFadeRamp?.cancel();
+      _sleepFadeRamp = null;
       currentState = currentState.copyWith(clearSleepTimer: true);
+      if (currentState.isPlaying) {
+        togglePlay(haptic: false);
+        // The native pause is fire-and-forget: give it a moment to take effect
+        // before the volume goes back up, or the tail end blasts at 100%.
+        await Future<void>.delayed(const Duration(milliseconds: 400));
+      }
+      if (!mounted) return;
+      // Re-armed meanwhile: the new timer owns the volume now.
+      if (currentState.sleepTimerEndsAt != null) return;
       _restoreVolumeAfterSleepFade();
     });
     // Fade out into the pause over the last _sleepFadeSeconds instead of stopping
@@ -2584,6 +2711,58 @@ extension PlayerSystemController on PlayerNotifier {
   static String? _abandonedResolveId;
   static int _abandonedResolveCount = 0;
   static int _resolveCooldownUntilMs = 0;
+  /// The [CatalogApiClient.refusalEpoch] the back-off was armed in.
+  static int _resolveCooldownEpoch = 0;
+
+  /// A song the listener chose gets one real try even while resolves are backed
+  /// off: the back-off stops Auvy asking in a loop, not the listener. The streak
+  /// is kept, so if this try is refused too the next back-off is longer.
+  /// Without it a tap during the back-off would be answered without asking
+  /// YouTube at all.
+  void _allowOneResolve() {
+    _audioService.resetCircuit();
+    if (_resolveCooldownUntilMs <= DateTime.now().millisecondsSinceEpoch) return;
+    _resolveCooldownUntilMs = 0;
+    print('a chosen song gets one try despite the refusal back-off');
+  }
+
+  /// A song YouTube refused, found stalled: hand it to the error policy as one
+  /// that has used its retries, so the policy skips it at once (or holds when
+  /// several songs in a row fail).
+  ///
+  /// The native player only buffers on such a song, it never errors, so a
+  /// reload here would ask again every 15 s forever. And by the time the stall
+  /// shows, the player's own source has already asked YouTube three times, each
+  /// a full sweep of the clients with a fresh visitor id if the old one was
+  /// refused: further retries would only add about 25 s each before the skip.
+  void _giveUpOnRefusedSong(Song song, bool wasPlaying) {
+    print('stall recovery — "${song.title}" '
+        '${CatalogApiClient.recentlyRefused(song.id) ? "was refused by YouTube" : "can't be asked for during the refusal back-off"}; '
+        'handing it to the error policy instead of reloading');
+    _consecutiveErrors = max(_consecutiveErrors, 2);
+    _handlePlaybackError(Exception('No playable stream for ${song.id}'),
+        intendedPlaying: wasPlaying);
+  }
+
+  /// No stream can come for [videoId] right now: YouTube refused it, or
+  /// resolves are backed off after several songs in a row were refused. In the
+  /// second case this song was never even asked for, so it has no refusal of
+  /// its own, and without this check it would fall back to a reload.
+  bool _cannotResolveNow(String videoId) =>
+      CatalogApiClient.recentlyRefused(videoId) || _resolvesBackedOff();
+
+  /// The refusal back-off is in force. One armed before the stream sources
+  /// changed ([CatalogApiClient.refusalEpoch]) is void, streak and all: it
+  /// was about sources that are no longer the ones asked.
+  bool _resolvesBackedOff() {
+    if (_resolveCooldownEpoch != CatalogApiClient.refusalEpoch) {
+      _resolveCooldownEpoch = CatalogApiClient.refusalEpoch;
+      _noStreamStreak = 0;
+      _resolveCooldownUntilMs = 0;
+      return false;
+    }
+    return _resolveCooldownUntilMs > DateTime.now().millisecondsSinceEpoch;
+  }
 
   /// Consecutive whole-chain refusals before backing off. Three, because a single
   /// track can genuinely be unavailable (region-locked, removed, age-gated) and
@@ -2632,6 +2811,11 @@ extension PlayerSystemController on PlayerNotifier {
       _silentSongId = null;
       return;
     }
+    // If a recovery or healer loop already owns this stall, stand down.
+    if (_pendingNetworkRetry != null || PlayerSmartController._isHealerLoopActive) {
+      _silentTicks = 0;
+      return;
+    }
     final posMs = currentPositionProvider.value.inMilliseconds;
     if (_silentSongId != song.id) {
       _silentSongId = song.id;
@@ -2670,8 +2854,9 @@ extension PlayerSystemController on PlayerNotifier {
       return;
     }
     print('…forcing a clean reload, since nothing else has claimed it');
+    _silentTicks = 0;
     handleStreamLeaseExpiration(
-      intendedPlaying: true,
+      intendedPlaying: currentState.isPlaying,
       resumeFrom: currentPositionProvider.value,
     );
   }
@@ -2764,10 +2949,23 @@ extension PlayerSystemController on PlayerNotifier {
     _inactivityTimer = null;
     _playDebounceTimer?.cancel();
     _recoveryTimer?.cancel();
+    _skipAdvanceTimer?.cancel();
     _preloadTimer?.cancel();
     _sleepTimer?.cancel();
     _sleepFadeTimer?.cancel();
     _sleepFadeRamp?.cancel();
+    _playSeq++;
+    _preloadGen++;
+    _silentTicks = 0;
+    _silentSongId = null;
+    _silentPosMs = 0;
+    _pinFailId = null;
+    _pinFailClen = 0;
+    _pinFailCount = 0;
+    _pinGiveUps = 0;
+    _pinCooldownUntilMs = 0;
+    _noStreamStreak = 0;
+    _resolveCooldownUntilMs = 0;
     _historyPlayedAt.clear();
     _historyPlayedDevice.clear();
     MediaArtworkCache.clear();

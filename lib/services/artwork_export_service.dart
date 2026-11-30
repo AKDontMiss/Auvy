@@ -40,6 +40,30 @@ class ArtworkExportService {
     return short.isEmpty ? 'cover' : short;
   }
 
+  /// Saves a PNG made in the app (a share card) beside the covers, named
+  /// [name]. Returns the saved path, or null with a reason the caller can show.
+  static Future<({String? path, String? error})> savePng(Uint8List bytes, String name) async {
+    try {
+      final dirPath = await _resolveDir();
+      final dir = Directory(dirPath);
+      if (!dir.existsSync()) dir.createSync(recursive: true);
+      final base = _safeName(name);
+      var file = File('$dirPath/$base.png');
+      var n = 2;
+      while (file.existsSync()) {
+        file = File('$dirPath/$base ($n).png');
+        n++;
+      }
+      await file.writeAsBytes(bytes);
+      try {
+        await _folder.invokeMethod('scanMedia', {'path': file.path});
+      } catch (_) {}
+      return (path: file.path, error: null);
+    } catch (_) {
+      return (path: null, error: "Couldn't save the image");
+    }
+  }
+
   /// Returns the saved path, or null with a reason the caller can show.
   ///
   /// Requests the artwork at its largest size: the displayed URL usually carries

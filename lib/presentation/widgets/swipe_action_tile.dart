@@ -1,10 +1,13 @@
 import 'package:flutter/material.dart';
+import 'package:auvy/presentation/desktop/desktop_shell.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:auvy/providers/search_provider.dart';
 import 'package:auvy/providers/theme_provider.dart';
 import 'package:auvy/services/haptic_service.dart';
 import 'package:auvy/presentation/widgets/queue_fly_overlay.dart';
 import 'package:auvy/presentation/widgets/hold_to_open.dart';
+import 'package:auvy/presentation/theme/accent_tones.dart';
+import 'package:flutter/physics.dart' show SpringSimulation, SpringDescription;
 
 /// One side of a swipeable tile: the pill revealed behind the drag.
 class SwipeAction {
@@ -16,6 +19,16 @@ class SwipeAction {
   /// Queue actions fly an artwork ghost down to the mini-player on trigger.
   final bool flyToMiniPlayer;
 
+  /// The tone of Flow's swipe background on a phone: a queueing action in the
+  /// primary container colour, a removal in the error container colour, the
+  /// rest in the tertiary one. Worked out from [color] when not given.
+  SwipeTone get tone {
+    final c = color;
+    if (c.r > 0.8 && c.g < 0.5 && c.b < 0.5) return SwipeTone.remove;
+    if (c.toARGB32() == 0xFFFFD740) return SwipeTone.queue;
+    return SwipeTone.other;
+  }
+
   const SwipeAction({
     required this.icon,
     required this.label,
@@ -24,6 +37,8 @@ class SwipeAction {
     this.flyToMiniPlayer = false,
   });
 }
+
+enum SwipeTone { queue, remove, other }
 
 /// The app's single swipe-to-reveal tile: drag right for [leftAction], left
 /// for [rightAction]. Medium haptic + solid pill at 80px; releasing past that
@@ -67,10 +82,14 @@ class SwipeActionTile extends ConsumerStatefulWidget {
 }
 
 class _SwipeActionTileState extends ConsumerState<SwipeActionTile>
-    with SingleTickerProviderStateMixin {
+    with TickerProviderStateMixin {
   // The ValueNotifier drives everything that moves (pills + tile offset) via
   // ValueListenableBuilder — no per-frame setState during a swipe.
   final ValueNotifier<double> _dragExtent = ValueNotifier<double>(0.0);
+
+  /// A computer: the mouse is over the row, so its swipe actions show as
+  /// buttons (a swipe is awkward with a mouse).
+  bool _hover = false;
 
   Animation<double> _settleAnim = const AlwaysStoppedAnimation(0.0);
   
@@ -79,7 +98,80 @@ class _SwipeActionTileState extends ConsumerState<SwipeActionTile>
 
   bool _hasTriggeredHaptic = false;
   bool _isDragging = false;
-  double _scale = 1.0;
+
+  /// The phone's swipe (Flow's, after Material's swipe-to-dismiss): an
+  /// unbounded controller the row's offset follows, the finger's speed
+  /// measured for a flick, and the row's width it can travel.
+  late final AnimationController _flow = AnimationController.unbounded(vsync: this)
+    ..addListener(() => _dragExtent.value = _flow.value);
+  double _width = 360;
+  static const double _flowTrigger = 56;
+
+  void _flowStart() {
+    _isDragging = true;
+    _flow.stop();
+  }
+
+  void _flowUpdate(DragUpdateDetails d) {
+    if (_flow.value == 0) {
+      ref.read(activeSwipeIdProvider.notifier).state = widget.swipeId;
+    }
+    final min = widget.rightAction == null ? 0.0 : -_width;
+    final max = widget.leftAction == null ? 0.0 : _width;
+    _flow.value = (_flow.value + d.delta.dx).clamp(min, max);
+    final past = _flow.value.abs() >= _flowTrigger;
+    if (past && !_hasTriggeredHaptic) {
+      HapticService.medium();
+      _hasTriggeredHaptic = true;
+    } else if (!past) {
+      _hasTriggeredHaptic = false;
+    }
+  }
+
+  Future<void> _flowEnd(DragEndDetails d) async {
+    _isDragging = false;
+    final x = _flow.value;
+    final v = d.primaryVelocity ?? 0;
+    // Material's thresholds: past 56 px, or a flick of 125 px/s the same way.
+    final toRight = x > 0 && (x >= _flowTrigger || v > 125);
+    final toLeft = x < 0 && (x <= -_flowTrigger || v < -125);
+    final action = toRight ? widget.leftAction : (toLeft ? widget.rightAction : null);
+    if (action == null) {
+      _flowBack(v);
+      _releaseIfOwner();
+      return;
+    }
+    // Off it goes with the swipe, then the action runs.
+    await _flow.animateTo(toRight ? _width : -_width,
+        duration: const Duration(milliseconds: 180), curve: Curves.easeOut);
+    if (!mounted) return;
+    final box = context.findRenderObject() as RenderBox?;
+    final pos = (box != null && box.attached)
+        ? box.localToGlobal(Offset(toRight ? 54 : box.size.width - 54, box.size.height / 2))
+        : Offset.zero;
+    action.onTap(pos);
+    if (action.flyToMiniPlayer) {
+      QueueFlyOverlay.fly(context, from: pos, imageUrl: widget.flyImageUrl, accent: ref.read(themeProvider));
+    }
+    // A removed row leaves the list with the swipe; anything else swings back.
+    if (action.tone == SwipeTone.remove) {
+      await Future<void>.delayed(const Duration(milliseconds: 350));
+      if (!mounted) return;
+    }
+    _flowBack(0);
+    _releaseIfOwner();
+  }
+
+  /// Back to rest on Material's default spring.
+  void _flowBack(double velocity) {
+    _hasTriggeredHaptic = false;
+    _flow.animateWith(SpringSimulation(
+      SpringDescription.withDampingRatio(mass: 1, stiffness: 400, ratio: 1),
+      _flow.value,
+      0,
+      velocity,
+    ));
+  }
 
   // 2. Add initState to initialize the controller safely before the widget builds
   @override
@@ -93,17 +185,12 @@ class _SwipeActionTileState extends ConsumerState<SwipeActionTile>
 
   @override
   void dispose() {
+    _flow.dispose();
     _settle.dispose();
     _dragExtent.dispose();
     super.dispose();
   }
 
-  // Spring to a rest point (0 or the ±100 lock) instead of jumping there.
-  void _settleTo(double target) {
-    _settleAnim = Tween<double>(begin: _dragExtent.value, end: target)
-        .animate(CurvedAnimation(parent: _settle, curve: Curves.easeOutCubic));
-    _settle.forward(from: 0);
-  }
 
   void _releaseIfOwner() {
     if (ref.read(activeSwipeIdProvider) == widget.swipeId) {
@@ -111,240 +198,178 @@ class _SwipeActionTileState extends ConsumerState<SwipeActionTile>
     }
   }
 
-  void _close() {
-    _hasTriggeredHaptic = false;
-    _settleTo(0);
-  }
 
-  void _onDragUpdate(DragUpdateDetails d) {
-    if (_dragExtent.value == 0) {
-      ref.read(activeSwipeIdProvider.notifier).state = widget.swipeId;
-    }
-    final double min = widget.rightAction == null ? 0.0 : -150.0;
-    final double max = widget.leftAction == null ? 0.0 : 150.0;
-    _dragExtent.value = (_dragExtent.value + d.delta.dx).clamp(min, max);
 
-    // Haptic guard: vibrate once per threshold crossing.
-    if (_dragExtent.value.abs() >= 80 && !_hasTriggeredHaptic) {
-      HapticService.medium();
-      _hasTriggeredHaptic = true;
-    } else if (_dragExtent.value.abs() < 80) {
-      _hasTriggeredHaptic = false;
-    }
-  }
 
-  void _onDragEnd() {
-    _isDragging = false;
-    final double v = _dragExtent.value;
-    // Past the trigger point (pill solid + haptic already fired) a release
-    // commits the action outright — swipe IS the gesture, no follow-up tap.
-    if (v <= -80 && widget.rightAction != null) {
-      _commit(widget.rightAction!, isLeft: false);
-    } else if (v >= 80 && widget.leftAction != null) {
-      _commit(widget.leftAction!, isLeft: true);
-    } else {
-      _close();
-      _releaseIfOwner();
-    }
-  }
 
-  // Fire an action from a swipe-release: anchor the callback position (menu
-  // placement / fly-ghost origin) to the pill's on-screen center.
-  void _commit(SwipeAction action, {required bool isLeft}) {
-    final box = context.findRenderObject() as RenderBox?;
-    Offset? pos;
-    if (box != null && box.attached) {
-      pos = box.localToGlobal(
-          Offset(isLeft ? 54 : box.size.width - 54, box.size.height / 2));
-    }
-    action.onTap(pos ?? Offset.zero);
-    if (action.flyToMiniPlayer && pos != null) {
-      QueueFlyOverlay.fly(
-        context,
-        from: pos,
-        imageUrl: widget.flyImageUrl,
-        accent: ref.read(themeProvider),
-      );
-    }
-    _close();
-    _releaseIfOwner();
-  }
 
-  void _onTap() {
-    if (_isDragging) return;
-    if (_dragExtent.value.abs() >= 5) {
-      // Tap while the drawer is open just closes it.
-      _close();
-      _releaseIfOwner();
-      return;
-    }
-    widget.onTap?.call();
-  }
-
-  void _onPillTap(SwipeAction action, Offset globalPos) {
-    action.onTap(globalPos);
-    if (action.flyToMiniPlayer) {
-      QueueFlyOverlay.fly(
-        context,
-        from: globalPos,
-        imageUrl: widget.flyImageUrl,
-        accent: ref.read(themeProvider),
-      );
-    }
-    _close();
-    ref.read(activeSwipeIdProvider.notifier).state = null;
-  }
 
   @override
   Widget build(BuildContext context) {
     // One-open-at-a-time: close when any other tile starts a swipe.
     ref.listen(activeSwipeIdProvider, (prev, next) {
-      if (next != widget.swipeId && _dragExtent.value != 0) _close();
+      if (next != widget.swipeId && _dragExtent.value != 0) {
+        _flowBack(0);
+      }
     });
+    return _flowBuild();
 
-    return GestureDetector(
-      onHorizontalDragStart: (_) {
-        _isDragging = true;
-        _settle.stop();
-      },
-      onHorizontalDragUpdate: _onDragUpdate,
-      onHorizontalDragEnd: (_) => _onDragEnd(),
-      onTapDown:
-          widget.enableTapShrink ? (_) => setState(() => _scale = 0.96) : null,
-      onTapUp:
-          widget.enableTapShrink ? (_) => setState(() => _scale = 1.0) : null,
-      onTapCancel:
-          widget.enableTapShrink ? () => setState(() => _scale = 1.0) : null,
-      onTap: _onTap,
-      // Long-press goes through HoldToOpen, which draws the hold as it charges and fires
-      // when the charge completes, instead of a GestureDetector's onLongPress (which gave
-      // no feedback). Done here so every caller that passes `onLongPress` gets it.
-      // HoldToOpen listens to raw pointer events without claiming a gesture and
-      // abandons the charge once the finger moves, so the horizontal swipe still works.
-      child: HoldToOpen(
-        onHold: widget.onLongPress,
-        borderRadius: BorderRadius.circular(12),
-        child: Stack(
-        children: [
-          // Action pills behind the tile.
-          Positioned.fill(
-            child: ValueListenableBuilder<double>(
-              valueListenable: _dragExtent,
-              builder: (context, extent, _) => Row(
-                children: [
-                  if (widget.leftAction != null && extent > 0)
-                    _buildPill(widget.leftAction!, extent, isLeft: true),
-                  const Spacer(),
-                  if (widget.rightAction != null && extent < 0)
-                    _buildPill(widget.rightAction!, extent, isLeft: false),
-                ],
-              ),
-            ),
-          ),
-          // The tile itself, sliding with the drag.
-          ValueListenableBuilder<double>(
-            valueListenable: _dragExtent,
-            builder: (context, extent, child) =>
-                Transform.translate(offset: Offset(extent, 0), child: child),
-            child: widget.enableTapShrink
-                ? AnimatedScale(
-                    scale: _scale,
-                    duration: const Duration(milliseconds: 100),
-                    child: widget.child,
-                  )
-                : widget.child,
-          ),
-        ],
-      ),
-    ));
   }
 
-  Widget _buildPill(SwipeAction action, double extent, {required bool isLeft}) {
-    final double progress = (extent.abs() / 100).clamp(0.0, 1.0);
-    final bool isTriggered = extent.abs() >= 80;
-    final Color fg = isTriggered ? Colors.black : Colors.white;
-
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onTapDown: (details) => _onPillTap(action, details.globalPosition),
-      child: Container(
-        // Width minus the outer inset keeps the capsule fully inside the strip
-        // the tile has slid away from.
-        width: (extent.abs() - 4).clamp(0.0, 140.0),
-        margin: EdgeInsets.only(
-          top: 4,
-          bottom: 4,
-          left: isLeft ? 4 : 0,
-          right: isLeft ? 0 : 4,
-        ),
-        decoration: BoxDecoration(
-          // Translucent glass at rest; the action color soaks in with the
-          // drag and goes solid at trigger.
-          color: isTriggered
-              ? action.color
-              : Color.alphaBlend(
-                  action.color.withOpacity(0.15 + 0.25 * progress),
-                  Colors.white.withOpacity(0.06),
-                ),
-          borderRadius: BorderRadius.circular(18),
-          border: Border.all(
-            color: isTriggered
-                ? Colors.transparent
-                : Colors.white.withOpacity(0.10),
-          ),
-          boxShadow: isTriggered
-              ? [
-                  BoxShadow(
-                    color: action.color.withOpacity(0.35),
-                    blurRadius: 14,
-                    spreadRadius: 1.5,
+  /// A phone: Flow's swipe. The row slides the whole width with the finger
+  /// over one block in the action's tone, its icon and label at the edge the
+  /// row left; while it moves the row paints the page colour behind itself.
+  Widget _flowBuild() {
+    final tones = AccentTones.of(ref.watch(themeProvider));
+    final scheme = tones.scheme;
+    (Color, Color) colors(SwipeAction a) => switch (a.tone) {
+          SwipeTone.queue => (scheme.primaryContainer, scheme.onPrimaryContainer),
+          SwipeTone.remove => (scheme.errorContainer, scheme.onErrorContainer),
+          SwipeTone.other => (scheme.tertiaryContainer, scheme.onTertiaryContainer),
+        };
+    final computer = DesktopShell.computer(context);
+    return LayoutBuilder(builder: (context, box) {
+      _width = box.maxWidth.isFinite ? box.maxWidth : 360;
+      final row = GestureDetector(
+        onHorizontalDragStart: (_) => _flowStart(),
+        onHorizontalDragUpdate: _flowUpdate,
+        onHorizontalDragEnd: _flowEnd,
+        onHorizontalDragCancel: () {
+          _isDragging = false;
+          _flowBack(0);
+          _releaseIfOwner();
+        },
+        onTap: () {
+          if (_isDragging) return;
+          widget.onTap?.call();
+        },
+        child: HoldToOpen(
+          onHold: widget.onLongPress,
+          borderRadius: BorderRadius.circular(12),
+          child: ValueListenableBuilder<double>(
+            valueListenable: _dragExtent,
+            // A computer: the swipe actions as buttons while the mouse is
+            // over the row, drawn by the row's own [SwipeHoverSlot] so they
+            // take a place in its layout instead of covering what is there.
+            child: _SwipeHover(
+              shown: computer && _hover,
+              buttons: [
+                for (final a in [widget.leftAction, widget.rightAction])
+                  if (a != null) _hoverButton(a, colors(a)),
+              ],
+              child: widget.child,
+            ),
+            builder: (context, x, child) {
+              final action = x > 0 ? widget.leftAction : (x < 0 ? widget.rightAction : null);
+              // The same tree at rest and mid-swipe, so the row keeps its state.
+              return Stack(
+                children: [
+                  Positioned.fill(
+                    child: action == null
+                        ? const SizedBox.shrink()
+                        : Builder(builder: (_) {
+                            final (bg, fg) = colors(action);
+                            return ColoredBox(
+                              color: bg,
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(horizontal: 24),
+                                child: Align(
+                                  alignment: x > 0 ? Alignment.centerLeft : Alignment.centerRight,
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(action.icon, color: fg, size: 24),
+                                      const SizedBox(width: 8),
+                                      Text(action.label,
+                                          style: TextStyle(color: fg, fontSize: 14, fontWeight: FontWeight.w500)),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            );
+                          }),
                   ),
-                ]
-              : const [],
+                  Transform.translate(
+                    offset: Offset(x, 0),
+                    child: ColoredBox(
+                      color: x == 0 ? Colors.transparent : tones.page,
+                      child: child,
+                    ),
+                  ),
+                ],
+              );
+            },
+          ),
         ),
-        child: ClipRRect(
-          borderRadius: BorderRadius.circular(18),
-          child: Stack(
-            children: [
-              // Content anchored to the outer edge so it doesn't drift while
-              // the capsule grows.
-              Positioned(
-                left: isLeft ? 0 : null,
-                right: isLeft ? null : 0,
-                top: 0,
-                bottom: 0,
-                width: 100,
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Transform.scale(
-                      scale: 0.85 + (0.27 * progress),
-                      child: Icon(action.icon, color: fg, size: 22),
-                    ),
-                    const SizedBox(height: 2),
-                    AnimatedOpacity(
-                      opacity: extent.abs() > 65 ? 1.0 : 0.0,
-                      duration: const Duration(milliseconds: 120),
-                      child: Text(
-                        action.label,
-                        textAlign: TextAlign.center,
-                        style: TextStyle(
-                          color: isTriggered
-                              ? Colors.black
-                              : Colors.white.withOpacity(0.85),
-                          fontSize: 9.5,
-                          fontWeight: FontWeight.w800,
-                          letterSpacing: 1.2,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ],
+      );
+      if (!computer || (widget.leftAction == null && widget.rightAction == null)) return row;
+      return MouseRegion(
+        onEnter: (_) => setState(() => _hover = true),
+        onExit: (_) => setState(() => _hover = false),
+        child: row,
+      );
+    });
+  }
+
+  /// One swipe action as a round button, in the same tones as its swipe,
+  /// named on hover.
+  Widget _hoverButton(SwipeAction a, (Color, Color) tone) {
+    final (bg, fg) = tone;
+    return Padding(
+      padding: const EdgeInsets.only(left: 6),
+      child: Center(
+        child: Tooltip(
+          message: a.label,
+          child: Material(
+            color: bg,
+            shape: const CircleBorder(),
+            clipBehavior: Clip.antiAlias,
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTapUp: (d) {
+                HapticService.selection();
+                a.onTap(d.globalPosition);
+              },
+              child: SizedBox.square(dimension: 36, child: Icon(a.icon, size: 20, color: fg)),
+            ),
           ),
         ),
       ),
     );
   }
+
 }
+
+/// The hover buttons of the [SwipeActionTile] above, for its [SwipeHoverSlot].
+class _SwipeHover extends InheritedWidget {
+  const _SwipeHover({required this.shown, required this.buttons, required super.child});
+  final bool shown;
+  final List<Widget> buttons;
+
+  @override
+  bool updateShouldNotify(_SwipeHover old) => old.shown != shown || old.buttons != buttons;
+}
+
+/// Where a row of a [SwipeActionTile] shows its swipe actions as buttons on a
+/// computer while the mouse is over it: placed by the row in its trailing
+/// part, just before the play count, so nothing is covered. Nothing on a
+/// phone, or while the mouse is elsewhere.
+class SwipeHoverSlot extends StatelessWidget {
+  const SwipeHoverSlot({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final hover = context.dependOnInheritedWidgetOfExactType<_SwipeHover>();
+    if (hover == null || !hover.shown || hover.buttons.isEmpty) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(right: 10),
+      child: Row(mainAxisSize: MainAxisSize.min, children: hover.buttons),
+    );
+  }
+}
+
+/// [trailing] with the row's [SwipeHoverSlot] before it.
+Widget withSwipeHover(Widget? trailing) => Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [const SwipeHoverSlot(), ?trailing],
+    );

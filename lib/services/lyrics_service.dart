@@ -1,6 +1,7 @@
 // lib/services/lyrics_service.dart
 
 import 'dart:async';
+import 'package:auvy/core/utils/html_entities.dart';
 import 'dart:convert';
 import 'package:auvy/services/event_log.dart';
 import 'package:auvy/logic/track_identity.dart'
@@ -179,7 +180,11 @@ class KuGouProvider implements LyricsProvider {
                 'albumName': 'KuGou Matrix',
                 'duration': (durMs is num ? durMs / 1000.0 : 0),
                 'instrumental': false,
-                'plainLyrics': rawLrc.replaceAll(RegExp(r'\[\d+:\d+\.\d+\]'), '').trim(),
+                'plainLyrics': rawLrc
+                    .replaceAll(RegExp(r'\[\d+:\d+(?:[.:]\d+)?\]'), '')
+                    .replaceAll(RegExp(r'^\[[a-zA-Z]+:[^\]]*\]\s*$', multiLine: true), '')
+                    .replaceAll(RegExp(r'\n{3,}'), '\n\n')
+                    .trim(),
                 'syncedLyrics': rawLrc
               });
             }
@@ -702,6 +707,18 @@ class LyricsService {
   /// synced timing, matching duration, matching title/artist, completeness, and
   /// a small per-source trust weight break ties. Returns <=0 to reject.
   /// [relaxed] (manual-refetch last resort) lowers the title-match rejection bar.
+  /// Words masked by a lyrics site ("f*ck", "sh*t", "n***a", "****",
+  /// "[censored]"). The owner wants the words as sung, never censored.
+  static final RegExp _censored = RegExp(
+      r"\b[a-z]{1,4}\*{1,6}(?:[a-z]{1,5}\b|(?![a-z*]))|(?<![a-z*])\*{3,}(?![a-z*])|\[(?:censored|explicit|bleep)\]",
+      caseSensitive: false);
+
+  /// How many masked words [d] has (in its synced lines, or its plain text).
+  static int censoredWords(LyricsData d) {
+    final text = d.lines.isNotEmpty ? d.lines.map((l) => l.words).join('\n') : d.plainLyrics;
+    return _censored.allMatches(text).length;
+  }
+
   double _score(LyricsData d, String targetTitle, String targetArtist, String source, {int? targetMs, bool relaxed = false}) {
     final hasSynced = d.lines.isNotEmpty;
     final plain = d.plainLyrics.trim();
@@ -750,6 +767,14 @@ class LyricsService {
     s += (lineCount > 40 ? 40 : lineCount) / 40.0 * 10.0;
 
     s += _sourceTrust(source);
+    // Censored text (masked words) loses to any uncensored candidate, and
+    // stays under the 95 that stops the scan early, so every source is heard
+    // before a censored one is settled for.
+    final masked = censoredWords(d);
+    if (masked > 0) {
+      s -= 60.0;
+      if (s > 90) s = 90;
+    }
     return s;
   }
 
@@ -850,7 +875,7 @@ class LyricsService {
                 if (rssResp.statusCode == 200) {
                   final xmlString = rssResp.body;
 
-                  final itemRegex = RegExp(r'''<item>([\s\S]*?)<\/item>''', caseSensitive: false);
+                  final itemRegex = RegExp(r'''<item(?:\s[^>]*)?>([\s\S]*?)<\/item>''', caseSensitive: false);
                   final titleRegex = RegExp(r'''<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>''', caseSensitive: false);
                   final descRegex = RegExp(r'''<description>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/description>''', caseSensitive: false);
                   final contentRegex = RegExp(r'''<content:encoded>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/content:encoded>''', caseSensitive: false);
@@ -921,15 +946,7 @@ class LyricsService {
       .replaceAll(RegExp(r'<br\s*/?>', caseSensitive: false), '\n')
       .replaceAll(RegExp(r'<\/p>', caseSensitive: false), '\n\n')
       .replaceAll(RegExp(r'<[^>]*>'), '')
-      .replaceAll('&nbsp;', ' ')
-      .replaceAll('&amp;', '&')
-      .replaceAll('&quot;', '"')
-      .replaceAll('&lt;', '<')
-      .replaceAll('&gt;', '>')
-      .replaceAll('&apos;', "'")
-      .replaceAll('&raquo;', '"')
-      .replaceAll('&laquo;', '"')
-      .replaceAll('&rsquo;', "'")
+      .replaceAllMapped(RegExp(r'[^\n]+'), (m) => decodeHtmlEntities(m[0]!))
       .replaceAll(RegExp(r'\n{3,}'), '\n\n')
       .trim();
   }
@@ -1024,7 +1041,14 @@ class LyricsService {
             final verifiedAgainst =
                 (diskLyricsJson['auvyVerifiedAgainstMs'] as num?)?.toInt() ?? 0;
             final canVerifyNow = trackDurationMs != null && trackDurationMs > 0;
-            if (verifiedAgainst <= 0 && canVerifyNow) {
+            // Lyrics saved before censored text lost to uncensored, with masked
+            // words in them: looked for again, once (the new choice is marked).
+            final censoredSaved = diskLyricsJson['auvyCensorChecked'] != true &&
+                censoredWords(LyricsData.fromJson(diskLyricsJson)) > 0;
+            if (censoredSaved) {
+              logEvent('cached lyrics for $songId are censored — looking for the '
+                  'uncensored words');
+            } else if (verifiedAgainst <= 0 && canVerifyNow) {
               // logEvent so this repair shows up in an exported log.
               logEvent('cached lyrics for $songId were chosen with no target '
                   'length — re-scoring now that the track measures '
@@ -1109,6 +1133,14 @@ class LyricsService {
               (trackDurationMs != null && trackDurationMs > 0)
                   ? trackDurationMs
                   : 0;
+          // Chosen with censored text losing to uncensored: not re-checked again
+          // even if every source had only a censored version.
+          json['auvyCensorChecked'] = true;
+          final masked = censoredWords(best.data);
+          if (masked > 0) {
+            logEvent('lyrics for "$track" are censored at every source '
+                '($masked masked word(s)) — showing them as found');
+          }
           await AudioCacheManager().saveLyrics(songId, json);
         }
         print("OK: Lyrics: chose '${best.source}' (score ${best.score.toStringAsFixed(1)}) for $track");

@@ -74,15 +74,37 @@ class AudiobookListNotifier extends StateNotifier<AudiobookListState> {
                   sort: query.sort, genre: query.genre, language: query.language, page: next);
       if (!mounted) return;
       _page = next;
-      final known = {for (final b in state.books) b.id};
+      // One recording per book across pages too: page two can hold another
+      // recording of a book page one already showed.
+      final known = {for (final b in state.books) AudiobookService.bookKey(b)};
       state = state.copyWith(
-        books: [...state.books, ...page.where((b) => known.add(b.id))],
+        books: [...state.books, ...AudiobookService.oneRecordingEach(page, known)],
         loading: false,
         done: page.length < AudiobookService.pageSize,
       );
     } catch (_) {
-      if (mounted) state = state.copyWith(loading: false, failed: true);
+      if (!mounted) return;
+      state = state.copyWith(loading: false, failed: true);
+      // A shelf that fails while still empty hides itself, so one slow answer
+      // (a cold catalogue query can outlast the timeout) used to leave it gone
+      // until the page was reopened. It tries again a couple of times, a
+      // little later each time.
+      if (state.books.isEmpty && _retries < 2) {
+        _retries++;
+        _retry = Timer(Duration(seconds: 3 * _retries), () {
+          if (mounted) loadMore();
+        });
+      }
     }
+  }
+
+  int _retries = 0;
+  Timer? _retry;
+
+  @override
+  void dispose() {
+    _retry?.cancel();
+    super.dispose();
   }
 
   /// Starts over (pull to refresh, retry after a failure).
@@ -228,6 +250,7 @@ class AudiobookLibraryNotifier extends StateNotifier<AudiobookLibraryState> {
 
   Future<void> toggleSaved(Audiobook book) async {
     await _ready;
+    if (!mounted) return;
     final saved = state.isSaved(book.id)
         ? state.saved.where((b) => b.id != book.id).toList()
         : [book.copyWith(chapters: const []), ...state.saved];
@@ -238,6 +261,7 @@ class AudiobookLibraryNotifier extends StateNotifier<AudiobookLibraryState> {
   /// Takes a book out of "Continue listening" (it stays saved if it was).
   Future<void> forget(String id) async {
     await _ready;
+    if (!mounted) return;
     state = AudiobookLibraryState(
         saved: state.saved, progress: {...state.progress}..remove(id));
     await _save();

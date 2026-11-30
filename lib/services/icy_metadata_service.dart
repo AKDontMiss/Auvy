@@ -36,7 +36,28 @@ class IcyMetadata {
 /// - In-memory cache with 45-second TTL per URL to avoid redundant network hits.
 class IcyMetadataService {
   static final Map<String, (DateTime timestamp, IcyMetadata data)> _cache = {};
+  static const int _maxCacheEntries = 100;
   static final Set<String> _inFlight = {};
+
+  static void _putCache(String key, DateTime ts, IcyMetadata data) {
+    _cache.remove(key);
+    _cache[key] = (ts, data);
+    while (_cache.length > _maxCacheEntries) {
+      _cache.remove(_cache.keys.first);
+    }
+  }
+
+  /// Extracts the raw `StreamTitle='...'` value from an ICY metadata block.
+  /// Matches up to `';` first so apostrophes inside song/artist names (like
+  /// `Guns N' Roses - Sweet Child O' Mine`) are not truncated at the first `'`.
+  static String? extractStreamTitle(String metaText) {
+    final terminated =
+        RegExp(r"StreamTitle='(.*?)';", dotAll: true).firstMatch(metaText);
+    if (terminated != null) return terminated.group(1);
+    final trailing =
+        RegExp(r"StreamTitle='([^'\x00]*)'", dotAll: true).firstMatch(metaText);
+    return trailing?.group(1);
+  }
 
   /// The on-air title, or null when the station isn't playing a track.
   ///
@@ -121,7 +142,7 @@ class IcyMetadataService {
       bitrate: (bitrate != null && bitrate.isNotEmpty) ? bitrate : prev?.bitrate,
       description: (description != null && description.isNotEmpty) ? description : prev?.description,
     );
-    _cache[cleanUrl] = (DateTime.now(), updated);
+    _putCache(cleanUrl, DateTime.now(), updated);
   }
 
   static Future<IcyMetadata?> fetchMetadata(
@@ -187,10 +208,9 @@ class IcyMetadataService {
                 final metaBytes =
                     buffer.sublist(metaInt + 1, metaInt + 1 + metaLength);
                 final metaText = utf8.decode(metaBytes, allowMalformed: true);
-                final match =
-                    RegExp(r"StreamTitle='([^']*)'").firstMatch(metaText);
+                final extracted = extractStreamTitle(metaText);
                 if (!completer.isCompleted) {
-                  completer.complete(match?.group(1));
+                  completer.complete(extracted);
                 }
               } else if (metaLength == 0 && !completer.isCompleted) {
                 completer.complete(null);
@@ -224,7 +244,7 @@ class IcyMetadataService {
         bitrate: br?.trim(),
       );
 
-      _cache[cleanUrl] = (now, metadata);
+      _putCache(cleanUrl, now, metadata);
       return metadata;
     } catch (_) {
       return null;

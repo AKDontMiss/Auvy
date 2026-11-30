@@ -312,12 +312,19 @@ class SearchService {
   /// titled "X (feat. Y)" whose audio is plain "X", but wrong when the feature
   /// marks a different recording (a remix). Checked in both directions: asking
   /// for the remix must not play the original, and vice versa.
-  static bool _sameRecording(String titleA, String titleB) {
+  static bool _sameRecording(String titleA, String titleB, {bool lenientFeatures = false}) {
     Set<String> variants(String t) =>
         _recordingVariant.allMatches(t).map((m) => m.group(0)!.toLowerCase()
             .replaceAll(RegExp(r'\s+'), ' ')).toSet();
     if (!_setEquals(variants(titleA), variants(titleB))) return false;
-    return _setEquals(_featuredIn(titleA), _featuredIn(titleB));
+    final fa = _featuredIn(titleA), fb = _featuredIn(titleB);
+    if (lenientFeatures) {
+      // A music video's title often leaves the guest out ("Dusk Till Dawn")
+      // where the song credits them ("Dusk Till Dawn (feat. Sia)"): one side
+      // naming fewer guests is the same recording; naming different ones isn't.
+      return fa.every(fb.contains) || fb.every(fa.contains);
+    }
+    return _setEquals(fa, fb);
   }
 
   static bool _setEquals(Set<String> a, Set<String> b) =>
@@ -436,6 +443,14 @@ class SearchService {
     bool durationMatches(Song r) {
       final rs = parseDurationSeconds(r.duration);
       if (wantSeconds <= 0 || rs <= 0) return true;
+      if (!strict) {
+        // A confirmed music video: its intro, outro or skit makes it longer
+        // than the song (Dusk Till Dawn's video runs 48 s past the song), so
+        // ±5 s turned away the right answer almost every time. Flow's rule: a
+        // video neither shorter than half the song nor more than twice it plus
+        // 30 s; and the song not longer than the video.
+        return rs <= wantSeconds + 5 && wantSeconds * 2 >= rs && wantSeconds <= rs * 2 + 30;
+      }
       return (wantSeconds - rs).abs() <= 5;
     }
 
@@ -478,7 +493,7 @@ class SearchService {
     /// demanding the same edition, then once without, so a track that genuinely
     /// has no explicit upload still resolves instead of failing to play. The
     /// preference changes WHICH match wins, never WHETHER one is found.
-    Song? bestMatch(List<Song> results, {required bool sameRendition}) {
+    Song? bestMatch(List<Song> results, {required bool sameRendition, bool lenientGuests = false}) {
       // 1) Exact normalized title + artist + duration match (best).
       for (final r in results) {
         if (r.isMusicVideo || r.id == song.id) continue;
@@ -488,7 +503,7 @@ class SearchService {
         // the normaliser strips "(feat. …)" by design, so a remix collapses onto
         // its original and duration alone cannot separate them when they are
         // within seconds. See _sameRecording for the device capture.
-        if (!_sameRecording(song.title, r.title)) continue;
+        if (!_sameRecording(song.title, r.title, lenientFeatures: lenientGuests)) continue;
         if (sameRendition && !renditionMatches(r)) continue;
         if (sameRendition && !durationKnown(r)) continue;
         if (_normalizeTitleForMatch(r.title) == wantTitle &&
@@ -506,7 +521,7 @@ class SearchService {
         // The loosest test here, so the recording check matters most: under the
         // normaliser "without me" is contained in "without me feat juice wrld". This is
         // also the branch used for a confirmed music video (`strict` is false).
-        if (!_sameRecording(song.title, r.title)) continue;
+        if (!_sameRecording(song.title, r.title, lenientFeatures: lenientGuests)) continue;
         if (sameRendition && !renditionMatches(r)) continue;
         if (sameRendition && !durationKnown(r)) continue;
         final rt = _normalizeTitleForMatch(r.title);
@@ -534,8 +549,13 @@ class SearchService {
         if (q.isEmpty) continue;
         final results = await search(q, 'track')
             .timeout(const Duration(seconds: 8), onTimeout: () => <Song>[]);
+        // Same guests first, so a remix credited with another artist never
+        // wins over the song itself; a confirmed video then allows a title
+        // that names fewer guests.
         final m = bestMatch(results, sameRendition: true) ??
-            bestMatch(results, sameRendition: false);
+            bestMatch(results, sameRendition: false) ??
+            (strict ? null : bestMatch(results, sameRendition: true, lenientGuests: true)) ??
+            (strict ? null : bestMatch(results, sameRendition: false, lenientGuests: true));
         if (m != null) return m;
       }
       return null;
@@ -603,8 +623,10 @@ class SearchService {
   // Bumped to v2 when the matcher learned about editions. Answers are kept for
   // good, so a matcher fix doesn't apply to tracks already resolved; a new key
   // retires the old answers (one re-lookup per track actually played). Bump again
-  // whenever the matching rules change.
-  static const String _kConformKey = 'auvy_conform_v2';
+  // whenever the matching rules change. v3: a confirmed video matches its song
+  // within Flow's length window and with fewer credited guests, so the "no
+  // audio version" answers v2 gave for most music videos are retired.
+  static const String _kConformKey = 'auvy_conform_v3';
   /// Sized against the prefs file: each entry is a serialised Song (~300 bytes),
   /// and SharedPreferences is one file rewritten on every write. 400 entries is
   /// ~120 KB, which covers the practical working set.
@@ -1164,6 +1186,28 @@ class SearchService {
     return null;
   }
 
+  /// The catalogue's details for several songs at once, by video id, 50 to a
+  /// request (see CatalogApiClient.getQueueItems). A song YouTube doesn't
+  /// return is left out. Throws when a request fails, so a caller can tell
+  /// "not found" from "not asked".
+  Future<Map<String, Song>> songDetails(List<String> ids) async {
+    const batch = 50;
+    final out = <String, Song>{};
+    for (var i = 0; i < ids.length; i += batch) {
+      final chunk = ids.sublist(i, i + batch < ids.length ? i + batch : ids.length);
+      final asked = chunk.toSet();
+      final response =
+          await _innerTubeClient.getQueueItems(chunk).timeout(const Duration(seconds: 15));
+      for (final item in (response['items'] as List? ?? const [])) {
+        final m = Map<String, dynamic>.from(item as Map);
+        if (m['type'] != 'track') continue;
+        final song = _mapJsonToSong(m);
+        if (asked.contains(song.id)) out[song.id] = song;
+      }
+    }
+    return out;
+  }
+
   /// Other editions of an album (the deluxe next to the standard, and back), at no
   /// network cost: an album browse response already includes an "Other versions"
   /// shelf, which the tracklist parse would otherwise discard. The artist page often lists
@@ -1308,7 +1352,9 @@ class SearchService {
             }
             return s.copyWith(image: albumCover);
           })
-          .map((s) => albumName.isNotEmpty ? s.copyWith(albumTitle: albumName) : s)
+          // Albums only: a playlist's header names the playlist, and stamping it
+          // made every imported song's album the playlist's own name.
+          .map((s) => !isPlaylist && albumName.isNotEmpty ? s.copyWith(albumTitle: albumName) : s)
           // Stamp the browsed ALBUM's own id onto rows that don't link one
           // (album rows rarely do — the album is the page itself). This is what
           // makes a later "view album" from the track land on EXACTLY this
@@ -1317,7 +1363,8 @@ class SearchService {
           .map((s) => _isMissingArtist(s.artist) && albumArtist.isNotEmpty
               ? s.copyWith(artist: albumArtist)
               : s)
-          .map((s) => albumYear.isNotEmpty && s.releaseDate.isEmpty
+          // Albums only, as above: a playlist's header year is the playlist's.
+          .map((s) => !isPlaylist && albumYear.isNotEmpty && s.releaseDate.isEmpty
               ? s.copyWith(releaseDate: albumYear)
               : s)
           .toList();
@@ -1480,8 +1527,11 @@ class SearchService {
   /// A mood/genre category as shelves of tiles, for the mood pages: each playlist
   /// or album stays its own tile under the shelf's heading. No per-item request;
   /// tracks are fetched when the user opens a playlist.
+  ///
+  /// A failed fetch returns an empty list, unless [rethrowErrors], which lets
+  /// a page tell "could not load" (offer Retry) from "nothing here".
   Future<List<MoodShelf>> getMoodCategoryShelves(
-      String browseId, String params) async {
+      String browseId, String params, {bool rethrowErrors = false}) async {
     try {
       final sections =
           await _innerTubeClient.getCategorySections(browseId, params);
@@ -1521,6 +1571,7 @@ class SearchService {
       }
       return out;
     } catch (_) {
+      if (rethrowErrors) rethrow;
       return const [];
     }
   }
@@ -1641,6 +1692,61 @@ class SearchService {
       return {'id': artistId, 'name': name, 'thumbnail': getHighResImage(thumb), 'type': 'artist'};
     } catch (_) {
       return {'id': artistId, 'name': 'Unknown Artist', 'type': 'artist'};
+    }
+  }
+
+  static final Map<String, List<Song>> _artistRadioPools = {};
+
+  /// An artist's songs, for a radio of that artist alone: the first page of
+  /// the list behind the artist page's Songs shelf (one request, up to about a
+  /// hundred; the page itself previews about five), else the songs the page
+  /// shows. Never the whole catalogue. [artistId] is a channel id (UC…) or the
+  /// artist's name, resolved to its channel. Cached for the session; [] when
+  /// nothing could be fetched.
+  Future<List<Song>> getArtistRadioPool(String artistId, {String name = ''}) async {
+    var id = artistId.trim();
+    if (!id.startsWith('UC')) {
+      final n = name.trim().isNotEmpty ? name.trim() : id;
+      if (n.isEmpty) return const [];
+      final resolved = await resolveArtistIdForTrack('', n);
+      if (resolved == null || !resolved.startsWith('UC')) return const [];
+      id = resolved;
+    }
+    final cached = _artistRadioPools[id];
+    if (cached != null) return cached;
+    List<Map<String, dynamic>> maps(dynamic list) => (list as List? ?? const [])
+        .map((e) => Map<String, dynamic>.from(e as Map))
+        .toList();
+    try {
+      final page = await _innerTubeClient.getArtistPage(id);
+      var songs = <Song>[];
+      for (final section in maps(page['sections'])) {
+        final title = (section['title'] ?? '').toString().toLowerCase();
+        if (!title.contains('song')) continue;
+        var items = maps(section['items']);
+        final more = (section['moreBrowseId'] ?? '').toString();
+        if (more.isNotEmpty) {
+          try {
+            final resp = await _innerTubeClient.getBrowse(more,
+                params: (section['moreParams'] ?? '').toString(), maxPages: 1);
+            final full = maps(resp['items']);
+            if (full.length > items.length) items = full;
+          } catch (_) {}
+        }
+        songs = applyAudioOnly(items.where((m) => m['type'] == 'track').toList())
+            .map(_mapJsonToSong)
+            .where((s) => s.id.isNotEmpty)
+            .toList();
+        break;
+      }
+      if (songs.isEmpty) songs = await getArtistTopTracks(id);
+      final unique = {for (final s in songs) s.id: s}.values.toList();
+      print('getArtistRadioPool: ${unique.length} songs for $id');
+      if (unique.isNotEmpty) _artistRadioPools[id] = unique;
+      return unique;
+    } catch (e) {
+      print('getArtistRadioPool failed for $id: $e');
+      return const [];
     }
   }
 

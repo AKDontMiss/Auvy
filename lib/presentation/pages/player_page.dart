@@ -1,10 +1,22 @@
 import 'dart:io' show Platform;
+import 'dart:math' as math;
+import 'package:auvy/presentation/widgets/sleep_timer_sheet.dart';
 
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'dart:ui';
 import 'dart:async';
 import 'package:auvy/core/utils/duration_ext.dart';
+import 'package:flutter/gestures.dart' show PointerScrollEvent;
 import 'package:flutter/material.dart';
+import 'package:auvy/presentation/desktop/desktop_hover.dart';
+import 'package:auvy/presentation/desktop/desktop_popup.dart';
+import 'package:auvy/presentation/desktop/flow_desktop.dart';
+import 'package:auvy/presentation/desktop/desktop_shell.dart';
+import 'package:auvy/presentation/widgets/flow_menu.dart';
+import 'package:auvy/logic/precise_playhead.dart';
+import 'package:flutter/physics.dart' show SpringSimulation, SpringDescription;
+import 'package:auvy/presentation/widgets/flow_sheet.dart';
+import 'package:auvy/presentation/widgets/pitch_tempo_sheet.dart';
 import 'package:auvy/providers/podcast_provider.dart' show showForEpisodeSong;
 import 'package:flutter/services.dart';
 import 'package:auvy/services/search_service.dart';
@@ -19,6 +31,7 @@ import 'package:auvy/providers/search_provider.dart';
 import 'package:auvy/presentation/widgets/synced_lyrics_list.dart';
 import 'package:auvy/core/app_navigation.dart';
 import 'package:auvy/presentation/widgets/queue_sheet.dart';
+import 'package:auvy/presentation/widgets/queue_pull.dart';
 import 'package:auvy/presentation/widgets/auvy_image.dart';
 import 'package:auvy/providers/slider_provider.dart';
 import 'package:auvy/providers/player_provider.dart' hide RepeatMode;
@@ -28,19 +41,27 @@ import 'package:auvy/services/haptic_service.dart';
 import 'package:auvy/presentation/widgets/coach_marks.dart';
 import 'package:auvy/services/listening_policy.dart';
 import 'package:auvy/providers/lyrics_provider.dart';
-import 'package:auvy/services/lyrics_translation_service.dart';
 import 'package:auvy/services/audio_output_service.dart';
 import 'package:auvy/presentation/widgets/audio_output_sheet.dart';
 import 'package:auvy/providers/library_provider.dart';
-import 'package:auvy/providers/theme_provider.dart'; 
+import 'package:auvy/providers/theme_provider.dart';
+import 'package:auvy/presentation/widgets/share_postcard.dart'; 
 import 'package:auvy/presentation/widgets/squiggly_wavy_slider.dart';
 import 'package:auvy/data/dummy_data.dart';
 import 'package:auvy/data/artist_model.dart';
 import 'package:auvy/presentation/pages/artist_page.dart';
 import 'package:auvy/data/lyrics_model.dart';
-import 'package:auvy/services/lyrics_service.dart';
 import 'package:auvy/presentation/widgets/lyrics_translation_selector.dart';
-import 'package:auvy/presentation/widgets/player_menu_sheet.dart'; 
+import 'package:auvy/presentation/widgets/no_lyrics_view.dart';
+import 'package:auvy/presentation/widgets/playing_from_label.dart';
+import 'package:auvy/presentation/theme/auvy_tokens.dart';
+import 'package:auvy/presentation/widgets/player_menu_sheet.dart';
+import 'package:auvy/presentation/widgets/add_to_playlist_sheet.dart';
+import 'package:auvy/logic/audio_cache_manager.dart';
+import 'package:auvy/presentation/theme/accent_tones.dart';
+import 'package:auvy/presentation/widgets/playing_equalizer.dart';
+import 'package:auvy/presentation/widgets/flow_lyrics_prefs.dart';
+import 'package:auvy/presentation/pages/romanization_page.dart';
 import 'package:auvy/presentation/pages/album_page.dart';
 import 'package:auvy/presentation/pages/podcast_page.dart';
 import 'package:auvy/presentation/pages/radio_page.dart';
@@ -51,7 +72,6 @@ import 'package:auvy/presentation/widgets/animated_toast.dart';
 import 'package:auvy/providers/listen_together_provider.dart';
 import 'package:auvy/providers/connectivity_provider.dart';
 import 'package:auvy/presentation/widgets/ab_looper_sheet.dart';
-import 'package:auvy/providers/density_provider.dart';
 import 'package:auvy/services/radio_schedule_service.dart';
 import 'package:auvy/providers/radio_provider.dart';
 import 'package:auvy/logic/audio_level_meter.dart';
@@ -64,11 +84,13 @@ import 'package:auvy/logic/audio_level_meter.dart';
 /// Both tap targets are an 8 px-padded icon, so each is the icon size plus 16:
 ///
 ///   leading  — chevron_down at 30 → 46
-///   trailing — output speaker at 24 → 40, plus the overflow menu at 24 → 40
+///   trailing — output speaker at 24 → 40 (the overflow menu is on the action
+///              row under the transport)
 ///
-/// The badge's centre lands (trailing − leading) / 2 = (80 − 46) / 2 to the left.
+/// The badge's centre lands (trailing − leading) / 2 = (40 − 46) / 2 to the left,
+/// which is negative: it sits that far to the RIGHT of the screen's centre.
 /// Written out from its parts so adding or resizing a button visibly changes it.
-const double _kTopBarCentreOffset = ((40 + 40) - 46) / 2;
+const double _kTopBarCentreOffset = (40 - 46) / 2;
 
 class PlayerPage extends ConsumerStatefulWidget {
   const PlayerPage({super.key});
@@ -94,6 +116,56 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
   int _swapDirection = -1;
   double _horizontalDragDelta = 0;
 
+  /// The artwork as a pager (Flow's player): the cover follows a sideways
+  /// drag with the previous and next covers beside it; past 30% of its width
+  /// a release finishes the slide and changes song, else it springs back.
+  /// Kept at the neighbour after a committed swipe until the song changes,
+  /// so the hand-over to the new cover doesn't jump.
+  late final AnimationController _swipe = AnimationController.unbounded(vsync: this);
+  double _artSide = 300;
+  String? _swipeSongId;
+  Song? _swipePrev, _swipeNext;
+  bool _swiping = false;
+
+  void _onArtworkDragStart() {
+    _swipe.stop();
+    final n = ref.read(playerProvider.notifier);
+    _swipePrev = n.peekPreviousSong;
+    _swipeNext = n.peekNextSong;
+    _swiping = true;
+  }
+
+  void _onArtworkDrag(double dx) {
+    if (!_swiping) return;
+    final target = _swipe.value + dx;
+    final hasNeighbour = target < 0 ? _swipeNext != null : _swipePrev != null;
+    // No song that way: the cover resists rather than slide.
+    _swipe.value = (_swipe.value + dx * (hasNeighbour ? 1.0 : 0.3)).clamp(-_artSide, _artSide);
+  }
+
+  Future<void> _onArtworkDragEnd() async {
+    if (!_swiping) return;
+    _swiping = false;
+    final offset = _swipe.value;
+    final threshold = _artSide * 0.3;
+    final notifier = ref.read(playerProvider.notifier);
+    if (offset < -threshold && _swipeNext != null) {
+      await _swipe.animateTo(-_artSide, duration: const Duration(milliseconds: 200), curve: Curves.fastOutSlowIn);
+      notifier.playNext();
+    } else if (offset > threshold && _swipePrev != null) {
+      await _swipe.animateTo(_artSide, duration: const Duration(milliseconds: 200), curve: Curves.fastOutSlowIn);
+      notifier.playPrevious(restartFirst: false);
+    } else {
+      // Medium-bouncy spring back, as Flow's.
+      _swipe.animateWith(SpringSimulation(
+        SpringDescription.withDampingRatio(mass: 1, stiffness: 1500, ratio: 0.5),
+        offset,
+        0,
+        0,
+      ));
+    }
+  }
+
 
   late AnimationController _slideRecenterController;
   late Animation<double> _slideAnimation;
@@ -113,7 +185,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
   bool _showLeftFeedback = false; 
   bool _showRightFeedback = false; 
   bool _isSpeedingUp = false;      
-  bool _isSlowingDown = false;   
+  bool _isSlowingDown = false;
+  double _speedBeforeScrub = 1.0;
 
   Timer? _feedbackTimer;
 
@@ -157,6 +230,13 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
   // "opening the player sometimes lags".
   bool _routeSettled = false;
 
+  /// The queue sheet inside the player (Flow's pull-up).
+  late final QueuePull _queuePull;
+
+  /// This drag went up first, so it is the queue's (Flow's queuePullUpGesture
+  /// claims only clearly upward drags).
+  bool _queueClaimed = false;
+
   /// Whether this page is holding the level meter that drives the cover's glow.
   bool _meterHeld = false;
 
@@ -193,12 +273,17 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
     super.initState();
     ref.listenManual<String>(artworkGlowModeProvider, (_, mode) => _syncMeter(mode),
         fireImmediately: true);
+    // Paused, the meter reads until the glow has faded, then sleeps.
+    ref.listenManual<bool>(playerProvider.select((s) => s.isPlaying),
+        (_, playing) => AudioLevelMeter.instance.setPlaying(playing),
+        fireImmediately: true);
     // Mark the player as open so neither the mini-player nor the media
     // notification can push a second, stacked PlayerPage on top of this one.
     AppNavigation.markPlayerOpened();
     // 240 ms (HydrvMotion.faceDuration), so the card doesn't keep moving long after
     // the finger has left.
     _flipController = AnimationController(vsync: this, duration: HydrvMotion.faceDuration);
+    _queuePull = QueuePull(this);
     _slideRecenterController = AnimationController(vsync: this, duration: const Duration(milliseconds: 300));
     _slideRecenterController.addListener(() {
       _hOffset.value = _slideAnimation.value;
@@ -238,24 +323,30 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
     ]).animate(_heartBurstController);
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      _watchRouteSettle();
+      if (mounted) _watchRouteSettle();
     });
   }
 
+  Animation<double>? _routeAnim;
+  AnimationStatusListener? _routeStatusListener;
+
   void _watchRouteSettle() {
+    if (!mounted) return;
     final anim = ModalRoute.of(context)?.animation;
     if (anim == null || anim.isCompleted) {
       if (mounted && !_routeSettled) setState(() => _routeSettled = true);
       return;
     }
-    late final AnimationStatusListener listener;
-    listener = (status) {
+    _routeAnim = anim;
+    _routeStatusListener = (status) {
       if (status == AnimationStatus.completed) {
-        anim.removeStatusListener(listener);
+        anim.removeStatusListener(_routeStatusListener!);
+        _routeAnim = null;
+        _routeStatusListener = null;
         if (mounted && !_routeSettled) setState(() => _routeSettled = true);
       }
     };
-    anim.addStatusListener(listener);
+    anim.addStatusListener(_routeStatusListener!);
   }
 
   /// The artist line under the title. When the track credits multiple artists
@@ -264,18 +355,31 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
   /// string when per-artist data isn't available.
   Widget _buildArtistLine(BuildContext context, Song song) {
     final refs = song.artists.where((a) => a.name.trim().isNotEmpty).toList();
+    final isComputer = DesktopShell.computer(context);
     final style = TextStyle(
-        color: Colors.white.withOpacity(0.7), fontSize: 18, fontWeight: FontWeight.w500);
+        color: Colors.white.withOpacity(0.72),
+        fontSize: isComputer ? 15 : AuvyTokens.fontLg,
+        fontWeight: FontWeight.w400);
 
     if (refs.length <= 1) {
       final id = refs.isNotEmpty ? refs.first.id : '';
-      return GestureDetector(
+      return _PlayerHoverLink(
+        enabled: isComputer,
         onTap: () => _openArtist(context, song.artist, id),
-        child: Hero(
+        builder: (hovered) => Hero(
           tag: 'player_artist_${song.id}',
           child: Material(
             color: Colors.transparent,
-            child: Text(song.displayArtist, style: style, maxLines: 1, overflow: TextOverflow.ellipsis),
+            child: Text(
+              song.displayArtist,
+              style: style.copyWith(
+                color: hovered ? Colors.white : style.color,
+                decoration: hovered ? TextDecoration.underline : null,
+                decorationColor: Colors.white70,
+              ),
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
           ),
         ),
       );
@@ -284,9 +388,17 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
     final children = <Widget>[];
     for (var i = 0; i < refs.length; i++) {
       final a = refs[i];
-      children.add(GestureDetector(
+      children.add(_PlayerHoverLink(
+        enabled: isComputer,
         onTap: () => _openArtist(context, a.name, a.id),
-        child: Text(a.name, style: style),
+        builder: (hovered) => Text(
+          a.name,
+          style: style.copyWith(
+            color: hovered ? Colors.white : style.color,
+            decoration: hovered ? TextDecoration.underline : null,
+            decorationColor: Colors.white70,
+          ),
+        ),
       ));
       if (i < refs.length - 1) children.add(Text(', ', style: style));
     }
@@ -299,90 +411,25 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
     );
   }
 
-  /// Podcast title tap: open the SHOW PAGE for the episode that is playing, so
-  /// the listener can read the notes, see how far into each episode they got, and
-  /// pick another one.
-  /// The show comes from the feed URL the episode carries (no request), or for an
-  /// older episode, a small name search (see showForEpisodeSong).
-  Future<void> _openPodcastShowPage(BuildContext context, Song episode) async {
-    final show = await showForEpisodeSong(episode);
-    if (!context.mounted || show == null) return;
-    // The player lives on the ROOT navigator, so route onto the active tab and
-    // close the player — otherwise the show page would open UNDER it.
-    Navigator.pop(context);
-    openPodcastShow(context, show, ref.read(themeProvider), fromRootRoute: true);
-  }
-
-  /// Navigate to a specific artist. Uses the artist's channel/browse id when
-  /// known (resolves directly, no search); otherwise searches by name.
-  Future<void> _openArtist(BuildContext context, String name, String id) async {
-    HapticService.light();
-    // Podcast show / radio station names have no artist page — route to the
-    // matching hub instead of searching YT Music for a nonsense "artist".
-    final current = ref.read(playerProvider).currentSong;
-    final kind = current?.mediaKind;
-    // Each browse hub owns its kind of media, so the title returns to the one this
-    // came from (see media_kind.dart).
-    if (kind == MediaKind.podcast ||
-        kind == MediaKind.liveStream ||
-        kind == MediaKind.audiobook) {
-      Navigator.pop(context);
-      AppNavigation.pushOnActiveTab(
-        kind == MediaKind.podcast
-            ? const PodcastPage()
-            : kind == MediaKind.audiobook
-                ? const AudiobooksPage()
-                : const RadioPage(),
-        name: kind == MediaKind.podcast
-            ? AppNavigation.podcastTag
-            : kind == MediaKind.audiobook
-                ? AppNavigation.audiobooksTag
-                : AppNavigation.radioTag,
-      );
-      return;
-    }
-    if (id.startsWith('UC')) {
-      final pseudo = Song(id: id, title: name, artist: name, image: '');
-      if (context.mounted) {
-        Navigator.pop(context);
-        AppNavigation.pushOnActiveTab(ArtistPage(artist: pseudo),
-            name: AppNavigation.artistTag(pseudo));
-      }
-      return;
-    }
-    // No linked channel id on the track → resolve the SPECIFIC artist behind
-    // THIS song (its title + name) so the right one opens when several artists
-    // share a name (e.g. two "Xenia"s), instead of trusting the first name hit.
-    final svc = ref.read(searchServiceProvider);
-    final resolvedId =
-        await svc.resolveArtistIdForTrack(current?.title ?? '', name);
-    if (resolvedId != null && resolvedId.startsWith('UC') && context.mounted) {
-      final pseudo = Song(id: resolvedId, title: name, artist: name, image: '');
-      Navigator.pop(context);
-      AppNavigation.pushOnActiveTab(ArtistPage(artist: pseudo),
-          name: AppNavigation.artistTag(pseudo));
-      return;
-    }
-    final results = await svc.search(name, 'artist');
-    // Identity, not ranking. See SearchService.artistNameMatches. The top hit
-    // for a name is regularly a tribute act or a bigger artist with a similar
-    // name, and opening their page from "View artist" is silently wrong.
-    final match = SearchService.pickArtistMatch(results, name, (s) => s.title);
-    if (match != null && context.mounted) {
-      Navigator.pop(context);
-      AppNavigation.pushOnActiveTab(ArtistPage(artist: match),
-          name: AppNavigation.artistTag(match));
-    }
-  }
+  /// Navigate to a specific artist. See [PlayerLinks.openArtist].
+  Future<void> _openArtist(BuildContext context, String name, String id) =>
+      PlayerLinks.openArtist(context, ref, name, id);
 
   @override
   void dispose() {
+    if (_routeAnim != null && _routeStatusListener != null) {
+      _routeAnim!.removeStatusListener(_routeStatusListener!);
+      _routeAnim = null;
+      _routeStatusListener = null;
+    }
+    _queuePull.dispose();
     if (_meterHeld) {
       _meterHeld = false;
       AudioLevelMeter.instance.release();
     }
     AppNavigation.markPlayerClosed();
     _flipController.dispose();
+    _swipe.dispose();
     _slideRecenterController.dispose();
     _heartBurstController.dispose();
     _hOffset.dispose();
@@ -420,6 +467,11 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
     // Input during a swap is dropped rather than queued.
     if (_flipController.isAnimating) return;
     final bool wantsLyrics = velocity < 0;
+    // Everything but live radio: a sideways swipe on the artwork does
+    // nothing; the lyrics open from their button (Flow's player). Radio still
+    // flips to its schedule.
+    final current = ref.read(playerProvider).currentSong;
+    if (current != null && current.mediaKind != MediaKind.liveStream) return;
     // Already on the face this gesture asks for — i.e. it was swiped the wrong
     // way. Ignored rather than toggled, so the stroke stays available to
     // whatever else wants it.
@@ -431,13 +483,100 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
     _flipController.forward(from: 0.0);
   }
 
+  void _openLyrics() => openFlowLyrics(context);
+
+  /// Flow's lyrics page: rises over the player and fades in, the way Flow's
+  /// lyrics sheet does. Also the computer's lyrics view (the player bar's
+  /// Lyrics button), where Esc closes it.
+  static void openFlowLyrics(BuildContext context) {
+    HapticService.selection();
+    Navigator.of(context, rootNavigator: true).push(PageRouteBuilder<void>(
+      opaque: true,
+      transitionDuration: const Duration(milliseconds: 340),
+      reverseTransitionDuration: const Duration(milliseconds: 260),
+      pageBuilder: (_, __, ___) => const DesktopPlayerKeys(child: _FlowLyricsPage()),
+      // Rises from the bottom edge, as Flow's lyrics sheet does. No fade: a
+      // full-screen page at part opacity is drawn offscreen every frame, the
+      // costliest kind of frame there is (the stutters in the perf log), while
+      // a slide only moves an already drawn page.
+      transitionsBuilder: (_, animation, __, child) => SlideTransition(
+        position: Tween(begin: const Offset(0, 1), end: Offset.zero).animate(CurvedAnimation(
+            parent: animation, curve: Curves.easeOutCubic, reverseCurve: Curves.easeInCubic)),
+        child: RepaintBoundary(child: child),
+      ),
+    ));
+  }
+
+  /// Vertical drags on the player (Flow's): down closes it to the mini
+  /// player, up opens the queue. Content that scrolls vertically inside the
+  /// page takes its own drags first.
+  double _verticalDrag = 0;
+
+  /// Downward: the sheet follows the finger (Flow's player), from the first
+  /// movement down.
+  void _onVerticalDragUpdate(DragUpdateDetails details) {
+    final dy = details.primaryDelta ?? 0;
+    _verticalDrag += dy;
+    final route = ModalRoute.of(context);
+    // Upward first: the queue sheet follows the finger, both ways, until release.
+    if (_queueClaimed ||
+        (!DesktopShell.computer(context) &&
+            !(route is PlayerRoute && route.isTracking) &&
+            _verticalDrag < 0)) {
+      if (!_queueClaimed) {
+        _queueClaimed = true;
+        _queuePull.claim();
+      }
+      _queuePull.dragBy(dy);
+      return;
+    }
+    if (route is! PlayerRoute) return;
+    if (!route.isTracking && _verticalDrag > 6) route.beginTracking();
+    if (route.isTracking) {
+      route.track(1 - _verticalDrag.clamp(0.0, double.infinity) / MediaQuery.sizeOf(context).height);
+    }
+  }
+
+  void _onVerticalDragEnd(DragEndDetails details) {
+    final v = details.primaryVelocity ?? 0;
+    final d = _verticalDrag;
+    _verticalDrag = 0;
+    if (_queueClaimed) {
+      _queueClaimed = false;
+      _queuePull.settle(v, d);
+      return;
+    }
+    final route = ModalRoute.of(context);
+    if (route is PlayerRoute && route.isTracking) {
+      // Flow's resolveMusicSheetDragTarget for an open sheet: a drag that
+      // ended no lower than it began stays open; otherwise more than 5 px
+      // down closes it, and a smaller one goes by a flick past 150 px/s.
+      final close = d <= 0
+          ? false
+          : (d > PlayerRoute.dragDecidesPx ? true : v > 150);
+      route.endTracking(open: !close, velocity: v);
+      return;
+    }
+    if (v > 700 || d > 110) {
+      _animateAndPop();
+    } else if (v < -700 || d < -110) {
+      HapticService.light();
+      _showQueueSheet(context);
+    }
+  }
+
   void _showQueueSheet(BuildContext context) {
+    // Phones: Flow's pull-up queue inside the player, opened all the way.
+    if (!DesktopShell.computer(context)) {
+      _queuePull.open();
+      return;
+    }
     // Owned by this call, not the State: the sheet is transient, and holding a
     // controller past its route would keep a dead extent around. Disposed in
     // whenComplete below, which runs whether the sheet is dismissed by drag,
     // back button or tapping the scrim.
     final sheetController = DraggableScrollableController();
-    showModalBottomSheet(
+    showAdaptiveSheet(
       context: context,
       backgroundColor: Colors.transparent,
       isScrollControlled: true,
@@ -471,113 +610,6 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
         );
       },
     ).whenComplete(sheetController.dispose);
-  }
-
-  void _showPitchTempoSheet(BuildContext context, PlayerNotifier notifier, Color themeColor) {
-    showModalBottomSheet(
-      context: context,
-      backgroundColor: Colors.transparent,
-      builder: (context) => Consumer(
-        builder: (context, ref, _) {
-          final state = ref.watch(
-              playerProvider.select((p) => (pitch: p.pitch, speed: p.speed)));
-          return Container(
-            padding: const EdgeInsets.fromLTRB(24, 10, 24, 24),
-            decoration: BoxDecoration(
-              // Translucent panel language: near-black surface + hairline edge.
-              color: Colors.black.withOpacity(0.92),
-              borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
-              border: Border.all(color: Colors.white.withOpacity(0.10), width: 1),
-            ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                // Grab handle
-                Container(
-                  width: 36,
-                  height: 4,
-                  margin: const EdgeInsets.only(bottom: 18),
-                  decoration: BoxDecoration(
-                    color: Colors.white24,
-                    borderRadius: BorderRadius.circular(2),
-                  ),
-                ),
-                const Text("Pitch & Tempo", style: TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.bold)),
-                const SizedBox(height: 30),
-                SliderTheme(
-                  data: SliderTheme.of(context).copyWith(
-                    activeTrackColor: themeColor,
-                    inactiveTrackColor: Colors.white.withOpacity(0.12),
-                    thumbColor: Colors.white,
-                    trackHeight: 3,
-                    overlayColor: themeColor.withOpacity(0.12),
-                  ),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Row(
-                        children: [
-                          const Icon(Icons.music_note, color: Colors.white54),
-                          const SizedBox(width: 16),
-                          Expanded(
-                            child: Slider(
-                              value: state.pitch,
-                              min: -6.0,
-                              max: 6.0,
-                              divisions: 12,
-                              onChanged: (val) => notifier.setPitch(val),
-                            ),
-                          ),
-                          SizedBox(
-                            width: 45,
-                            child: Text("${state.pitch > 0 ? '+' : ''}${state.pitch.toInt()} st", style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold), textAlign: TextAlign.right),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 16),
-                      Row(
-                        children: [
-                          const Icon(Icons.speed, color: Colors.white54),
-                          const SizedBox(width: 16),
-                          Expanded(
-                            child: Slider(
-                              value: state.speed,
-                              min: 0.5,
-                              max: 2.0,
-                              divisions: 15,
-                              onChanged: (val) => notifier.setSpeed(val),
-                            ),
-                          ),
-                          SizedBox(
-                            width: 45,
-                            child: Text("${state.speed.toStringAsFixed(1)}x", style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold), textAlign: TextAlign.right),
-                          ),
-                        ],
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: 20),
-                TextButton.icon(
-                  onPressed: () {
-                    notifier.setPitch(0.0);
-                    notifier.setSpeed(1.0);
-                  },
-                  style: TextButton.styleFrom(
-                    backgroundColor: Colors.white.withOpacity(0.08),
-                    padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-                  ),
-                  icon: const Icon(Icons.refresh, color: Colors.white54),
-                  label: const Text("Reset", style: TextStyle(color: Colors.white54)),
-                ),
-                const SizedBox(height: 10),
-              ],
-            ),
-          );
-        }
-      ),
-    );
   }
 
   /// Left-edge swipe to close the player, iOS only. The player is pushed on the root
@@ -625,12 +657,9 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
     // doesn't rebuild.
     final repeatMode     = ref.watch(playerProvider.select((p) => p.repeatMode));
     final duration       = ref.watch(playerProvider.select((p) => p.duration));
-    final playbackSource = ref.watch(playerProvider.select((p) => p.playbackSource));
-    // locationName is deliberately NOT watched here any more. The header stopped
-    // displaying it (see the source line below), and this page was the only
-    // reader — so watching it just rebuilt the whole player whenever a
-    // collection label changed. The field itself stays on PlayerState for the
-    // home mosaic.
+    // The source and the collection's name are NOT watched here: the header's
+    // PlayingFromLabel watches them itself, since watching them on this page
+    // rebuilt the whole player whenever a collection label changed.
 
     ref.listen(playerProvider.select((s) => s.currentSong?.id), (prev, next) {
       if (prev != next && next != null) {
@@ -689,11 +718,11 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
 
     if (song == null) return const Scaffold(body: Center(child: CircularProgressIndicator()));
 
-    final String displaySource = playbackSource.toUpperCase();
 
-    return GestureDetector(
-      child: RepaintBoundary(
-        child: _withEdgeBackGesture(Scaffold(
+    final isComputer = DesktopShell.computer(context);
+
+    final playerContent = RepaintBoundary(
+      child: _withEdgeBackGesture(Scaffold(
           backgroundColor: Colors.transparent,
           // The player has no text fields of its own; without this, every
           // keyboard frame from sheets ABOVE it (Listen Together's join code)
@@ -773,22 +802,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
                                 ? const SizedBox.expand(key: ValueKey('bg_settling'))
                                 : SizedBox.expand(
                                     key: ValueKey(song.image),
-                                    child: ClipRect(
-                                      child: Transform.scale(
-                                        scale: 1.35,
-                                        child: ImageFiltered(
-                                          imageFilter: ImageFilter.blur(
-                                              sigmaX: 30, sigmaY: 30, tileMode: TileMode.clamp),
-                                          child: AuvyImage(
-                                            path: song.image,
-                                            fit: BoxFit.cover,
-                                            height: double.infinity,
-                                            width: double.infinity,
-                                            decodeWidth: 360,
-                                          ),
-                                        ),
-                                      ),
-                                    ),
+                                    child: _BakedBlur(
+                                        path: song.image, sigma: 30, zoom: 1.35, decodeWidth: 360),
                                   ),
                           ),
                           const DecoratedBox(
@@ -815,113 +830,11 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
               //
               // A plain subtree: the route's own transition handles the movement.
               Builder(
-                builder: (context) => SafeArea(
-                  child: Column(
-                    children: [
-                      Padding(
-                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [
-                            AuvyBounce(
-                              onTap: _animateAndPop,
-                              child: const Padding(
-                                padding: EdgeInsets.all(8.0),
-                                child: Icon(Icons.keyboard_arrow_down, color: Colors.white, size: 30),
-                              ),
-                            ),
-                            // "Playing from" badge (informational). During a
-                            // Listen Together session it becomes the session
-                            // badge (tap → session sheet).
-                            Expanded(
-                              child: Builder(builder: (context) {
-                                final lt = ref.watch(listenTogetherProvider
-                                    .select((s) => s.active
-                                        ? (s.role == LtRole.host
-                                            ? '${s.members.length} listening'
-                                            : 'with ${s.hostName ?? 'Host'}')
-                                        : null));
-                                if (lt != null) {
-                                  return GestureDetector(
-                                    behavior: HitTestBehavior.opaque,
-                                    onTap: () => showListenTogetherSheet(context),
-                                    child: Column(
-                                      children: [
-                                        Row(
-                                          mainAxisAlignment: MainAxisAlignment.center,
-                                          children: [
-                                            _LiveSessionDot(color: themeColor),
-                                            const SizedBox(width: 6),
-                                            Text(
-                                              "LISTEN TOGETHER",
-                                              style: TextStyle(color: themeColor, fontSize: 11, letterSpacing: 1.1, fontWeight: FontWeight.w800),
-                                            ),
-                                          ],
-                                        ),
-                                        const SizedBox(height: 4),
-                                        Text(
-                                          lt,
-                                          style: const TextStyle(color: Colors.white, fontSize: 14, fontWeight: FontWeight.w700),
-                                          textAlign: TextAlign.center, maxLines: 1, overflow: TextOverflow.ellipsis,
-                                        ),
-                                      ],
-                                    ),
-                                  );
-                                }
-                                // The source line only: the collection name under it isn't shown (the track title
-                                // and artist sit right below). `locationName` still exists on PlayerState and is
-                                // carried through playSong, since the home mosaic uses it.
-                                return Text(
-                                  "PLAYING FROM $displaySource",
-                                  // Centred in the gap between the icons: the surrounding Expanded spans exactly the
-                                  // space between the chevron and the output/menu pair.
-                                  textAlign: TextAlign.center,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(color: Colors.white.withOpacity(0.66), fontSize: 11, letterSpacing: 1.1, fontWeight: FontWeight.w700),
-                                );
-                              }),
-                            ),
-                            // OUTPUT: shown for everything, including live radio
-                            // and podcasts — "where is this playing" is the same
-                            // question whatever the source is. Sits beside the
-                            // menu rather than in the transport row below, which
-                            // is built on symmetric 44/56/72/56/44 slots that
-                            // keep play/pause dead-centre.
-                            const _AudioOutputButton(),
-                            AuvyBounce(
-                              onTap: () => showModalBottomSheet(
-                                context: context,
-                                backgroundColor: Colors.transparent,
-                                isScrollControlled: true,
-                                builder: (context) => PlayerMenuSheet(song: song),
-                              ),
-                              child: const Padding(
-                                padding: EdgeInsets.all(8.0),
-                                child: Icon(Icons.more_vert, color: Colors.white),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      
-                      // Swipe hint for the lyrics face; otherwise nothing suggests the artwork can be
-                      // swiped. Deliberately quiet (a small chevron and faint label, no background), and
-                      // hidden once lyrics are showing and for live radio (no lyrics face).
-                      //
-                      // Offset left by the same amount as the top bar's context badge
-                      // ([_kTopBarCentreOffset]) so the two line up.
-                      Padding(
-                        padding: const EdgeInsets.only(
-                            right: _kTopBarCentreOffset * 2),
-                        child: CoachAnchor(
-                            id: 'player.lyrics',
-                            child: _LyricsSwipeHint(
-                              showing: _showLyrics,
-                              isRadio: song.mediaKind == MediaKind.liveStream,
-                            )),
-                      ),
-
+                builder: (context) {
+                  // The cover (it turns to the lyrics) and the controls, built
+                  // once and arranged below: one column on a phone, Flow's
+                  // wide player on a computer.
+                  Widget artPane() =>
                       Expanded(
                         child: GestureDetector(
                           // The tour spotlights the swipe surface itself, since an action step only passes
@@ -930,11 +843,20 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
                           behavior: HitTestBehavior.translucent,
                           onHorizontalDragStart: (_) {
                             _horizontalDragDelta = 0;
+                            if (song.mediaKind != MediaKind.liveStream && !_showLyrics) {
+                              _onArtworkDragStart();
+                            }
                           },
                           onHorizontalDragUpdate: (details) {
                             _horizontalDragDelta += details.primaryDelta ?? 0;
+                            _onArtworkDrag(details.primaryDelta ?? 0);
                           },
                           onHorizontalDragEnd: (details) {
+                            if (_swiping) {
+                              _onArtworkDragEnd();
+                              _horizontalDragDelta = 0;
+                              return;
+                            }
                             final vel = details.primaryVelocity ?? 0;
                             if (vel.abs() > 160) {
                               _handleFlip(vel);
@@ -942,6 +864,9 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
                               _handleFlip(_horizontalDragDelta);
                             }
                             _horizontalDragDelta = 0;
+                          },
+                          onHorizontalDragCancel: () {
+                            if (_swiping) _onArtworkDragEnd();
                           },
                           child: AnimatedBuilder(
                             animation: _flipController,
@@ -979,8 +904,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
                             },
                           ),
                         ),
-                      ),
-                      
+                      );
+                  Widget controlsPane() =>
                     // Controls: the only part that rebuilds on play/pause, since isPlaying is read
                     // here rather than in build().
                     Consumer(builder: (context, ref, _) {
@@ -988,14 +913,377 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
                           ref.watch(playerProvider.select((p) => p.isPlaying));
                       return _buildControls(context, song, notifier, playing,
                           repeatMode, screenWidth, themeColor, duration);
-                    }),
+                    });
+                  Widget buildTopHeader() {
+                    Widget nowPlayingBadge() => Builder(builder: (context) {
+                          final lt = ref.watch(listenTogetherProvider
+                              .select((s) => s.active
+                                  ? (s.role == LtRole.host
+                                      ? '${s.members.length} listening'
+                                      : 'with ${s.hostName ?? 'Host'}')
+                                  : null));
+                          if (lt != null) {
+                            return GestureDetector(
+                              behavior: HitTestBehavior.opaque,
+                              onTap: () => showListenTogetherSheet(context),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    mainAxisAlignment: MainAxisAlignment.center,
+                                    children: [
+                                      _LiveSessionDot(color: themeColor),
+                                      const SizedBox(width: 6),
+                                      const Text('Listen together', style: AuvyTokens.sectionLabel),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    lt,
+                                    style: AuvyTokens.rowTitle,
+                                    textAlign: TextAlign.center,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ],
+                              ),
+                            );
+                          }
+                          return Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                'NOW PLAYING',
+                                style: TextStyle(
+                                  color: const Color(0xE6FFFFFF),
+                                  fontSize: isComputer ? 12.5 : AuvyTokens.fontLg,
+                                  fontWeight: FontWeight.w700,
+                                  letterSpacing: isComputer ? 1.4 : 1.0,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              const PlayingFromLabel(),
+                            ],
+                          );
+                        });
+
+                    if (isComputer) {
+                      final canShowSidePane = song.mediaKind != MediaKind.liveStream &&
+                          MediaQuery.sizeOf(context).width >= roomyWidth;
+                      return Padding(
+                        padding: const EdgeInsets.fromLTRB(20, 14, 20, 8),
+                        child: SizedBox(
+                          height: 42,
+                          child: Stack(
+                            alignment: Alignment.center,
+                            children: [
+                              Padding(
+                                padding: const EdgeInsets.symmetric(horizontal: 148),
+                                child: nowPlayingBadge(),
+                              ),
+                              Align(
+                                alignment: Alignment.centerLeft,
+                                child: _DesktopTopAction(
+                                  icon: Icons.keyboard_arrow_down_rounded,
+                                  iconSize: 24,
+                                  tooltip: 'Close player (Esc)',
+                                  onTap: () => Navigator.of(context).maybePop(),
+                                ),
+                              ),
+                              Align(
+                                alignment: Alignment.centerRight,
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    _DesktopTopAction(
+                                      icon: Icons.ios_share_rounded,
+                                      iconSize: 19,
+                                      tooltip: 'Share',
+                                      onTap: () {
+                                        HapticService.light();
+                                        showSharePostcardDialog(
+                                            context, song, ref.read(themeProvider));
+                                      },
+                                    ),
+                                    const SizedBox(width: 6),
+                                    const _AudioOutputButton(desktop: true),
+                                    if (canShowSidePane) ...[
+                                      const SizedBox(width: 6),
+                                      ValueListenableBuilder<bool>(
+                                        valueListenable: playerSidePaneVisible,
+                                        builder: (context, visible, _) => _DesktopTopAction(
+                                          icon: visible
+                                              ? Icons.view_sidebar_rounded
+                                              : Icons.view_sidebar_outlined,
+                                          iconSize: 19,
+                                          active: visible,
+                                          tooltip: visible
+                                              ? 'Hide Up next & Lyrics pane'
+                                              : 'Show Up next & Lyrics pane',
+                                          onTap: () => playerSidePaneVisible.value = !visible,
+                                        ),
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      );
+                    }
+
+                    return Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          // No close arrow (Flow's player): dragging down
+                          // or back closes it. Its corner holds Share; the
+                          // slot keeps its width so the title stays centred
+                          // (see _kTopBarCentreOffset).
+                          SizedBox(
+                            width: 46,
+                            height: 46,
+                            child: Center(
+                              child: AuvyBounce(
+                                onTap: () {
+                                  HapticService.light();
+                                  showSharePostcardDialog(
+                                      context, song, ref.read(themeProvider));
+                                },
+                                child: const Padding(
+                                  padding: EdgeInsets.all(8.0),
+                                  child: Icon(Icons.ios_share_rounded,
+                                      color: Colors.white70, size: 24),
+                                ),
+                              ),
+                            ),
+                          ),
+                          Expanded(child: nowPlayingBadge()),
+                          const _AudioOutputButton(),
+                        ],
+                      ),
+                    );
+                  }
+
+                  return SafeArea(
+                  child: Column(
+                    children: [
+                      buildTopHeader(),
+                      
+                      if (!isComputer) ...[
+                      // Swipe hint for the lyrics face; otherwise nothing suggests the artwork can be
+                      // swiped. Deliberately quiet (a small chevron and faint label, no background), and
+                      // hidden once lyrics are showing and for live radio (no lyrics face).
+                      //
+                      // Offset left by the same amount as the top bar's context badge
+                      // ([_kTopBarCentreOffset]) so the two line up.
+                      Padding(
+                        padding: EdgeInsets.only(
+                            left: _kTopBarCentreOffset < 0 ? -_kTopBarCentreOffset * 2 : 0,
+                            right: _kTopBarCentreOffset > 0 ? _kTopBarCentreOffset * 2 : 0),
+                        // Flow shows nothing between the bar and the cover;
+                        // radio keeps the hint to its schedule.
+                        child: song.mediaKind == MediaKind.liveStream
+                            ? _LyricsSwipeHint(showing: _showLyrics, isRadio: true)
+                            : const SizedBox(height: 12, width: double.infinity),
+                      ),
+
+                        artPane(),
+                        controlsPane(),
+                      ] else
+                        // Flow's wide desktop player: cover and Flow controls
+                        // balanced side-by-side without unwanted scrollbars,
+                        // with a responsive toggleable Up next / Lyrics pane.
+                        Expanded(
+                          child: ValueListenableBuilder<bool>(
+                            valueListenable: playerSidePaneVisible,
+                            builder: (context, paneVisible, _) {
+                              final windowW = MediaQuery.sizeOf(context).width;
+                              final showPane = song.mediaKind != MediaKind.liveStream &&
+                                  windowW >= roomyWidth &&
+                                  paneVisible;
+                              return Row(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  Expanded(
+                                    child: LayoutBuilder(builder: (context, box) {
+                                      // Suppress Flutter's desktop Material scrollbar on
+                                      // the player canvas — the layout fits the viewport
+                                      // cleanly and only falls back to scrolling on
+                                      // unusually tiny window heights.
+                                      final noScrollbars = ScrollConfiguration.of(context)
+                                          .copyWith(scrollbars: false);
+                                      final pad = (box.maxWidth * 0.048).clamp(24.0, 56.0);
+                                      final gap = (box.maxWidth * 0.045).clamp(28.0, 56.0);
+                                      final w = box.maxWidth - pad * 2;
+                                      final h = box.maxHeight - 28;
+                                      final targetDetails =
+                                          box.maxWidth >= 960 ? 430.0 : 390.0;
+                                      if (w >= 240 + gap + 330) {
+                                        final art = math
+                                            .min(h * 0.84, w - gap - targetDetails)
+                                            .clamp(240.0, 490.0)
+                                            .toDouble();
+                                        final details = math
+                                            .min(targetDetails, w - gap - art)
+                                            .clamp(320.0, 440.0)
+                                            .toDouble();
+                                        return Padding(
+                                          padding: EdgeInsets.fromLTRB(pad, 0, pad, 24),
+                                          child: Center(
+                                            child: Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              crossAxisAlignment: CrossAxisAlignment.center,
+                                              children: [
+                                                SizedBox(
+                                                  width: art,
+                                                  height: art,
+                                                  child: Column(children: [artPane()]),
+                                                ),
+                                                SizedBox(width: gap),
+                                                SizedBox(
+                                                  width: details,
+                                                  child: ScrollConfiguration(
+                                                    behavior: noScrollbars,
+                                                    child: SingleChildScrollView(
+                                                      physics: const ClampingScrollPhysics(),
+                                                      child: controlsPane(),
+                                                    ),
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                        );
+                                      }
+                                      // Narrow desktop window: size artwork strictly from
+                                      // remaining height so cover + controls fit cleanly
+                                      // with no scrollbar.
+                                      const estControlsHeight = 335.0;
+                                      final maxSideH = (box.maxHeight - estControlsHeight - 24)
+                                          .clamp(170.0, 380.0);
+                                      final maxSideW = (box.maxWidth - 64).clamp(170.0, 380.0);
+                                      final side = math.min(maxSideH, maxSideW).toDouble();
+                                      final column =
+                                          math.max(side, 380.0).clamp(0.0, box.maxWidth - 32);
+                                      return Center(
+                                        child: ScrollConfiguration(
+                                          behavior: noScrollbars,
+                                          child: SingleChildScrollView(
+                                            physics: const ClampingScrollPhysics(),
+                                            padding: const EdgeInsets.symmetric(vertical: 8),
+                                            child: SizedBox(
+                                              width: column,
+                                              child: Column(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  SizedBox(
+                                                    width: side,
+                                                    height: side,
+                                                    child: Column(children: [artPane()]),
+                                                  ),
+                                                  const SizedBox(height: 16),
+                                                  controlsPane(),
+                                                ],
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      );
+                                    }),
+                                  ),
+                                  if (showPane)
+                                    ValueListenableBuilder<DesktopPane>(
+                                      valueListenable: playerPaneTab,
+                                      builder: (context, pane, _) => FlowDesktopSidePane(
+                                        pane: pane,
+                                        inPlayer: true,
+                                        width: FlowDesktopSidePane.responsivePlayerWidth(windowW),
+                                      ),
+                                    ),
+                                ],
+                              );
+                            },
+                          ),
+                        ),
                     ],
                   ),
-                ),
+                );
+                },
               ),
             ],
           ),
         )),
+    );
+
+    if (isComputer) return playerContent;
+
+    return _withQueuePull(
+      context,
+      GestureDetector(
+        onVerticalDragStart: (_) {
+          _verticalDrag = 0;
+          _queueClaimed = false;
+        },
+        onVerticalDragUpdate: _onVerticalDragUpdate,
+        onVerticalDragEnd: _onVerticalDragEnd,
+        // A drag the system takes away part-way must still settle the sheet,
+        // or it stays where the finger left it.
+        onVerticalDragCancel: () {
+          _verticalDrag = 0;
+          if (_queueClaimed) {
+            _queueClaimed = false;
+            _queuePull.settle(0, 0);
+          }
+          final route = ModalRoute.of(context);
+          if (route is PlayerRoute && route.isTracking) route.endTracking(open: true);
+        },
+        child: playerContent,
+      ),
+    );
+  }
+
+  /// Flow's queue: a sheet inside the player that an upward drag pulls up
+  /// with the finger and the queue button opens (see queue_pull.dart). Back
+  /// closes it before it closes the player. The computer keeps its queue
+  /// beside the player.
+  Widget _withQueuePull(BuildContext context, Widget player) {
+    if (DesktopShell.computer(context)) return player;
+    return ValueListenableBuilder<bool>(
+      valueListenable: _queuePull.shown,
+      builder: (context, shown, child) => PopScope(
+        canPop: !shown,
+        onPopInvokedWithResult: (didPop, _) {
+          if (!didPop) _queuePull.close();
+        },
+        child: child!,
+      ),
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          // Flow's CompactPlayerLayout: as the queue pulls up, the player
+          // underneath scales down smoothly (up to 6%) so the sheet feels
+          // spatially layered. Transform.scale stays unconditionally in the
+          // tree so crossing f=0.005 never remounts PlayerPage or kills the
+          // active vertical drag gesture.
+          AnimatedBuilder(
+            animation: _queuePull.offset,
+            child: player,
+            builder: (context, child) {
+              final f = _queuePull.fraction;
+              final scale = f <= 0.005 ? 1.0 : 1.0 - (f * 0.06);
+              return Transform.scale(
+                scale: scale,
+                alignment: Alignment.topCenter,
+                child: child,
+              );
+            },
+          ),
+          QueuePullSheet(pull: _queuePull, child: QueueSheet(pull: _queuePull)),
+        ],
       ),
     );
   }
@@ -1016,11 +1304,14 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
         ThemeData.estimateBrightnessForColor(controlsColor) == Brightness.light;
     final Color playIconColor = isControlsLight ? Colors.black : Colors.white;
     
+    final bool isComputer = DesktopShell.computer(context);
     return Container(
       // Bottom padding under the transport: a SafeArea already wraps this column, so
-      // this is only visual spacing. Radio keeps a little more because its live/schedule
-      // strip sits inside this container.
-      padding: EdgeInsets.only(bottom: isLiveRadio ? 52 : 44, left: 20, right: 20),
+      // this is only visual spacing. Desktop trims horizontal padding so the
+      // column aligns cleanly inside its sized pane.
+      padding: isComputer
+          ? const EdgeInsets.symmetric(horizontal: 6, vertical: 4)
+          : const EdgeInsets.only(bottom: 24, left: 24, right: 24),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -1033,52 +1324,25 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    GestureDetector(
+                    _PlayerHoverLink(
+                      enabled: isComputer,
                       onTap: () {
                         HapticService.light();
-                        final bool isPodcast = song.mediaKind == MediaKind.podcast;
-                        final bool isRadio = song.mediaKind == MediaKind.liveStream;
-                        if (isPodcast) {
-                          // Episode title → the show page (episode list, notes and
-                          // listening progress), not a meaningless album page for a
-                          // fake "Podcast" album.
-                          _openPodcastShowPage(context, song);
-                          return;
-                        }
-                        if (isRadio) {
-                          // Station name → back to the stations browser.
-                          Navigator.pop(context);
-                          AppNavigation.pushOnActiveTab(const RadioPage(),
-                              name: AppNavigation.radioTag);
-                          return;
-                        }
-                        if (song.mediaKind == MediaKind.audiobook) {
-                          // Chapter title → its book's page, not an album page for
-                          // the audiobook marker.
-                          Navigator.pop(context);
-                          openAudiobookOfSong(ref, song);
-                          return;
-                        }
-                        Navigator.pop(context); // 1. Close the PlayerPage
-                        final album = Album(
-                          id: song.albumId.isNotEmpty ? song.albumId : song.id,
-                          title: song.albumTitle.isNotEmpty ? song.albumTitle : song.title,
-                          image: song.image,
-                          releaseDate: song.releaseDate.isNotEmpty ? song.releaseDate : 'Unknown Date',
-                          recordType: 'album'
-                        );
-                        AppNavigation.pushOnActiveTab(
-                          AlbumPage(album: album, artistName: song.artist, fallbackTrack: song),
-                          name: AppNavigation.albumTag(album),
-                        );
+                        PlayerLinks.openTitle(context, ref, song);
                       },
-                      child: Hero(
+                      builder: (hovered) => Hero(
                         tag: 'player_title_${song.id}',
                         child: Material(
                           color: Colors.transparent,
                           child: MarqueeText(
                             text: song.title,
-                            style: const TextStyle(color: Colors.white, fontSize: 24, fontWeight: FontWeight.w800, letterSpacing: -0.5),
+                            // Flow's player sizes: the title at 22, bold (24 on desktop).
+                            style: AuvyTokens.playerTitle.copyWith(
+                              fontSize: isComputer ? 24 : 22,
+                              fontWeight: FontWeight.w700,
+                              decoration: hovered ? TextDecoration.underline : null,
+                              decorationColor: Colors.white70,
+                            ),
                           ),
                         ),
                       ),
@@ -1090,6 +1354,13 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
               ),
               const SizedBox(width: 12),
               
+              if (!isLiveRadio)
+                _LibraryCapsules(
+                  song: song,
+                  controlsColor: controlsColor,
+                  isControlsBlack: isControlsBlack,
+                )
+              else
               // Watch `liked` in a NARROW Consumer so tapping the heart rebuilds
               // ONLY this icon — not the whole player page. Reading it at the
               // top-level build re-ran everything (incl. re-rasterising the
@@ -1117,8 +1388,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
             ],
           ),
           
-          const SizedBox(height: 8), 
-          
+          SizedBox(height: isLiveRadio ? 8 : 18),
+
           // 2. SLIDER & TIMESTAMPS
           ValueListenableBuilder<Duration>(
             valueListenable: currentPositionProvider, 
@@ -1180,7 +1451,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
                 case SliderStyle.timeline: activeSlider = TimelineSlider(progress: progress, themeColor: themeColor, onChanged: _onSeekScrub); break;
               }
 
-              const timeStyle = TextStyle(color: Colors.white70, fontSize: 12, fontWeight: FontWeight.w600, fontFeatures: [FontFeature.tabularFigures()]);
+              final timeStyle = AuvyTokens.figure.copyWith(color: AuvyTokens.textSecondary);
 
               // Sponsor segments as fractions of the episode, shaded over the
               // seek bar (style-agnostic: painted on top of whichever slider
@@ -1214,7 +1485,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
                               if (adEnd != null) notifier.seek(adEnd);
                             },
                             child: Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
                               decoration: BoxDecoration(
                                 color: Colors.redAccent.withOpacity(0.14),
                                 borderRadius: BorderRadius.circular(30),
@@ -1223,14 +1494,13 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
                               child: Row(
                                 mainAxisSize: MainAxisSize.min,
                                 children: const [
-                                  Icon(Icons.fast_forward_rounded, color: Colors.redAccent, size: 15),
-                                  SizedBox(width: 5),
+                                  Icon(Icons.fast_forward_rounded, color: Colors.redAccent, size: 16),
+                                  SizedBox(width: 4),
                                   Text('Skip sponsor',
                                       style: TextStyle(
                                           color: Colors.redAccent,
-                                          fontSize: 12,
-                                          fontWeight: FontWeight.w800,
-                                          letterSpacing: 0.4)),
+                                          fontSize: AuvyTokens.fontXs,
+                                          fontWeight: FontWeight.w500)),
                                 ],
                               ),
                             ),
@@ -1255,7 +1525,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
                         ),
                   const SizedBox(height: 10),
                   AuvyBounce(
-                    onLongPressStart: (_) { HapticService.medium(); _showPitchTempoSheet(context, notifier, themeColor); },
+                    onLongPressStart: (_) { HapticService.medium(); showPitchTempoSheet(context, notifier, themeColor); },
                     child: Container(
                       color: Colors.transparent,
                       padding: const EdgeInsets.symmetric(vertical: 4),
@@ -1276,8 +1546,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
                                   ? 'Offline — waiting for connection'
                                   : 'Reconnecting…',
                               style: timeStyle.copyWith(
-                                color: themeColor.withOpacity(0.9),
-                                fontWeight: FontWeight.w700,
+                                color: themeColor,
+                                fontWeight: FontWeight.w500,
                               ),
                             ),
                           Text(duration.toMmSs(), style: timeStyle),
@@ -1292,416 +1562,716 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
             }
           ),
 
-          // 3. Main media controls row. Symmetric 44/56 | 72 | 56/44 slots keep play/pause
-          // centred. Shuffle lives only in the queue sheet header.
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            crossAxisAlignment: CrossAxisAlignment.center,
-            children: [
-            // 3b. Slot 1 (44px): Loop for track / Chapters for podcast / Pin Station for radio
-            SizedBox(
-              width: 44,
-              child: isLiveRadio
-                  ? AuvyBounce(
-                      onTap: () {
-                        HapticService.selection();
-                        ref.read(pinnedRadioStationsProvider.notifier).togglePinFromSong(song);
-                        final isPinned = ref.read(pinnedRadioStationsProvider.notifier).isSongPinned(song);
-                        AnimatedToast.show(
-                          context,
-                          text: isPinned ? 'Pinned ${song.title}' : 'Unpinned ${song.title}',
-                          icon: isPinned ? Icons.push_pin_rounded : Icons.push_pin_outlined,
-                          color: themeColor,
-                        );
-                      },
-                      child: Builder(builder: (context) {
-                        final isPinned = ref.watch(pinnedRadioStationsProvider.select(
-                            (list) => list.any((s) => s.id == song.id || (s.urlResolved.isNotEmpty && s.urlResolved == song.id))));
-                        return Icon(
-                          isPinned ? Icons.push_pin_rounded : Icons.push_pin_outlined,
-                          color: isPinned ? themeColor : peripheralControlsColor.withValues(alpha: 0.75),
-                          size: 26,
-                        );
-                      }),
-                    )
-                  : isPodcast && chapters.isNotEmpty
-                      ? AuvyBounce(
-                          onTap: () {
-                            HapticService.light();
-                            _showChaptersSheet(context, chapters, themeColor, notifier);
-                          },
-                          child: const Icon(Icons.toc_rounded, color: Colors.white70, size: 27),
-                        )
-                      : AuvyBounce(
-                          onTap: () => notifier.cycleRepeatMode(),
-                          onLongPress: () {
-                            HapticService.selection();
-                            showABLooperSheet(context, ref, themeColor);
-                          },
-                          child: _buildRepeatButton(repeatMode, notifier, controlsColor, isControlsBlack: isControlsBlack),
-                        ),
-            ),
+          // 3. Main media controls. Everything but radio: Flow's transport (round
+          // previous and next either side of a wide play pill), then a row of
+          // joined toggles (lyrics, shuffle, repeat, queue) and the menu. Live
+          // radio keeps its own row below: pin, snap to live, the schedule, the
+          // stream sheet.
+          if (!isLiveRadio) ...[
+            const SizedBox(height: 14),
+            _buildFlowTransport(context, song, notifier, isPlaying, controlsColor,
+                isControlsBlack, peripheralControlsColor, playIconColor),
+            SizedBox(height: isComputer ? 14 : 18),
+            _buildFlowActions(context, song, notifier, repeatMode, controlsColor,
+                isControlsBlack, themeColor, isPodcast ? chapters : const []),
+          ] else ...[
+            // Live radio in Flow's layout: the same transport and joined
+            // action row, with what a live station can do.
+            const SizedBox(height: 14),
+            _buildRadioTransport(context, song, notifier, isPlaying, controlsColor,
+                isControlsBlack, peripheralControlsColor, playIconColor, themeColor),
+            SizedBox(height: isComputer ? 14 : 18),
+            _buildRadioActions(context, song, controlsColor, isControlsBlack, themeColor),
+          ],
+          if (isComputer) ...[
+            const SizedBox(height: 14),
+            _DesktopPlayerVolume(accent: peripheralControlsColor),
+          ],
+        ],
+      ),
+    );
+  }
 
-            // 3c. Slot 2 (56px): PREVIOUS for track / Snap to Live for radio (only when behind)
-            if (isLiveRadio)
-              ValueListenableBuilder<Duration>(
-                valueListenable: radioBehindLiveProvider,
-                builder: (context, behind, _) {
-                  return ValueListenableBuilder<DateTime?>(
-                    valueListenable: radioPausedAtProvider,
-                    builder: (context, pausedAt, _) {
-                      final isBehind = behind.inSeconds >= 2 || pausedAt != null;
-                      if (!isBehind) {
-                        return const SizedBox(width: 56, height: 60);
-                      }
-                      return AuvyBounce(
-                        onTap: () async {
-                          HapticService.selection();
-                          await notifier.goLiveRadio();
-                          if (context.mounted) {
-                            AnimatedToast.show(
-                              context,
-                              text: 'Snapped to live broadcast',
-                              icon: Icons.sensors_rounded,
-                              color: themeColor,
-                            );
-                          }
-                        },
-                        child: Container(
-                          height: 60,
-                          width: 56,
-                          alignment: Alignment.center,
-                          child: const Icon(Icons.fast_forward_rounded, color: Colors.redAccent, size: 30),
-                        ),
-                      );
-                    },
-                  );
-                },
-              )
-            else
-              Consumer(
-                builder: (context, ref, _) {
-                  final seekSec = ref.watch(playerProvider.select((s) => s.seekJumpSeconds));
-                  return AuvyBounce(
-                    key: CoachAnchor.keyFor('player.prev'),
-                    onTap: () {
+  /// Flow's transport for live radio: the previous and next stations of the
+  /// list this one was started from (dimmed with none), and the play pill,
+  /// which reconnects a stopped stream at the live point. Going back to live
+  /// after a pause is on the live bar above.
+  Widget _buildRadioTransport(
+      BuildContext context,
+      Song song,
+      PlayerNotifier notifier,
+      bool isPlaying,
+      Color controlsColor,
+      bool isControlsBlack,
+      Color peripheral,
+      Color playIconColor,
+      Color themeColor) {
+    final isComputer = DesktopShell.computer(context);
+    final double btnH = isComputer ? 56 : 68;
+    final double roundR = btnH / 2;
+    final tonal = peripheral.withValues(alpha: 0.14);
+    Widget round({required String label, required VoidCallback? onTap, required Widget child, Color? fill}) =>
+        Expanded(
+          flex: 45,
+          child: Semantics(
+            label: label,
+            button: true,
+            child: AuvyBounce(
+              onTap: onTap ?? () {},
+              child: DesktopHover(
+                builder: (context, hovered) => AnimatedContainer(
+                  duration: const Duration(milliseconds: 220),
+                  height: btnH,
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                      color: fill ?? (hovered ? peripheral.withValues(alpha: 0.22) : tonal),
+                      borderRadius: BorderRadius.circular(roundR)),
+                  child: child,
+                ),
+              ),
+            ),
+          ),
+        );
+
+    return SizedBox(
+      height: btnH,
+      child: Consumer(builder: (context, ref, _) {
+        // Rebuilt as the station changes; the dial is set with it.
+        final currentId = ref.watch(playerProvider.select((s) => s.currentSong?.id));
+        final dial = notifier.radioStations;
+        final others = dial.length > 1 && dial.any((s) => s.id == currentId);
+        Widget step(bool next) => round(
+              label: next ? 'Next station' : 'Previous station',
+              onTap: !others
+                  ? null
+                  : () {
                       HapticService.light();
-                      if (ref
-                          .read(listenTogetherProvider.notifier)
-                          .requestSkip(next: false)) {
+                      if (ref.read(listenTogetherProvider.notifier).requestSkip(next: next)) {
                         return;
                       }
-                      notifier.playPrevious();
+                      next ? notifier.playNext() : notifier.playPrevious();
                     },
-                    onDoubleTap: () { notifier.seekBackward(); _triggerFeedback(true); },
-                    onLongPressStart: (_) { notifier.setSpeed(0.5); setState(() => _isSlowingDown = true); HapticService.light(); },
-                    onLongPressEnd: (_) { notifier.setSpeed(1.0); setState(() => _isSlowingDown = false); },
-                    child: Container(
-                      height: 60, width: 56, alignment: Alignment.center,
-                      child: _showLeftFeedback
-                          ? _FeedbackIcon(icon: Icons.replay_rounded, text: "-${seekSec}s")
-                          : (_isSlowingDown ? const _FeedbackIcon(icon: Icons.slow_motion_video, text: "0.5x") : Icon(Icons.skip_previous_rounded, color: peripheralControlsColor, size: 42)),
-                    ),
-                  );
-                },
-              ),
-
-            // 3d. Slot 3 (72px): PLAY / PAUSE
-            AuvyBounce(
+              child: Icon(next ? Icons.skip_next_rounded : Icons.skip_previous_rounded,
+                  color: others ? peripheral : peripheral.withValues(alpha: 0.3),
+                  size: isComputer ? 28 : 32),
+            );
+        return Row(
+        children: [
+          step(false),
+          const SizedBox(width: 10),
+          Expanded(
+            flex: 130,
+            child: AuvyBounce(
               onTap: () {
                 HapticService.selection();
-                if (isLiveRadio && !isPlaying) {
-                    notifier.playSong(song, isManual: true, source: "Live Radio");
-                } else {
-                    // In a session the press becomes a SCHEDULE both devices
-                    // execute on the same server tick. See scheduleToggle.
-                    if (ref
-                        .read(listenTogetherProvider.notifier)
-                        .scheduleToggle()) {
-                      return;
-                    }
-                    notifier.togglePlay();
+                if (!isPlaying) {
+                  // A stopped stream is reconnected at the live point.
+                  notifier.playSong(song, isManual: true, source: "Live Radio");
+                  return;
                 }
+                if (ref.read(listenTogetherProvider.notifier).scheduleToggle()) return;
+                notifier.togglePlay();
               },
-              child: AnimatedContainer(
-                duration: const Duration(milliseconds: 200),
-                width: 72, 
-                height: 72,
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  color: controlsColor,
-                  border: isControlsBlack
-                      ? Border.all(color: Colors.white.withValues(alpha: 0.28), width: 1.5)
-                      : null,
-                  boxShadow: [
-                    BoxShadow(
-                      color: isControlsBlack
-                          ? Colors.white.withValues(alpha: isPlaying ? 0.16 : 0.08)
-                          : controlsColor.withValues(alpha: isPlaying ? 0.38 : 0.22),
-                      blurRadius: isPlaying ? 18 : 12,
-                      spreadRadius: isPlaying ? 2 : 1,
-                    )
-                  ]
-                ),
-                child: Icon(
-                  isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
-                  color: playIconColor,
-                  size: 44,
-                ),
-              ),
-            ),
-
-            // 3e. Slot 4 (56px): NEXT for track / Schedule Toggle for radio
-            if (isLiveRadio)
-              AuvyBounce(
-                onTap: () {
-                  HapticService.selection();
-                  _handleFlip(_showLyrics ? 1.0 : -1.0);
-                },
-                child: Container(
-                  height: 60,
-                  width: 56,
+              child: DesktopHover(
+                builder: (context, hovered) => AnimatedContainer(
+                  duration: const Duration(milliseconds: 240),
+                  curve: Curves.easeOutBack,
+                  height: btnH,
                   alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    color: hovered
+                        ? Color.alphaBlend(Colors.white.withValues(alpha: 0.10), controlsColor)
+                        : controlsColor,
+                    borderRadius: BorderRadius.circular(isPlaying ? (isComputer ? 16 : 18) : roundR),
+                    border: isControlsBlack
+                        ? Border.all(color: Colors.white.withValues(alpha: 0.28), width: 1.5)
+                        : null,
+                  ),
                   child: Icon(
-                    _showLyrics ? Icons.album_rounded : Icons.schedule_rounded,
-                    color: _showLyrics ? themeColor : peripheralControlsColor.withValues(alpha: 0.9),
-                    size: 28,
+                    isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                    color: playIconColor,
+                    size: isComputer ? 32 : 36,
                   ),
                 ),
-              )
-            else
-              Consumer(
-                builder: (context, ref, _) {
-                  final seekSec = ref.watch(playerProvider.select((s) => s.seekJumpSeconds));
-                  return AuvyBounce(
-                    key: CoachAnchor.keyFor('player.next'),
-                    onTap: () {
-                      HapticService.light();
-                      if (ref
-                          .read(listenTogetherProvider.notifier)
-                          .requestSkip(next: true)) {
-                        return;
-                      }
-                      notifier.playNext();
-                    },
-                    onDoubleTap: () { notifier.seekForward(); _triggerFeedback(false); },
-                    onLongPressStart: (_) { notifier.setSpeed(2.0); setState(() => _isSpeedingUp = true); HapticService.light(); },
-                    onLongPressEnd: (_) { notifier.setSpeed(1.0); setState(() => _isSpeedingUp = false); },
-                    child: Container(
-                      height: 60, width: 56, alignment: Alignment.center,
-                      child: _showRightFeedback
-                          ? _FeedbackIcon(icon: Icons.forward_rounded, text: "+${seekSec}s")
-                          : (_isSpeedingUp ? const _FeedbackIcon(icon: Icons.fast_forward, text: "2x") : Icon(Icons.skip_next_rounded, color: peripheralControlsColor, size: 42)),
-                    ),
-                  );
-                },
               ),
-
-            // 3f. Slot 5 (44px): QUEUE for track / Stream Info for radio
-            SizedBox(
-              width: 44,
-              child: isLiveRadio
-                  ? AuvyBounce(
-                      onTap: () {
-                        HapticService.selection();
-                        final schedule = RadioScheduleService.getScheduleForStation(song);
-                        final liveProgram = schedule.firstWhere((p) => p.isLiveNow, orElse: () => schedule.first);
-                        _showRadioTechnicalSheet(context, song, liveProgram, themeColor);
-                      },
-                      child: Icon(Icons.tune_rounded, color: peripheralControlsColor.withValues(alpha: 0.85), size: 26),
-                    )
-                  : AuvyBounce(
-                      onTap: () { HapticService.light(); _showQueueSheet(context); },
-                      child: Icon(Icons.queue_music_rounded, color: peripheralControlsColor.withValues(alpha: 0.85), size: 28),
-                    ),
             ),
-          ],
+          ),
+          const SizedBox(width: 10),
+          step(true),
+        ],
+      );
+      }),
+    );
+  }
+
+  /// Flow's joined action row for live radio: pin the station, what is on
+  /// air (the cover turns to the programme, or the current track where the
+  /// station publishes no schedule), the sleep timer and the stream's details,
+  /// then the menu.
+  Widget _buildRadioActions(BuildContext context, Song song, Color controlsColor,
+      bool isControlsBlack, Color themeColor) {
+    final accent = isControlsBlack ? Colors.white : controlsColor;
+    return Consumer(builder: (context, ref, _) {
+      final isPinned = ref.watch(pinnedRadioStationsProvider.select((list) => list.any(
+          (s) => s.id == song.id || (s.urlResolved.isNotEmpty && s.urlResolved == song.id))));
+      final segments = <_Segment>[
+        _Segment(
+          icon: isPinned ? Icons.push_pin_rounded : Icons.push_pin_outlined,
+          label: isPinned ? 'Pinned' : 'Pin station',
+          checked: isPinned,
+          onTap: () {
+            HapticService.selection();
+            ref.read(pinnedRadioStationsProvider.notifier).togglePinFromSong(song);
+            final pinned = ref.read(pinnedRadioStationsProvider.notifier).isSongPinned(song);
+            AnimatedToast.show(
+              context,
+              text: pinned ? 'Pinned ${song.title}' : 'Unpinned ${song.title}',
+              icon: pinned ? Icons.push_pin_rounded : Icons.push_pin_outlined,
+              color: themeColor,
+            );
+          },
+        ),
+        _Segment(
+          icon: Icons.schedule_rounded,
+          label: _showLyrics ? 'Show the cover' : 'On air',
+          checked: _showLyrics,
+          onTap: () {
+            HapticService.selection();
+            _handleFlip(_showLyrics ? 1.0 : -1.0);
+          },
+        ),
+        _Segment(
+          icon: Icons.bedtime_outlined,
+          label: 'Sleep timer',
+          checked: false,
+          onTap: () {
+            HapticService.light();
+            showSleepTimerSheet(context, ref, themeColor);
+          },
+        ),
+        _Segment(
+          icon: Icons.tune_rounded,
+          label: 'Stream info',
+          checked: false,
+          onTap: () {
+            HapticService.selection();
+            final schedule = RadioScheduleService.getScheduleForStation(song);
+            final liveProgram =
+                schedule.firstWhere((p) => p.isLiveNow, orElse: () => schedule.first);
+            _showRadioTechnicalSheet(context, song, liveProgram, themeColor);
+          },
+        ),
+      ];
+      return Row(
+        children: [
+          Expanded(
+            child: SizedBox(
+              height: 42,
+              child: Row(
+                children: [
+                  for (var i = 0; i < segments.length; i++) ...[
+                    if (i > 0) const SizedBox(width: 4),
+                    Expanded(
+                      child: _SegmentButton(
+                        segment: segments[i],
+                        first: i == 0,
+                        last: i == segments.length - 1,
+                        accent: accent,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(width: 6),
+          Semantics(
+            label: 'More options',
+            button: true,
+            child: AuvyBounce(
+              onTap: () => showAdaptiveSheet(
+                context: context,
+                backgroundColor: Colors.transparent,
+                isScrollControlled: true,
+                width: 324,
+                atPointer: true,
+                builder: (context) => PlayerMenuSheet(song: song),
+              ),
+              child: Container(
+                width: 42,
+                height: 42,
+                decoration: BoxDecoration(
+                  color: accent.withValues(alpha: 0.22),
+                  shape: BoxShape.circle,
+                ),
+                child: const Icon(Icons.more_vert_rounded, color: Colors.white, size: 22),
+              ),
+            ),
+          ),
+        ],
+      );
+    });
+  }
+
+  /// Flow's transport: previous and next as round tonal buttons either side of
+  /// a wide play pill whose corners round further while paused. Every gesture
+  /// of the old row is kept: a tap skips (through Listen Together when in a
+  /// session), a double tap seeks, a hold plays at 0.5× or 2×.
+  Widget _buildFlowTransport(
+      BuildContext context,
+      Song song,
+      PlayerNotifier notifier,
+      bool isPlaying,
+      Color controlsColor,
+      bool isControlsBlack,
+      Color peripheral,
+      Color playIconColor) {
+    final isComputer = DesktopShell.computer(context);
+    final double btnH = isComputer ? 56 : 68;
+    final double roundR = btnH / 2;
+    final tonal = peripheral.withValues(alpha: 0.14);
+    Widget side({
+      required Key key,
+      required bool next,
+      required Widget child,
+    }) =>
+        Expanded(
+          flex: 45,
+          child: Consumer(builder: (context, ref, _) {
+            final tooltip = next
+                ? 'Next (${DesktopShell.cmdName}+→)'
+                : 'Previous (${DesktopShell.cmdName}+←)';
+            Widget button = AuvyBounce(
+              key: key,
+              onTap: () {
+                HapticService.light();
+                if (ref.read(listenTogetherProvider.notifier).requestSkip(next: next)) {
+                  return;
+                }
+                next ? notifier.playNext() : notifier.playPrevious();
+              },
+              onDoubleTap: () {
+                next ? notifier.seekForward() : notifier.seekBackward();
+                _triggerFeedback(!next);
+              },
+              onLongPressStart: (_) {
+                _speedBeforeScrub = ref.read(playerProvider).speed;
+                notifier.setSpeed(next ? 2.0 : 0.5);
+                setState(() => next ? _isSpeedingUp = true : _isSlowingDown = true);
+                HapticService.light();
+              },
+              onLongPressEnd: (_) {
+                notifier.setSpeed(_speedBeforeScrub);
+                setState(() => next ? _isSpeedingUp = false : _isSlowingDown = false);
+              },
+              onLongPressCancel: () {
+                if (_isSpeedingUp || _isSlowingDown) {
+                  notifier.setSpeed(_speedBeforeScrub);
+                  setState(() {
+                    _isSpeedingUp = false;
+                    _isSlowingDown = false;
+                  });
+                }
+              },
+              child: DesktopHover(
+                builder: (context, hovered) => AnimatedContainer(
+                  duration: const Duration(milliseconds: 160),
+                  height: btnH,
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    color: hovered ? peripheral.withValues(alpha: 0.22) : tonal,
+                    borderRadius: BorderRadius.circular(roundR),
+                  ),
+                  child: child,
+                ),
+              ),
+            );
+            return isComputer ? Tooltip(message: tooltip, child: button) : button;
+          }),
+        );
+
+    final Widget playButton = AuvyBounce(
+      onTap: () {
+        HapticService.selection();
+        // In a session the press becomes a SCHEDULE both devices
+        // execute on the same server tick. See scheduleToggle.
+        if (ref.read(listenTogetherProvider.notifier).scheduleToggle()) {
+          return;
+        }
+        notifier.togglePlay();
+      },
+      child: DesktopHover(
+        builder: (context, hovered) => AnimatedContainer(
+          duration: const Duration(milliseconds: 240),
+          curve: Curves.easeOutBack,
+          height: btnH,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: hovered
+                ? Color.alphaBlend(Colors.white.withValues(alpha: 0.10), controlsColor)
+                : controlsColor,
+            borderRadius: BorderRadius.circular(isPlaying ? (isComputer ? 16 : 18) : roundR),
+            border: isControlsBlack
+                ? Border.all(color: Colors.white.withValues(alpha: 0.28), width: 1.5)
+                : null,
+          ),
+          child: Icon(
+            isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
+            color: playIconColor,
+            size: isComputer ? 32 : 36,
+          ),
+        ),
+      ),
+    );
+
+    return SizedBox(
+      height: btnH,
+      child: Row(
+        children: [
+          side(
+            key: CoachAnchor.keyFor('player.prev'),
+            next: false,
+            child: Consumer(builder: (context, ref, _) {
+              final seekSec = ref.watch(playerProvider.select((s) => s.seekJumpSeconds));
+              return _showLeftFeedback
+                  ? _FeedbackIcon(icon: Icons.replay_rounded, text: "-${seekSec}s")
+                  : (_isSlowingDown
+                      ? const _FeedbackIcon(icon: Icons.slow_motion_video, text: "0.5x")
+                      : Icon(Icons.skip_previous_rounded,
+                          color: peripheral, size: isComputer ? 28 : 32));
+            }),
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            flex: 130,
+            child: isComputer
+                ? Tooltip(
+                    message: isPlaying ? 'Pause (Space)' : 'Play (Space)',
+                    child: playButton,
+                  )
+                : playButton,
+          ),
+          const SizedBox(width: 10),
+          side(
+            key: CoachAnchor.keyFor('player.next'),
+            next: true,
+            child: Consumer(builder: (context, ref, _) {
+              final seekSec = ref.watch(playerProvider.select((s) => s.seekJumpSeconds));
+              return _showRightFeedback
+                  ? _FeedbackIcon(icon: Icons.forward_rounded, text: "+${seekSec}s")
+                  : (_isSpeedingUp
+                      ? const _FeedbackIcon(icon: Icons.fast_forward, text: "2x")
+                      : Icon(Icons.skip_next_rounded,
+                          color: peripheral, size: isComputer ? 28 : 32));
+            }),
           ),
         ],
       ),
     );
   }
 
+  /// Flow's action row: joined toggles for lyrics, shuffle, repeat and the
+  /// queue (plus chapters for an episode that has them), then the menu.
+  /// Repeat keeps its hold for the A–B looper; shuffle cycles off → shuffle →
+  /// smart shuffle as the queue sheet's button does. An episode has what
+  /// listening to talk needs in their place: back 10 s, forward 30 s and its
+  /// speed, as live radio has its own row.
+  Widget _buildFlowActions(
+      BuildContext context,
+      Song song,
+      PlayerNotifier notifier,
+      pp.RepeatMode repeatMode,
+      Color controlsColor,
+      bool isControlsBlack,
+      Color themeColor,
+      List<PodcastChapter> chapters) {
+    final accent = isControlsBlack ? Colors.white : controlsColor;
+    return Consumer(builder: (context, ref, _) {
+      final isShuffle = ref.watch(playerProvider.select((p) => p.isShuffle));
+      final isSmart = ref.watch(smartShuffleModeProvider);
+      final isLoop = ref.watch(playerProvider.select((s) => s.isLoopActive));
+      final repeatOn = isLoop || repeatMode != pp.RepeatMode.off;
+      final isEpisode = song.mediaKind == MediaKind.podcast;
+      final speed = ref.watch(playerProvider.select((s) => s.speed));
+      // 1.5×, 1.25×, 2×: no trailing zeros.
+      final speedLabel =
+          '${speed.toStringAsFixed(2).replaceFirst(RegExp(r'\.?0+$'), '')}×';
+
+      final String repeatLabel;
+      if (isLoop) {
+        repeatLabel = 'A-B loop active. Long press to configure';
+      } else {
+        switch (repeatMode) {
+          case pp.RepeatMode.off:
+            repeatLabel = 'Repeat off. Tap to repeat all. Long press for A-B looper';
+          case pp.RepeatMode.all:
+            repeatLabel = 'Repeat all. Tap to repeat one. Long press for A-B looper';
+          case pp.RepeatMode.one:
+            repeatLabel = 'Repeat one. Tap to turn repeat off. Long press for A-B looper';
+        }
+      }
+
+      final isComputer = DesktopShell.computer(context);
+      final hasSidePane = isComputer && MediaQuery.sizeOf(context).width >= roomyWidth;
+
+      return ValueListenableBuilder<bool>(
+        valueListenable: playerSidePaneVisible,
+        builder: (context, paneOpen, _) => ValueListenableBuilder<DesktopPane>(
+          valueListenable: playerPaneTab,
+          builder: (context, activePane, _) {
+            final segments = <_Segment>[
+              _Segment(
+                icon: Icons.lyrics_outlined,
+                label: isEpisode ? 'Transcript' : 'Lyrics',
+                checked: hasSidePane && paneOpen && activePane == DesktopPane.lyrics,
+                onTap: () {
+                  if (hasSidePane) {
+                    HapticService.selection();
+                    if (paneOpen && activePane == DesktopPane.lyrics) {
+                      playerSidePaneVisible.value = false;
+                    } else {
+                      playerPaneTab.value = DesktopPane.lyrics;
+                      playerSidePaneVisible.value = true;
+                    }
+                    return;
+                  }
+                  _openLyrics();
+                },
+                anchorId: 'player.lyrics',
+              ),
+              if (isEpisode) ...[
+                _Segment(
+                  icon: Icons.replay_10_rounded,
+                  label: 'Back 10 seconds',
+                  checked: false,
+                  onTap: () {
+                    HapticService.light();
+                    notifier.seekBy(const Duration(seconds: -10));
+                  },
+                ),
+                _Segment(
+                  icon: Icons.forward_30_rounded,
+                  label: 'Forward 30 seconds',
+                  checked: false,
+                  onTap: () {
+                    HapticService.light();
+                    notifier.seekBy(const Duration(seconds: 30));
+                  },
+                ),
+                _Segment(
+                  icon: Icons.speed_rounded,
+                  label: 'Speed $speedLabel',
+                  // Lit, with the pace beside it, while not at normal speed.
+                  checked: speed != 1.0,
+                  badge: speed != 1.0 ? speedLabel : null,
+                  onTap: () {
+                    HapticService.light();
+                    showPitchTempoSheet(context, notifier, themeColor);
+                  },
+                ),
+              ] else ...[
+              _Segment(
+                icon: isSmart ? Icons.auto_awesome_rounded : Icons.shuffle_rounded,
+                label: isSmart ? 'Smart shuffle' : (isShuffle ? 'Shuffle on' : 'Shuffle off'),
+                checked: isShuffle || isSmart,
+                onTap: () {
+                  HapticService.light();
+                  notifier.cycleShuffleMode();
+                },
+              ),
+              _Segment(
+                icon: isLoop
+                    ? Icons.repeat_on_rounded
+                    : (repeatMode == pp.RepeatMode.one ? Icons.repeat_one_rounded : Icons.repeat_rounded),
+                label: repeatLabel,
+                checked: repeatOn,
+                badge: isLoop ? 'AB' : null,
+                onTap: () => notifier.cycleRepeatMode(),
+                onLongPress: () {
+                  HapticService.selection();
+                  showABLooperSheet(context, ref, themeColor);
+                },
+              ),
+              ],
+              if (chapters.isNotEmpty)
+                _Segment(
+                  icon: Icons.toc_rounded,
+                  label: 'Chapters',
+                  checked: false,
+                  onTap: () {
+                    HapticService.light();
+                    _showChaptersSheet(context, chapters, themeColor, notifier);
+                  },
+                ),
+              _Segment(
+                icon: Icons.queue_music_rounded,
+                label: 'Queue',
+                checked: hasSidePane && paneOpen && activePane == DesktopPane.queue,
+                onTap: () {
+                  HapticService.light();
+                  if (hasSidePane) {
+                    if (paneOpen && activePane == DesktopPane.queue) {
+                      playerSidePaneVisible.value = false;
+                    } else {
+                      playerPaneTab.value = DesktopPane.queue;
+                      playerSidePaneVisible.value = true;
+                    }
+                    return;
+                  }
+                  _showQueueSheet(context);
+                },
+              ),
+            ];
+
+            final moreBtn = Semantics(
+              label: 'More options',
+              button: true,
+              child: AuvyBounce(
+                onTap: () => showAdaptiveSheet(
+                  context: context,
+                  backgroundColor: Colors.transparent,
+                  isScrollControlled: true,
+                  width: 324,
+                  atPointer: true,
+                  builder: (context) => PlayerMenuSheet(song: song),
+                ),
+                child: DesktopHover(
+                  builder: (context, hovered) => AnimatedContainer(
+                    duration: const Duration(milliseconds: 160),
+                    width: 42,
+                    height: 42,
+                    decoration: BoxDecoration(
+                      color: accent.withValues(alpha: hovered ? 0.32 : 0.22),
+                      shape: BoxShape.circle,
+                    ),
+                    child: const Icon(Icons.more_vert_rounded, color: Colors.white, size: 22),
+                  ),
+                ),
+              ),
+            );
+
+            return Row(
+              children: [
+                Expanded(
+                  child: SizedBox(
+                    height: 42,
+                    child: Row(
+                      children: [
+                        for (var i = 0; i < segments.length; i++) ...[
+                          if (i > 0) const SizedBox(width: 4),
+                          Expanded(
+                            child: segments[i].anchorId == null
+                                ? _SegmentButton(
+                                    segment: segments[i],
+                                    first: i == 0,
+                                    last: i == segments.length - 1,
+                                    accent: accent,
+                                  )
+                                : CoachAnchor(
+                                    id: segments[i].anchorId!,
+                                    child: _SegmentButton(
+                                      segment: segments[i],
+                                      first: i == 0,
+                                      last: i == segments.length - 1,
+                                      accent: accent,
+                                    ),
+                                  ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                isComputer ? Tooltip(message: 'More options', child: moreBtn) : moreBtn,
+              ],
+            );
+          },
+        ),
+      );
+    });
+  }
+
   /// Chapter list for the playing episode — sponsor rows tinted red; tapping
   /// a chapter seeks to it.
+  /// The episode's chapters in Flow's sheet: each its start time in the
+  /// accent, then its title; sponsor segments marked. A tap goes there.
   void _showChaptersSheet(BuildContext context, List<PodcastChapter> chapters,
       Color themeColor, PlayerNotifier notifier) {
-    showModalBottomSheet(
+    final tones = AccentTones.of(themeColor);
+    showAdaptiveSheet(
       context: context,
       backgroundColor: Colors.transparent,
       isScrollControlled: true,
-      builder: (ctx) => ClipRRect(
-        borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
-        child: Container(
-          constraints: BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height * 0.7),
-          decoration: BoxDecoration(
-            color: const Color(0xFF141418).withOpacity(0.98),
-            border: Border(
-              top: BorderSide(color: Colors.white.withOpacity(0.09), width: 0.5),
-            ),
-          ),
+      builder: (ctx) => FlowSheetScaffold(
+        icon: Icons.format_list_numbered_rounded,
+        title: 'Chapters',
+        subtitle: '${chapters.length} ${chapters.length == 1 ? 'chapter' : 'chapters'}',
+        accent: tones.primary,
+        body: ClipRRect(
+          borderRadius: BorderRadius.circular(20),
           child: Column(
-            mainAxisSize: MainAxisSize.min,
             children: [
-              const SizedBox(height: 10),
-              Container(
-                width: 42, height: 4,
-                decoration: BoxDecoration(
-                    color: Colors.white24, borderRadius: BorderRadius.circular(2)),
-              ),
-              const Padding(
-                padding: EdgeInsets.fromLTRB(24, 16, 24, 6),
-                child: Align(
-                  alignment: Alignment.centerLeft,
-                  child: Text('Chapters',
-                      style: TextStyle(
-                          color: Colors.white, fontSize: 19, fontWeight: FontWeight.w800)),
-                ),
-              ),
-              Flexible(
-                child: ListView.builder(
-                  shrinkWrap: true,
-                  padding: const EdgeInsets.only(bottom: 30, top: 4),
-                  itemCount: chapters.length,
-                  itemBuilder: (_, i) {
-                    final c = chapters[i];
-                    final accent = c.isAd ? Colors.redAccent : themeColor;
-                    return ListTile(
-                      dense: true,
-                      contentPadding: EdgeInsets.symmetric(
-                          horizontal: 24,
-                          vertical: densityNow.rowVerticalPadding),
-                      leading: Text(c.start.toMmSs(),
-                          style: TextStyle(
-                              color: accent,
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w800,
-                              fontFeatures: const [FontFeature.tabularFigures()])),
-                      title: Text(c.title,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                              color: c.isAd ? Colors.white54 : Colors.white,
-                              fontSize: 14.5,
-                              fontWeight: FontWeight.w600)),
-                      trailing: c.isAd
-                          ? Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                              decoration: BoxDecoration(
-                                color: Colors.redAccent.withOpacity(0.14),
-                                borderRadius: BorderRadius.circular(20),
-                              ),
-                              child: const Text('SPONSOR',
-                                  style: TextStyle(
-                                      color: Colors.redAccent,
-                                      fontSize: 9.5,
-                                      fontWeight: FontWeight.w900,
-                                      letterSpacing: 0.8)),
-                            )
-                          : null,
+              for (var i = 0; i < chapters.length; i++) ...[
+                if (i > 0) const SizedBox(height: 2),
+                Builder(builder: (_) {
+                  final c = chapters[i];
+                  return Material(
+                    color: tones.surfaceHigh,
+                    child: InkWell(
                       onTap: () {
                         HapticService.light();
                         notifier.seek(c.start);
                         Navigator.pop(ctx);
                       },
-                    );
-                  },
-                ),
-              ),
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(minHeight: 60),
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(18, 10, 14, 10),
+                          child: Row(
+                            children: [
+                              SizedBox(
+                                width: 64,
+                                child: Text(c.start.toMmSs(),
+                                    style: TextStyle(
+                                        color: c.isAd ? const Color(0xFFF2B8B5) : tones.primary,
+                                        fontSize: 14,
+                                        fontWeight: FontWeight.w600,
+                                        fontFeatures: const [FontFeature.tabularFigures()])),
+                              ),
+                              Expanded(
+                                child: Text(c.title,
+                                    maxLines: 2,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                        color: c.isAd ? Colors.white.withValues(alpha: 0.6) : Colors.white,
+                                        fontSize: 16,
+                                        fontWeight: FontWeight.w500)),
+                              ),
+                              if (c.isAd)
+                                Container(
+                                  margin: const EdgeInsets.only(left: 8),
+                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                                  decoration: BoxDecoration(
+                                    color: const Color(0xFF8C1D18),
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  child: const Text('Sponsor',
+                                      style: TextStyle(
+                                          color: Color(0xFFF9DEDC),
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w600)),
+                                ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+                }),
+              ],
             ],
           ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildRepeatButton(pp.RepeatMode repeatMode, PlayerNotifier notifier, Color controlsColor, {bool isControlsBlack = false}) {
-    final bool isLoopActive = ref.watch(playerProvider.select((s) => s.isLoopActive));
-    final bool isActive = isLoopActive || repeatMode != pp.RepeatMode.off;
-    final bool isRepeatOne = repeatMode == pp.RepeatMode.one;
-    final IconData iconData = isLoopActive
-        ? Icons.repeat_on_rounded
-        : (isRepeatOne ? Icons.repeat_one_rounded : Icons.repeat_rounded);
-
-    final Color effectiveColor = isControlsBlack ? Colors.white : controlsColor;
-
-    // Ultra-clean, subtle translucent wash so artwork is never clouded
-    final Color activeBg = isLoopActive
-        ? effectiveColor.withValues(alpha: 0.18)
-        : effectiveColor.withValues(alpha: 0.10);
-    final Color activeBorder = isLoopActive
-        ? effectiveColor.withValues(alpha: 0.45)
-        : effectiveColor.withValues(alpha: 0.25);
-    final Color iconColor = isActive ? effectiveColor : effectiveColor.withValues(alpha: 0.38);
-    final bool isEffectiveLight = ThemeData.estimateBrightnessForColor(effectiveColor) == Brightness.light;
-
-    final String semanticLabel;
-    if (isLoopActive) {
-      semanticLabel = 'A-B loop active. Long press to configure';
-    } else {
-      switch (repeatMode) {
-        case pp.RepeatMode.off:
-          semanticLabel = 'Repeat off. Tap to repeat all. Long press for A-B looper';
-        case pp.RepeatMode.all:
-          semanticLabel = 'Repeat all. Tap to repeat one. Long press for A-B looper';
-        case pp.RepeatMode.one:
-          semanticLabel = 'Repeat one. Tap to turn repeat off. Long press for A-B looper';
-      }
-    }
-
-    return Semantics(
-      label: semanticLabel,
-      button: true,
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 200),
-        curve: Curves.easeOutCubic,
-        width: 38,
-        height: 38,
-        alignment: Alignment.center,
-        decoration: BoxDecoration(
-          color: isActive ? activeBg : Colors.transparent,
-          borderRadius: BorderRadius.circular(10),
-          border: isActive ? Border.all(color: activeBorder, width: 1.0) : null,
-        ),
-        child: Stack(
-          alignment: Alignment.center,
-          children: [
-            Icon(
-              iconData,
-              color: iconColor,
-              size: 26,
-              shadows: isActive
-                  ? const [
-                      Shadow(
-                        color: Colors.black45,
-                        blurRadius: 3,
-                        offset: Offset(0, 1),
-                      ),
-                    ]
-                  : null,
-            ),
-            if (isLoopActive)
-              Positioned(
-                bottom: 1,
-                right: 1,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 2.5, vertical: 0.5),
-                  decoration: BoxDecoration(
-                    color: effectiveColor,
-                    borderRadius: BorderRadius.circular(3),
-                  ),
-                  child: Text(
-                    'AB',
-                    style: TextStyle(
-                      color: isEffectiveLight ? Colors.black : Colors.white,
-                      fontSize: 7.5,
-                      fontWeight: FontWeight.w900,
-                      height: 1.0,
-                    ),
-                  ),
-                ),
-              ),
-          ],
         ),
       ),
     );
@@ -1723,12 +2293,13 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
     final isLiked = ref.watch(
         libraryProvider.select((s) => s.likedSongIds.contains(song.id)));
     
+    final isComputer = DesktopShell.computer(context);
     return Padding(
-      // Asymmetric on purpose, so the cover sits a little above centre. The artwork and
-      // the lyrics/schedule card share one Expanded; moving padding from the top to the
-      // bottom shifts the square up (16 px here) without changing its size. The card's
-      // own spacing comes from its margins (see _buildLyricsCard).
-      padding: const EdgeInsets.fromLTRB(24, 8, 24, 40),
+      // Asymmetric on phones so the cover sits slightly above centre; on
+      // computers the layout already centres the square beside the controls.
+      padding: isComputer
+          ? EdgeInsets.zero
+          : const EdgeInsets.fromLTRB(24, 8, 24, 40),
       child: Center(
         child: AspectRatio(
           aspectRatio: 1,
@@ -1743,12 +2314,58 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
               valueListenable: audioIntensityProvider,
               child: Hero(
                 tag: 'player_artwork_${song.id}',
-                child: ClipRRect(
+                child: StreamexTiltCard(
                   borderRadius: BorderRadius.circular(ListeningPolicy.playerArtworkRadius),
-                  child: ColorFiltered(
-                    colorFilter: showLoading
-                        ? ColorFilter.mode(Colors.black.withOpacity(0.5), BlendMode.darken)
-                        : const ColorFilter.mode(Colors.transparent, BlendMode.multiply),
+                  maxTiltDeg: 4.5,
+                  hoverScale: 1.012,
+                  restBorderAlpha: 0.08,
+                  hoverBorderAlpha: 0.24,
+                  showRestShadow: false,
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(ListeningPolicy.playerArtworkRadius),
+                  child: LayoutBuilder(builder: (context, box) {
+                  _artSide = box.maxWidth;
+                  // A new song: the cover is back in the middle (after a swipe it
+                  // was left on the neighbour that is now this song).
+                  if (_swipeSongId != song.id) {
+                    _swipeSongId = song.id;
+                    if (!_swiping && _swipe.value != 0) {
+                      WidgetsBinding.instance.addPostFrameCallback((_) {
+                        if (mounted && !_swiping) _swipe.value = 0;
+                      });
+                    }
+                  }
+                  final notifier = ref.read(playerProvider.notifier);
+                  final prev = _swiping ? _swipePrev : notifier.peekPreviousSong;
+                  final next = _swiping ? _swipeNext : notifier.peekNextSong;
+                  Widget neighbour(Song s) => AuvyImage(
+                      path: overriddenArtwork(ref, s),
+                      decodeWidth: 720,
+                      borderRadius: 0,
+                      fit: BoxFit.cover);
+                  return AnimatedBuilder(
+                    animation: _swipe,
+                    builder: (context, current) {
+                      final x = _swipe.value;
+                      // The same three slots at rest and mid-swipe, so the cover
+                      // keeps its place in the tree (and its decoded image).
+                      return Stack(
+                        fit: StackFit.expand,
+                        children: [
+                          prev != null && x > 0
+                              ? Transform.translate(offset: Offset(x - _artSide, 0), child: neighbour(prev))
+                              : const SizedBox.shrink(),
+                          next != null && x < 0
+                              ? Transform.translate(offset: Offset(x + _artSide, 0), child: neighbour(next))
+                              : const SizedBox.shrink(),
+                          Transform.translate(offset: Offset(x, 0), child: current),
+                        ],
+                      );
+                    },
+                    // Filtered only while loading: a ColorFiltered, even a no-op
+                    // one, renders the cover offscreen on every frame.
+                    child: _DarkenWhile(
+                    darken: showLoading,
                     child: AuvyImage(
                       // Keyed on the URL, so a new track builds a fresh image element and the previous
                       // cover can't bleed onto the next track.
@@ -1764,6 +2381,9 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
                       fit: BoxFit.cover,
                     ),
                   ),
+                  );
+                  }),
+                ),
                 ),
               ),
               builder: (context, intensity, cachedArtwork) {
@@ -1912,50 +2532,30 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
 
   Widget _buildLyricsCard(AsyncValue<LyricsData?> lyricsAsync, Duration pos, PlayerNotifier n) {
     final song = ref.watch(playerProvider.select((s) => s.currentSong));
-    final themeColor = ref.watch(playerColorProvider);
-    
-    return Container(
-      // Wider and taller margins than the cover's, since a lyrics card reads better with
-      // more room (about one more line and fewer wraps). The radio schedule card uses the
-      // same numbers. Moving the card up is done by [_kCardLift], not these margins
-      // (shifting margins would change its height).
-      margin: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [Colors.black.withOpacity(0.4), Colors.black.withOpacity(0.2)]
-        ),
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: Colors.white.withOpacity(0.1), width: 1),
-        boxShadow: [
-          BoxShadow(
-            color: Colors.black.withOpacity(0.3),
-            blurRadius: 20,
-            offset: const Offset(0, 10)
-          )
-        ]
-      ),
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(20),
-        child: lyricsAsync.when(
+    if (song == null) return const SizedBox.shrink();
+
+    return Padding(
+      // Wider and taller margins than the cover's, since lyrics read better with more
+      // room (about one more line and fewer wraps). The radio schedule card uses the
+      // same numbers. Moving the lyrics up is done by [_kCardLift], not these margins
+      // (shifting margins would change their height).
+      //
+      // No card: the lyrics sit on the player's backdrop, as the computer's
+      // now-playing view shows them, with their tools in the row above. The
+      // backdrop's scrim is the same on both, and the list fades at its edges.
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
+      child: lyricsAsync.when(
           data: (l) {
-            if (l == null) {
-              // Fetch failed — show message + refetch button
-              return _buildNoLyricsView(song, themeColor, fetchFailed: true);
+            // Nothing found, or metadata without synced lines: offer a fresh
+            // search. A confirmed instrumental says so, with no button.
+            if (l == null || (!l.instrumental && l.lines.isEmpty)) {
+              return NoLyricsView(song: song, fetchFailed: true);
             }
-            if (l.instrumental) {
-              // Confirmed instrumental — no button, clear message
-              return _buildNoLyricsView(song, themeColor, fetchFailed: false);
-            }
-            if (l.lines.isEmpty) {
-              // Has metadata but no synced lines — treat as failed
-              return _buildNoLyricsView(song, themeColor, fetchFailed: true);
-            }
+            if (l.instrumental) return NoLyricsView(song: song, fetchFailed: false);
             // Podcast transcripts replace the translation selector with a sync nudge:
             // dynamically inserted ads shift the audio relative to the feed transcript, and
             // only the listener can hear by how much.
-            final bool isPodcastTranscript = song?.mediaKind == MediaKind.podcast;
+            final bool isPodcastTranscript = song.mediaKind == MediaKind.podcast;
             return Column(
               children: [
                 // Music gets the sync control too, because a song's LRC can be timed to a
@@ -1972,83 +2572,20 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
                   child: LyricsViewer(
                     lyrics: l,
                     currentPosition: pos,
-                    onLineTapped: (t) => n.seek(t)
+                    onLineTapped: (t) => n.playFrom(t)
                   ),
                 ),
               ],
             );
           },
           loading: () => Center(
-            child: CircularProgressIndicator(color: Colors.white.withOpacity(0.7))
+            child: CircularProgressIndicator(color: Colors.white.withValues(alpha: 0.7))
           ),
-          error: (e, s) => _buildNoLyricsView(song, themeColor),
-        )
-      ),
+          error: (_, _) => NoLyricsView(song: song, fetchFailed: true),
+        ),
     );
   }
 
-  Widget _buildNoLyricsView(Song? song, Color themeColor, {bool fetchFailed = true}) {
-    if (song == null) return const Center(child: CircularProgressIndicator());
-
-    // Hoisted OUT of the builder: declared inside, every setLocalState rebuild
-    // re-initialized it to false — the spinner never appeared and the button
-    // could be spammed mid-refetch.
-    bool isRefetching = false;
-    return StatefulBuilder(
-      builder: (context, setLocalState) {
-        return Center(
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(
-                fetchFailed ? Icons.lyrics_outlined : Icons.music_note_outlined,
-                size: 64, color: Colors.white.withOpacity(0.3)
-              ),
-              const SizedBox(height: 16),
-              Text(
-                fetchFailed
-                    ? 'Couldn\'t retrieve lyrics'
-                    : 'This track is instrumental',
-                style: TextStyle(color: Colors.white.withOpacity(0.72), fontSize: 16),
-              ),
-              if (fetchFailed) ...[
-                const SizedBox(height: 24),
-                ElevatedButton.icon(
-                  onPressed: isRefetching ? null : () async {
-                    setLocalState(() => isRefetching = true);
-                    // Keep the rotation memory: this button's whole purpose is
-                    // to land on a DIFFERENT source, and clearing what the last
-                    // attempt picked is what made seven taps return the same
-                    // answer. See clearCacheForSong.
-                    await LyricsService().clearCacheForSong(song.id,
-                        title: song.title,
-                        artist: song.artist,
-                        keepSourceRotation: true);
-                    LyricsTranslationService().clearCache();
-                    ref.read(lyricsRefreshTriggerProvider.notifier).state++;
-                    ref.invalidate(lyricsProvider);
-                  },
-                  icon: isRefetching
-                      ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
-                      : const Icon(Icons.refresh_rounded),
-                  label: Text(isRefetching ? 'Refetching...' : 'Refetch Lyrics'),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: Colors.white.withOpacity(0.1),
-                    foregroundColor: Colors.white,
-                    padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(24),
-                      side: BorderSide(color: Colors.white.withOpacity(0.2)),
-                    ),
-                  ),
-                ),
-              ],
-            ],
-          ),
-        );
-      },
-    );
-  }
 }
 
 class _RadioScheduleCard extends ConsumerStatefulWidget {
@@ -2141,36 +2678,10 @@ class _RadioScheduleCardState extends ConsumerState<_RadioScheduleCard> {
     final themeColor = widget.themeColor;
 
     return Container(
-      // Same numbers as the lyrics card, and lifted by the same constant — see
-      // the notes there. Two views of one slot that must not disagree.
+      // Same numbers as the lyrics, and lifted by the same constant — see the
+      // notes there. Two views of one slot that must not disagree: like the
+      // lyrics, the schedule sits on the player's backdrop without a card.
       margin: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: [
-            Colors.black.withValues(alpha: 0.6),
-            Colors.black.withValues(alpha: 0.38),
-          ],
-        ),
-        borderRadius: BorderRadius.circular(22),
-        border: Border.all(
-          color: themeColor.withValues(alpha: 0.3),
-          width: 1.2,
-        ),
-        boxShadow: [
-          BoxShadow(
-            color: themeColor.withValues(alpha: 0.12),
-            blurRadius: 24,
-            offset: const Offset(0, 8),
-          ),
-          BoxShadow(
-            color: Colors.black.withValues(alpha: 0.4),
-            blurRadius: 18,
-            offset: const Offset(0, 10),
-          ),
-        ],
-      ),
       child: ClipRRect(
         borderRadius: BorderRadius.circular(22),
         child: Column(
@@ -2210,14 +2721,9 @@ class _RadioScheduleCardState extends ConsumerState<_RadioScheduleCard> {
                     // non-official stations get a single live entry from the station record and ICY
                     // metadata (see RadioScheduleService).
                     liveProgram.isOfficialSchedule
-                        ? 'BROADCAST SCHEDULE'
-                        : 'ON AIR',
-                    style: TextStyle(
-                      color: Colors.white.withValues(alpha: 0.9),
-                      fontSize: 11,
-                      fontWeight: FontWeight.w700,
-                      letterSpacing: 1.4,
-                    ),
+                        ? 'Broadcast schedule'
+                        : 'On air',
+                    style: AuvyTokens.sectionLabel.copyWith(color: AuvyTokens.textSecondary),
                   ),
                   if (liveProgram.isOfficialSchedule) ...[
                     const SizedBox(width: 8),
@@ -2236,15 +2742,10 @@ class _RadioScheduleCardState extends ConsumerState<_RadioScheduleCard> {
                         mainAxisSize: MainAxisSize.min,
                         children: [
                           Icon(Icons.verified_rounded, size: 10, color: themeColor),
-                          const SizedBox(width: 3),
+                          const SizedBox(width: 4),
                           Text(
-                            'OFFICIAL',
-                            style: TextStyle(
-                              color: themeColor,
-                              fontSize: 9,
-                              fontWeight: FontWeight.w800,
-                              letterSpacing: 0.6,
-                            ),
+                            'Official',
+                            style: AuvyTokens.caption.copyWith(color: themeColor),
                           ),
                         ],
                       ),
@@ -2256,7 +2757,7 @@ class _RadioScheduleCardState extends ConsumerState<_RadioScheduleCard> {
                     onTap: () => _openStreamInspector(liveProgram),
                     behavior: HitTestBehavior.opaque,
                     child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
                       margin: const EdgeInsets.only(right: 6),
                       decoration: BoxDecoration(
                         color: Colors.white.withValues(alpha: 0.08),
@@ -2275,8 +2776,8 @@ class _RadioScheduleCardState extends ConsumerState<_RadioScheduleCard> {
                             'INFO',
                             style: TextStyle(
                               color: themeColor,
-                              fontSize: 9.5,
-                              fontWeight: FontWeight.w800,
+                              fontSize: AuvyTokens.fontXxs,
+                              fontWeight: FontWeight.w600,
                             ),
                           ),
                         ],
@@ -2326,21 +2827,7 @@ class _RadioScheduleCardState extends ConsumerState<_RadioScheduleCard> {
                   // Live Now Banner Card
                   Container(
                     padding: const EdgeInsets.all(14),
-                    decoration: BoxDecoration(
-                      gradient: LinearGradient(
-                        colors: [
-                          themeColor.withValues(alpha: 0.24),
-                          themeColor.withValues(alpha: 0.08),
-                        ],
-                        begin: Alignment.topLeft,
-                        end: Alignment.bottomRight,
-                      ),
-                      borderRadius: BorderRadius.circular(16),
-                      border: Border.all(
-                        color: themeColor.withValues(alpha: 0.4),
-                        width: 1,
-                      ),
-                    ),
+                    decoration: AuvyTokens.card(),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
@@ -2353,14 +2840,9 @@ class _RadioScheduleCardState extends ConsumerState<_RadioScheduleCard> {
                                 color: Colors.redAccent.withValues(alpha: 0.85),
                                 borderRadius: BorderRadius.circular(6),
                               ),
-                              child: const Text(
-                                'ON AIR NOW',
-                                style: TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 9,
-                                  fontWeight: FontWeight.w900,
-                                  letterSpacing: 1.2,
-                                ),
+                              child: Text(
+                                'On air now',
+                                style: AuvyTokens.caption.copyWith(color: AuvyTokens.textPrimary),
                               ),
                             ),
                             if (liveProgram.streamBitrate != null) ...[
@@ -2376,8 +2858,8 @@ class _RadioScheduleCardState extends ConsumerState<_RadioScheduleCard> {
                                   liveProgram.streamBitrate!,
                                   style: const TextStyle(
                                     color: Colors.white,
-                                    fontSize: 9.5,
-                                    fontWeight: FontWeight.w700,
+                                    fontSize: AuvyTokens.fontXxs,
+                                    fontWeight: FontWeight.w600,
                                   ),
                                 ),
                               ),
@@ -2391,8 +2873,8 @@ class _RadioScheduleCardState extends ConsumerState<_RadioScheduleCard> {
                               liveProgram.timeRange,
                               style: TextStyle(
                                 color: Colors.white.withValues(alpha: 0.85),
-                                fontSize: 11,
-                                fontWeight: FontWeight.w700,
+                                fontSize: AuvyTokens.fontXs,
+                                fontWeight: FontWeight.w600,
                               ),
                             ),
                           ],
@@ -2423,8 +2905,8 @@ class _RadioScheduleCardState extends ConsumerState<_RadioScheduleCard> {
                                     overflow: TextOverflow.ellipsis,
                                     style: TextStyle(
                                       color: Colors.white.withValues(alpha: 0.95),
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.w700,
+                                      fontSize: AuvyTokens.fontXs,
+                                      fontWeight: FontWeight.w600,
                                     ),
                                   ),
                                 ),
@@ -2459,18 +2941,18 @@ class _RadioScheduleCardState extends ConsumerState<_RadioScheduleCard> {
                                     liveProgram.title,
                                     style: const TextStyle(
                                       color: Colors.white,
-                                      fontSize: 16,
-                                      fontWeight: FontWeight.w800,
+                                      fontSize: AuvyTokens.fontLg,
+                                      fontWeight: FontWeight.w600,
                                       letterSpacing: -0.2,
                                     ),
                                   ),
                                   if (liveProgram.host.isNotEmpty) ...[
-                                    const SizedBox(height: 3),
+                                    const SizedBox(height: 4),
                                     Text(
                                       'Hosted by ${liveProgram.host}',
                                       style: TextStyle(
                                         color: themeColor.withValues(alpha: 0.95),
-                                        fontSize: 12,
+                                        fontSize: AuvyTokens.fontXs,
                                         fontWeight: FontWeight.w600,
                                       ),
                                     ),
@@ -2485,7 +2967,7 @@ class _RadioScheduleCardState extends ConsumerState<_RadioScheduleCard> {
                           liveProgram.description,
                           style: TextStyle(
                             color: Colors.white.withValues(alpha: 0.7),
-                            fontSize: 11.5,
+                            fontSize: AuvyTokens.fontXs,
                             height: 1.35,
                           ),
                         ),
@@ -2502,14 +2984,14 @@ class _RadioScheduleCardState extends ConsumerState<_RadioScheduleCard> {
                             minHeight: 4,
                           ),
                         ),
-                        const SizedBox(height: 5),
+                        const SizedBox(height: 4),
                         Row(
                           children: [
                             Text(
                               '${liveProgram.elapsedMinutes}m elapsed',
                               style: TextStyle(
                                 color: Colors.white.withValues(alpha: 0.6),
-                                fontSize: 10.5,
+                                fontSize: AuvyTokens.fontXxs,
                                 fontWeight: FontWeight.w500,
                               ),
                             ),
@@ -2518,8 +3000,8 @@ class _RadioScheduleCardState extends ConsumerState<_RadioScheduleCard> {
                               '${liveProgram.remainingMinutes}m remaining',
                               style: TextStyle(
                                 color: themeColor,
-                                fontSize: 10.5,
-                                fontWeight: FontWeight.w700,
+                                fontSize: AuvyTokens.fontXxs,
+                                fontWeight: FontWeight.w600,
                               ),
                             ),
                           ],
@@ -2534,14 +3016,9 @@ class _RadioScheduleCardState extends ConsumerState<_RadioScheduleCard> {
                       Icon(Icons.schedule_rounded,
                           size: 14, color: Colors.white.withValues(alpha: 0.55)),
                       const SizedBox(width: 6),
-                      Text(
-                        'UPCOMING BROADCASTS',
-                        style: TextStyle(
-                          color: Colors.white.withValues(alpha: 0.55),
-                          fontSize: 10,
-                          fontWeight: FontWeight.w700,
-                          letterSpacing: 1.3,
-                        ),
+                      const Text(
+                        'Upcoming broadcasts',
+                        style: AuvyTokens.sectionLabel,
                       ),
                     ],
                   ),
@@ -2578,8 +3055,8 @@ class _RadioScheduleCardState extends ConsumerState<_RadioScheduleCard> {
                                     prog.timeRange,
                                     style: TextStyle(
                                       color: Colors.white.withValues(alpha: 0.8),
-                                      fontSize: 10,
-                                      fontWeight: FontWeight.w700,
+                                      fontSize: AuvyTokens.fontXxs,
+                                      fontWeight: FontWeight.w600,
                                     ),
                                   ),
                                 ),
@@ -2588,7 +3065,7 @@ class _RadioScheduleCardState extends ConsumerState<_RadioScheduleCard> {
                                   '${prog.durationMinutes} min',
                                   style: TextStyle(
                                     color: Colors.white.withValues(alpha: 0.6),
-                                    fontSize: 9.5,
+                                    fontSize: AuvyTokens.fontXxs,
                                     fontWeight: FontWeight.w500,
                                   ),
                                 ),
@@ -2618,8 +3095,8 @@ class _RadioScheduleCardState extends ConsumerState<_RadioScheduleCard> {
                                     prog.title,
                                     style: const TextStyle(
                                       color: Colors.white,
-                                      fontSize: 13,
-                                      fontWeight: FontWeight.w700,
+                                      fontSize: AuvyTokens.fontSm,
+                                      fontWeight: FontWeight.w600,
                                     ),
                                   ),
                                   if (prog.host.isNotEmpty) ...[
@@ -2628,19 +3105,19 @@ class _RadioScheduleCardState extends ConsumerState<_RadioScheduleCard> {
                                       prog.host,
                                       style: TextStyle(
                                         color: Colors.white.withValues(alpha: 0.5),
-                                        fontSize: 11,
+                                        fontSize: AuvyTokens.fontXs,
                                         fontWeight: FontWeight.w500,
                                       ),
                                     ),
                                   ],
-                                  const SizedBox(height: 3),
+                                  const SizedBox(height: 4),
                                   Text(
                                     prog.description,
                                     maxLines: 2,
                                     overflow: TextOverflow.ellipsis,
                                     style: TextStyle(
                                       color: Colors.white.withValues(alpha: 0.6),
-                                      fontSize: 10.5,
+                                      fontSize: AuvyTokens.fontXxs,
                                       height: 1.3,
                                     ),
                                   ),
@@ -2668,7 +3145,7 @@ void _showRadioTechnicalSheet(
   RadioProgram liveProgram,
   Color themeColor,
 ) {
-  showModalBottomSheet(
+  showAdaptiveSheet(
     context: context,
     backgroundColor: Colors.transparent,
     isScrollControlled: true,
@@ -2713,8 +3190,8 @@ void _showRadioTechnicalSheet(
                   'Broadcast Stream Details',
                   style: TextStyle(
                     color: Colors.white,
-                    fontSize: 16,
-                    fontWeight: FontWeight.w800,
+                    fontSize: AuvyTokens.fontLg,
+                    fontWeight: FontWeight.w600,
                   ),
                 ),
               ],
@@ -2736,8 +3213,8 @@ void _showRadioTechnicalSheet(
                     song.title,
                     style: const TextStyle(
                       color: Colors.white,
-                      fontSize: 14,
-                      fontWeight: FontWeight.w700,
+                      fontSize: AuvyTokens.fontMd,
+                      fontWeight: FontWeight.w600,
                     ),
                   ),
                   const SizedBox(height: 2),
@@ -2745,7 +3222,7 @@ void _showRadioTechnicalSheet(
                     song.artist,
                     style: TextStyle(
                       color: Colors.white.withValues(alpha: 0.6),
-                      fontSize: 12,
+                      fontSize: AuvyTokens.fontXs,
                     ),
                   ),
                   if (liveProgram.liveStreamTitle != null &&
@@ -2762,7 +3239,7 @@ void _showRadioTechnicalSheet(
                         'Live ICY: ${liveProgram.liveStreamTitle!}',
                         style: TextStyle(
                           color: themeColor,
-                          fontSize: 11,
+                          fontSize: AuvyTokens.fontXs,
                           fontWeight: FontWeight.w600,
                         ),
                       ),
@@ -2778,7 +3255,7 @@ void _showRadioTechnicalSheet(
               children: [
                 Expanded(
                   child: _StreamStatChip(
-                    label: 'BITRATE',
+                    label: 'Bitrate',
                     value: liveProgram.streamBitrate ?? '128 kbps',
                     icon: Icons.speed_rounded,
                     accent: themeColor,
@@ -2787,7 +3264,7 @@ void _showRadioTechnicalSheet(
                 const SizedBox(width: 10),
                 Expanded(
                   child: _StreamStatChip(
-                    label: 'FORMAT',
+                    label: 'Format',
                     value: 'MP3 / AAC Stream',
                     icon: Icons.audio_file_rounded,
                     accent: themeColor,
@@ -2814,7 +3291,7 @@ void _showRadioTechnicalSheet(
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         color: Colors.white.withValues(alpha: 0.7),
-                        fontSize: 11,
+                        fontSize: AuvyTokens.fontXs,
                         fontFamily: 'monospace',
                       ),
                     ),
@@ -2845,8 +3322,8 @@ void _showRadioTechnicalSheet(
                             'Copy',
                             style: TextStyle(
                               color: themeColor,
-                              fontSize: 11,
-                              fontWeight: FontWeight.w700,
+                              fontSize: AuvyTokens.fontXs,
+                              fontWeight: FontWeight.w600,
                             ),
                           ),
                         ],
@@ -2894,20 +3371,15 @@ class _StreamStatChip extends StatelessWidget {
             children: [
               Text(
                 label,
-                style: TextStyle(
-                  color: Colors.white.withValues(alpha: 0.45),
-                  fontSize: 9,
-                  fontWeight: FontWeight.w700,
-                  letterSpacing: 0.8,
-                ),
+                style: AuvyTokens.caption,
               ),
               const SizedBox(height: 1),
               Text(
                 value,
                 style: const TextStyle(
                   color: Colors.white,
-                  fontSize: 11.5,
-                  fontWeight: FontWeight.w700,
+                  fontSize: AuvyTokens.fontXs,
+                  fontWeight: FontWeight.w600,
                 ),
               ),
             ],
@@ -2918,7 +3390,7 @@ class _StreamStatChip extends StatelessWidget {
   }
 }
 
-class _FeedbackIcon extends StatelessWidget { final IconData icon; final String text; const _FeedbackIcon({required this.icon, required this.text}); @override Widget build(BuildContext context) { return Container(padding: const EdgeInsets.all(8), decoration: BoxDecoration(color: Colors.black.withOpacity(0.6), borderRadius: BorderRadius.circular(50)), child: Column(mainAxisSize: MainAxisSize.min, children: [Icon(icon, color: Colors.white, size: 24), Text(text, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 10))])); } }
+class _FeedbackIcon extends StatelessWidget { final IconData icon; final String text; const _FeedbackIcon({required this.icon, required this.text}); @override Widget build(BuildContext context) { return Container(padding: const EdgeInsets.all(8), decoration: BoxDecoration(color: Colors.black.withOpacity(0.6), borderRadius: BorderRadius.circular(50)), child: Column(mainAxisSize: MainAxisSize.min, children: [Icon(icon, color: Colors.white, size: 24), Text(text, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600, fontSize: AuvyTokens.fontXxs))])); } }
 /// The player-page title, sliding sideways when it's too long to fit.
 ///
 ///   * **Paint, don't lay out.** The text is measured once per build with a
@@ -2929,6 +3401,657 @@ class _FeedbackIcon extends StatelessWidget { final IconData icon; final String 
 ///     title actually overflows, so a paused player renders nothing.
 ///   * **Rest at the ends.** Slides at reading speed and rests 2.5 s at each
 ///     end, stepping on a timer (see [_MarqueeTextState]).
+/// Flow's lyrics page: the cover blurred behind everything, the song as a pill
+/// at the top, the lyrics in the middle, and back, play/pause and the menu at
+/// the bottom. The lyrics body and its tools (translation, sync) are the
+/// artwork face's.
+class _FlowLyricsPage extends ConsumerStatefulWidget {
+  const _FlowLyricsPage();
+
+  @override
+  ConsumerState<_FlowLyricsPage> createState() => _FlowLyricsPageState();
+}
+
+class _FlowLyricsPageState extends ConsumerState<_FlowLyricsPage> {
+  /// The sync row at the bottom ("Adjust sync" in the menu).
+  bool _showSync = false;
+
+  /// Pinged to start choosing lines to share ("Share lyrics" in the menu).
+  final ValueNotifier<int> _share = ValueNotifier(0);
+
+  @override
+  void initState() {
+    super.initState();
+    FlowLyricsPrefs.load();
+  }
+
+  @override
+  void dispose() {
+    _share.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final song = ref.watch(playerProvider.select((s) => s.currentSong));
+    if (song == null) return const ColoredBox(color: Colors.black);
+    final lyricsAsync = ref.watch(lyricsProvider);
+    final notifier = ref.read(playerProvider.notifier);
+    final tones = AccentTones.of(ref.watch(playerColorProvider));
+    final transcript = song.mediaKind == MediaKind.podcast;
+
+    return Scaffold(
+      backgroundColor: tones.page,
+      resizeToAvoidBottomInset: false,
+      body: Stack(
+        fit: StackFit.expand,
+        children: [
+          // Flow's backgrounds: the song's colour darkened (solid), or its cover
+          // blurred far enough to read as colour.
+          ValueListenableBuilder<String>(
+            valueListenable: FlowLyricsPrefs.background,
+            builder: (context, bg, _) => bg != 'cover'
+                ? ColoredBox(color: tones.page)
+                : Stack(fit: StackFit.expand, children: [
+                    _BakedBlur(
+                      key: ValueKey(song.image),
+                      path: song.image,
+                      sigma: 40,
+                      zoom: 1.4,
+                      decodeWidth: 240,
+                    ),
+                    const ColoredBox(color: Color(0x9E000000)),
+                  ]),
+          ),
+          SafeArea(
+            // A computer: the lyrics in a readable centred column, not
+            // stretched across the window.
+            minimum: EdgeInsets.symmetric(
+                horizontal: DesktopShell.computer(context)
+                    ? ((MediaQuery.sizeOf(context).width - 760) / 2).clamp(0.0, double.infinity)
+                    : 0),
+            child: Column(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(24, 8, 24, 4),
+                  child: _LyricsTrackPill(song: song, accent: tones.primary),
+                ),
+                Expanded(
+                  child: lyricsAsync.when(
+                    data: (l) {
+                      if (l == null || (!l.instrumental && l.lines.isEmpty)) {
+                        return NoLyricsView(song: song, fetchFailed: true);
+                      }
+                      if (l.instrumental) return NoLyricsView(song: song, fetchFailed: false);
+                      return ValueListenableBuilder<Duration>(
+                        valueListenable: currentPositionProvider,
+                        builder: (context, pos, _) => LyricsViewer(
+                          syncMode: _showSync,
+                          lyrics: l,
+                          currentPosition: pos,
+                          onLineTapped: (t) => notifier.playFrom(t),
+                          flowStyle: true,
+                          accent: tones.primary,
+                          shareRequest: _share,
+                          // A solid background: the edges fade into its colour.
+                          edgeColor: FlowLyricsPrefs.background.value == 'cover'
+                              ? null
+                              : tones.page,
+                        ),
+                      );
+                    },
+                    loading: () => Center(
+                      child: CircularProgressIndicator(color: tones.primary),
+                    ),
+                    error: (_, _) => NoLyricsView(song: song, fetchFailed: true),
+                  ),
+                ),
+                // Flow's sync row, opened from the menu.
+                AnimatedSize(
+                  duration: const Duration(milliseconds: 220),
+                  curve: Curves.easeOutCubic,
+                  child: _showSync
+                      ? Padding(
+                          padding: const EdgeInsets.fromLTRB(20, 0, 20, 10),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              Text('Tap the line being sung to sync it, or nudge',
+                                  textAlign: TextAlign.center,
+                                  style: TextStyle(color: Colors.white.withValues(alpha: 0.7), fontSize: 12)),
+                              const SizedBox(height: 6),
+                              Row(
+                            children: [
+                              Expanded(
+                                child: transcript
+                                    ? const _LyricSyncBar(transcript: true)
+                                    : const _LyricSyncBar(),
+                              ),
+                              IconButton(
+                                tooltip: 'Hide',
+                                icon: const Icon(Icons.close_rounded, color: Colors.white70),
+                                onPressed: () => setState(() => _showSync = false),
+                              ),
+                            ],
+                          ),
+                            ],
+                          ),
+                        )
+                      : const SizedBox(width: double.infinity),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 4, 20, 8),
+                  child: Row(
+                    children: [
+                      _roundButton(
+                        icon: Icons.arrow_back_rounded,
+                        label: 'Close lyrics',
+                        color: Colors.white.withValues(alpha: 0.16),
+                        iconColor: Colors.white,
+                        onTap: () => Navigator.of(context).pop(),
+                      ),
+                      const Spacer(),
+                      Consumer(builder: (context, ref, _) {
+                        final playing = ref.watch(playerProvider.select((p) => p.isPlaying));
+                        return Semantics(
+                          label: playing ? 'Pause' : 'Play',
+                          button: true,
+                          child: AuvyBounce(
+                            onTap: () {
+                              HapticService.selection();
+                              if (ref.read(listenTogetherProvider.notifier).scheduleToggle()) return;
+                              notifier.togglePlay();
+                            },
+                            child: AnimatedContainer(
+                              duration: const Duration(milliseconds: 260),
+                              curve: Curves.easeOutBack,
+                              width: 64,
+                              height: 64,
+                              decoration: BoxDecoration(
+                                color: tones.primary,
+                                borderRadius: BorderRadius.circular(playing ? 18 : 32),
+                              ),
+                              child: Icon(
+                                playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                                color: tones.onPrimary,
+                                size: 30,
+                              ),
+                            ),
+                          ),
+                        );
+                      }),
+                      const Spacer(),
+                      _roundButton(
+                        icon: Icons.more_vert_rounded,
+                        label: 'Lyrics options',
+                        color: tones.secondaryContainer,
+                        iconColor: tones.onSecondaryContainer,
+                        onTap: () => _showActions(context, lyricsAsync.valueOrNull),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Flow's lyrics menu: what can be done with the lyrics, how they look, and
+  /// their sync. Each row is one of Auvy's own lyric features.
+  void _showActions(BuildContext context, LyricsData? lyrics) {
+    final hasLines = lyrics != null && lyrics.lines.isNotEmpty;
+    showFlowMenu<void>(
+      context,
+      builder: (sheet) => _LyricsActionsSheet(
+        hasLines: hasLines,
+        onRefresh: () {
+          Navigator.pop(sheet);
+          ref.invalidate(lyricsProvider);
+        },
+        onCopy: hasLines
+            ? () {
+                Navigator.pop(sheet);
+                final text = lyrics.lines.map((l) => l.words).join('\n');
+                Clipboard.setData(ClipboardData(text: text));
+                AnimatedToast.message('Lyrics copied');
+              }
+            : null,
+        onShare: hasLines
+            ? () {
+                Navigator.pop(sheet);
+                _share.value++;
+              }
+            : null,
+        onTranslate: () {
+          Navigator.pop(sheet);
+          LyricsTranslationSelector.showPicker(context, ref);
+        },
+        onRomanize: () {
+          Navigator.pop(sheet);
+          Navigator.push(context, MaterialPageRoute(builder: (_) => const RomanizationPage()));
+        },
+        onSync: () {
+          Navigator.pop(sheet);
+          setState(() => _showSync = true);
+        },
+      ),
+    );
+  }
+
+  static Widget _roundButton({
+    required IconData icon,
+    required String label,
+    required Color color,
+    required Color iconColor,
+    required VoidCallback onTap,
+  }) =>
+      Semantics(
+        label: label,
+        button: true,
+        child: AuvyBounce(
+          onTap: onTap,
+          child: Container(
+            width: 48,
+            height: 48,
+            decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+            child: Icon(icon, color: iconColor, size: 22),
+          ),
+        ),
+      );
+}
+
+/// Flow's lyrics actions sheet, with Auvy's lyric features in its places.
+class _LyricsActionsSheet extends ConsumerWidget {
+  const _LyricsActionsSheet({
+    required this.hasLines,
+    required this.onRefresh,
+    required this.onCopy,
+    required this.onShare,
+    required this.onTranslate,
+    required this.onRomanize,
+    required this.onSync,
+  });
+  final bool hasLines;
+  final VoidCallback onRefresh;
+  final VoidCallback? onCopy;
+  final VoidCallback? onShare;
+  final VoidCallback onTranslate;
+  final VoidCallback onRomanize;
+  final VoidCallback onSync;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final scheme = AccentTones.of(ref.watch(themeProvider)).scheme;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        FlowMenuGroup(title: 'Lyrics', rows: [
+          FlowMenuRow(icon: Icons.refresh_rounded, title: 'Refresh lyrics', onTap: onRefresh),
+          if (onCopy != null)
+            FlowMenuRow(icon: Icons.content_copy_rounded, title: 'Copy lyrics', onTap: onCopy!),
+          if (onShare != null)
+            FlowMenuRow(
+                icon: Icons.format_quote_rounded,
+                title: 'Share lyrics',
+                supporting: 'Pick lines for a card, or hold a line',
+                onTap: onShare!),
+        ]),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(32, 0, 32, 8),
+          child: Text('Display',
+              style: TextStyle(color: scheme.primary, fontSize: 14, fontWeight: FontWeight.w600)),
+        ),
+        // Alignment: Flow's joined three-way toggle.
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+          child: ValueListenableBuilder<String>(
+            valueListenable: FlowLyricsPrefs.align,
+            builder: (context, align, _) {
+              Widget opt(String value, IconData icon, String label, BorderRadius r) {
+                final on = align == value;
+                return Expanded(
+                  child: Semantics(
+                    label: label,
+                    button: true,
+                    selected: on,
+                    child: GestureDetector(
+                      onTap: () {
+                        HapticService.selection();
+                        FlowLyricsPrefs.setAlign(value);
+                      },
+                      child: AnimatedContainer(
+                        duration: const Duration(milliseconds: 200),
+                        height: 48,
+                        decoration: BoxDecoration(
+                          color: on ? scheme.primary : scheme.surfaceContainerHigh,
+                          borderRadius: on ? BorderRadius.circular(24) : r,
+                        ),
+                        child: Icon(icon, color: on ? scheme.onPrimary : scheme.onSurfaceVariant),
+                      ),
+                    ),
+                  ),
+                );
+              }
+
+              const full = Radius.circular(24);
+              const edge = Radius.circular(8);
+              return Row(children: [
+                opt('left', Icons.format_align_left_rounded, 'Align left',
+                    const BorderRadius.horizontal(left: full, right: edge)),
+                const SizedBox(width: 3),
+                opt('center', Icons.format_align_center_rounded, 'Centre',
+                    const BorderRadius.all(edge)),
+                const SizedBox(width: 3),
+                opt('right', Icons.format_align_right_rounded, 'Align right',
+                    const BorderRadius.horizontal(left: edge, right: full)),
+              ]);
+            },
+          ),
+        ),
+        ValueListenableBuilder<bool>(
+          valueListenable: FlowLyricsPrefs.blurOthers,
+          builder: (context, blur, _) => ValueListenableBuilder<String>(
+            valueListenable: FlowLyricsPrefs.background,
+            builder: (context, bg, _) => FlowMenuGroup(rows: [
+              FlowMenuRow(
+                  icon: Icons.translate_rounded,
+                  title: 'Translation',
+                  supporting: 'Show the lyrics in another language',
+                  onTap: onTranslate),
+              FlowMenuRow(
+                  icon: Icons.abc_rounded,
+                  title: 'Romanisation',
+                  supporting: 'Latin letters under other scripts',
+                  onTap: onRomanize),
+              FlowMenuRow(
+                icon: Icons.blur_on_rounded,
+                title: 'Blur other lines',
+                supporting: 'Soften the lines around the one being sung',
+                trailing: Switch(value: blur, onChanged: (v) => FlowLyricsPrefs.setBlurOthers(v)),
+                onTap: () => FlowLyricsPrefs.setBlurOthers(!blur),
+              ),
+              FlowMenuRow(
+                icon: Icons.wallpaper_rounded,
+                title: 'Background',
+                supporting: bg == 'cover' ? 'The cover, blurred' : "The song's colour",
+                onTap: () => FlowLyricsPrefs.setBackground(bg == 'cover' ? 'solid' : 'cover'),
+              ),
+            ]),
+          ),
+        ),
+        FlowMenuGroup(title: 'Sync', rows: [
+          FlowMenuRow(
+              icon: Icons.timer_outlined,
+              title: 'Adjust sync',
+              supporting: 'Tap the line being sung, or shift earlier or later',
+              onTap: onSync),
+        ]),
+      ],
+    );
+  }
+}
+
+/// The song at the top of the lyrics page: a round cover, the title and the
+/// artist in a pill, with the playing bars beside them (Flow's track pill).
+class _LyricsTrackPill extends ConsumerWidget {
+  const _LyricsTrackPill({required this.song, required this.accent});
+  final Song song;
+  final Color accent;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final playing = ref.watch(playerProvider.select((p) => p.isPlaying));
+    return Container(
+      padding: const EdgeInsets.fromLTRB(6, 6, 18, 6),
+      decoration: BoxDecoration(
+        color: Colors.white.withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(32),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          ClipOval(child: AuvyImage(path: song.image, width: 40, height: 40, fit: BoxFit.cover)),
+          const SizedBox(width: 10),
+          Flexible(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(song.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                        color: Colors.white, fontSize: AuvyTokens.fontMd, fontWeight: FontWeight.w600)),
+                Text(song.displayArtist,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                        color: AuvyTokens.textSecondary, fontSize: AuvyTokens.fontXs)),
+              ],
+            ),
+          ),
+          if (playing) ...[
+            const SizedBox(width: 10),
+            const PlayingEqualizer(size: 12),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+/// One toggle in the player's action row (see _buildFlowActions).
+class _Segment {
+  final IconData icon;
+  final String label;
+  final bool checked;
+  final String? badge;
+  final VoidCallback onTap;
+  final VoidCallback? onLongPress;
+
+  /// A coach-tour anchor on this segment (the tour's lyrics step).
+  final String? anchorId;
+  const _Segment({
+    required this.icon,
+    required this.label,
+    required this.checked,
+    required this.onTap,
+    this.badge,
+    this.onLongPress,
+    this.anchorId,
+  });
+}
+
+/// A segment of the joined row: the outer ends fully round, the inner corners
+/// tight, and a checked segment fully round in the accent (Flow's toggle row).
+class _SegmentButton extends StatelessWidget {
+  const _SegmentButton({
+    required this.segment,
+    required this.first,
+    required this.last,
+    required this.accent,
+  });
+  final _Segment segment;
+  final bool first;
+  final bool last;
+  final Color accent;
+
+  @override
+  Widget build(BuildContext context) {
+    final isComputer = DesktopShell.computer(context);
+    const full = Radius.circular(21);
+    const edge = Radius.circular(8);
+    final radius = segment.checked
+        ? const BorderRadius.all(full)
+        : BorderRadius.horizontal(left: first ? full : edge, right: last ? full : edge);
+    final onAccent = ThemeData.estimateBrightnessForColor(accent) == Brightness.light
+        ? Colors.black
+        : Colors.white;
+    final btn = Semantics(
+      label: segment.label,
+      button: true,
+      toggled: segment.checked,
+      excludeSemantics: true,
+      child: DesktopHover(
+        builder: (context, hovered) => GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: segment.onTap,
+          onLongPress: segment.onLongPress,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 180),
+            curve: Curves.easeOutCubic,
+            decoration: BoxDecoration(
+              color: segment.checked
+                  ? (hovered
+                      ? Color.alphaBlend(Colors.white.withValues(alpha: 0.12), accent)
+                      : accent)
+                  : Colors.white.withValues(alpha: hovered ? 0.15 : 0.08),
+              borderRadius: radius,
+            ),
+            alignment: Alignment.center,
+            child: Stack(
+              clipBehavior: Clip.none,
+              alignment: Alignment.center,
+              children: [
+                Icon(segment.icon,
+                    size: 20,
+                    color: segment.checked
+                        ? onAccent
+                        : Colors.white.withValues(alpha: hovered ? 0.96 : 0.78)),
+                if (segment.badge != null)
+                  Positioned(
+                    right: -10,
+                    bottom: -6,
+                    child: Text(segment.badge!,
+                        style: TextStyle(
+                            color: segment.checked ? onAccent : Colors.white,
+                            fontSize: AuvyTokens.fontMicro,
+                            fontWeight: FontWeight.w700)),
+                  ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+    return isComputer ? Tooltip(message: segment.label, child: btn) : btn;
+  }
+}
+
+/// Download and like as a joined pair beside the title (Flow's player). Holding
+/// like adds the song to a playlist. Each half watches only its own state, so a
+/// like or a finished download rebuilds this pair and nothing else.
+class _LibraryCapsules extends ConsumerWidget {
+  const _LibraryCapsules({
+    required this.song,
+    required this.controlsColor,
+    required this.isControlsBlack,
+  });
+  final Song song;
+  final Color controlsColor;
+  final bool isControlsBlack;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final isComputer = DesktopShell.computer(context);
+    final accent = isControlsBlack ? Colors.white : controlsColor;
+    final onAccent = ThemeData.estimateBrightnessForColor(accent) == Brightness.light
+        ? Colors.black
+        : Colors.white;
+    final isLiked =
+        ref.watch(libraryProvider.select((s) => s.likedSongIds.contains(song.id)));
+    final double w = isComputer ? 48 : 58;
+    final double h = isComputer ? 42 : 48;
+    final double outerR = h / 2;
+
+    Widget capsule({
+      required bool active,
+      required IconData icon,
+      required String label,
+      required String tooltip,
+      required BorderRadius radius,
+      required VoidCallback onTap,
+      VoidCallback? onLongPress,
+    }) {
+      final body = Semantics(
+        label: label,
+        button: true,
+        child: AuvyBounce(
+          onTap: onTap,
+          onLongPress: onLongPress,
+          child: DesktopHover(
+            builder: (context, hovered) => AnimatedContainer(
+              duration: const Duration(milliseconds: 200),
+              width: w,
+              height: h,
+              decoration: BoxDecoration(
+                color: active
+                    ? (hovered
+                        ? Color.alphaBlend(Colors.white.withValues(alpha: 0.12), accent)
+                        : accent)
+                    : accent.withValues(alpha: hovered ? 0.28 : 0.18),
+                borderRadius: radius,
+              ),
+              child: Icon(icon, size: isComputer ? 20 : 22, color: active ? onAccent : Colors.white),
+            ),
+          ),
+        ),
+      );
+      return isComputer ? Tooltip(message: tooltip, child: body) : body;
+    }
+
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        ValueListenableBuilder<int>(
+          valueListenable: AudioCacheManager.cacheEpoch,
+          builder: (context, _, __) {
+            final downloaded = AudioCacheManager().isExplicitlyDownloaded(song.id);
+            return capsule(
+              active: downloaded,
+              icon: downloaded ? Icons.offline_pin_rounded : Icons.download_rounded,
+              label: downloaded ? 'Downloaded' : 'Download',
+              tooltip: downloaded ? 'Downloaded' : 'Download track',
+              radius: BorderRadius.horizontal(
+                  left: Radius.circular(outerR), right: const Radius.circular(6)),
+              onTap: () {
+                // The same call and guard as the player menu's Download.
+                if (downloaded) return;
+                HapticService.light();
+                ref.read(playerProvider.notifier).downloadSong(song);
+                AnimatedToast.message('Downloading ${song.title}');
+              },
+            );
+          },
+        ),
+        const SizedBox(width: 6),
+        capsule(
+          active: isLiked,
+          icon: isLiked ? Icons.favorite_rounded : Icons.favorite_border_rounded,
+          label: isLiked ? 'Liked. Hold to add to a playlist' : 'Like. Hold to add to a playlist',
+          tooltip: isLiked
+              ? 'Remove from Liked Songs (${DesktopShell.cmdName}+L)'
+              : 'Like (${DesktopShell.cmdName}+L)',
+          radius: BorderRadius.horizontal(
+              left: const Radius.circular(6), right: Radius.circular(outerR)),
+          onTap: () {
+            HapticService.light();
+            ref.read(libraryProvider.notifier).toggleSongLike(song);
+          },
+          onLongPress: () {
+            HapticService.medium();
+            showAddToPlaylistSheet(context, ref, song, ref.read(themeProvider));
+          },
+        ),
+      ],
+    );
+  }
+}
+
 class MarqueeText extends ConsumerStatefulWidget {
   final String text;
   final TextStyle style;
@@ -3135,12 +4258,28 @@ class LyricsViewer extends ConsumerStatefulWidget {
   final Duration currentPosition;
   final Function(Duration) onLineTapped;
 
+  /// Flow's lyrics page style; see SyncedLyricsList.flowStyle.
+  final bool flowStyle;
+  final Color? accent;
+  final Listenable? shareRequest;
+
+  /// A tap on a line syncs it to now (see SyncedLyricsList.syncMode).
+  final bool syncMode;
+
   const LyricsViewer({
     super.key,
     required this.lyrics,
     required this.currentPosition,
     required this.onLineTapped,
+    this.flowStyle = false,
+    this.accent,
+    this.shareRequest,
+    this.syncMode = false,
+    this.edgeColor,
   });
+
+  /// See [SyncedLyricsList.edgeColor].
+  final Color? edgeColor;
 
   @override
   ConsumerState<LyricsViewer> createState() => _LyricsViewerState();
@@ -3191,6 +4330,10 @@ class _LyricsViewerState extends ConsumerState<LyricsViewer> {
     if (at == null) return widget.currentPosition;
     final st = ref.read(playerProvider);
     if (!st.isPlaying) return widget.currentPosition;
+    // Android: the playhead read ten times a second while the lyrics show
+    // (PrecisePlayhead); the twice-a-second samples lag it.
+    final precise = PrecisePlayhead.instance.nowMs();
+    if (precise != null) return Duration(milliseconds: precise);
     final elapsed = DateTime.now().difference(at).inMilliseconds * st.speed;
     // Never extrapolate past one sample interval: if samples stop arriving
     // (buffering, a stall, the app backgrounded) the guess must not run away
@@ -3311,6 +4454,11 @@ class _LyricsViewerState extends ConsumerState<LyricsViewer> {
       linesToDisplay: linesToDisplay,
       activeIndex: liveIndex,
       onLineTapped: (time) => widget.onLineTapped(time),
+      flowStyle: widget.flowStyle,
+      accent: widget.accent,
+      shareRequest: widget.shareRequest,
+      syncMode: widget.syncMode,
+      edgeColor: widget.edgeColor,
     );
   }
 }
@@ -3346,6 +4494,7 @@ class AuvyBounce extends StatefulWidget {
   final VoidCallback? onLongPress;
   final Function(LongPressStartDetails)? onLongPressStart;
   final Function(LongPressEndDetails)? onLongPressEnd;
+  final VoidCallback? onLongPressCancel;
 
   const AuvyBounce({
     super.key, 
@@ -3355,6 +4504,7 @@ class AuvyBounce extends StatefulWidget {
     this.onLongPress,
     this.onLongPressStart,
     this.onLongPressEnd,
+    this.onLongPressCancel,
   });
 
   @override
@@ -3371,10 +4521,10 @@ class _AuvyBounceState extends State<AuvyBounce> with SingleTickerProviderStateM
     _controller = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 75), // Extremely fast instant shrink
-      reverseDuration: const Duration(milliseconds: 150), // FASTER, snappier pop back
+      reverseDuration: const Duration(milliseconds: 150), // a quicker spring back
     );
 
-    _scaleAnimation = Tween<double>(begin: 1.0, end: 0.90).animate( // Less shrink for a tighter, premium feel
+    _scaleAnimation = Tween<double>(begin: 1.0, end: 0.90).animate( // a slight shrink while pressed
       CurvedAnimation(
         parent: _controller,
         curve: Curves.easeOutCubic,
@@ -3409,20 +4559,27 @@ class _AuvyBounceState extends State<AuvyBounce> with SingleTickerProviderStateM
   @override
   Widget build(BuildContext context) {
     // Listener catches the RAW touch instantly, ignoring any double-tap delays!
-    return Listener(
-      onPointerDown: (_) => _shrink(),
-      onPointerUp: (_) => _restore(),
-      onPointerCancel: (_) => _restore(),
-      child: GestureDetector(
-        behavior: HitTestBehavior.translucent,
-        onTap: widget.onTap,
-        onDoubleTap: widget.onDoubleTap,
-        onLongPress: widget.onLongPress,
-        onLongPressStart: widget.onLongPressStart,
-        onLongPressEnd: widget.onLongPressEnd,
-        child: ScaleTransition(
-          scale: _scaleAnimation,
-          child: widget.child,
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      child: Listener(
+        onPointerDown: (_) => _shrink(),
+        onPointerUp: (_) => _restore(),
+        onPointerCancel: (_) {
+          _restore();
+          widget.onLongPressCancel?.call();
+        },
+        child: GestureDetector(
+          behavior: HitTestBehavior.translucent,
+          onTap: widget.onTap,
+          onDoubleTap: widget.onDoubleTap,
+          onLongPress: widget.onLongPress,
+          onLongPressStart: widget.onLongPressStart,
+          onLongPressEnd: widget.onLongPressEnd,
+          onLongPressCancel: widget.onLongPressCancel,
+          child: ScaleTransition(
+            scale: _scaleAnimation,
+            child: widget.child,
+          ),
         ),
       ),
     );
@@ -3486,17 +4643,15 @@ class _LyricSyncBar extends ConsumerWidget {
           onTap: () => nudge(tap),
           onLongPressStart: (_) => nudge(long),
           child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 6),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
             decoration: BoxDecoration(
-              color: Colors.white.withValues(alpha: 0.08),
+              color: AuvyTokens.raised,
               borderRadius: BorderRadius.circular(20),
-              border: Border.all(color: Colors.white.withValues(alpha: 0.08)),
+              border: Border.all(color: AuvyTokens.hairline),
             ),
             child: Text(text,
-                style: const TextStyle(
-                    color: Colors.white70,
-                    fontSize: 12,
-                    fontWeight: FontWeight.w800)),
+                style: AuvyTokens.figure.copyWith(
+                    color: AuvyTokens.textSecondary, fontWeight: FontWeight.w500)),
           ),
         );
 
@@ -3510,12 +4665,12 @@ class _LyricSyncBar extends ConsumerWidget {
             onTap: () => nudge(tap),
             onLongPressStart: (_) => nudge(long),
             child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 5),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
               decoration: BoxDecoration(
-                color: Colors.white.withValues(alpha: 0.08),
+                color: AuvyTokens.raised,
                 borderRadius: BorderRadius.circular(14),
               ),
-              child: Icon(icon, size: 14, color: Colors.white70),
+              child: Icon(icon, size: 16, color: AuvyTokens.textSecondary),
             ),
           );
 
@@ -3535,11 +4690,7 @@ class _LyricSyncBar extends ConsumerWidget {
                 padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 4),
                 child: Text(
                   fmt(offset),
-                  style: TextStyle(
-                      color: Colors.white.withValues(alpha: 0.75),
-                      fontSize: 11,
-                      fontWeight: FontWeight.w700,
-                      fontFeatures: const [FontFeature.tabularFigures()]),
+                  style: AuvyTokens.figure.copyWith(color: AuvyTokens.textSecondary),
                 ),
               ),
             ),
@@ -3561,11 +4712,7 @@ class _LyricSyncBar extends ConsumerWidget {
             onTap: () => apply(Duration.zero),
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
-              child: Text(label,
-                  style: TextStyle(
-                      color: Colors.white.withValues(alpha: 0.66),
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w600)),
+              child: Text(label, style: AuvyTokens.rowMeta),
             ),
           ),
           const SizedBox(width: 10),
@@ -3674,8 +4821,8 @@ class _RadioLiveBarState extends State<_RadioLiveBar> {
                                 : '-${gap.toMmSs()} behind live',
                             style: const TextStyle(
                               color: Colors.white,
-                              fontSize: 13,
-                              fontWeight: FontWeight.w800,
+                              fontSize: AuvyTokens.fontSm,
+                              fontWeight: FontWeight.w600,
                               fontFeatures: [FontFeature.tabularFigures()],
                             ),
                           ),
@@ -3702,12 +4849,11 @@ class _RadioLiveBarState extends State<_RadioLiveBar> {
                         const _LivePulseDot(),
                         const SizedBox(width: 8),
                         const Text(
-                          'LIVE BROADCAST',
+                          'Live broadcast',
                           style: TextStyle(
                             color: Colors.redAccent,
-                            fontSize: 12.5,
-                            fontWeight: FontWeight.w900,
-                            letterSpacing: 1.8,
+                            fontSize: AuvyTokens.fontXs,
+                            fontWeight: FontWeight.w500,
                           ),
                         ),
                         if (widget.onAir > Duration.zero) ...[
@@ -3725,7 +4871,7 @@ class _RadioLiveBarState extends State<_RadioLiveBar> {
                             widget.onAir.toMmSs(),
                             style: const TextStyle(
                               color: Colors.white70,
-                              fontSize: 12,
+                              fontSize: AuvyTokens.fontXs,
                               fontWeight: FontWeight.w600,
                               fontFeatures: [FontFeature.tabularFigures()],
                             ),
@@ -3808,7 +4954,8 @@ class _ChapterMarkPainter extends CustomPainter {
 /// it can't be determined), refreshed on app resume, since routes change when
 /// devices connect or switch, which takes the user out of the app.
 class _AudioOutputButton extends StatefulWidget {
-  const _AudioOutputButton();
+  const _AudioOutputButton({this.desktop = false});
+  final bool desktop;
 
   @override
   State<_AudioOutputButton> createState() => _AudioOutputButtonState();
@@ -3842,20 +4989,223 @@ class _AudioOutputButtonState extends State<_AudioOutputButton>
     setState(() => _route = r);
   }
 
+  Future<void> _openPicker() async {
+    HapticService.light();
+    await showAudioOutputSheet(context);
+    // Picking inside the sheet, or in the system dialog it links to, can both
+    // change where audio is going, so re-read rather than assume.
+    _refresh();
+  }
+
   @override
   Widget build(BuildContext context) {
+    if (widget.desktop) {
+      return _DesktopTopAction(
+        icon: AudioOutputService.iconFor(_route),
+        iconSize: 20,
+        tooltip: 'Audio output',
+        onTap: _openPicker,
+      );
+    }
     return AuvyBounce(
-      onTap: () async {
-        HapticService.light();
-        await showAudioOutputSheet(context);
-        // Picking inside the sheet, or in the system dialog it links to, can both
-        // change where audio is going, so re-read rather than assume.
-        _refresh();
-      },
+      onTap: _openPicker,
       child: Padding(
         padding: const EdgeInsets.all(8.0),
         child: Icon(AudioOutputService.iconFor(_route),
             color: Colors.white70, size: 24),
+      ),
+    );
+  }
+}
+
+/// Sleek translucent desktop top-bar icon button used inside [PlayerPage] on
+/// macOS & Windows: crisp hover pill, hairline border, and keyboard-hint tooltip.
+class _DesktopTopAction extends StatelessWidget {
+  const _DesktopTopAction({
+    required this.icon,
+    required this.tooltip,
+    required this.onTap,
+    this.iconSize = 20,
+    this.active = false,
+  });
+
+  final IconData icon;
+  final String tooltip;
+  final VoidCallback onTap;
+  final double iconSize;
+  final bool active;
+
+  @override
+  Widget build(BuildContext context) {
+    return Tooltip(
+      message: tooltip,
+      child: Semantics(
+        button: true,
+        label: tooltip,
+        child: AuvyBounce(
+          onTap: onTap,
+          child: DesktopHover(
+            builder: (context, hovered) => AnimatedContainer(
+              duration: const Duration(milliseconds: 160),
+              width: 38,
+              height: 38,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: active
+                    ? Colors.white.withValues(alpha: hovered ? 0.22 : 0.14)
+                    : Colors.white.withValues(alpha: hovered ? 0.14 : 0.06),
+                borderRadius: BorderRadius.circular(19),
+                border: Border.all(
+                  color: Colors.white.withValues(alpha: hovered || active ? 0.18 : 0.08),
+                  width: 1,
+                ),
+              ),
+              child: Icon(
+                icon,
+                size: iconSize,
+                color: hovered || active ? Colors.white : Colors.white.withValues(alpha: 0.80),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Clickable title/artist text on [PlayerPage] that shows a pointer cursor and
+/// subtle underline on desktop hover, while staying a plain GestureDetector on phones.
+class _PlayerHoverLink extends StatefulWidget {
+  const _PlayerHoverLink({
+    required this.enabled,
+    required this.onTap,
+    required this.builder,
+  });
+
+  final bool enabled;
+  final VoidCallback onTap;
+  final Widget Function(bool hovered) builder;
+
+  @override
+  State<_PlayerHoverLink> createState() => _PlayerHoverLinkState();
+}
+
+class _PlayerHoverLinkState extends State<_PlayerHoverLink> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    if (!widget.enabled) {
+      return GestureDetector(onTap: widget.onTap, child: widget.builder(false));
+    }
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: widget.onTap,
+        child: widget.builder(_hovered),
+      ),
+    );
+  }
+}
+
+/// Compact desktop-only volume bar below Flow's action row on [PlayerPage]:
+/// lets listeners mute, drag, or mouse-wheel volume without closing the player.
+class _DesktopPlayerVolume extends ConsumerWidget {
+  const _DesktopPlayerVolume({required this.accent});
+
+  final Color accent;
+  static double _beforeMute = 0.6;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final volume = ref.watch(playerProvider.select((p) => p.volume)).clamp(0.0, 1.0);
+    final notifier = ref.read(playerProvider.notifier);
+    final percent = '${(volume * 100).round()}%';
+    void setVol(double v) => notifier.setVolume(v.clamp(0.0, 1.0));
+
+    return Listener(
+      onPointerSignal: (event) {
+        if (event is PointerScrollEvent) {
+          setVol(volume + (event.scrollDelta.dy < 0 ? 0.05 : -0.05));
+        }
+      },
+      child: Container(
+        height: 36,
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+        decoration: BoxDecoration(
+          color: Colors.white.withValues(alpha: 0.06),
+          borderRadius: BorderRadius.circular(18),
+          border: Border.all(color: Colors.white.withValues(alpha: 0.07), width: 1),
+        ),
+        child: Row(
+          children: [
+            Tooltip(
+              message: volume <= 0 ? 'Unmute' : 'Mute ($percent)',
+              child: DesktopHover(
+                builder: (context, hovered) => GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () {
+                    if (volume > 0) {
+                      _beforeMute = volume;
+                      setVol(0);
+                    } else {
+                      setVol(_beforeMute > 0 ? _beforeMute : 0.6);
+                    }
+                  },
+                  child: Padding(
+                    padding: const EdgeInsets.all(4),
+                    child: Icon(
+                      volume <= 0
+                          ? Icons.volume_off_rounded
+                          : volume < 0.5
+                              ? Icons.volume_down_rounded
+                              : Icons.volume_up_rounded,
+                      size: 18,
+                      color: hovered ? Colors.white : Colors.white.withValues(alpha: 0.78),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: SliderTheme(
+                data: SliderThemeData(
+                  trackHeight: 3.5,
+                  activeTrackColor: accent.withValues(alpha: 0.90),
+                  inactiveTrackColor: Colors.white.withValues(alpha: 0.16),
+                  thumbColor: Colors.white,
+                  overlayShape: SliderComponentShape.noOverlay,
+                  thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 5.5),
+                ),
+                child: Slider(
+                  value: volume,
+                  semanticFormatterCallback: (v) => 'Volume ${(v * 100).round()}%',
+                  onChanged: setVol,
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            SizedBox(
+              width: 42,
+              child: Text(
+                percent,
+                maxLines: 1,
+                softWrap: false,
+                textAlign: TextAlign.right,
+                style: TextStyle(
+                  color: Colors.white.withValues(alpha: 0.68),
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w500,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
@@ -4117,12 +5467,9 @@ class _LyricsSwipeHintState extends State<_LyricsSwipeHint>
                         const SizedBox(width: 4),
                       ],
                       Text(
-                        widget.isRadio ? 'SCHEDULE' : 'LYRICS',
-                        style: TextStyle(
-                          color: Colors.white.withOpacity(0.72),
-                          fontSize: 9.5,
-                          letterSpacing: 2.0,
-                          fontWeight: FontWeight.w700,
+                        widget.isRadio ? 'Schedule' : 'Lyrics',
+                        style: AuvyTokens.caption.copyWith(
+                          color: AuvyTokens.textSecondary,
                         ),
                       ),
                     ],
@@ -4134,6 +5481,331 @@ class _LyricsSwipeHintState extends State<_LyricsSwipeHint>
         ),
       ),
       ),
+    );
+  }
+}
+
+/// The player's links: the title opens what the track belongs to, an artist
+/// name opens the artist. The player lives on the root navigator, so each one
+/// closes it first and opens the page on the active tab. The computer layout's
+/// now-playing view uses the same links.
+class PlayerLinks {
+  PlayerLinks._();
+
+  /// The title: the episode's show, the stations browser, the book, or the
+  /// album.
+  static void openTitle(BuildContext context, WidgetRef ref, Song song) {
+    final bool isPodcast = song.mediaKind == MediaKind.podcast;
+    final bool isRadio = song.mediaKind == MediaKind.liveStream;
+    if (isPodcast) {
+      // Episode title → the show page (episode list, notes and
+      // listening progress), not a meaningless album page for a
+      // fake "Podcast" album.
+      openShow(context, ref, song);
+      return;
+    }
+    if (isRadio) {
+      // Station name → back to the stations browser.
+      Navigator.pop(context);
+      AppNavigation.pushOnActiveTab(const RadioPage(),
+          name: AppNavigation.radioTag);
+      return;
+    }
+    if (song.mediaKind == MediaKind.audiobook) {
+      // Chapter title → its book's page, not an album page for
+      // the audiobook marker.
+      Navigator.pop(context);
+      openAudiobookOfSong(ref, song);
+      return;
+    }
+    Navigator.pop(context); // 1. Close the PlayerPage
+    final album = Album(
+      id: song.albumId.isNotEmpty ? song.albumId : song.id,
+      title: song.albumTitle.isNotEmpty ? song.albumTitle : song.title,
+      image: song.image,
+      releaseDate: song.releaseDate.isNotEmpty ? song.releaseDate : 'Unknown Date',
+      recordType: 'album'
+    );
+    AppNavigation.pushOnActiveTab(
+      AlbumPage(album: album, artistName: song.artist, fallbackTrack: song),
+      name: AppNavigation.albumTag(album),
+    );
+  }
+
+  /// Podcast title tap: open the SHOW PAGE for the episode that is playing, so
+  /// the listener can read the notes, see how far into each episode they got, and
+  /// pick another one.
+  /// The show comes from the feed URL the episode carries (no request), or for an
+  /// older episode, a small name search (see showForEpisodeSong).
+  static Future<void> openShow(BuildContext context, WidgetRef ref, Song episode) async {
+    final show = await showForEpisodeSong(episode);
+    if (!context.mounted || show == null) return;
+    // The player lives on the ROOT navigator, so route onto the active tab and
+    // close the player — otherwise the show page would open UNDER it.
+    Navigator.pop(context);
+    openPodcastShow(context, show, ref.read(themeProvider), fromRootRoute: true);
+  }
+
+  /// Navigate to a specific artist. Uses the artist's channel/browse id when
+  /// known (resolves directly, no search); otherwise searches by name.
+  static Future<void> openArtist(
+      BuildContext context, WidgetRef ref, String name, String id) async {
+    HapticService.light();
+    // Podcast show / radio station names have no artist page — route to the
+    // matching hub instead of searching YT Music for a nonsense "artist".
+    final current = ref.read(playerProvider).currentSong;
+    final kind = current?.mediaKind;
+    // Each browse hub owns its kind of media, so the title returns to the one this
+    // came from (see media_kind.dart).
+    if (kind == MediaKind.podcast ||
+        kind == MediaKind.liveStream ||
+        kind == MediaKind.audiobook) {
+      Navigator.pop(context);
+      AppNavigation.pushOnActiveTab(
+        kind == MediaKind.podcast
+            ? const PodcastPage()
+            : kind == MediaKind.audiobook
+                ? const AudiobooksPage()
+                : const RadioPage(),
+        name: kind == MediaKind.podcast
+            ? AppNavigation.podcastTag
+            : kind == MediaKind.audiobook
+                ? AppNavigation.audiobooksTag
+                : AppNavigation.radioTag,
+      );
+      return;
+    }
+    if (id.startsWith('UC')) {
+      final pseudo = Song(id: id, title: name, artist: name, image: '');
+      if (context.mounted) {
+        Navigator.pop(context);
+        AppNavigation.pushOnActiveTab(ArtistPage(artist: pseudo),
+            name: AppNavigation.artistTag(pseudo));
+      }
+      return;
+    }
+    // No linked channel id on the track → resolve the SPECIFIC artist behind
+    // THIS song (its title + name) so the right one opens when several artists
+    // share a name (e.g. two "Xenia"s), instead of trusting the first name hit.
+    final svc = ref.read(searchServiceProvider);
+    final resolvedId =
+        await svc.resolveArtistIdForTrack(current?.title ?? '', name);
+    if (resolvedId != null && resolvedId.startsWith('UC') && context.mounted) {
+      final pseudo = Song(id: resolvedId, title: name, artist: name, image: '');
+      Navigator.pop(context);
+      AppNavigation.pushOnActiveTab(ArtistPage(artist: pseudo),
+          name: AppNavigation.artistTag(pseudo));
+      return;
+    }
+    final results = await svc.search(name, 'artist');
+    // Identity, not ranking. See SearchService.artistNameMatches. The top hit
+    // for a name is regularly a tribute act or a bigger artist with a similar
+    // name, and opening their page from "View artist" is silently wrong.
+    final match = SearchService.pickArtistMatch(results, name, (s) => s.title);
+    if (match != null && context.mounted) {
+      Navigator.pop(context);
+      AppNavigation.pushOnActiveTab(ArtistPage(artist: match),
+          name: AppNavigation.artistTag(match));
+    }
+  }
+}
+
+/// The lyrics sync stepper, for the computer layout's lyrics pane.
+class LyricSyncBar extends StatelessWidget {
+  const LyricSyncBar({super.key, this.transcript = false, this.compact = false});
+  final bool transcript;
+  final bool compact;
+
+  @override
+  Widget build(BuildContext context) =>
+      _LyricSyncBar(transcript: transcript, compact: compact);
+}
+
+/// The audio output button, for the computer layout's now-playing view.
+class AudioOutputButton extends StatelessWidget {
+  const AudioOutputButton({super.key});
+
+  @override
+  Widget build(BuildContext context) => const _AudioOutputButton();
+}
+
+/// A station's schedule card, for the computer layout's now-playing view.
+class RadioScheduleCard extends StatelessWidget {
+  const RadioScheduleCard({super.key, required this.song, required this.themeColor});
+  final Song song;
+  final Color themeColor;
+
+  @override
+  Widget build(BuildContext context) =>
+      _RadioScheduleCard(song: song, themeColor: themeColor);
+}
+
+/// Opens Flow's full lyrics view (see the player's lyrics page).
+void openFlowLyrics(BuildContext context) => _PlayerPageState.openFlowLyrics(context);
+
+/// The lyrics in the side pane beside the computer's player (Flow's
+/// PlayerSidePane): the synced lines on the page's own colour, a tap on a line
+/// seeking to it. The full view (sources, timing, sharing) is the pane's
+/// open-in-full button.
+class PaneLyrics extends ConsumerWidget {
+  const PaneLyrics({super.key});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final song = ref.watch(playerProvider.select((s) => s.currentSong));
+    if (song == null) return const SizedBox.shrink();
+    final lyricsAsync = ref.watch(lyricsProvider);
+    final tones = AccentTones.of(ref.watch(playerColorProvider));
+    final notifier = ref.read(playerProvider.notifier);
+    return Container(
+      margin: const EdgeInsets.fromLTRB(6, 0, 6, 8),
+      decoration: BoxDecoration(
+        color: Colors.transparent,
+        borderRadius: BorderRadius.circular(18),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: lyricsAsync.when(
+        data: (l) {
+          if (l == null || (!l.instrumental && l.lines.isEmpty)) {
+            return NoLyricsView(song: song, fetchFailed: true);
+          }
+          if (l.instrumental) return NoLyricsView(song: song, fetchFailed: false);
+          return ValueListenableBuilder<Duration>(
+            valueListenable: currentPositionProvider,
+            builder: (context, pos, _) => LyricsViewer(
+              lyrics: l,
+              currentPosition: pos,
+              onLineTapped: (t) => notifier.playFrom(t),
+              flowStyle: true,
+              accent: tones.primary,
+              edgeColor: tones.scheme.surfaceContainer.withValues(alpha: 0.72),
+            ),
+          );
+        },
+        loading: () => Center(child: CircularProgressIndicator(color: tones.primary)),
+        error: (_, _) => NoLyricsView(song: song, fetchFailed: true),
+      ),
+    );
+  }
+}
+
+/// Darkens [child] while [darken], and draws it plainly otherwise: a
+/// ColorFiltered, even a no-op one, renders its child offscreen on every frame.
+class _DarkenWhile extends StatelessWidget {
+  const _DarkenWhile({required this.darken, required this.child});
+  final bool darken;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => darken
+      ? ColorFiltered(
+          colorFilter: ColorFilter.mode(Colors.black.withValues(alpha: 0.5), BlendMode.darken),
+          child: child)
+      : child;
+}
+
+/// A blurred cover drawn once and then reused as an image.
+///
+/// Impeller keeps no raster cache, so a RepaintBoundary around an
+/// ImageFiltered blur does not keep the result: a live full-screen blur runs
+/// again on every frame the player sheet moves, which is enough on its own to
+/// miss a 120 Hz frame. A snapshot is taken again only when the blurred
+/// subtree itself repaints (a new cover arriving), never because the sheet
+/// around it moves.
+class _BakedBlur extends StatefulWidget {
+  const _BakedBlur({
+    super.key,
+    required this.path,
+    required this.sigma,
+    required this.zoom,
+    required this.decodeWidth,
+  });
+  final String path;
+  final double sigma;
+
+  /// How far the cover is enlarged, pushing the blur's soft edge off screen.
+  final double zoom;
+  final int decodeWidth;
+
+  /// The blur is drawn at this fraction of the screen's size and enlarged:
+  /// a blur loses nothing, and the one-off capture costs a sixteenth.
+  static const double _scale = 4;
+
+  @override
+  State<_BakedBlur> createState() => _BakedBlurState();
+}
+
+class _BakedBlurState extends State<_BakedBlur> {
+  // Starts disabled so frame 1's dark placeholder is never frozen into the
+  // snapshot; turned on once AuvyImage paints real decoded pixels.
+  final _controller = SnapshotController(allowSnapshotting: false);
+
+  @override
+  void didUpdateWidget(covariant _BakedBlur oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.path != widget.path ||
+        oldWidget.sigma != widget.sigma ||
+        oldWidget.zoom != widget.zoom ||
+        oldWidget.decodeWidth != widget.decodeWidth) {
+      _controller.allowSnapshotting = false;
+      _controller.clear();
+    }
+  }
+
+  void _onCoverReady() {
+    if (!mounted) return;
+    _controller.clear();
+    _controller.allowSnapshotting = true;
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    const k = _BakedBlur._scale;
+    return ClipRect(
+      child: LayoutBuilder(builder: (context, c) {
+        return Align(
+          alignment: Alignment.topLeft,
+          child: Transform.scale(
+            scale: k,
+            alignment: Alignment.topLeft,
+            child: SizedBox(
+              width: c.maxWidth / k,
+              height: c.maxHeight / k,
+              child: SnapshotWidget(
+                controller: _controller,
+                // Permissive: a child that can't be captured is drawn live
+                // instead of throwing.
+                mode: SnapshotMode.permissive,
+                child: ClipRect(
+                  child: Transform.scale(
+                    scale: widget.zoom,
+                    child: ImageFiltered(
+                      imageFilter: ImageFilter.blur(
+                          sigmaX: widget.sigma / k,
+                          sigmaY: widget.sigma / k,
+                          tileMode: TileMode.clamp),
+                      child: AuvyImage(
+                        path: widget.path,
+                        fit: BoxFit.cover,
+                        width: double.infinity,
+                        height: double.infinity,
+                        decodeWidth: widget.decodeWidth,
+                        onImagePainted: _onCoverReady,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      }),
     );
   }
 }

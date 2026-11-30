@@ -1,6 +1,9 @@
 import 'dart:async';
+import 'package:auvy/presentation/desktop/desktop_wide.dart';
+import 'package:auvy/presentation/desktop/desktop_shell.dart';
 
 import 'package:flutter/material.dart';
+import 'package:auvy/presentation/theme/accent_tones.dart';
 import 'package:auvy/core/app_navigation.dart';
 import 'package:auvy/data/radio_station_model.dart';
 import 'package:auvy/logic/media_kind.dart';
@@ -18,14 +21,13 @@ import '../widgets/playing_equalizer.dart';
 import 'package:auvy/presentation/widgets/interactive_pressable.dart';
 import 'package:auvy/presentation/widgets/animated_toast.dart';
 import 'package:auvy/services/haptic_service.dart';
-import 'package:auvy/providers/density_provider.dart';
 
 /// Live Radio: the listener's own stations first (recently played, saved),
 /// then what is popular now where they are and worldwide, then genres and
 /// countries. Every list is ranked by the last 24 hours of listening
 /// (radio-browser's click count), so "top" means what people are tuning in to
 /// now. Search is debounced: a word is one search, not one per letter.
-class RadioPage extends ConsumerStatefulWidget {
+class RadioPage extends ConsumerStatefulWidget with DesktopWidePage {
   const RadioPage({Key? key}) : super(key: key);
 
   @override
@@ -145,11 +147,13 @@ class _RadioPageState extends ConsumerState<RadioPage> {
             subtitle: 'Try a different name, genre or spelling.',
           );
         }
-        return ListView.builder(
+        return DesktopShell.rows(
+          context,
           physics: const BouncingScrollPhysics(),
           padding: const EdgeInsets.only(top: 4, bottom: 180),
           itemCount: stations.length,
-          itemBuilder: (context, i) => _RadioRow(station: stations[i], themeColor: themeColor),
+          itemBuilder: (context, i) =>
+              _RadioRow(station: stations[i], themeColor: themeColor, list: stations),
         );
       },
     );
@@ -175,12 +179,12 @@ class _RadioPageState extends ConsumerState<RadioPage> {
     final code = _countryCode();
     final countryName = code == null ? null : _countryNameFor(code);
 
-    HubRailItem item(RadioStation st, {int? rank}) => HubRailItem(
+    HubRailItem item(RadioStation st, {int? rank, List<RadioStation> list = const []}) => HubRailItem(
           art: _StationArt(station: st, size: 112),
           title: st.name,
           subtitle: st.tags.isNotEmpty ? st.tags.split(',').first.trim() : st.country,
           rank: rank,
-          onTap: () => _play(st),
+          onTap: () => _play(st, list),
         );
 
     return CustomScrollView(
@@ -190,13 +194,13 @@ class _RadioPageState extends ConsumerState<RadioPage> {
           SliverToBoxAdapter(
             child: HubRail(
                 title: 'Recently played', accent: themeColor,
-                items: [for (final st in recent.take(12)) item(st)]),
+                items: [for (final st in recent.take(12)) item(st, list: recent.take(12).toList())]),
           ),
         if (pinned.isNotEmpty)
           SliverToBoxAdapter(
             child: HubRail(
                 title: 'Your stations', accent: themeColor,
-                items: [for (final st in pinned) item(st)]),
+                items: [for (final st in pinned) item(st, list: pinned)]),
           ),
         if (code != null)
           SliverToBoxAdapter(
@@ -205,6 +209,7 @@ class _RadioPageState extends ConsumerState<RadioPage> {
               async: ref.watch(radioHotInCountryProvider(code)),
               item: item,
               accent: themeColor,
+              onRetry: () => ref.invalidate(radioHotInCountryProvider(code)),
               onSeeAll: countryName == null
                   ? null
                   : () => AppNavigation.push(context, RadioCountryPage(country: countryName),
@@ -217,6 +222,7 @@ class _RadioPageState extends ConsumerState<RadioPage> {
             async: ref.watch(radioTrendingProvider),
             item: item,
             accent: themeColor,
+            onRetry: () => ref.invalidate(radioTrendingProvider),
           ),
         ),
         const SliverToBoxAdapter(child: HubTitle('Browse genres')),
@@ -251,23 +257,26 @@ class _RadioPageState extends ConsumerState<RadioPage> {
     return countries.where((c) => c.code.toUpperCase() == code).firstOrNull?.name;
   }
 
-  void _play(RadioStation st) {
-    ref.read(playerProvider.notifier).playSong(st.toSong(), isManual: true, source: 'Live Radio');
-  }
+  void _play(RadioStation st, [List<RadioStation> list = const []]) =>
+      playStationFrom(ref, st, list);
 }
 
 /// A rail of a ranked station list.
 class _ChartRail extends StatelessWidget {
   final String title;
   final AsyncValue<List<RadioStation>> async;
-  final HubRailItem Function(RadioStation st, {int? rank}) item;
+  final HubRailItem Function(RadioStation st, {int? rank, List<RadioStation> list}) item;
   final Color accent;
   final VoidCallback? onSeeAll;
+
+  /// Fetches the chart again; offered when it came back empty.
+  final VoidCallback onRetry;
   const _ChartRail({
     required this.title,
     required this.async,
     required this.item,
     required this.accent,
+    required this.onRetry,
     this.onSeeAll,
   });
 
@@ -275,11 +284,39 @@ class _ChartRail extends StatelessWidget {
   Widget build(BuildContext context) {
     final stations = async.asData?.value ?? const <RadioStation>[];
     if (async.isLoading && stations.isEmpty) return HubRailSkeleton(title: title);
+    // Nothing came back (the station directory is down or unreachable): say
+    // so, rather than the rail silently not being there.
+    if (stations.isEmpty) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          HubTitle(title),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text("Stations can't be loaded right now.",
+                      style: TextStyle(color: Colors.white.withValues(alpha: 0.55), fontSize: 13)),
+                ),
+                TextButton(
+                  onPressed: onRetry,
+                  child: Text('Try again', style: TextStyle(color: accent)),
+                ),
+              ],
+            ),
+          ),
+        ],
+      );
+    }
     return HubRail(
       title: title,
       accent: accent,
       onSeeAll: onSeeAll,
-      items: [for (final (i, st) in stations.take(25).indexed) item(st, rank: i + 1)],
+      items: [
+        for (final (i, st) in stations.take(25).indexed)
+          item(st, rank: i + 1, list: stations.take(25).toList()),
+      ],
     );
   }
 }
@@ -345,11 +382,12 @@ class _StationListPage extends ConsumerWidget {
           ),
           data: (stations) => stations.isEmpty
               ? const BrowseHubStatus(icon: Icons.radio_rounded, title: 'No stations here')
-              : ListView.builder(
+              : DesktopShell.rows(
+                  context,
                   padding: const EdgeInsets.only(top: 4, bottom: 180),
                   itemCount: stations.length,
-                  itemBuilder: (_, i) =>
-                      _RadioRow(station: stations[i], themeColor: themeColor, rank: i + 1),
+                  itemBuilder: (_, i) => _RadioRow(
+                      station: stations[i], themeColor: themeColor, rank: i + 1, list: stations),
                 ),
         ),
       ),
@@ -358,7 +396,7 @@ class _StationListPage extends ConsumerWidget {
 }
 
 /// One country's stations, popular now first.
-class RadioCountryPage extends ConsumerWidget {
+class RadioCountryPage extends ConsumerWidget with DesktopWidePage {
   final String country;
   const RadioCountryPage({super.key, required this.country});
 
@@ -372,7 +410,7 @@ class RadioCountryPage extends ConsumerWidget {
 }
 
 /// One genre's stations worldwide, popular now first.
-class RadioGenrePage extends ConsumerWidget {
+class RadioGenrePage extends ConsumerWidget with DesktopWidePage {
   final String label;
   final String tag;
   const RadioGenrePage({super.key, required this.label, required this.tag});
@@ -387,7 +425,7 @@ class RadioGenrePage extends ConsumerWidget {
 }
 
 /// Every genre.
-class RadioGenresPage extends StatelessWidget {
+class RadioGenresPage extends StatelessWidget with DesktopWidePage {
   const RadioGenresPage({super.key});
 
   @override
@@ -396,7 +434,8 @@ class RadioGenresPage extends StatelessWidget {
     return DynamicBackground(
       child: HubListPage(
         title: 'All genres',
-        body: ListView.builder(
+        body: DesktopShell.rows(
+          context,
           padding: const EdgeInsets.only(bottom: 180),
           itemCount: genres.length,
           itemBuilder: (_, i) => ListTile(
@@ -413,7 +452,7 @@ class RadioGenresPage extends StatelessWidget {
 }
 
 /// Every country, A to Z, with how many stations it has.
-class RadioCountriesPage extends ConsumerWidget {
+class RadioCountriesPage extends ConsumerWidget with DesktopWidePage {
   const RadioCountriesPage({super.key});
 
   @override
@@ -432,7 +471,8 @@ class RadioCountriesPage extends ConsumerWidget {
             actionLabel: 'Retry',
             onAction: () => ref.invalidate(radioCountriesProvider),
           ),
-          data: (list) => ListView.builder(
+          data: (list) => DesktopShell.rows(
+            context,
             padding: const EdgeInsets.only(bottom: 180),
             itemCount: list.length,
             itemBuilder: (_, i) => ListTile(
@@ -456,22 +496,30 @@ class _RadioRow extends ConsumerWidget {
 
   /// Chart position, before the art on a ranked list.
   final int? rank;
-  const _RadioRow({required this.station, required this.themeColor, this.rank});
+
+  /// The list this row is in: playing it queues the list, so previous and
+  /// next in the player move between these stations.
+  final List<RadioStation> list;
+  const _RadioRow(
+      {required this.station, required this.themeColor, this.rank, this.list = const []});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     // select(), not a whole-provider watch: a country can hold hundreds of rows
-    // and PlayerState is written on a timer.
+    // and PlayerState is written on a timer. The station in the player is lit
+    // from the tap on, while it connects and while paused, not only once it
+    // plays: a stream can take seconds to start.
     final bool isPlaying = ref.watch(playerProvider.select((p) =>
-        (p.currentSong?.id == station.urlResolved ||
-            p.currentSong?.id == station.id) &&
-        p.isPlaying));
+        p.currentSong?.id == station.urlResolved || p.currentSong?.id == station.id));
     final bool isPinned = ref.watch(pinnedRadioStationsProvider.select((list) =>
         list.any((s) =>
             s.id == station.id ||
             (s.urlResolved.isNotEmpty && s.urlResolved == station.urlResolved))));
     final String tag =
         station.tags.isNotEmpty ? station.tags.split(',').first.trim() : 'radio';
+    // A phone: Flow's list row; the station on air is filled with the
+    // accent's container colour, as Flow marks the playing track.
+    final tones = AccentTones.of(themeColor);
 
     return InteractivePressable(
       scaleDown: 0.98,
@@ -479,19 +527,15 @@ class _RadioRow extends ConsumerWidget {
       borderRadius: BorderRadius.circular(12),
       onTap: () {
         FocusScope.of(context).unfocus();
-        ref.read(playerProvider.notifier).playSong(
-              station.toSong(),
-              isManual: true,
-              source: "Live Radio",
-            );
+        playStationFrom(ref, station, list);
       },
       child: Container(
         // Hand-built row: the ListTile theme funnel cannot reach it, so it
         // reads the density setting directly.
-        padding: EdgeInsets.fromLTRB(
-            rank == null ? 20 : 10, 4 + densityNow.rowVerticalPadding, 10,
-            4 + densityNow.rowVerticalPadding),
-        color: isPlaying ? themeColor.withValues(alpha: 0.08) : Colors.transparent,
+        padding: EdgeInsets.fromLTRB(rank == null ? 16 : 8, 8, 8, 8),
+        color: isPlaying
+            ? (tones.scheme.secondaryContainer)
+            : Colors.transparent,
         child: Row(
           children: [
             if (rank != null)
@@ -500,13 +544,13 @@ class _RadioRow extends ConsumerWidget {
                 child: Text('$rank',
                     textAlign: TextAlign.center,
                     style: const TextStyle(
-                        color: Colors.white60, fontSize: 13, fontWeight: FontWeight.w800)),
+                        color: Colors.white60, fontSize: 13, fontWeight: FontWeight.w600)),
               ),
             if (rank != null) const SizedBox(width: 6),
             // Station favicons are third-party and frequently dead; the generated
             // gradient keeps a missing icon looking deliberate.
-            _StationArt(station: station, size: densityNow.artwork(44)),
-            const SizedBox(width: 12),
+            _StationArt(station: station, size: 56),
+            SizedBox(width: 16),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -517,19 +561,20 @@ class _RadioRow extends ConsumerWidget {
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                      color: isPlaying ? themeColor : Colors.white,
-                      fontSize: 14.5,
-                      fontWeight: FontWeight.w600,
-                    ),
+                            color: isPlaying ? tones.scheme.onSecondaryContainer : Colors.white,
+                            fontSize: 16,
+                            fontWeight: isPlaying ? FontWeight.w700 : FontWeight.w500,
+                          ),
                   ),
-                  const SizedBox(height: 2),
+                  SizedBox(height: 4),
                   Text(
                     tag,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                      color: Colors.white.withValues(alpha: 0.66),
-                      fontSize: 11.5,
+                      color: (isPlaying ? tones.scheme.onSecondaryContainer : Colors.white)
+                          .withValues(alpha: (isPlaying ? 0.8 : 0.6)),
+                      fontSize: 12,
                     ),
                   ),
                 ],
@@ -540,7 +585,9 @@ class _RadioRow extends ConsumerWidget {
               tooltip: isPinned ? 'Unpin station' : 'Pin station',
               icon: Icon(
                 isPinned ? Icons.push_pin_rounded : Icons.push_pin_outlined,
-                color: isPinned ? themeColor : Colors.white24,
+                color: isPinned
+                    ? (tones.primary)
+                    : (Colors.white.withValues(alpha: 0.5)),
                 size: 19,
               ),
               onPressed: () {
@@ -558,7 +605,8 @@ class _RadioRow extends ConsumerWidget {
             if (isPlaying)
               Padding(
                 padding: const EdgeInsets.only(left: 4, right: 6),
-                child: PlayingEqualizer(size: 10, color: themeColor),
+                child: PlayingEqualizer(
+                    size: 10, color: tones.scheme.onSecondaryContainer),
               )
             else
               Padding(
@@ -603,4 +651,13 @@ class _StationArtFallback extends StatelessWidget {
       ),
     );
   }
+}
+
+/// Plays [station], with [list] (the stations it was picked from) as the
+/// queue, so previous and next move between them. Alone when the list is
+/// empty or doesn't hold it.
+void playStationFrom(WidgetRef ref, RadioStation station, List<RadioStation> list) {
+  ref
+      .read(playerProvider.notifier)
+      .playStation(station.toSong(), [for (final st in list) st.toSong()]);
 }

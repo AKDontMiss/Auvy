@@ -1178,9 +1178,19 @@ class IntelligenceNotifier extends StateNotifier<IntelligenceState> {
       ..removeAll(ids);
     final newTracks = Map<String, double>.from(state.trackAffinities)
       ..removeWhere((k, _) => ids.contains(k));
+    // Hiding also marked the artist down (markAsNotInterested); restoring
+    // takes that back, or the artist stayed out of mixes for good.
+    final newArtists = Map<String, double>.from(state.artistAffinities);
+    final newSession = Map<String, double>.from(state.sessionAffinities);
+    for (final song in songs) {
+      if (!state.blacklistedIds.contains(song.id)) continue;
+      _undoArtistPenalty(song, newArtists, newSession);
+    }
     state = state.copyWith(
       blacklistedIds: newBlacklist,
       trackAffinities: newTracks,
+      artistAffinities: newArtists,
+      sessionAffinities: newSession,
     );
     for (final id in ids) {
       SetLog.instance.record(SetLog.blacklist, id, member: false);
@@ -1189,17 +1199,50 @@ class IntelligenceNotifier extends StateNotifier<IntelligenceState> {
     print('Removed ${ids.length} track(s) from not interested');
   }
 
+  /// Takes back the artist penalty [markAsNotInterested] gave when [song] was
+  /// hidden (-10 to the artist, -5 to the session), never past where the
+  /// artist would have been without it. A song whose artist isn't known
+  /// (only its id was kept) has none to take back.
+  void _undoArtistPenalty(Song song, Map<String, double> artists, Map<String, double> session) {
+    final name = song.artist;
+    if (name.isEmpty) return;
+    final a = artists[name];
+    if (a != null) {
+      final back = a + 10.0;
+      if (back.abs() < 0.001) {
+        artists.remove(name);
+      } else {
+        artists[name] = back;
+      }
+    }
+    final ss = session[name];
+    if (ss != null) {
+      final back = ss + 5.0;
+      if (back.abs() < 0.001) {
+        session.remove(name);
+      } else {
+        session[name] = back;
+      }
+    }
+  }
+
   /// Removes [song] from the blacklist and resets its penalties.
   void removeFromNotInterested(Song song) {
+    final wasHidden = state.blacklistedIds.contains(song.id);
     final newBlacklist = Set<String>.from(state.blacklistedIds)..remove(song.id);
     SetLog.instance.record(SetLog.blacklist, song.id, member: false);
     
     final newTracks = Map<String, double>.from(state.trackAffinities);
     newTracks.remove(song.id);
+    final newArtists = Map<String, double>.from(state.artistAffinities);
+    final newSession = Map<String, double>.from(state.sessionAffinities);
+    if (wasHidden) _undoArtistPenalty(song, newArtists, newSession);
     
     state = state.copyWith(
       blacklistedIds: newBlacklist,
       trackAffinities: newTracks,
+      artistAffinities: newArtists,
+      sessionAffinities: newSession,
     );
     
     _saveState();
@@ -2505,9 +2548,19 @@ class IntelligenceNotifier extends StateNotifier<IntelligenceState> {
     var similarAdded = 0;
     var genresAdded = 0;
 
+    // Every pick's tags and similar artists in ONE request (the Worker's
+    // batch), where asking each artist in turn was two round trips apiece
+    // while the button waited. An artist the batch didn't answer, or a batch
+    // that failed outright (null), is asked on its own as before.
+    final batch = await svc.getTagsAndSimilar(picks.take(20).toList(),
+        similarLimit: _kSimilarPerPick);
+    if (batch != null) {
+      print('onboarding: tags and similar artists for ${batch.length} pick(s) in one request');
+    }
+
     for (final a in picks) {
       try {
-        final tags = (await svc.getArtistTags(a))
+        final tags = (batch?[a]?.tags ?? await svc.getArtistTags(a))
             .map((t) => t.toLowerCase().trim())
             .where((t) => isGenreLikeTag(t, a))
             .toSet()
@@ -2525,7 +2578,8 @@ class IntelligenceNotifier extends StateNotifier<IntelligenceState> {
       }
       if (similarAdded < _kSimilarTotal) {
         try {
-          final similar = await svc.getSimilarArtists(a, limit: _kSimilarPerPick);
+          final similar = batch?[a]?.similar ??
+              await svc.getSimilarArtists(a, limit: _kSimilarPerPick);
           for (final s in similar) {
             final name = s.artist.trim().isNotEmpty ? s.artist.trim() : s.title.trim();
             if (name.isEmpty) continue;

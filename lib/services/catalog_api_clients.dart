@@ -24,7 +24,13 @@ class CatalogApiClientInfo {
     this.deviceModel,
     this.androidSdkVersion,
     this.playerHost,
+    this.supportsAuth = true,
   });
+
+  /// Whether this client accepts signed-in cookies / SAPISIDHASH on the player
+  /// endpoint. VISIONOS rejects authenticated payloads with HTTP 400, so the
+  /// signed-in fallback pass skips it instead of burning the pass on a 400.
+  final bool supportsAuth;
 
   /// Host for this client's `player` request when it must differ from [origin].
   /// Search, browse and next go to the host in [apiUrl]; for the VISIONOS and
@@ -182,6 +188,23 @@ class CatalogApiClients {
     deviceMake: 'Apple',
     deviceModel: 'RealityDevice14,1',
     playerHost: _musicHost,
+    supportsAuth: false,
+  );
+
+  /// Android YouTube client — reliable fallback that returns direct audio URLs
+  /// without bot-check LOGIN_REQUIRED refusals and supports signed-in requests.
+  static const CatalogApiClientInfo android = CatalogApiClientInfo(
+    sourceKey: 'android',
+    clientName: 'ANDROID',
+    clientVersion: '20.10.38',
+    clientId: '3',
+    userAgent:
+        'com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip',
+    apiUrl: _ytApi,
+    origin: _ytOrigin,
+    osName: 'Android',
+    osVersion: '14',
+    androidSdkVersion: 34,
   );
 
   /// Android VR 1.43.32 — this build serves NON-adaptive bitrate, which is why it
@@ -278,8 +301,9 @@ class CatalogApiClients {
   /// Settings → Sound → Stream sources.
   static const List<CatalogApiClientInfo> allStreamClients = [
     visionOs,
-    androidVr143,
+    android,
     androidVr161,
+    androidVr143,
     ios,
     ipadOs,
   ];
@@ -295,9 +319,14 @@ class CatalogApiClients {
       detail: 'Tried first. Opus at ~155 kbps, and it streams whole tracks.',
     ),
     (
+      key: 'android',
+      name: 'Android',
+      detail: 'Primary fallback. Direct audio URLs and supports signed-in sessions.',
+    ),
+    (
       key: 'android_vr',
       name: 'Android VR',
-      detail: 'Two builds, tried in turn. Currently wants a sign-in Auvy has not got.',
+      detail: 'Two builds, tried in turn. Fallback and signed-in support.',
     ),
     (
       key: 'ios',

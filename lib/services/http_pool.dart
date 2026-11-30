@@ -1,6 +1,6 @@
 
 import 'package:flutter/foundation.dart' show visibleForTesting;
-import 'dart:io' show HttpClient;
+import 'dart:io' show HttpClient, Platform;
 
 import 'package:http/http.dart' as http;
 import 'package:http/io_client.dart' show IOClient;
@@ -34,7 +34,15 @@ class HttpPool {
           // again straight afterwards, so every caller still receives plain
           // bytes — see the note there for the 9.4x measurement that prompted
           // this.
-          HttpClient()..autoUncompress = false,
+          HttpClient()
+            ..autoUncompress = false
+            // On Windows opening a connection blocks the thread that also runs
+            // the app (its socket setup is a synchronous system call, slowed
+            // further by firewall and antivirus hooks), so idle connections are
+            // kept for longer than the default 15 s to be reused.
+            ..idleTimeout = Platform.isWindows
+                ? const Duration(seconds: 90)
+                : const Duration(seconds: 15),
         ));
 
   /// Called from the UI once Riverpod is ready. Idempotent.

@@ -15,6 +15,13 @@ enum AudiobookSort {
 
   /// Most recently published recordings.
   newest,
+
+  /// The books everyone knows ([AudiobookService.classicTitles]), each one's
+  /// most listened recording.
+  classics,
+
+  /// Rated highly by many listeners, most listened first.
+  loved,
 }
 
 /// Free, public-domain audiobooks.
@@ -23,9 +30,11 @@ enum AudiobookSort {
 /// the recordings into the public domain, so nothing is redistributed against
 /// its terms. The Internet Archive hosts that audio (`collection:librivoxaudio`,
 /// over 20,000 books, most in English) and is used for
-/// both the catalogue and the chapter files. The Archive's larger "community
-/// audiobooks" collection is user uploads, much of it under copyright, so it
-/// is not used.
+/// both the catalogue and the chapter files. The Archive's larger "Audio Books
+/// & Poetry" collection is user uploads, much of it under copyright, so only
+/// the part of it that carries an explicit public-domain or Creative Commons
+/// licence, is tagged as a book (not music or sermons) and has MP3 files is
+/// added ([_moreBooks], about 1,400 recordings, many not in English).
 ///
 /// Worker first, direct always possible: browse and search results are the same
 /// for every user, so the Worker caches them at the edge and many listeners cost
@@ -59,7 +68,7 @@ class AudiobookService {
             '?q=${Uri.encodeQueryComponent(query)}'),
         headers: const {'User-Agent': 'Auvy/1.0'},
       ).timeout(const Duration(seconds: 10));
-      if (res.statusCode == 200 && res.body.isNotEmpty) return res.body;
+      if (res.statusCode == 200 && res.bodyBytes.isNotEmpty) return utf8.decode(res.bodyBytes, allowMalformed: true);
     } catch (_) {
       // Fall through to direct. See above.
     }
@@ -68,7 +77,7 @@ class AudiobookService {
         Uri.parse('$_archiveSearch?$query'),
         headers: const {'User-Agent': 'Auvy/1.0'},
       ).timeout(_timeout);
-      if (res.statusCode == 200 && res.body.isNotEmpty) return res.body;
+      if (res.statusCode == 200 && res.bodyBytes.isNotEmpty) return utf8.decode(res.bodyBytes, allowMalformed: true);
       print('Archive returned ${res.statusCode}');
     } catch (e) {
       print('Archive request failed: $e');
@@ -80,7 +89,28 @@ class AudiobookService {
   // dumps like "LibrivoxCDCoverArt35") that rank high by downloads. Requiring a
   // `creator` and `mediatype:audio` removes them.
   static const String _base =
-      'collection:librivoxaudio AND creator:[* TO *] AND mediatype:audio';
+      '(collection:librivoxaudio OR ($_moreBooks)) AND creator:[* TO *] AND mediatype:audio';
+
+  /// Beyond LibriVox: explicitly free to share, tagged as a book, playable
+  /// everywhere (MP3; the iPhone's player has no Ogg).
+  static const String _moreBooks = 'collection:audio_bookspoetry'
+      ' AND (licenseurl:*publicdomain* OR licenseurl:*creativecommons*)'
+      ' AND format:(*MP3*)'
+      ' AND subject:(audiobook OR audiobooks OR "audio book" OR literature OR livre'
+      ' OR libro OR audiolibro OR fiction OR novel OR poetry OR stories)'
+      ' AND NOT subject:(music OR techno OR bible OR sermon)';
+
+  /// The books nearly everyone knows by name, all in the public domain. The
+  /// classics shelf shows each one's most listened recording.
+  static const List<String> classicTitles = [
+    'Pride and Prejudice', 'The Adventures of Sherlock Holmes', 'The Hound of the Baskervilles',
+    'Dracula', 'Frankenstein', 'Moby Dick', "Alice's Adventures in Wonderland",
+    'The Adventures of Tom Sawyer', 'Adventures of Huckleberry Finn', 'A Christmas Carol',
+    'Great Expectations', 'Jane Eyre', 'Wuthering Heights', 'The Picture of Dorian Gray',
+    'The Odyssey', 'The Count of Monte Cristo', 'Little Women', 'Treasure Island',
+    'The War of the Worlds', 'The Time Machine', 'Peter Pan', 'The Secret Garden',
+    'The Art of War', 'The Great Gatsby', 'Meditations', 'The Jungle Book',
+  ];
 
   /// The catalogue's codes for each language in the filter (items carry either
   /// the ISO code or the name).
@@ -117,6 +147,13 @@ class AudiobookService {
     if (codes != null) parts.add('language:(${codes.join(' OR ')})');
     // "Top rated" means rated by enough people that the average says something.
     if (sort == AudiobookSort.rated) parts.add('num_reviews:[3 TO 1000000]');
+    if (sort == AudiobookSort.classics) {
+      parts.add('title:(${classicTitles.map((t) => '"${_clean(t)}"').join(' OR ')})');
+    }
+    // Loved: a high average from enough listeners that it means something.
+    if (sort == AudiobookSort.loved) {
+      parts.add('num_reviews:[8 TO 1000000] AND avg_rating:[4.5 TO 5]');
+    }
     return _archive(
       parts.join(' AND '),
       cacheKey: 'browse:${sort.name}:${genre ?? ''}:${language ?? ''}:$page',
@@ -125,6 +162,7 @@ class AudiobookService {
         AudiobookSort.popular => '-downloads',
         AudiobookSort.rated => '-avg_rating',
         AudiobookSort.newest => '-publicdate',
+        AudiobookSort.classics || AudiobookSort.loved => '-downloads',
       },
     );
   }
@@ -196,6 +234,8 @@ class AudiobookService {
         '&rows=$pageSize&page=$page&output=json';
     final body = await _fetchSearch(qs);
     if (body == null) throw const AudiobookUnavailable();
+    // Raw, one entry per recording: the list provider merges a book's
+    // recordings, and needs the page's true size to know whether more follow.
     final books = await compute(_parseArchive, body);
     _listCache[cacheKey] = books;
     while (_listCache.length > _maxCachedLists) {
@@ -220,7 +260,7 @@ class AudiobookService {
         print('Archive metadata returned ${res.statusCode} for $id');
         return listed;
       }
-      final parsed = await compute(_parseItem, (id, res.body));
+      final parsed = await compute(_parseItem, (id, utf8.decode(res.bodyBytes, allowMalformed: true)));
       if (parsed == null) return listed;
       // A listing knows the rating; the item knows the description and files.
       final book = listed == null
@@ -269,6 +309,30 @@ class AudiobookService {
     'Horror',        //  264 — Frankenstein
     'Classics',      //   93 — The Odyssey, Tom Sawyer
   ];
+
+  /// One entry per book. Popular books are recorded several times ("Pride and
+  /// Prejudice (version 3)", "(version 4)"), which filled a shelf with the same
+  /// title; the first is kept, which in a list sorted by downloads is the most
+  /// listened. [seen] carries the keys across pages of one list.
+  static List<Audiobook> oneRecordingEach(Iterable<Audiobook> books, [Set<String>? seen]) {
+    final keys = seen ?? <String>{};
+    return [for (final b in books) if (keys.add(bookKey(b))) b];
+  }
+
+  /// A book's identity across its recordings: the title without version
+  /// markers, and the author.
+  static String bookKey(Audiobook b) {
+    final title = b.title
+        .toLowerCase()
+        .replaceAll(
+            RegExp(r'\((?:version|ver\.?|v\.?)\s*\d+\)|\bversion\s*\d+\b'
+                r'|\((?:dramatic reading|abridged|unabridged|solo)\)'),
+            ' ')
+        .replaceAll(RegExp(r'[^\p{L}\p{N}]+', unicode: true), ' ')
+        .trim();
+    final author = b.author.toLowerCase().replaceAll(RegExp(r'[^\p{L}\p{N}]+', unicode: true), ' ').trim();
+    return '$title|$author';
+  }
 
   static void clearCache() {
     _listCache.clear();

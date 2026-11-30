@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:auvy/core/desktop/desktop_platform.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/scheduler.dart';
 
@@ -70,8 +71,11 @@ class StallWatchdog {
       // carries the background gap.
       final state = SchedulerBinding.instance.lifecycleState;
       // null means no lifecycle message has arrived yet, which only happens at
-      // launch, in the foreground.
-      final foreground = state == null || state == AppLifecycleState.resumed;
+      // launch, in the foreground. On a computer a window that has lost focus is
+      // "inactive" but keeps running its timers, so a late tick there is real.
+      final foreground = state == null ||
+          state == AppLifecycleState.resumed ||
+          (DesktopPlatform.isComputer && state == AppLifecycleState.inactive);
       final wasForeground = _lastTickForeground;
       _lastTickForeground = foreground;
       if (!foreground || !wasForeground) return;

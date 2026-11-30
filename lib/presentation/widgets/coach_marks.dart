@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:auvy/presentation/theme/accent_tones.dart';
 
 import 'package:auvy/services/event_log.dart';
 import 'package:auvy/services/haptic_service.dart';
@@ -726,11 +727,11 @@ class _CoachCard extends StatelessWidget {
       // gives way, and only when it has to.
       constraints: BoxConstraints(maxHeight: maxHeight),
       child: Container(
-      padding: const EdgeInsets.fromLTRB(18, 16, 18, 14),
+      padding: const EdgeInsets.fromLTRB(20, 18, 20, 16),
+      // Flow's card: one surface step up in the accent's tone, large corners.
       decoration: BoxDecoration(
-        color: const Color(0xFF17171C),
-        borderRadius: BorderRadius.circular(22),
-        border: Border.all(color: Colors.white.withOpacity(0.08)),
+        color: AccentTones.of(accent).surfaceHigh,
+        borderRadius: BorderRadius.circular(28),
         boxShadow: [
           BoxShadow(
             color: Colors.black.withOpacity(0.55),
@@ -745,36 +746,55 @@ class _CoachCard extends StatelessWidget {
         children: [
           Row(
             children: [
-              Text(
-                '${index + 1} / $total',
-                style: TextStyle(
-                    color: accent,
-                    fontSize: 11,
-                    fontWeight: FontWeight.w800,
-                    letterSpacing: 1.2),
+              // Where the tour is, as Flow's setup shows it: a segment per
+              // step, the current one longer, the ones done filled.
+              Expanded(
+                child: Semantics(
+                  label: 'Step ${index + 1} of $total',
+                  child: Row(
+                    children: [
+                      for (var i = 0; i < total; i++) ...[
+                        if (i > 0) const SizedBox(width: 4),
+                        Expanded(
+                          flex: i == index ? 24 : 10,
+                          child: AnimatedContainer(
+                            duration: const Duration(milliseconds: 250),
+                            height: 6,
+                            decoration: BoxDecoration(
+                              color: i <= index
+                                  ? AccentTones.of(accent).primary
+                                  : Colors.white.withValues(alpha: 0.14),
+                              borderRadius: BorderRadius.circular(3),
+                            ),
+                          ),
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
               ),
-              const Spacer(),
+              const SizedBox(width: 16),
               GestureDetector(
                 onTap: onSkip,
                 behavior: HitTestBehavior.opaque,
                 child: Text('Skip',
                     style: TextStyle(
-                        color: Colors.white.withOpacity(0.66),
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w700)),
+                        color: AccentTones.of(accent).primary,
+                        fontSize: 14,
+                        fontWeight: FontWeight.w500)),
               ),
             ],
           ),
-          const SizedBox(height: 10),
+          const SizedBox(height: 16),
           Text(
             step.title,
             style: const TextStyle(
                 color: Colors.white,
-                fontSize: 17.5,
-                fontWeight: FontWeight.w800,
+                fontSize: 22,
+                fontWeight: FontWeight.w400,
                 height: 1.25),
           ),
-          const SizedBox(height: 7),
+          const SizedBox(height: 8),
           // The only part that gives way under the ceiling: title, chip and buttons keep
           // their space, and the text scrolls.
           Flexible(
@@ -782,9 +802,9 @@ class _CoachCard extends StatelessWidget {
               physics: const ClampingScrollPhysics(),
               child: Text(
                 step.body,
-                style: TextStyle(
-                    color: Colors.white.withOpacity(0.78),
-                    fontSize: 13.5,
+                style: const TextStyle(
+                    color: Color(0xCCFFFFFF),
+                    fontSize: 14,
                     height: 1.5),
               ),
             ),
@@ -795,17 +815,12 @@ class _CoachCard extends StatelessWidget {
             const SizedBox(height: 12),
             AnimatedContainer(
               duration: const Duration(milliseconds: 200),
-              padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
               decoration: BoxDecoration(
                 color: actionDone
-                    ? accent.withOpacity(0.18)
-                    : Colors.white.withOpacity(0.06),
-                borderRadius: BorderRadius.circular(12),
-                border: Border.all(
-                  color: actionDone
-                      ? accent.withOpacity(0.6)
-                      : Colors.white.withOpacity(0.12),
-                ),
+                    ? AccentTones.of(accent).primaryContainer
+                    : AccentTones.of(accent).secondaryContainer,
+                borderRadius: BorderRadius.circular(16),
               ),
               child: Row(
                 mainAxisSize: MainAxisSize.min,
@@ -815,7 +830,9 @@ class _CoachCard extends StatelessWidget {
                         ? Icons.check_circle_rounded
                         : Icons.touch_app_rounded,
                     size: 15,
-                    color: actionDone ? accent : Colors.white.withOpacity(0.7),
+                    color: actionDone
+                        ? AccentTones.of(accent).onPrimaryContainer
+                        : AccentTones.of(accent).onSecondaryContainer,
                   ),
                   const SizedBox(width: 7),
                   Flexible(
@@ -827,10 +844,10 @@ class _CoachCard extends StatelessWidget {
                           : (step.actionHint ?? 'Try it on the highlighted control'),
                       style: TextStyle(
                         color: actionDone
-                            ? accent
-                            : Colors.white.withOpacity(0.82),
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w700,
+                            ? AccentTones.of(accent).onPrimaryContainer
+                            : AccentTones.of(accent).onSecondaryContainer,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
                         height: 1.35,
                       ),
                     ),
@@ -852,7 +869,7 @@ class _CoachCard extends StatelessWidget {
                         style: TextStyle(
                             color: Colors.white.withOpacity(0.72),
                             fontSize: 13,
-                            fontWeight: FontWeight.w700)),
+                            fontWeight: FontWeight.w600)),
                   ),
                 ),
               // Space between Back and "Skip this step", so the two don't read as one control.
@@ -871,7 +888,7 @@ class _CoachCard extends StatelessWidget {
                         style: TextStyle(
                             color: Colors.white.withOpacity(0.55),
                             fontSize: 12.5,
-                            fontWeight: FontWeight.w700)),
+                            fontWeight: FontWeight.w600)),
                   ),
                 ),
               const Spacer(),
@@ -918,18 +935,17 @@ class _NextButton extends StatelessWidget {
       onTap: enabled ? onTap : null,
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 180),
-        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 10),
+        padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 12),
         decoration: BoxDecoration(
-          color: enabled ? accent : Colors.white.withOpacity(0.10),
-          borderRadius: BorderRadius.circular(22),
+          color: enabled ? AccentTones.of(accent).primary : Colors.white.withOpacity(0.10),
+          borderRadius: BorderRadius.circular(24),
         ),
         child: Text(
           label,
           style: TextStyle(
-            color: enabled ? Colors.black : Colors.white.withOpacity(0.45),
-            fontSize: 13.5,
-            fontWeight: FontWeight.w900,
-            letterSpacing: 0.3,
+            color: enabled ? AccentTones.of(accent).onPrimary : Colors.white.withOpacity(0.45),
+            fontSize: 14,
+            fontWeight: FontWeight.w500,
           ),
         ),
       ),

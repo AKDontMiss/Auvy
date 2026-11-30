@@ -1,0 +1,14 @@
+Auvy for the Mac plays audio through libmpv, an LGPL build of mpv
+(https://mpv.io) and FFmpeg (https://ffmpeg.org), with mbedTLS
+(https://github.com/Mbed-TLS/mbedtls, Apache License 2.0) for secure
+connections. mpv and FFmpeg are covered by the GNU Lesser General Public
+License; its text is in LGPL-3.0.txt beside this file, and the Apache License
+2.0 in Apache-2.0.txt.
+
+The libraries are the prebuilt "libmpv-xcframeworks v0.6.0
+macos-universal-audio-default" release of the libmpv-darwin-build project, used
+unmodified, in Auvy.app/Contents/Frameworks (Mpv, Avcodec, Avformat, Avutil,
+Avfilter, Swresample, Swscale, Mbedtls, Mbedcrypto, Mbedx509). Its "default"
+flavour carries decoders only and no GPL code. They are separate libraries and
+can be replaced. The complete corresponding source and build scripts are
+published at https://github.com/media-kit/libmpv-darwin-build

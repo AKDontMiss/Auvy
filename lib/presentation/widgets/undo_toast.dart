@@ -294,7 +294,7 @@ class _UndoPillState extends State<_UndoPill> with TickerProviderStateMixin {
                                     style: TextStyle(
                                       color: widget.accent,
                                       fontSize: 13,
-                                      fontWeight: FontWeight.w700,
+                                      fontWeight: FontWeight.w600,
                                     ),
                                   ),
                                 ],
@@ -313,12 +313,7 @@ class _UndoPillState extends State<_UndoPill> with TickerProviderStateMixin {
                           widthFactor: (1 - _drain.value).clamp(0.0, 1.0),
                           child: Container(
                             height: 2.5,
-                            decoration: BoxDecoration(
-                              gradient: LinearGradient(colors: [
-                                widget.accent.withOpacity(0.9),
-                                widget.accent.withOpacity(0.45),
-                              ]),
-                            ),
+                            color: widget.accent.withValues(alpha: 0.9),
                           ),
                         ),
                       ),

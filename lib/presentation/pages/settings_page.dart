@@ -1,6 +1,11 @@
+import 'package:auvy/core/desktop/desktop_platform.dart';
 import 'package:flutter/material.dart';
+import 'package:auvy/presentation/desktop/desktop_shell.dart';
+import 'package:auvy/presentation/desktop/flow_desktop.dart';
+import 'package:auvy/presentation/theme/accent_tones.dart';
 import 'package:auvy/presentation/widgets/links_from_other_apps_sheet.dart';
 import 'package:auvy/presentation/widgets/auvy_pill.dart';
+import 'package:auvy/presentation/theme/auvy_tokens.dart';
 import 'package:auvy/presentation/widgets/dynamic_background.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:auvy/providers/player_provider.dart';
@@ -42,14 +47,18 @@ import 'package:auvy/presentation/widgets/alarm_settings_block.dart';
 import 'package:auvy/presentation/widgets/info_hint.dart';
 import 'package:auvy/presentation/widgets/settings_kit.dart';
 import 'package:auvy/presentation/pages/privacy_page.dart';
+import 'package:auvy/presentation/pages/theme_page.dart';
+import 'package:auvy/presentation/pages/about_page.dart';
 import 'package:auvy/presentation/pages/romanization_page.dart';
 import 'package:auvy/presentation/pages/stream_sources_page.dart';
 import 'package:auvy/presentation/widgets/diagnostics_sheet.dart';
 import 'package:auvy/services/activity_log.dart';
 import 'package:auvy/services/performance_monitor.dart';
+import 'package:auvy/services/speed_probe.dart';
 import 'package:auvy/core/app_colors.dart';
 import 'package:auvy/providers/signing_reminder_provider.dart';
 import 'package:auvy/providers/whats_new_provider.dart';
+import 'package:auvy/presentation/desktop/desktop_popup.dart';
 
 // Settings. Sections are rounded cards with tinted icon chips. Every player-state
 // read is select()-scoped, so a periodic state write only rebuilds the row that
@@ -65,7 +74,14 @@ class SettingsPage extends ConsumerStatefulWidget {
 class _SettingsPageState extends ConsumerState<SettingsPage> {
   /// Live filter text. Empty means "show everything", which is the normal state —
   /// the field is an accelerator, not a mode.
+  final TextEditingController _searchController = TextEditingController();
   String _query = '';
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
+  }
 
   /// Words that should match a section beyond its own title.
   ///
@@ -82,7 +98,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     'Intelligence': 'recommendations taste discovery bias smart mix',
     'Listening data': 'history privacy pause scrobble last.fm lastfm',
     'Other apps': 'links link spotify apple music youtube share sheet copy paste shortcuts siri open',
-    'Data & Storage': 'cache size downloads storage offline data saver',
+    'Data & storage': 'cache size downloads storage offline data saver',
     'Account': 'sign out login backup sync cloud delete account profile',
     'About': 'version licence license build info',
     'Updates': 'update check announce release apk sidestore refresh signature reminder shortcut',
@@ -102,11 +118,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     // backdrop and must repaint when the colour changes.
     ref.watch(themeProvider);
 
-    // force:true — Settings is pushed on the ROOT navigator (over MainLayout),
-    // so unlike a tab sub-page it has no shared app backdrop beneath it. Paint
-    // its OWN backdrop here (instead of passing through to the global one that
-    // lives under MainLayout) so the library page never shows through. Paired
-    // with the opaque route in AppNavigation.pushRoot(..., opaque: true).
+    // Its own backdrop (force), so the page under it never shows through,
+    // however it was opened.
     return DynamicBackground(
       force: true,
       child: Scaffold(
@@ -134,17 +147,18 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               child: Padding(
                 padding: const EdgeInsets.fromLTRB(24, 8, 24, 0),
                 child: TextField(
+                  controller: _searchController,
                   onChanged: (v) => setState(() => _query = v),
                   // Filters as you type — see the note on the History search
                   // field. The action key dismisses the keyboard.
                   textInputAction: TextInputAction.search,
                   onSubmitted: (_) => FocusScope.of(context).unfocus(),
-                  style: const TextStyle(color: Colors.white, fontSize: 14),
+                  style: const TextStyle(color: Colors.white, fontSize: AuvyTokens.fontMd),
                   decoration: InputDecoration(
                     isDense: true,
                     hintText: 'Search settings',
                     hintStyle:
-                        const TextStyle(color: Colors.white60, fontSize: 14),
+                        const TextStyle(color: Colors.white60, fontSize: AuvyTokens.fontMd),
                     prefixIcon: const Icon(Icons.search_rounded,
                         color: Colors.white38, size: 20),
                     suffixIcon: _query.isEmpty
@@ -153,7 +167,10 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                             tooltip: 'Clear search',
                             icon: const Icon(Icons.close_rounded,
                                 color: Colors.white38, size: 18),
-                            onPressed: () => setState(() => _query = ''),
+                            onPressed: () {
+                              _searchController.clear();
+                              setState(() => _query = '');
+                            },
                           ),
                     filled: true,
                     fillColor: Colors.white.withOpacity(0.06),
@@ -167,156 +184,207 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               ),
             ),
 
-            // No separate "App icon" row: the launcher icon follows the accent colour (see
-            // AppIconService.applyForAccent). Accent swatches live on ThemePage (with a live
-            // preview), reached from the library side panel along with Privacy and About.
-            // Reduce motion stays here as a behaviour setting.
-            _section("Motion", [
-              const _ReduceMotionRow(),
-            ]),
-
-            _section("Playback", [
-              const _PlaybackToggles(),
-              // The sleep timer lives in the library side panel (Tools) and the player
-              // menu, not here.
-            ]),
-
-            _section("Sound", [
-              const _AudioQualityBlock(),
-              const _SectionDivider(),
-              const _EqBlock(),
-              const _SectionDivider(),
-              _NavRow(
-                icon: Icons.cloud_download_rounded,
-                tint: const Color(0xFF80DEEA),
-                title: "Stream sources",
-                subtitle: "Which YouTube clients Auvy resolves audio from",
-                onTap: () => Navigator.push(
-                    context, MainLayout.smoothRoute(const StreamSourcesPage())),
-              ),
-            ]),
-
-
-            // Intelligence sits next to Listening data on purpose: one governs
-            // what Auvy records, the other what it concludes from it.
-            _section("Intelligence", [
-              const _DiscoveryBiasBlock(),
-              const _SectionDivider(),
-              // "Identified songs" lives in the library side panel (Tools).
-              const _SectionDivider(),
-              const _ResetTasteRow(),
-              // No "personalise your taste" questionnaire here: once there's listening history,
-              // re-declaring favourites would skew the model toward what the user thinks
-              // describes them rather than what they play. "Reset taste profile" above is the
-              // control for a profile that has gone wrong: it clears the learned conclusions and
-              // lets real plays rebuild them.
-            ]),
-
-            // Privacy has its own screen (from the library side panel). The switches it
-            // summarises (pause listening history, pause search history) are still right
-            // below in "Listening data".
-            _section("Listening data", [
-              const _ListeningPolicyBlock(),
-              const _SectionDivider(),
-              // Placed inside Listening data, and last: it is the only feature
-              // that sends this history OFF the device, so it reads after the
-              // switches that decide what is recorded, and it obeys them.
-              const _ScrobbleRow(),
-            ]),
-
-            // "Wake up" lives in Library → Tools, next to where you'd reach for it at
-            // bedtime; a second copy here would mean two screens editing the same settings.
-
-            // Getting music into Auvy from other apps: links (share, copy, Shortcuts).
-            _section("Other apps", [
-              _NavRow(
-                icon: Icons.link_rounded,
-                tint: const Color(0xFF81D4FA),
-                title: "Open links from other apps",
-                subtitle: Platform.isIOS
-                    ? "Spotify, Apple Music and YouTube links: copy, share or paste"
-                    : "Share Spotify, Apple Music and YouTube links to Auvy",
-                onTap: () => showLinksFromOtherAppsSheet(context),
-              ),
-            ]),
-
-            // Data & Storage and Account open their own screens, with a compact summary here,
-            // so the main list stays short. The blocks themselves are unchanged, just one
-            // level deeper.
-            _section("Data & Storage", [
-              // Data saver stays inline: it's a genuine one-tap toggle people
-              // flip when they're on cellular, not something to go hunting for.
-              const _DataSaverBlock(),
-              const _SectionDivider(),
-              const _OfflineModeRow(),
-              const _SectionDivider(),
-              const _StorageSummaryRow(),
-            ]),
-
-            _section("Account", [
-              const _AccountSummaryRow(),
-              // "Hidden Content" lives in the library side panel (Tools).
-            ]),
-
-            _section("About", [
-              // The only way into the tutorial: it never starts by itself, and it's always
-              // here.
-              _NavRow(
-                icon: Icons.school_rounded,
-                tint: const Color(0xFFFFD54F),
-                title: "Play tutorial",
-                subtitle: "Learn Auvy's gestures, hands-on",
-                // The walkthrough spotlights the REAL tabs and mini-player, all
-                // of which Settings is currently covering, so step out to the
-                // app first, then arm it. MainLayout listens for that and starts
-                // the tour (see CoachTour.armedSignal).
-                onTap: () {
-                  Navigator.of(context).popUntil((r) => r.isFirst);
-                  CoachTour.armed = true;
-                },
-              ),
-              const _SectionDivider(),
-              // "About Auvy" lives in the library side panel. Export diagnostics stays here
-              // because it's something you do while troubleshooting, not a page to browse.
-
-              // Export diagnostics (from HYDRV) sits under About, next to the version number a
-              // report is mostly about. The activity log is beside it: diagnostics is a
-              // snapshot of now, the log is how it got there. It has its own visible row,
-              // because it records what you listen to and should be as easy to turn off and
-              // delete as to turn on.
-              const _ActivityLogRow(),
-              _NavRow(
-                icon: Icons.bug_report_outlined,
-                tint: const Color(0xFF9FA8DA),
-                title: "Export diagnostics",
-                subtitle: "Build, device and playback state — for bug reports",
-                onTap: () => showDiagnosticsSheet(context),
-              ),
-            ]),
-
-            // Updates get their own section rather than one buried row. The
-            // single "Check for Updates" row gave no way to see WHEN it last
-            // checked, no way to stop the launch check, and no way to read what
-            // changed after installing.
-            _section("Updates", [
-              const _UpdateCheckRow(),
-              const _SectionDivider(),
-              _NavRow(
-                icon: Icons.article_outlined,
-                tint: const Color(0xFFCE93D8),
-                title: "What's new",
-                subtitle: "Release notes for this and earlier versions",
-                onTap: () => Navigator.push(
-                    context, MainLayout.smoothRoute(const ChangelogPage())),
-              ),
-              const _SectionDivider(),
-              const _UpdateTogglesBlock(),
-              // iOS: reminders before the SideStore signature runs out. Hidden
-              // everywhere else (see the row).
-              const _SigningReminderRow(),
-              const _SectionDivider(),
-              const _WhatsNewAlertsRow(),
-            ]),
+            // The groups: one column on a phone, two side by side on a
+            // computer's window (see settingsColumns).
+            settingsColumns(context, [
+              // The app's own places: how it looks, what it keeps, and about it.
+              // No separate "App icon" row: the launcher icon follows the accent
+              // colour (see AppIconService.applyForAccent).
+              _section("App", [
+                if (DesktopShell.computer(context)) ...[
+                  _NavRow(
+                    icon: Icons.keyboard_outlined,
+                    tint: const Color(0xFF90CAF9),
+                    title: "Keyboard shortcuts",
+                    subtitle: "Play, skip, search and more from the keyboard (${DesktopShell.cmdName} + /)",
+                    onTap: () => showKeyboardShortcuts(context),
+                  ),
+                  const _SectionDivider(),
+                ],
+                _NavRow(
+                  icon: Icons.palette_outlined,
+                  tint: const Color(0xFFCE93D8),
+                  title: "Appearance",
+                  subtitle: "Accent colour, player, mini player, lyrics",
+                  onTap: () => Navigator.push(context, MainLayout.smoothRoute(const ThemePage())),
+                ),
+                const _SectionDivider(),
+                _NavRow(
+                  icon: Icons.shield_outlined,
+                  tint: const Color(0xFF80CBC4),
+                  title: "Privacy",
+                  subtitle: "What Auvy sends and keeps",
+                  onTap: () => Navigator.push(context, MainLayout.smoothRoute(const PrivacyPage())),
+                ),
+                const _SectionDivider(),
+                _NavRow(
+                  icon: Icons.info_outline_rounded,
+                  tint: const Color(0xFF90CAF9),
+                  title: "About",
+                  subtitle: "Version, licences, credits",
+                  onTap: () => Navigator.push(context, MainLayout.smoothRoute(const AboutPage())),
+                ),
+              ]),
+  
+              _section("Motion", [
+                const _ReduceMotionRow(),
+              ]),
+  
+              _section("Playback", [
+                const _PlaybackToggles(),
+                // The sleep timer lives in the library side panel (Tools) and the player
+                // menu, not here.
+              ]),
+  
+              _section("Sound", [
+                const _AudioQualityBlock(),
+                const _SectionDivider(),
+                const _EqBlock(),
+                const _SectionDivider(),
+                _NavRow(
+                  icon: Icons.cloud_download_rounded,
+                  tint: const Color(0xFF80DEEA),
+                  title: "Stream sources",
+                  subtitle: "Which YouTube clients Auvy resolves audio from",
+                  onTap: () => Navigator.push(
+                      context, MainLayout.smoothRoute(const StreamSourcesPage())),
+                ),
+              ]),
+  
+  
+              // Intelligence sits next to Listening data on purpose: one governs
+              // what Auvy records, the other what it concludes from it.
+              _section("Intelligence", [
+                const _DiscoveryBiasBlock(),
+                const _SectionDivider(),
+                // "Identified songs" lives in the library side panel (Tools).
+                const _ResetTasteRow(),
+                // No "personalise your taste" questionnaire here: once there's listening history,
+                // re-declaring favourites would skew the model toward what the user thinks
+                // describes them rather than what they play. "Reset taste profile" above is the
+                // control for a profile that has gone wrong: it clears the learned conclusions and
+                // lets real plays rebuild them.
+              ]),
+  
+              // Privacy has its own screen (from the library side panel). The switches it
+              // summarises (pause listening history, pause search history) are still right
+              // below in "Listening data".
+              _section("Listening data", [
+                const _ListeningPolicyBlock(),
+                const _SectionDivider(),
+                // Placed inside Listening data, and last: it is the only feature
+                // that sends this history OFF the device, so it reads after the
+                // switches that decide what is recorded, and it obeys them.
+                const _ScrobbleRow(),
+              ]),
+  
+              // "Wake up" lives in Library → Tools, next to where you'd reach for it at
+              // bedtime; a second copy here would mean two screens editing the same settings.
+  
+              // Getting music into Auvy from other apps: links (share, copy, Shortcuts).
+              _section("Other apps", [
+                _NavRow(
+                  icon: Icons.link_rounded,
+                  tint: const Color(0xFF81D4FA),
+                  title: "Open links from other apps",
+                  subtitle: Platform.isIOS
+                      ? "Spotify, Apple Music and YouTube links: copy, share or paste"
+                      : DesktopPlatform.isComputer
+                          ? "Paste Spotify, Apple Music and YouTube links into Auvy"
+                          : "Share Spotify, Apple Music and YouTube links to Auvy",
+                  onTap: () => showLinksFromOtherAppsSheet(context),
+                ),
+              ]),
+  
+              // Data & Storage and Account open their own screens, with a compact summary here,
+              // so the main list stays short. The blocks themselves are unchanged, just one
+              // level deeper.
+              _section("Data & storage", [
+                // Data saver stays inline: it's a genuine one-tap toggle people
+                // flip when they're on cellular, not something to go hunting for.
+                const _DataSaverBlock(),
+                const _SectionDivider(),
+                const _OfflineModeRow(),
+                const _SectionDivider(),
+                const _StorageSummaryRow(),
+              ]),
+  
+              _section("Account", [
+                const _AccountSummaryRow(),
+                // "Hidden Content" lives in the library side panel (Tools).
+              ]),
+  
+              _section("About", [
+                // The only way into the tutorial: it never starts by itself, and it's always
+                // here.
+                // The tour walks through the phone's tabs and gestures.
+                if (!DesktopPlatform.isComputer) ...[
+                _NavRow(
+                  icon: Icons.school_rounded,
+                  tint: const Color(0xFFFFD54F),
+                  title: "Play tutorial",
+                  subtitle: "Learn Auvy's gestures, hands-on",
+                  // The tour walks through the phone layout's tabs, mini-player and
+                  // swipes, which the computer layout does not have.
+                  unavailableReason: DesktopPlatform.isComputer
+                      ? "The tour shows the phone app's gestures"
+                      : null,
+                  // The walkthrough spotlights the REAL tabs and mini-player, all
+                  // of which Settings is currently covering, so step out to the
+                  // app first, then arm it. MainLayout listens for that and starts
+                  // the tour (see CoachTour.armedSignal).
+                  onTap: () {
+                    Navigator.of(context).popUntil((r) => r.isFirst);
+                    CoachTour.armed = true;
+                  },
+                ),
+                const _SectionDivider(),
+                ],
+                // "About Auvy" lives in the library side panel. Export diagnostics stays here
+                // because it's something you do while troubleshooting, not a page to browse.
+  
+                // Export diagnostics (from HYDRV) sits under About, next to the version number a
+                // report is mostly about. The activity log is beside it: diagnostics is a
+                // snapshot of now, the log is how it got there. It has its own visible row,
+                // because it records what you listen to and should be as easy to turn off and
+                // delete as to turn on.
+                const _ActivityLogRow(),
+                _NavRow(
+                  icon: Icons.bug_report_outlined,
+                  tint: const Color(0xFF9FA8DA),
+                  title: "Export diagnostics",
+                  subtitle: "Build, device and playback state — for bug reports",
+                  onTap: () => showDiagnosticsSheet(context),
+                ),
+              ]),
+  
+              // Updates get their own section rather than one buried row. The
+              // single "Check for Updates" row gave no way to see WHEN it last
+              // checked, no way to stop the launch check, and no way to read what
+              // changed after installing.
+              _section("Updates", [
+                const _UpdateCheckRow(),
+                const _SectionDivider(),
+                _NavRow(
+                  icon: Icons.article_outlined,
+                  tint: const Color(0xFFCE93D8),
+                  title: "What's new",
+                  subtitle: "Release notes for this and earlier versions",
+                  onTap: () => Navigator.push(
+                      context, MainLayout.smoothRoute(const ChangelogPage())),
+                ),
+                // In-app updates install a phone build.
+                if (!DesktopPlatform.isComputer) ...[
+                  const _SectionDivider(),
+                  const _UpdateTogglesBlock(),
+                ],
+                // iOS: reminders before the SideStore signature runs out. Hidden
+                // everywhere else (see the row).
+                const _SigningReminderRow(),
+                const _WhatsNewAlertsRow(),
+              ]),
+  
+              ]),
 
             // Bottom padding for the mini-player.
             const SliverToBoxAdapter(child: SizedBox(height: 130)),
@@ -330,9 +398,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
   Widget _section(String label, List<Widget> children) {
     // Filtered here rather than at every call site, so a new section is
     // searchable the moment it is added instead of only if someone remembers.
-    if (!_matches(label)) return const SliverToBoxAdapter(child: SizedBox.shrink());
-    return SliverToBoxAdapter(
-      child: Padding(
+    if (!_matches(label)) return const SizedBox.shrink();
+    return Padding(
         padding: const EdgeInsets.fromLTRB(16, 24, 16, 0),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -340,27 +407,13 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             Padding(
               padding: const EdgeInsets.only(left: 8, bottom: 10),
               child: Text(
-                label.toUpperCase(),
-                style: TextStyle(
-                  color: Colors.white.withOpacity(0.66),
-                  fontSize: 11,
-                  fontWeight: FontWeight.w800,
-                  letterSpacing: 1.4,
-                ),
+                label,
+                style: AuvyTokens.sectionLabel,
               ),
             ),
-            Container(
-              width: double.infinity,
-              decoration: BoxDecoration(
-                color: Colors.white.withOpacity(0.045),
-                borderRadius: BorderRadius.circular(20),
-                border: Border.all(color: Colors.white.withOpacity(0.055)),
-              ),
-              child: Column(children: children),
-            ),
+            SettingsCard(child: Column(children: children)),
           ],
         ),
-      ),
     );
   }
 }
@@ -465,15 +518,18 @@ class _PlaybackToggles extends ConsumerWidget {
         value: s.pauseOnZeroVol,
         onChanged: (_) => notifier.togglePauseOnZeroVolume(),
       ),
-      const _SectionDivider(),
-      _ToggleRow(
-        icon: Icons.space_bar_rounded,
-        tint: const Color(0xFF80DEEA),
-        title: "Skip Silence",
-        subtitle: "Automatically skip silent gaps in songs and podcasts",
-        value: s.skipSilence,
-        onChanged: (_) => notifier.toggleSilenceSkipping(),
-      ),
+      // See DesktopPlatform.skipSilenceUnavailable.
+      if (DesktopPlatform.skipSilenceUnavailable == null) ...[
+        const _SectionDivider(),
+        _ToggleRow(
+          icon: Icons.space_bar_rounded,
+          tint: const Color(0xFF80DEEA),
+          title: "Skip Silence",
+          subtitle: "Skip the silent gaps in songs and podcasts (only true silence)",
+          value: s.skipSilence,
+          onChanged: (_) => notifier.toggleSilenceSkipping(),
+        ),
+      ],
       const _SectionDivider(),
       Padding(
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
@@ -484,22 +540,24 @@ class _PlaybackToggles extends ConsumerWidget {
               children: [
                 const _IconChip(icon: Icons.replay_rounded, tint: Color(0xFF81D4FA)),
                 const SizedBox(width: 12),
-                const Expanded(
+                // On a computer the step is what Shift+← and Shift+→ skip
+                // (DesktopShell.transportKeys); there is no double-tap there.
+                Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
                         "Double-Tap Seek Step",
-                        style: TextStyle(
+                        style: const TextStyle(
                           color: Colors.white,
-                          fontSize: 14.5,
+                          fontSize: AuvyTokens.fontMd,
                           fontWeight: FontWeight.w600,
                         ),
                       ),
-                      SizedBox(height: 2),
+                      const SizedBox(height: 2),
                       Text(
                         "Seconds to skip backward or forward",
-                        style: TextStyle(color: Colors.white54, fontSize: 12),
+                        style: const TextStyle(color: Colors.white54, fontSize: AuvyTokens.fontXs),
                       ),
                     ],
                   ),
@@ -525,6 +583,9 @@ class _PlaybackToggles extends ConsumerWidget {
           ],
         ),
       ),
+      // The headset rows are the phones': a computer has no headset connect,
+      // headset-started play or earbud bounce for them to act on.
+      if (!DesktopPlatform.isComputer) ...[
       const _SectionDivider(),
       _ToggleRow(
         icon: Icons.headset_rounded,
@@ -535,16 +596,16 @@ class _PlaybackToggles extends ConsumerWidget {
             "Never on top of another app, and never after you close Auvy",
         value: s.autoConnect,
         onChanged: (val) => notifier.setAutoPlayOnConnect(val),
+        unavailableReason: DesktopPlatform.isComputer ? DesktopPlatform.notYet : null,
       ),
       const _SectionDivider(),
       const _ExternalPlayRow(),
       const _SectionDivider(),
       const _EarbudBounceRow(),
-    ]);  // Lyric size, centring, romanisation and share-line count MOVED to
-      // Appearance. They are all about how lyrics LOOK and read, which is the
-      // same kind of decision as the accent colour and the slider style — and
-      // they were sitting in a Playback section next to headset behaviour, which
-      // is where you look for what the app DOES.
+      ],
+    ]);  // Lyric size, centring, romanisation and share-line count are in
+      // Appearance: they are about how lyrics look and read, alongside the
+      // accent colour and the slider style.
   }
 }
 
@@ -642,19 +703,19 @@ class LyricShareLinesRowState extends ConsumerState<LyricShareLinesRow> {
                 Text("Lyric lines per share",
                     style: TextStyle(
                         color: Colors.white,
-                        fontSize: 14.5,
+                        fontSize: AuvyTokens.fontMd,
                         fontWeight: FontWeight.w600)),
                 SizedBox(height: 2),
                 Text("Most you can select when sharing lyrics",
-                    style: TextStyle(color: Colors.white60, fontSize: 11.5)),
+                    style: TextStyle(color: Colors.white60, fontSize: AuvyTokens.fontXs)),
               ],
             ),
           ),
           Text('$value',
               style: TextStyle(
                   color: themeColor,
-                  fontSize: 15,
-                  fontWeight: FontWeight.w800)),
+                  fontSize: AuvyTokens.fontLg,
+                  fontWeight: FontWeight.w600)),
         ]),
         Slider(
           value: value.toDouble(),
@@ -704,19 +765,19 @@ class LyricTextScaleRowState extends ConsumerState<LyricTextScaleRow> {
                 Text("Lyrics size",
                     style: TextStyle(
                         color: Colors.white,
-                        fontSize: 14.5,
+                        fontSize: AuvyTokens.fontMd,
                         fontWeight: FontWeight.w600)),
                 SizedBox(height: 2),
                 Text("Type size on the player's lyrics view",
-                    style: TextStyle(color: Colors.white60, fontSize: 11.5)),
+                    style: TextStyle(color: Colors.white60, fontSize: AuvyTokens.fontXs)),
               ],
             ),
           ),
           Text('${(value * 100).round()}%',
               style: TextStyle(
                   color: themeColor,
-                  fontSize: 15,
-                  fontWeight: FontWeight.w800)),
+                  fontSize: AuvyTokens.fontLg,
+                  fontWeight: FontWeight.w600)),
         ]),
         Slider(
           value: value,
@@ -766,6 +827,25 @@ class _ActivityLogRowState extends ConsumerState<_ActivityLogRow> {
     if (_bytes < 1024) return '$_bytes B recorded';
     if (_bytes < 1024 * 1024) return '${(_bytes / 1024).toStringAsFixed(0)} KB recorded';
     return '${(_bytes / (1024 * 1024)).toStringAsFixed(1)} MB recorded';
+  }
+
+  /// See [SpeedProbe]. Uses the player's own setSpeed, so its state follows
+  /// the steps, and returns to the speed it started at.
+  Future<void> _runSpeedProbe() async {
+    final notifier = ref.read(playerProvider.notifier);
+    final restore = ref.read(playerProvider).speed;
+    final accent = ref.read(themeProvider);
+    final run = SpeedProbe.run(notifier.setSpeed, restore);
+    setState(() {});
+    AnimatedToast.show(context,
+        text: 'Speed probe running for about 35 s',
+        icon: Icons.speed_rounded,
+        color: accent);
+    final result = await run;
+    if (!mounted) return;
+    setState(() {});
+    AnimatedToast.show(context,
+        text: 'Speed probe: $result', icon: Icons.speed_rounded, color: accent);
   }
 
   Future<void> _export() async {
@@ -824,7 +904,7 @@ class _ActivityLogRowState extends ConsumerState<_ActivityLogRow> {
               children: [
                 TextButton.icon(
                   onPressed: _busy ? null : _export,
-                  icon: const Icon(Icons.save_alt_rounded, size: 17),
+                  icon: const Icon(Icons.save_alt_rounded, size: 16),
                   label: Text(_busy ? 'Saving…' : 'Export'),
                   style: TextButton.styleFrom(foregroundColor: accent),
                 ),
@@ -844,11 +924,25 @@ class _ActivityLogRowState extends ConsumerState<_ActivityLogRow> {
                               icon: Icons.delete_outline_rounded,
                               color: accent);
                         },
-                  icon: const Icon(Icons.delete_outline_rounded, size: 17),
+                  icon: const Icon(Icons.delete_outline_rounded, size: 16),
                   label: const Text('Delete'),
                   style: TextButton.styleFrom(foregroundColor: Colors.white54),
                 ),
               ],
+            ),
+          ),
+        // Diagnostic builds only (see SpeedProbe).
+        if (SpeedProbe.available && Platform.isAndroid)
+          Padding(
+            padding: const EdgeInsets.only(left: 56, right: 16, bottom: 10),
+            child: Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton.icon(
+                onPressed: SpeedProbe.running ? null : _runSpeedProbe,
+                icon: const Icon(Icons.speed_rounded, size: 16),
+                label: Text(SpeedProbe.running ? 'Probing… (35 s)' : 'Speed probe'),
+                style: TextButton.styleFrom(foregroundColor: accent),
+              ),
             ),
           ),
       ],
@@ -886,12 +980,13 @@ class _ExternalPlayRowState extends ConsumerState<_ExternalPlayRow> {
         await ListeningPolicy.setAllowExternalPlayStart(v);
         if (mounted) setState(() {});
       },
+      unavailableReason: DesktopPlatform.isComputer ? DesktopPlatform.notYet : null,
     );
   }
 }
 
 /// Ignores the play some earbuds send by themselves a few seconds after a pause
-/// (Galaxy Buds going into the case or back in). Backed by
+/// (earbuds going into the case or back in). Backed by
 /// [ListeningPolicy.ignoreEarbudBounce]; see AuvyAudioHandler.isEarbudBounce.
 class _EarbudBounceRow extends ConsumerStatefulWidget {
   const _EarbudBounceRow();
@@ -907,13 +1002,14 @@ class _EarbudBounceRowState extends ConsumerState<_EarbudBounceRow> {
       tint: const Color(0xFF80DEEA),
       title: "Ignore earbud play after a pause",
       subtitle: "Some earbuds start music by themselves a few seconds after "
-          "pausing, when one goes into its case. Off if you re-tap an earbud "
-          "to resume straight after it paused",
+          "pausing, when one goes into its case. A quick press always plays, "
+          "and headphones you press again are remembered as pressed",
       value: ListeningPolicy.ignoreEarbudBounce,
       onChanged: (v) async {
         await ListeningPolicy.setIgnoreEarbudBounce(v);
         if (mounted) setState(() {});
       },
+      unavailableReason: DesktopPlatform.isComputer ? DesktopPlatform.notYet : null,
     );
   }
 }
@@ -954,7 +1050,7 @@ class _ScrobbleRowState extends ConsumerState<_ScrobbleRow> {
       builder: (ctx) => AlertDialog(
         // Surface/shape/typography come from ThemeData.dialogTheme. See main.dart.
         title: const Text('ListenBrainz token',
-            style: TextStyle(color: Colors.white, fontSize: 17)),
+            style: TextStyle(color: Colors.white, fontSize: AuvyTokens.fontXl)),
         content: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -963,7 +1059,7 @@ class _ScrobbleRowState extends ConsumerState<_ScrobbleRow> {
               'Scrobble what you play to your own ListenBrainz history. '
               'Find your token at listenbrainz.org → Settings.',
               style: TextStyle(
-                  color: Colors.white.withOpacity(0.72), fontSize: 12.5),
+                  color: Colors.white.withOpacity(0.72), fontSize: AuvyTokens.fontSm),
             ),
             const SizedBox(height: 14),
             TextField(
@@ -972,7 +1068,7 @@ class _ScrobbleRowState extends ConsumerState<_ScrobbleRow> {
               // One opaque line, pasted rather than typed. `done` dismisses;
               // there is no newline to want here.
               textInputAction: TextInputAction.done,
-              style: const TextStyle(color: Colors.white, fontSize: 14),
+              style: const TextStyle(color: Colors.white, fontSize: AuvyTokens.fontMd),
               decoration: InputDecoration(
                 hintText: 'Paste token',
                 hintStyle: TextStyle(color: Colors.white.withOpacity(0.55)),
@@ -1062,7 +1158,7 @@ class _ListeningPolicyBlockState extends ConsumerState<_ListeningPolicyBlock> {
   /// Region chooser. Returns the ISO code, '' for "follow the device", or null
   /// when dismissed without choosing.
   Future<String?> _pickRegion(BuildContext context) async {
-    return showModalBottomSheet<String>(
+    return showAdaptiveSheet<String>(
       context: context,
       backgroundColor: AppColors.modalPanel,
       isScrollControlled: true,
@@ -1082,8 +1178,8 @@ class _ListeningPolicyBlockState extends ConsumerState<_ListeningPolicyBlock> {
                   Text('Content region',
                       style: TextStyle(
                           color: Colors.white,
-                          fontSize: 17,
-                          fontWeight: FontWeight.w800)),
+                          fontSize: AuvyTokens.fontXl,
+                          fontWeight: FontWeight.w600)),
                 ]),
               ),
               const Padding(
@@ -1091,7 +1187,7 @@ class _ListeningPolicyBlockState extends ConsumerState<_ListeningPolicyBlock> {
                 child: Text(
                     'Charts, new releases and search ranking come from this '
                     'country.',
-                    style: TextStyle(color: Colors.white60, fontSize: 12.5)),
+                    style: TextStyle(color: Colors.white60, fontSize: AuvyTokens.fontSm)),
               ),
               Flexible(
                 child: ListView.builder(
@@ -1106,9 +1202,9 @@ class _ListeningPolicyBlockState extends ConsumerState<_ListeningPolicyBlock> {
                       title: Text(label,
                           style: TextStyle(
                               color: selected ? Colors.white : Colors.white70,
-                              fontSize: 14.5,
+                              fontSize: AuvyTokens.fontMd,
                               fontWeight: selected
-                                  ? FontWeight.w800
+                                  ? FontWeight.w600
                                   : FontWeight.w500)),
                       trailing: selected
                           ? Icon(Icons.check_rounded,
@@ -1161,14 +1257,14 @@ class _ListeningPolicyBlockState extends ConsumerState<_ListeningPolicyBlock> {
                 const Text("Content region",
                     style: TextStyle(
                         color: Colors.white,
-                        fontSize: 14.5,
+                        fontSize: AuvyTokens.fontMd,
                         fontWeight: FontWeight.w600)),
                 const SizedBox(height: 2),
                 Text(
                     ListeningPolicy.contentCountry.isEmpty
                         ? "Following your device (${ListeningPolicy.effectiveCountry})"
                         : "Charts and releases from ${ListeningPolicy.contentCountry}",
-                    style: const TextStyle(color: Colors.white60, fontSize: 12)),
+                    style: const TextStyle(color: Colors.white60, fontSize: AuvyTokens.fontXs)),
               ],
             ),
           ),
@@ -1182,7 +1278,7 @@ class _ListeningPolicyBlockState extends ConsumerState<_ListeningPolicyBlock> {
               if (mounted) setState(() {});
             },
             child: Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
               decoration: BoxDecoration(
                 color: Colors.white.withOpacity(0.08),
                 borderRadius: BorderRadius.circular(11),
@@ -1193,23 +1289,11 @@ class _ListeningPolicyBlockState extends ConsumerState<_ListeningPolicyBlock> {
                       : ListeningPolicy.contentCountry,
                   style: const TextStyle(
                       color: Colors.white,
-                      fontSize: 12,
-                      fontWeight: FontWeight.w800)),
+                      fontSize: AuvyTokens.fontXs,
+                      fontWeight: FontWeight.w600)),
             ),
           ),
         ]),
-      ),
-      const _SectionDivider(),
-      _ToggleRow(
-        icon: Icons.volume_off_rounded,
-        tint: const Color(0xFFCE93D8),
-        title: "Pause when muted",
-        subtitle: "Stop playback when volume reaches zero",
-        value: ListeningPolicy.pauseOnMute,
-        onChanged: (v) async {
-          await ListeningPolicy.setPauseOnMute(v);
-          if (mounted) setState(() {});
-        },
       ),
       const _SectionDivider(),
       _ToggleRow(
@@ -1239,11 +1323,11 @@ class _ListeningPolicyBlockState extends ConsumerState<_ListeningPolicyBlock> {
                 Text("Open on",
                     style: TextStyle(
                         color: Colors.white,
-                        fontSize: 14.5,
+                        fontSize: AuvyTokens.fontMd,
                         fontWeight: FontWeight.w600)),
                 SizedBox(height: 2),
                 Text("Which tab Auvy starts on",
-                    style: TextStyle(color: Colors.white60, fontSize: 12)),
+                    style: TextStyle(color: Colors.white60, fontSize: AuvyTokens.fontXs)),
               ],
             ),
           ),
@@ -1269,8 +1353,8 @@ class _ListeningPolicyBlockState extends ConsumerState<_ListeningPolicyBlock> {
                           color: ListeningPolicy.defaultOpenTab == entry.$1
                               ? Colors.black
                               : Colors.white60,
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.w800)),
+                          fontSize: AuvyTokens.fontXs,
+                          fontWeight: FontWeight.w600)),
                 ),
               ),
             ),
@@ -1293,14 +1377,14 @@ class _ListeningPolicyBlockState extends ConsumerState<_ListeningPolicyBlock> {
                   const Text("Counts As A Play",
                       style: TextStyle(
                           color: Colors.white,
-                          fontSize: 15,
+                          fontSize: AuvyTokens.fontLg,
                           fontWeight: FontWeight.w600)),
                   const SizedBox(height: 2),
                   Text(
                     "After ${seconds}s or ${(percent * 100).round()}% of the track "
                     "— whichever is first",
                     style: TextStyle(
-                        color: Colors.white.withOpacity(0.72), fontSize: 12),
+                        color: Colors.white.withOpacity(0.72), fontSize: AuvyTokens.fontXs),
                   ),
                 ],
               ),
@@ -1375,7 +1459,7 @@ class _AudioQualityBlock extends ConsumerWidget {
                 style: TextStyle(
                     color: Colors.white,
                     fontWeight: FontWeight.w600,
-                    fontSize: 14.5)),
+                    fontSize: AuvyTokens.fontMd)),
           ]),
           const SizedBox(height: 14),
           Container(
@@ -1388,7 +1472,7 @@ class _AudioQualityBlock extends ConsumerWidget {
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Icon(Icons.auto_awesome_rounded, color: themeColor, size: 19),
+                Icon(Icons.auto_awesome_rounded, color: themeColor, size: 20),
                 const SizedBox(width: 12),
                 Expanded(
                   child: Column(
@@ -1399,23 +1483,28 @@ class _AudioQualityBlock extends ConsumerWidget {
                           const Text("Automatic",
                               style: TextStyle(
                                 color: Colors.white,
-                                fontWeight: FontWeight.w700,
-                                fontSize: 13.5,
+                                fontWeight: FontWeight.w600,
+                                fontSize: AuvyTokens.fontMd,
                               )),
-                          const Spacer(),
-                          Text(label,
-                              style: TextStyle(
-                                color: themeColor,
-                                fontWeight: FontWeight.w700,
-                                fontSize: 12.5,
-                              )),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(label,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                textAlign: TextAlign.right,
+                                style: TextStyle(
+                                  color: themeColor,
+                                  fontWeight: FontWeight.w600,
+                                  fontSize: AuvyTokens.fontSm,
+                                )),
+                          ),
                         ],
                       ),
                       const SizedBox(height: 4),
                       Text(detail,
                           style: TextStyle(
                               color: Colors.white.withOpacity(0.72),
-                              fontSize: 11,
+                              fontSize: AuvyTokens.fontXs,
                               height: 1.35)),
                     ],
                   ),
@@ -1428,7 +1517,7 @@ class _AudioQualityBlock extends ConsumerWidget {
             "Quality now follows your measured connection speed, so there is "
             "nothing to choose. To cap data use deliberately, turn on Data Saver.",
             style: TextStyle(
-                color: Colors.white.withOpacity(0.66), fontSize: 11, height: 1.35),
+                color: Colors.white.withOpacity(0.66), fontSize: AuvyTokens.fontXs, height: 1.35),
           ),
         ],
       ),
@@ -1485,7 +1574,7 @@ class SliderStyleBlock extends ConsumerWidget {
             const SizedBox(width: 12),
             const Text("Player Slider Style",
                 style: TextStyle(
-                    color: Colors.white, fontWeight: FontWeight.w600, fontSize: 14.5)),
+                    color: Colors.white, fontWeight: FontWeight.w600, fontSize: AuvyTokens.fontMd)),
           ]),
           const SizedBox(height: 14),
 
@@ -1498,12 +1587,7 @@ class SliderStyleBlock extends ConsumerWidget {
               border: Border.all(color: Colors.white.withOpacity(0.06)),
             ),
             child: Column(children: [
-              Text("LIVE PREVIEW",
-                  style: TextStyle(
-                      color: Colors.white.withOpacity(0.55),
-                      fontSize: 9,
-                      letterSpacing: 2.0,
-                      fontWeight: FontWeight.w800)),
+              const Text('Live preview', style: AuvyTokens.caption),
               const SizedBox(height: 14),
               _SliderPreviewAnimator(style: currentStyle, themeColor: themeColor),
             ]),
@@ -1549,12 +1633,13 @@ class SliderStyleBlock extends ConsumerWidget {
                       ),
                       const SizedBox(width: 8),
                       Text(
-                        style.name.toUpperCase(),
-                        style: TextStyle(
-                          color: isSelected ? themeColor : Colors.white70,
-                          fontWeight: isSelected ? FontWeight.w800 : FontWeight.w500,
-                          fontSize: 10.5,
-                          letterSpacing: 1.0,
+                        // Sentence case: "Elastic", not "ELASTIC".
+                        style.name.isEmpty
+                            ? style.name
+                            : style.name[0].toUpperCase() + style.name.substring(1),
+                        style: AuvyTokens.caption.copyWith(
+                          color: isSelected ? themeColor : AuvyTokens.textSecondary,
+                          fontWeight: isSelected ? FontWeight.w600 : FontWeight.w500,
                         ),
                       ),
                     ],
@@ -1594,14 +1679,14 @@ class _DataSaverBlock extends ConsumerWidget {
                   children: [
                     const Text("Data Saver",
                         style: TextStyle(
-                            color: Colors.white, fontWeight: FontWeight.w600, fontSize: 14.5)),
+                            color: Colors.white, fontWeight: FontWeight.w600, fontSize: AuvyTokens.fontMd)),
                     const SizedBox(height: 2),
                     Text(
                       connectivity.isOffline
                           ? "No internet connection"
                           : "Connected via ${connectivity.isWifi ? 'WiFi' : 'Mobile Data'}",
                       style: TextStyle(
-                          color: Colors.white.withOpacity(0.66), fontSize: 11.5),
+                          color: Colors.white.withOpacity(0.66), fontSize: AuvyTokens.fontXs),
                     ),
                   ],
                 ),
@@ -1684,7 +1769,7 @@ class _UsageBlockState extends ConsumerState<_UsageBlock> {
             const Expanded(
               child: Text("Session Data Usage",
                   style: TextStyle(
-                      color: Colors.white, fontWeight: FontWeight.w600, fontSize: 14.5)),
+                      color: Colors.white, fontWeight: FontWeight.w600, fontSize: AuvyTokens.fontMd)),
             ),
             TextButton(
               onPressed: () {
@@ -1697,7 +1782,7 @@ class _UsageBlockState extends ConsumerState<_UsageBlock> {
                 padding: const EdgeInsets.symmetric(horizontal: 10),
                 minimumSize: const Size(0, 32),
               ),
-              child: const Text("Reset", style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700)),
+              child: const Text("Reset", style: TextStyle(fontSize: AuvyTokens.fontXs, fontWeight: FontWeight.w600)),
             ),
           ]),
           const SizedBox(height: 10),
@@ -1715,7 +1800,7 @@ class _UsageBlockState extends ConsumerState<_UsageBlock> {
             "Covers, lyrics and metadata. Music streaming is handled by the "
             "system player and is not included here.",
             style: TextStyle(
-                color: Colors.white.withOpacity(0.45), fontSize: 10.5, height: 1.35),
+                color: Colors.white.withOpacity(0.45), fontSize: AuvyTokens.fontXxs, height: 1.35),
           ),
         ],
       ),
@@ -1751,7 +1836,7 @@ class _CacheBlock extends ConsumerWidget {
             const SizedBox(width: 12),
             const Text("Storage & Cache",
                 style: TextStyle(
-                    color: Colors.white, fontWeight: FontWeight.w600, fontSize: 14.5)),
+                    color: Colors.white, fontWeight: FontWeight.w600, fontSize: AuvyTokens.fontMd)),
           ]),
           const SizedBox(height: 12),
           _RowStat("Cached Tracks", "${stats['cachedTracks']}"),
@@ -1761,7 +1846,7 @@ class _CacheBlock extends ConsumerWidget {
           Text("Cache Size Limit",
               style: TextStyle(
                   color: Colors.white.withOpacity(0.75),
-                  fontSize: 12.5,
+                  fontSize: AuvyTokens.fontSm,
                   fontWeight: FontWeight.w600)),
           SliderTheme(
             data: SliderTheme.of(context).copyWith(
@@ -1794,7 +1879,7 @@ class _CacheBlock extends ConsumerWidget {
                 "Can't go below the ${cachedFloorMB} MB already cached — "
                 "clear the cache to free it",
                 style: TextStyle(
-                    color: Colors.white.withOpacity(0.66), fontSize: 11.5),
+                    color: Colors.white.withOpacity(0.66), fontSize: AuvyTokens.fontXs),
               ),
             ),
           const SizedBox(height: 8),
@@ -1861,11 +1946,11 @@ class _PillButton extends StatelessWidget {
         child: Row(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            Icon(icon, color: Colors.white70, size: 17),
-            const SizedBox(width: 7),
+            Icon(icon, color: Colors.white70, size: 16),
+            const SizedBox(width: 8),
             Text(label,
                 style: const TextStyle(
-                    color: Colors.white, fontSize: 12.5, fontWeight: FontWeight.w600)),
+                    color: Colors.white, fontSize: AuvyTokens.fontSm, fontWeight: FontWeight.w600)),
           ],
         ),
       ),
@@ -1890,7 +1975,7 @@ class _AccountBlock extends ConsumerWidget {
           const _IconChip(icon: Icons.person_off_rounded, tint: Color(0xFFB0BEC5)),
           const SizedBox(width: 12),
           Text("No accounts connected.",
-              style: TextStyle(color: Colors.white.withOpacity(0.72), fontSize: 13)),
+              style: TextStyle(color: Colors.white.withOpacity(0.72), fontSize: AuvyTokens.fontSm)),
         ]),
       );
     }
@@ -1906,14 +1991,14 @@ class _AccountBlock extends ConsumerWidget {
             const Expanded(
               child: Text("Primary Display Profile",
                   style: TextStyle(
-                      color: Colors.white, fontWeight: FontWeight.w600, fontSize: 14.5)),
+                      color: Colors.white, fontWeight: FontWeight.w600, fontSize: AuvyTokens.fontMd)),
             ),
           ]),
           const SizedBox(height: 4),
           Padding(
             padding: const EdgeInsets.only(left: 46),
             child: Text("Choose which profile to show as your main avatar and name.",
-                style: TextStyle(color: Colors.white.withOpacity(0.66), fontSize: 11.5)),
+                style: TextStyle(color: Colors.white.withOpacity(0.66), fontSize: AuvyTokens.fontXs)),
           ),
           const SizedBox(height: 14),
 
@@ -1964,12 +2049,7 @@ class _AccountBlock extends ConsumerWidget {
           // Connect / disconnect actions.
           Align(
             alignment: Alignment.centerLeft,
-            child: Text("CONNECTIONS",
-                style: TextStyle(
-                    color: Colors.white.withOpacity(0.66),
-                    fontSize: 10.5,
-                    fontWeight: FontWeight.w900,
-                    letterSpacing: 1.4)),
+            child: const Text('Connections', style: AuvyTokens.sectionLabel),
           ),
           const SizedBox(height: 10),
           // Import the signed-in account's YouTube Music playlists. This lived on
@@ -1988,7 +2068,7 @@ class _AccountBlock extends ConsumerWidget {
                       .importAllAccountPlaylists();
                   AnimatedToast.message(count > 0
                       ? 'Imported $count YouTube Music playlist'
-                          '${count == 1 ? '' : 's'} ✓'
+                          '${count == 1 ? '' : 's'}'
                       : 'Nothing imported — is your YT Music library empty?');
                 },
                 icon: const Icon(Icons.sync_rounded, size: 18),
@@ -2023,8 +2103,8 @@ class _AccountBlock extends ConsumerWidget {
                   const Text("Danger Zone",
                       style: TextStyle(
                           color: Colors.redAccent,
-                          fontWeight: FontWeight.w700,
-                          fontSize: 13)),
+                          fontWeight: FontWeight.w600,
+                          fontSize: AuvyTokens.fontSm)),
                   const Spacer(),
                   const InfoHint(
                     title: 'Deleting your account',
@@ -2079,7 +2159,7 @@ class _AccountBlock extends ConsumerWidget {
           "sign in again with the same account, you'll start over from scratch.\n\n"
           "The sign-in record Auvy's service keeps (your account and its devices) "
           "is erased when you ask the person who approved your account.",
-          style: TextStyle(color: Colors.white70, fontSize: 13, height: 1.4),
+          style: TextStyle(color: Colors.white70, fontSize: AuvyTokens.fontSm, height: 1.4),
         ),
         actions: [
           TextButton(
@@ -2114,7 +2194,7 @@ class _AccountBlock extends ConsumerWidget {
               );
             },
             child: const Text("Delete",
-                style: TextStyle(color: Colors.redAccent, fontWeight: FontWeight.bold)),
+                style: TextStyle(color: Colors.redAccent, fontWeight: FontWeight.w600)),
           ),
         ],
       ),
@@ -2148,7 +2228,7 @@ class _ProfileOption extends StatelessWidget {
       },
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 180),
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
         decoration: BoxDecoration(
           color: isSelected ? themeColor.withOpacity(0.14) : Colors.white.withOpacity(0.04),
           borderRadius: BorderRadius.circular(14),
@@ -2157,7 +2237,7 @@ class _ProfileOption extends StatelessWidget {
         ),
         child: Row(
           children: [
-            Icon(icon, color: isSelected ? themeColor : Colors.white54, size: 19),
+            Icon(icon, color: isSelected ? themeColor : Colors.white54, size: 20),
             const SizedBox(width: 12),
             Expanded(
               child: Column(
@@ -2166,16 +2246,16 @@ class _ProfileOption extends StatelessWidget {
                   Text(label,
                       style: TextStyle(
                         color: isSelected ? Colors.white : Colors.white70,
-                        fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
-                        fontSize: 13.5,
+                        fontWeight: isSelected ? FontWeight.w600 : FontWeight.w500,
+                        fontSize: AuvyTokens.fontMd,
                       )),
                   Text(username,
                       style:
-                          TextStyle(color: Colors.white.withOpacity(0.66), fontSize: 11)),
+                          TextStyle(color: Colors.white.withOpacity(0.66), fontSize: AuvyTokens.fontXs)),
                 ],
               ),
             ),
-            if (isSelected) Icon(Icons.check_circle_rounded, color: themeColor, size: 19),
+            if (isSelected) Icon(Icons.check_circle_rounded, color: themeColor, size: 20),
           ],
         ),
       ),
@@ -2193,12 +2273,12 @@ class _RowStat extends StatelessWidget {
     return Row(
       mainAxisAlignment: MainAxisAlignment.spaceBetween,
       children: [
-        Text(label, style: TextStyle(color: Colors.white.withOpacity(0.78), fontSize: 13)),
+        Text(label, style: TextStyle(color: Colors.white.withOpacity(0.78), fontSize: AuvyTokens.fontSm)),
         Text(value,
             style: const TextStyle(
                 color: Colors.white,
-                fontWeight: FontWeight.w700,
-                fontSize: 13,
+                fontWeight: FontWeight.w600,
+                fontSize: AuvyTokens.fontSm,
                 fontFamily: 'monospace')),
       ],
     );
@@ -2246,14 +2326,14 @@ class _EqBandSliderState extends ConsumerState<EqBandSlider> {
                 widget.label,
                 style: TextStyle(
                     color: isEqEnabled ? Colors.white.withOpacity(0.75) : Colors.grey,
-                    fontSize: 12.5),
+                    fontSize: AuvyTokens.fontSm),
               ),
               Text(
                 '${(currentValue > 0 ? '+' : '')}${currentValue.toStringAsFixed(1)} dB',
                 style: TextStyle(
                   color: isEqEnabled ? themeColor : Colors.grey,
-                  fontWeight: FontWeight.bold,
-                  fontSize: 12.5,
+                  fontWeight: FontWeight.w600,
+                  fontSize: AuvyTokens.fontSm,
                 ),
               ),
             ],
@@ -2270,6 +2350,7 @@ class _EqBandSliderState extends ConsumerState<EqBandSlider> {
             max: 12.0,
             divisions: 24, // Snaps to 1dB increments
             value: currentValue,
+            label: '${currentValue > 0 ? '+' : ''}${currentValue.round()} dB',
             activeColor: themeColor,
             inactiveColor: Colors.white.withOpacity(0.12),
             // Only enable the slider if the master EQ switch is ON
@@ -2339,7 +2420,7 @@ class _DataSaverOption extends StatelessWidget {
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 180),
         margin: const EdgeInsets.only(bottom: 8),
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 11),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
         decoration: BoxDecoration(
           color: isSelected ? themeColor.withOpacity(0.14) : Colors.white.withOpacity(0.04),
           borderRadius: BorderRadius.circular(14),
@@ -2348,7 +2429,7 @@ class _DataSaverOption extends StatelessWidget {
         ),
         child: Row(
           children: [
-            Icon(icon, color: isSelected ? themeColor : Colors.white54, size: 19),
+            Icon(icon, color: isSelected ? themeColor : Colors.white54, size: 20),
             const SizedBox(width: 12),
             Expanded(
               child: Column(
@@ -2358,18 +2439,18 @@ class _DataSaverOption extends StatelessWidget {
                     label,
                     style: TextStyle(
                       color: isSelected ? Colors.white : Colors.white70,
-                      fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
-                      fontSize: 13.5,
+                      fontWeight: isSelected ? FontWeight.w600 : FontWeight.w500,
+                      fontSize: AuvyTokens.fontMd,
                     ),
                   ),
                   Text(
                     subtitle,
-                    style: TextStyle(color: Colors.white.withOpacity(0.66), fontSize: 11),
+                    style: TextStyle(color: Colors.white.withOpacity(0.66), fontSize: AuvyTokens.fontXs),
                   ),
                 ],
               ),
             ),
-            if (isSelected) Icon(Icons.check_circle_rounded, color: themeColor, size: 19),
+            if (isSelected) Icon(Icons.check_circle_rounded, color: themeColor, size: 20),
           ],
         ),
       ),
@@ -2393,8 +2474,27 @@ class _SliderPreviewAnimatorState extends State<_SliderPreviewAnimator>
   @override
   void initState() {
     super.initState();
-    _controller = AnimationController(vsync: this, duration: const Duration(seconds: 4))
-      ..repeat();
+    _controller = AnimationController(vsync: this, duration: const Duration(seconds: 4));
+    _play();
+  }
+
+  /// Two sweeps, then it rests part-way: a preview that never stopped
+  /// would redraw the screen every frame for as long as Settings is open.
+  /// Picking another style plays it again.
+  void _play() {
+    _controller.repeat(count: 2).then((_) {
+      // A last part-sweep, so it rests part-way along like a playing song.
+      if (!mounted) return;
+      _controller
+        ..value = 0
+        ..animateTo(0.62, duration: const Duration(milliseconds: 2480));
+    }, onError: (_) {});
+  }
+
+  @override
+  void didUpdateWidget(_SliderPreviewAnimator old) {
+    super.didUpdateWidget(old);
+    if (old.style != widget.style) _play();
   }
 
   @override
@@ -2405,8 +2505,8 @@ class _SliderPreviewAnimatorState extends State<_SliderPreviewAnimator>
 
   @override
   Widget build(BuildContext context) {
-    // RepaintBoundary: the preview animates continuously while Settings is
-    // open — contain its repaints to just this slider.
+    // RepaintBoundary: contains the preview's repaints to the slider while
+    // it plays.
     return RepaintBoundary(
       child: AnimatedBuilder(
         animation: _controller,
@@ -2561,14 +2661,14 @@ class _CloudBackupStatusRowState extends ConsumerState<_CloudBackupStatusRow> {
                       style: TextStyle(
                           color: failed ? Colors.redAccent : Colors.white,
                           fontWeight: FontWeight.w600,
-                          fontSize: 13.5)),
+                          fontSize: AuvyTokens.fontMd)),
                   const SizedBox(height: 2),
                   Text(
                     subtitle,
                     maxLines: 3,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                        color: Colors.white.withOpacity(0.66), fontSize: 11.5),
+                        color: Colors.white.withOpacity(0.66), fontSize: AuvyTokens.fontXs),
                   ),
                 ],
               ),
@@ -2649,7 +2749,7 @@ class _LibraryExportRowState extends ConsumerState<_LibraryExportRow> {
     final files = await LibraryExportService.instance.findBackups();
     if (!mounted) return;
     setState(() => _busy = false);
-    final chosen = await showModalBottomSheet<File>(
+    final chosen = await showAdaptiveSheet<File>(
       context: context,
       backgroundColor: AppColors.modalPanel,
       shape: const RoundedRectangleBorder(
@@ -2665,8 +2765,8 @@ class _LibraryExportRowState extends ConsumerState<_LibraryExportRow> {
                 child: Text('Restore from a file',
                     style: TextStyle(
                         color: Colors.white,
-                        fontSize: 16,
-                        fontWeight: FontWeight.w800)),
+                        fontSize: AuvyTokens.fontLg,
+                        fontWeight: FontWeight.w600)),
               ),
             ),
             Padding(
@@ -2677,7 +2777,7 @@ class _LibraryExportRowState extends ConsumerState<_LibraryExportRow> {
                     'Auvy backups, other players’ backups (Metrolist and the '
                     'apps it shares a format with) and Spotify data exports.',
                     style: TextStyle(
-                        color: Colors.white.withOpacity(0.66), fontSize: 12)),
+                        color: Colors.white.withOpacity(0.66), fontSize: AuvyTokens.fontXs)),
               ),
             ),
             // First, not a fallback: without "all files access" the scanned list below only
@@ -2689,14 +2789,14 @@ class _LibraryExportRowState extends ConsumerState<_LibraryExportRow> {
               title: const Text('Choose a file…',
                   style: TextStyle(
                       color: Colors.white,
-                      fontSize: 13.5,
-                      fontWeight: FontWeight.w700)),
+                      fontSize: AuvyTokens.fontMd,
+                      fontWeight: FontWeight.w600)),
               subtitle: Text(
                   Platform.isIOS
                       ? 'Browse Files, iCloud Drive or another service'
                       : 'Browse the phone, Drive or an SD card',
                   style: TextStyle(
-                      color: Colors.white.withOpacity(0.55), fontSize: 11)),
+                      color: Colors.white.withOpacity(0.55), fontSize: AuvyTokens.fontXs)),
               onTap: () => Navigator.pop(ctx, _pickSentinel),
             ),
             Divider(height: 1, color: Colors.white.withOpacity(0.06)),
@@ -2707,7 +2807,7 @@ class _LibraryExportRowState extends ConsumerState<_LibraryExportRow> {
                     'No backups saved by Auvy on this phone yet. Use “Choose a '
                     'file…” for one from another app.',
                     style: TextStyle(
-                        color: Colors.white.withOpacity(0.5), fontSize: 11.5)),
+                        color: Colors.white.withOpacity(0.5), fontSize: AuvyTokens.fontXs)),
               ),
             Flexible(
               child: ListView.builder(
@@ -2738,7 +2838,7 @@ class _LibraryExportRowState extends ConsumerState<_LibraryExportRow> {
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
                             color: Colors.white,
-                            fontSize: 13.5,
+                            fontSize: AuvyTokens.fontMd,
                             fontWeight: FontWeight.w600)),
                     subtitle: Text(
                         '${_folderOf(f.path)}  ·  $size  ·  $when',
@@ -2746,7 +2846,7 @@ class _LibraryExportRowState extends ConsumerState<_LibraryExportRow> {
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
                             color: Colors.white.withOpacity(0.55),
-                            fontSize: 11)),
+                            fontSize: AuvyTokens.fontXs)),
                     onTap: () => Navigator.pop(ctx, f),
                   );
                 },
@@ -3022,7 +3122,7 @@ class _LibraryExportRowState extends ConsumerState<_LibraryExportRow> {
           'already have is replaced.',
       action: 'Import',
     );
-    if (ok != true || !mounted) return;
+    if (ok != true) return;
 
     final progress = ValueNotifier<String>('Starting…');
     showDialog<void>(
@@ -3040,7 +3140,7 @@ class _LibraryExportRowState extends ConsumerState<_LibraryExportRow> {
               child: ValueListenableBuilder<String>(
                 valueListenable: progress,
                 builder: (_, text, __) => Text(text,
-                    style: const TextStyle(color: Colors.white, fontSize: 13)),
+                    style: const TextStyle(color: Colors.white, fontSize: AuvyTokens.fontSm)),
               ),
             ),
           ],
@@ -3119,10 +3219,10 @@ class _LibraryExportRowState extends ConsumerState<_LibraryExportRow> {
         context: context,
         builder: (ctx) => AlertDialog(
           title: Text(title,
-              style: const TextStyle(color: Colors.white, fontSize: 16)),
+              style: const TextStyle(color: Colors.white, fontSize: AuvyTokens.fontLg)),
           content: Text(body,
               style: TextStyle(
-                  color: Colors.white.withOpacity(0.72), fontSize: 12.5)),
+                  color: Colors.white.withOpacity(0.72), fontSize: AuvyTokens.fontSm)),
           actions: [
             TextButton(
                 onPressed: () => Navigator.pop(ctx, false),
@@ -3151,7 +3251,7 @@ class _LibraryExportRowState extends ConsumerState<_LibraryExportRow> {
                     style: TextStyle(
                         color: Colors.white,
                         fontWeight: FontWeight.w600,
-                        fontSize: 13.5)),
+                        fontSize: AuvyTokens.fontMd)),
                 const SizedBox(height: 2),
                 Text(
                   _note ??
@@ -3161,7 +3261,7 @@ class _LibraryExportRowState extends ConsumerState<_LibraryExportRow> {
                   maxLines: 3,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
-                      color: Colors.white.withOpacity(0.66), fontSize: 11.5),
+                      color: Colors.white.withOpacity(0.66), fontSize: AuvyTokens.fontXs),
                 ),
               ],
             ),
@@ -3251,14 +3351,14 @@ class _UpdateCheckRowState extends ConsumerState<_UpdateCheckRow> {
                       style: TextStyle(
                           color: Colors.white,
                           fontWeight: FontWeight.w600,
-                          fontSize: 14.5)),
+                          fontSize: AuvyTokens.fontMd)),
                   const SizedBox(height: 2),
                   Text(
                     _checking
                         ? "Checking…"
                         : UpdateState.formatLastChecked(_lastChecked),
                     style: TextStyle(
-                        color: Colors.white.withOpacity(0.66), fontSize: 11.5),
+                        color: Colors.white.withOpacity(0.66), fontSize: AuvyTokens.fontXs),
                   ),
                 ],
               ),
@@ -3294,7 +3394,6 @@ class _UpdateTogglesBlock extends ConsumerStatefulWidget {
 
 class _UpdateTogglesBlockState extends ConsumerState<_UpdateTogglesBlock> {
   bool? _onLaunch;
-  bool? _announce;
   String _skipped = '';
 
   @override
@@ -3305,12 +3404,10 @@ class _UpdateTogglesBlockState extends ConsumerState<_UpdateTogglesBlock> {
 
   Future<void> _load() async {
     final a = await UpdateState.checkOnLaunch();
-    final b = await UpdateState.announceUpdates();
     final s = await UpdateState.skippedTag();
     if (mounted) {
       setState(() {
         _onLaunch = a;
-        _announce = b;
         _skipped = s;
       });
     }
@@ -3320,7 +3417,7 @@ class _UpdateTogglesBlockState extends ConsumerState<_UpdateTogglesBlock> {
   Widget build(BuildContext context) {
     // Nothing renders until both prefs are read, so the switches don't visibly flip
     // after appearing.
-    if (_onLaunch == null || _announce == null) {
+    if (_onLaunch == null) {
       return const SizedBox(height: 8);
     }
     return Column(
@@ -3335,18 +3432,9 @@ class _UpdateTogglesBlockState extends ConsumerState<_UpdateTogglesBlock> {
             setState(() => _onLaunch = v);
             await UpdateState.setCheckOnLaunch(v);
           },
-        ),
-        const _SectionDivider(),
-        _ToggleRow(
-          icon: Icons.notifications_active_outlined,
-          tint: const Color(0xFFFFCC80),
-          title: "Announce new versions",
-          subtitle: "Show a banner once per release — never repeated",
-          value: _announce!,
-          onChanged: (v) async {
-            setState(() => _announce = v);
-            await UpdateState.setAnnounceUpdates(v);
-          },
+          // Updates come to the phones and the Mac (see UpdaterService); Windows
+          // has its own installer.
+          unavailableReason: DesktopPlatform.isWindows ? "In-app updates are for the phone and Mac apps" : null,
         ),
         // Only shown when there IS something skipped — otherwise it's a dead row
         // explaining a state you're not in.
@@ -3375,32 +3463,25 @@ class _UpdateTogglesBlockState extends ConsumerState<_UpdateTogglesBlock> {
   }
 }
 
-/// Notifications for What's New: new releases and episodes from what the
-/// listener follows. The same switch as the bell on the What's New page.
+/// New release alerts are always on; this row shows only when the phone has
+/// notifications blocked for Auvy, and opens the way to allow them.
 class _WhatsNewAlertsRow extends ConsumerWidget {
   const _WhatsNewAlertsRow();
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final s = ref.watch(whatsNewProvider);
-    final blocked = s.notify == true && s.permission == 'denied';
-    return _ToggleRow(
-      icon: Icons.notifications_active_outlined,
+    if (DesktopPlatform.isComputer || s.permission != 'denied') return const SizedBox.shrink();
+    return Column(children: [
+      const _SectionDivider(),
+      _NavRow(
+      icon: Icons.notifications_off_outlined,
       tint: const Color(0xFF90CAF9),
-      title: "New release alerts",
-      subtitle: blocked
-          ? "Notifications are off for Auvy in your phone's settings. Tap to allow them."
-          : "When artists and podcasts you follow release something, even with Auvy closed",
-      value: s.notify == true && !blocked,
-      onChanged: (v) async {
-        final notifier = ref.read(whatsNewProvider.notifier);
-        if (v || blocked) {
-          await notifier.enableNotifications();
-        } else {
-          await notifier.disableNotifications();
-        }
-      },
-    );
+      title: "Release alerts are blocked",
+      subtitle: "Notifications are off for Auvy in your phone's settings. Tap to allow them.",
+      onTap: () => ref.read(whatsNewProvider.notifier).enableNotifications(),
+      ),
+    ]);
   }
 }
 
@@ -3453,10 +3534,107 @@ class AccountPage extends StatelessWidget {
   const AccountPage({super.key});
 
   @override
-  Widget build(BuildContext context) => const _SubSettingsPage(
-        title: 'Account & backup',
-        children: [_AccountBlock()],
-      );
+  Widget build(BuildContext context) => const _AccountFlowPage();
+}
+
+/// Account & backup on a phone, in Flow's settings groups: who is signed in,
+/// the backups, the devices, YouTube Music, and deleting the account.
+class _AccountFlowPage extends ConsumerWidget {
+  const _AccountFlowPage();
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final account = ref.watch(accountProvider);
+    final themeColor = ref.watch(themeProvider);
+    final scheme = AccentTones.of(themeColor).scheme;
+    Widget padded(Widget row) =>
+        Padding(padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12), child: row);
+
+    if (!account.isLoggedIn) {
+      return _SubSettingsPage(title: 'Account & backup', children: [
+        padded(Row(children: [
+          Icon(Icons.person_off_rounded, color: scheme.onSurfaceVariant),
+          const SizedBox(width: 16),
+          Text('No account connected', style: settingsTitleStyle(context)),
+        ])),
+      ]);
+    }
+    return _SubSettingsPage(
+      title: 'Account & backup',
+      // Who is signed in, above the groups.
+      header: Padding(
+        padding: const EdgeInsets.fromLTRB(8, 4, 8, 0),
+        child: Row(children: [
+          CircleAvatar(
+            radius: 28,
+            backgroundColor: scheme.secondaryContainer,
+            backgroundImage: account.avatarUrl != null ? NetworkImage(account.avatarUrl!) : null,
+            child: account.avatarUrl == null
+                ? Icon(Icons.person_rounded, color: scheme.onSecondaryContainer)
+                : null,
+          ),
+          const SizedBox(width: 16),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(account.displayName ?? 'Signed in',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(color: scheme.onSurface, fontSize: 20, fontWeight: FontWeight.w500)),
+                if (account.email != null)
+                  Text(account.email!,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 14)),
+              ],
+            ),
+          ),
+        ]),
+      ),
+      children: [
+        const SettingsGroupLabel('Backup'),
+        Column(children: [
+          padded(_CloudBackupStatusRow(themeColor: themeColor)),
+          const SettingsDivider(),
+          padded(_LibraryExportRow(themeColor: themeColor)),
+        ]),
+        if (account.youtube != null) ...[
+          const SettingsGroupLabel('Devices'),
+          _NavRow(
+            icon: Icons.devices_rounded,
+            tint: const Color(0xFFA5D6A7),
+            title: "Active devices",
+            subtitle: "See where you're signed in, and sign a device out",
+            onTap: () => Navigator.push(context, MainLayout.smoothRoute(const ActiveDevicesPage())),
+          ),
+          const SettingsGroupLabel('YouTube Music'),
+          SettingsActionRow(
+            icon: Icons.sync_rounded,
+            tint: scheme.primary,
+            title: 'Sync YouTube Music playlists',
+            subtitle: 'Bring in the playlists from your YouTube Music library',
+            onTap: () async {
+              AnimatedToast.message('Syncing YouTube Music library…');
+              final count = await ref.read(accountProvider.notifier).importAllAccountPlaylists();
+              AnimatedToast.message(count > 0
+                  ? 'Imported $count YouTube Music playlist${count == 1 ? '' : 's'}'
+                  : 'Nothing imported — is your YT Music library empty?');
+            },
+          ),
+        ],
+        const SettingsGroupLabel('Danger zone'),
+        SettingsActionRow(
+          icon: Icons.delete_forever_rounded,
+          tint: scheme.error,
+          title: 'Delete account',
+          subtitle: 'Removes your Auvy data from Auvy and this phone. Your Google account is not touched.',
+          destructive: true,
+          onTap: () => const _AccountBlock()._confirmDeleteAccount(context, ref, themeColor),
+        ),
+      ],
+    );
+  }
 }
 
 /// Compact Settings row for storage, showing live usage so the number you'd have
@@ -3657,11 +3835,11 @@ class _AppIconPickerRowState extends ConsumerState<_AppIconPickerRow> {
                       style: TextStyle(
                           color: Colors.white,
                           fontWeight: FontWeight.w600,
-                          fontSize: 14.5)),
+                          fontSize: AuvyTokens.fontMd)),
                   const SizedBox(height: 2),
                   Text("Change how Auvy looks on your home screen",
                       style: TextStyle(
-                          color: Colors.white.withOpacity(0.66), fontSize: 11.5)),
+                          color: Colors.white.withOpacity(0.66), fontSize: AuvyTokens.fontXs)),
                 ],
               ),
             ),
@@ -3692,21 +3870,21 @@ class _AppIconPickerRowState extends ConsumerState<_AppIconPickerRow> {
                               color: selected ? themeColor : Colors.white.withOpacity(0.10),
                               width: selected ? 2.2 : 1),
                         ),
-                        padding: const EdgeInsets.all(3),
+                        padding: const EdgeInsets.all(4),
                         child: ClipRRect(
                           borderRadius: BorderRadius.circular(11),
                           child: Image.asset(opt.asset,
                               fit: BoxFit.cover, filterQuality: FilterQuality.medium),
                         ),
                       ),
-                      const SizedBox(height: 5),
+                      const SizedBox(height: 4),
                       Text(opt.label,
                           style: TextStyle(
                               color: selected
                                   ? themeColor
                                   : Colors.white.withOpacity(0.66),
-                              fontSize: 10,
-                              fontWeight: selected ? FontWeight.w800 : FontWeight.w600)),
+                              fontSize: AuvyTokens.fontXxs,
+                              fontWeight: selected ? FontWeight.w600 : FontWeight.w600)),
                     ],
                   ),
                 );
@@ -3812,11 +3990,11 @@ class _StorageBreakdownBlockState extends ConsumerState<_StorageBreakdownBlock> 
                       style: TextStyle(
                           color: Colors.white,
                           fontWeight: FontWeight.w600,
-                          fontSize: 14.5)),
+                          fontSize: AuvyTokens.fontMd)),
                   const SizedBox(height: 2),
                   Text("${_mb(total)} total on this device",
                       style: TextStyle(
-                          color: Colors.white.withOpacity(0.66), fontSize: 11.5)),
+                          color: Colors.white.withOpacity(0.66), fontSize: AuvyTokens.fontXs)),
                 ],
               ),
             ),
@@ -3871,21 +4049,21 @@ class _StorageBreakdownBlockState extends ConsumerState<_StorageBreakdownBlock> 
                         Text(s.label,
                             style: const TextStyle(
                                 color: Colors.white,
-                                fontSize: 13,
+                                fontSize: AuvyTokens.fontSm,
                                 fontWeight: FontWeight.w600)),
                         const SizedBox(height: 1),
                         Text(s.detail,
                             style: TextStyle(
                                 color: Colors.white.withOpacity(0.66),
-                                fontSize: 10.5)),
+                                fontSize: AuvyTokens.fontXxs)),
                       ],
                     ),
                   ),
                   Text(_mb(s.bytes),
                       style: TextStyle(
                           color: Colors.white.withOpacity(0.72),
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w700)),
+                          fontSize: AuvyTokens.fontSm,
+                          fontWeight: FontWeight.w600)),
                 ],
               ),
             ),
@@ -3968,11 +4146,11 @@ class _DiscoveryBiasBlockState extends ConsumerState<_DiscoveryBiasBlock> {
                       style: TextStyle(
                           color: Colors.white,
                           fontWeight: FontWeight.w600,
-                          fontSize: 14.5)),
+                          fontSize: AuvyTokens.fontMd)),
                   const SizedBox(height: 2),
                   Text("How adventurous autoplay and radio should be",
                       style: TextStyle(
-                          color: Colors.white.withOpacity(0.66), fontSize: 11.5)),
+                          color: Colors.white.withOpacity(0.66), fontSize: AuvyTokens.fontXs)),
                 ],
               ),
             ),
@@ -3989,6 +4167,7 @@ class _DiscoveryBiasBlockState extends ConsumerState<_DiscoveryBiasBlock> {
               min: 0.0,
               max: 1.0,
               divisions: 10,
+              label: '${(_value * 100).round()}%',
               activeColor: themeColor,
               inactiveColor: Colors.white.withOpacity(0.12),
               // Written on release, not on every tick: each change is a disk
@@ -4002,8 +4181,8 @@ class _DiscoveryBiasBlockState extends ConsumerState<_DiscoveryBiasBlock> {
             child: Text(_label,
                 style: TextStyle(
                     color: themeColor,
-                    fontSize: 11.5,
-                    fontWeight: FontWeight.w700)),
+                    fontSize: AuvyTokens.fontXs,
+                    fontWeight: FontWeight.w600)),
           ),
         ],
       ),
@@ -4032,14 +4211,14 @@ class _ResetTasteRow extends ConsumerWidget {
           builder: (ctx) => AlertDialog(
         // Surface/shape/typography come from ThemeData.dialogTheme. See main.dart.
             title: const Text('Reset taste profile?',
-                style: TextStyle(color: Colors.white, fontSize: 17)),
+                style: TextStyle(color: Colors.white, fontSize: AuvyTokens.fontXl)),
             content: Text(
               'Auvy will forget the genres, artists and time-of-day patterns it '
               'has learned.\n\nYour playlists, downloads, liked songs, play counts, '
               'stats and hidden tracks are all kept — only the predictions are '
               'cleared.',
               style: TextStyle(
-                  color: Colors.white.withOpacity(0.78), fontSize: 13.5, height: 1.5),
+                  color: Colors.white.withOpacity(0.78), fontSize: AuvyTokens.fontMd, height: 1.5),
             ),
             actions: [
               TextButton(
@@ -4051,7 +4230,7 @@ class _ResetTasteRow extends ConsumerWidget {
                 onPressed: () => Navigator.pop(ctx, true),
                 child: Text('Reset',
                     style: TextStyle(
-                        color: themeColor, fontWeight: FontWeight.w800)),
+                        color: themeColor, fontWeight: FontWeight.w600)),
               ),
             ],
           ),

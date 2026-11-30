@@ -4,7 +4,11 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:auvy/presentation/widgets/undo_toast.dart';
 import 'package:auvy/providers/download_provider.dart'; 
 import 'package:flutter/foundation.dart' show kIsWeb;
+import 'package:flutter/gestures.dart' show kBackMouseButton;
 import 'package:flutter/material.dart';
+import 'package:auvy/presentation/desktop/desktop_popup.dart';
+import 'package:auvy/presentation/desktop/flow_desktop.dart';
+import 'package:auvy/presentation/theme/accent_tones.dart';
 import 'package:auvy/providers/account_provider.dart';
 import 'package:auvy/services/cloud_sync_service.dart';
 import 'package:auvy/logic/session_cookie_manager.dart';
@@ -12,7 +16,7 @@ import 'package:auvy/presentation/pages/login_gate_page.dart';
 import 'package:auvy/services/http_pool.dart';
 import 'package:auvy/providers/data_usage_provider.dart';
 import 'package:auvy/presentation/widgets/dynamic_background.dart';
-import 'package:auvy/presentation/widgets/hydrv_transitions.dart';
+import 'package:auvy/presentation/widgets/flow_motion.dart';
 import 'package:auvy/services/audio_capture_service.dart';
 import 'package:auvy/services/song_recognition_service.dart';
 import 'package:auvy/presentation/widgets/song_recognition_sheet.dart';
@@ -20,6 +24,10 @@ import 'package:auvy/presentation/widgets/content_menus.dart';
 import 'package:auvy/presentation/widgets/connection_banner.dart';
 import 'package:auvy/presentation/pages/album_page.dart';
 import 'package:auvy/presentation/pages/playlist_page.dart';
+import 'package:auvy/presentation/pages/artist_page.dart';
+import 'package:auvy/presentation/pages/podcast_page.dart' show PodcastShowPage;
+import 'package:auvy/presentation/pages/audiobooks_page.dart' show AudiobookDetailPage;
+import 'package:auvy/core/desktop/desktop_platform.dart';
 import 'package:auvy/providers/search_provider.dart';
 import 'package:flutter/services.dart';
 import 'package:audio_service/audio_service.dart';
@@ -52,45 +60,37 @@ import 'package:auvy/presentation/pages/alarm_ringing_page.dart';
 import 'package:auvy/providers/intelligence_provider.dart';
 import 'package:auvy/data/dummy_data.dart';
 import 'package:auvy/core/app_navigation.dart';
-import 'package:auvy/core/app_colors.dart';
 import 'package:auvy/logic/music_link.dart';
 import 'package:auvy/presentation/widgets/open_link_sheet.dart';
 import 'package:auvy/services/app_commands.dart';
+import 'package:auvy/presentation/desktop/desktop_shell.dart';
+import 'package:auvy/presentation/theme/auvy_tokens.dart';
 
 class MainLayout extends ConsumerStatefulWidget {
   const MainLayout({super.key});
 
   static GlobalKey<NavigatorState>? activeTabNavigator;
 
-  // Page transition: HYDRV's motion (see [HydrvTransition]) on the horizontal axis.
-  // The incoming page arrives from 8% to the right while fading in; the covered page
-  // drifts left to −4% while fading out. Everything moves one way, and the exit is
-  // quicker than the entrance.
+  // Page transition: Flow's (see [FlowPageMotion]). The new page fades in and
+  // slides the last 6 % in from the right on a no-bounce spring; the covered
+  // page fades out. A pop runs the reverse.
   //
-  // Horizontal because this is a push (you went deeper; back returns you), matching
-  // the platform back gesture. Arrivals in place keep the vertical rise: tab switches
-  // (see [HydrvIndexedSwitch]) and the now-playing sheet.
-  //
-  // The covered page fades fully to 0, so two pages are never both painted over the
-  // shared DynamicBackground.
-  static Route<T> smoothRoute<T>(Widget page, {String? name, bool opaque = false}) {
+  // Every page gets an opaque floor of the page colour, so the route is opaque:
+  // once a push settles, the pages underneath stop painting.
+  static Route<T> smoothRoute<T>(Widget page, {String? name, bool opaque = true}) {
     return PageRouteBuilder<T>(
-      settings: name != null ? RouteSettings(name: name) : null,
-      // Tab detail pages are non-opaque, compositing over the shared DynamicBackground so
-      // the backdrop stays continuous. A page pushed on the root navigator (e.g.
-      // Settings) has only MainLayout beneath, so it must be opaque, or the page below
-      // shows through once the transition settles.
+      // The page rides along as the arguments, so a navigator observer can
+      // tell what kind of page a route holds (see _SameKindReplaces).
+      settings: RouteSettings(name: name, arguments: _RoutePage(page)),
+      // Opaque: FlowPageMotion paints the page colour under every page.
       opaque: opaque,
       pageBuilder: (context, animation, secondaryAnimation) => _RootEdgeSwipeBack(child: page),
-      // HYDRV's durations, verbatim: 180ms in, 160ms out. The reverse of a push
-      // is a pop, so `reverseTransitionDuration` gets the exit timing.
-      transitionDuration: HydrvMotion.enterDuration,
-      reverseTransitionDuration: HydrvMotion.exitDuration,
+      transitionDuration: FlowMotion.duration,
+      reverseTransitionDuration: FlowMotion.duration,
       transitionsBuilder: (context, animation, secondaryAnimation, child) =>
-          HydrvTransition(
+          FlowPageMotion(
         animation: animation,
         secondaryAnimation: secondaryAnimation,
-        axis: Axis.horizontal,
         child: child,
       ),
     );
@@ -101,7 +101,7 @@ class MainLayout extends ConsumerStatefulWidget {
 }
 
 class _MainLayoutState extends ConsumerState<MainLayout>
-    with WidgetsBindingObserver {
+    with WidgetsBindingObserver, SingleTickerProviderStateMixin {
   // Which tab the app opens on.
   //
   // This initializer is a BEST GUESS, not the truth: `_initBackgroundServices()`
@@ -109,6 +109,51 @@ class _MainLayoutState extends ConsumerState<MainLayout>
   // boot this can be read before prefs have loaded and fall back to Home. The
   // authoritative apply happens in initState. See `_applyDefaultTab`.
   int _selectedIndex = ListeningPolicy.defaultOpenTab;
+
+  /// How far the tab bar has slid down out of sight, in pixels (0 shown).
+  /// It follows the page's scroll as Flow's does (Material's "exit always"
+  /// bottom bar): down and out with the content while scrolling down, back up
+  /// on the way up, settling shown or hidden when the scroll stops. The pages
+  /// never resize for it (the bar slides over them), so a scroll never lays a
+  /// page out again. The mini player moves with it.
+  late final AnimationController _nav = AnimationController.unbounded(vsync: this);
+
+  /// How far the bar can travel: its own height and the system inset.
+  double _navTravel = 64;
+
+  bool _onScroll(ScrollNotification n) {
+    if (n.metrics.axis != Axis.vertical || DesktopShell.computer(context)) return false;
+    if (n is ScrollUpdateNotification) {
+      final delta = n.scrollDelta ?? 0;
+      final m = n.metrics;
+      // Back at the top: the bar is always shown there.
+      if (m.pixels <= m.minScrollExtent) {
+        _showNav();
+        return false;
+      }
+      // A bounce past either end moves nothing.
+      if (m.pixels > m.maxScrollExtent) return false;
+      if (delta != 0) {
+        if (_nav.isAnimating) _nav.stop();
+        _nav.value = (_nav.value + delta).clamp(0.0, _navTravel);
+      }
+    } else if (n is ScrollEndNotification) {
+      // Settle the nearer way, as Material's snap does.
+      final v = _nav.value;
+      if (v > 0 && v < _navTravel) {
+        _nav.animateTo(v > _navTravel / 2 ? _navTravel : 0,
+            duration: const Duration(milliseconds: 220), curve: Curves.easeOutCubic);
+      }
+    }
+    return false;
+  }
+
+  /// The bar back in full: at the top of a page, on a tab tap, when a page
+  /// opens or closes (Flow brings it back on every route change).
+  void _showNav() {
+    if (_nav.value == 0 && !_nav.isAnimating) return;
+    _nav.animateTo(0, duration: const Duration(milliseconds: 260), curve: Curves.easeOutCubic);
+  }
 
   /// Set once the user taps a tab themselves, so a late-arriving preference can
   /// never yank them off the tab they just chose.
@@ -168,6 +213,7 @@ class _MainLayoutState extends ConsumerState<MainLayout>
     // See PerformanceMonitor.contextProbe. Registered here because this shell outlives
     // every page; cheap (three in-memory reads every 30 s, only when sampling is on).
     PerformanceMonitor.instance.contextProbe = _describeForPerf;
+    PerformanceMonitor.instance.whereProbe = _whereForPerf;
     _applyDefaultTab();
     _notificationSubscription = AudioService.notificationClicked.listen((clicked) {
       if (clicked) {
@@ -238,6 +284,7 @@ class _MainLayoutState extends ConsumerState<MainLayout>
 
   @override
   void dispose() {
+    _nav.dispose();
     WidgetsBinding.instance.removeObserver(this);
     // Static callbacks, so they must not outlive this State.
     if (WhatsNewNotifier.onOpenRequested == _maybeOpenWhatsNew) {
@@ -251,6 +298,7 @@ class _MainLayoutState extends ConsumerState<MainLayout>
     // The monitor is a singleton and outlives this State, so a probe left
     // behind would `ref.read` a disposed container on its next tick.
     PerformanceMonitor.instance.contextProbe = null;
+    PerformanceMonitor.instance.whereProbe = null;
     super.dispose();
   }
 
@@ -265,6 +313,33 @@ class _MainLayoutState extends ConsumerState<MainLayout>
   /// Listen Together field that says "none" on every line for two days is the
   /// same fault as a warning that fires on a normal event — it trains the
   /// reader to skip the column. What is absent is not happening.
+  /// The screen showing, for PerformanceMonitor.whereProbe: a page over the
+  /// tabs (the player, say) when there is one, else the tab and the page open
+  /// in it.
+  String _whereForPerf() {
+    if (!mounted) return '?';
+    String? top(NavigatorState? nav) {
+      if (nav == null) return null;
+      Route<dynamic>? route;
+      nav.popUntil((r) {
+        route = r;
+        return true;
+      });
+      final r = route;
+      if (r == null || r.isFirst) return null;
+      final page = r.settings.arguments;
+      if (page is Widget) return page.runtimeType.toString();
+      return r.settings.name ?? r.runtimeType.toString();
+    }
+
+    final over = top(Navigator.maybeOf(context, rootNavigator: true));
+    if (over != null) return over;
+    const tabs = ['home', 'search', 'library'];
+    final tab = _selectedIndex < tabs.length ? tabs[_selectedIndex] : 'tab$_selectedIndex';
+    final inTab = top(_navigatorKeys[_selectedIndex]?.currentState);
+    return inTab == null ? tab : '$tab/$inTab';
+  }
+
   String _describeForPerf() {
     final p = ref.read(playerProvider);
     final parts = <String>[];
@@ -469,8 +544,47 @@ class _MainLayoutState extends ConsumerState<MainLayout>
       case 'openNowPlaying':
         _openNowPlayingSource();
         return null;
+      case 'confirmCommand':
+        // Playback asked for from outside Auvy (see AppCommands): runs only
+        // once the listener says so.
+        final command = (args['name'] ?? '').toString();
+        final raw = args['args'];
+        final commandArgs =
+            raw is Map ? raw.map((k, v) => MapEntry(k.toString(), v)) : <String, dynamic>{};
+        if (command.isEmpty || !await _confirmOutsideCommand(command, commandArgs)) return null;
+        return AppCommands.run(command, commandArgs);
     }
     return null;
+  }
+
+  Future<bool> _confirmOutsideCommand(String name, Map<String, dynamic> args) async {
+    if (!mounted) return false;
+    HapticService.selection();
+    final play = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Play in Auvy?', style: AuvyTokens.sheetTitle),
+        content: Text(
+          'Another app or a link asked Auvy to ${AppCommands.describe(name, args)}.',
+          style: AuvyTokens.message,
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Not now', style: AuvyTokens.textAction),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Play',
+                style: TextStyle(
+                    color: AuvyTokens.textPrimary,
+                    fontSize: AuvyTokens.fontMd,
+                    fontWeight: FontWeight.w600)),
+          ),
+        ],
+      ),
+    );
+    return play == true;
   }
 
   /// The copy already offered (or declined), so one link is offered once.
@@ -840,6 +954,7 @@ class _MainLayoutState extends ConsumerState<MainLayout>
   static const Duration _retapReloadWindow = Duration(seconds: 2);
 
   void _onItemTapped(int index) {
+    _showNav();
     if (index == _selectedIndex) {
       // Tapping the ALREADY-SELECTED tab, in escalating order:
       //   1. inside a sub-page  → pop back to the tab's root
@@ -877,6 +992,33 @@ class _MainLayoutState extends ConsumerState<MainLayout>
     }
     _lastTabRetapAt = null;
     _userChoseTab = true; // a late "Open on" apply must not override this
+    if (DesktopPlatform.isComputer) {
+      // Settings opens inside whichever desktop tab was active; switching tabs
+      // pops any Settings stack from both the departing and target tabs so
+      // clicking Home/Search/Library always shows that tab instead of a stale
+      // Settings screen.
+      for (final tabIdx in [_selectedIndex, index]) {
+        final nav = _navigatorKeys[tabIdx]?.currentState;
+        if (nav == null || !nav.canPop()) continue;
+        bool hasSettings = false;
+        nav.popUntil((route) {
+          if (route.settings.name == 'settings') hasSettings = true;
+          return true;
+        });
+        if (hasSettings) {
+          var poppedSettings = false;
+          nav.popUntil((route) {
+            if (poppedSettings || route.isFirst) return true;
+            if (route.settings.name == 'settings') {
+              poppedSettings = true;
+              return false;
+            }
+            return false;
+          });
+        }
+      }
+    }
+    PerformanceMonitor.instance.markMotion('tab $_selectedIndex>$index', FlowMotion.duration);
     setState(() => _selectedIndex = index);
   }
 
@@ -884,6 +1026,10 @@ class _MainLayoutState extends ConsumerState<MainLayout>
   Widget _buildTabNavigator(int index, Widget rootPage) {
     return Navigator(
       key: _navigatorKeys[index],
+      observers: [
+        if (DesktopPlatform.isComputer) _SameKindReplaces(),
+        MotionProbeObserver(const ['home', 'search', 'library'][index]),
+      ],
       onGenerateRoute: (settings) => MainLayout.smoothRoute(rootPage,
       ),
     );
@@ -918,6 +1064,16 @@ class _MainLayoutState extends ConsumerState<MainLayout>
   /// The one back implementation, shared by Android's system back and iOS's edge
   /// swipe, so there's a single tested traversal.
   void _handleBack() {
+        // A computer: what is open above the pages closes first (a menu or a
+        // popup whose focus stayed on the pages), then the queue pane, then
+        // the tab's own pages.
+        if (DesktopShell.computer(context)) {
+          if (AppNavigation.backAboveThePages()) return;
+          if (desktopPane.value != null) {
+            desktopPane.value = null;
+            return;
+          }
+        }
 
         // 1) Inside the current tab: step back one page, retracing the path within this
         //    tab.
@@ -963,11 +1119,16 @@ class _MainLayoutState extends ConsumerState<MainLayout>
   @override
   Widget build(BuildContext context) {
     MainLayout.activeTabNavigator = _navigatorKeys[_selectedIndex];
-    
+    // A computer: the same Flow layout with the rail at the side (below).
+    final computer = DesktopShell.computer(context);
+
     final themeColor = ref.watch(themeProvider); 
     final double keyboardHeight = MediaQuery.of(context).viewInsets.bottom;
     final bool isKeyboardOpen = keyboardHeight > 0;
-    final navBarHeight = 70.0 + MediaQuery.of(context).padding.bottom;
+    // Flow's short navigation bar: 64 tall, then the system inset.
+    final navBarGap = AuvyNavBar.bottomGap(MediaQuery.of(context).padding.bottom);
+    final navBarHeight = computer ? 0.0 : AuvyNavBar.barHeight + navBarGap;
+    _navTravel = navBarHeight;
     final totalBottomHeight = navBarHeight;
     final hasSong = ref.watch(playerProvider.select((p) => p.currentSong != null));
     final miniPlayerVisible = ref.watch(playerProvider.select((p) => p.miniPlayerVisible));
@@ -984,11 +1145,18 @@ class _MainLayoutState extends ConsumerState<MainLayout>
         child: Scaffold(
           backgroundColor: Colors.transparent,
           resizeToAvoidBottomInset: false, 
-          body: Stack(
+          body: _computerChrome(computer, Stack(
             children: [
               // 1. Content / Pages (Bottom Layer)
-              Positioned.fill(
-                bottom: isKeyboardOpen ? keyboardHeight : totalBottomHeight,
+              Positioned(
+                left: 0,
+                right: 0,
+                top: 0,
+                // A phone's pages run under the bar, which slides over them;
+                // the computer keeps its own layout.
+                bottom: isKeyboardOpen
+                    ? keyboardHeight
+                    : MediaQuery.of(context).padding.bottom,
                 // Swallow the tab navigators' NavigationNotifications so they never reach the
                 // framework's system-back dispatcher. Each inner Navigator reports "can't handle
                 // pop" at its root, which under Android 13+ predictive back would tell the OS the
@@ -996,14 +1164,26 @@ class _MainLayoutState extends ConsumerState<MainLayout>
                 // the app. The root PopScope (canPop: false) handles back and forwards pops to the
                 // active tab.
                 child: NotificationListener<NavigationNotification>(
-                  onNotification: (_) => true,
-                  // Tab switches use HYDRV's fragment transition (its original use: moving between
-                  // bottom-nav destinations). The IndexedStack underneath keeps every tab's
+                  // A page opened or closed: the bar comes back (after this
+                  // frame, since the notice can arrive during a build).
+                  onNotification: (_) {
+                    WidgetsBinding.instance.addPostFrameCallback((_) {
+                      if (mounted) _showNav();
+                    });
+                    return true;
+                  },
+                  // Tab switches: Flow's page motion, coming from the side the new
+                  // tab sits on (see [TabMotionStack]; up or down on the computer,
+                  // whose tabs are a column). Every tab stays mounted, keeping its
                   // navigator stack and scroll position.
-                  child: HydrvIndexedSwitch(
-                    index: _selectedIndex,
-                    child: IndexedStack(
+                  child: NotificationListener<ScrollNotification>(
+                    onNotification: _onScroll,
+                    child: TabMotionStack(
                       index: _selectedIndex,
+                      background: ref.watch(pureBlackProvider)
+                          ? Colors.black
+                          : AccentTones.of(themeColor).page,
+                      axis: computer ? Axis.vertical : Axis.horizontal,
                       children: [
                         _buildTabNavigator(0, const HomePage()),
                         _buildTabNavigator(1, const SearchPage()),
@@ -1062,7 +1242,7 @@ class _MainLayoutState extends ConsumerState<MainLayout>
                                             downloadState.collectionKind.isEmpty
                                                 ? 'Downloading ${downloadState.currentItemName}'
                                                 : 'Downloading ${downloadState.collectionKind.toLowerCase()} · ${downloadState.currentItemName}',
-                                            style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.bold),
+                                            style: AuvyTokens.rowTitle,
                                             maxLines: 1,
                                             overflow: TextOverflow.ellipsis,
                                           ),
@@ -1079,7 +1259,7 @@ class _MainLayoutState extends ConsumerState<MainLayout>
                                                     ? 'Preparing ${downloadState.downloadedTracks} of ${downloadState.totalTracks}…'
                                                     : 'Preparing…')
                                                 : '${downloadState.downloadedTracks} of ${downloadState.totalTracks} tracks saved',
-                                            style: TextStyle(color: Colors.white.withOpacity(0.78), fontSize: 11, fontWeight: FontWeight.w500),
+                                            style: TextStyle(color: Colors.white.withOpacity(0.78), fontSize: AuvyTokens.fontXs, fontWeight: FontWeight.w500),
                                           ),
                                         ],
                                       ),
@@ -1108,7 +1288,6 @@ class _MainLayoutState extends ConsumerState<MainLayout>
                                         decoration: BoxDecoration(
                                           color: themeColor,
                                           borderRadius: const BorderRadius.vertical(bottom: Radius.circular(12)),
-                                          boxShadow: [BoxShadow(color: themeColor.withOpacity(0.5), blurRadius: 8)],
                                         ),
                                       ),
                                     );
@@ -1123,49 +1302,59 @@ class _MainLayoutState extends ConsumerState<MainLayout>
                 },
               ),
 
-              // 3. NavBar with gradient
-              if (!isKeyboardOpen)
+              // 3. NavBar with gradient, sliding away while the page scrolls down.
+              if (!isKeyboardOpen && !computer)
                 Align(
                   alignment: Alignment.bottomCenter,
-                  child: Stack(
-                    children: [
-                      // Gradient Shadow
-                      Positioned.fill(
-                        child: IgnorePointer(
-                          child: Container(
-                            decoration: BoxDecoration(
-                              gradient: LinearGradient(
-                                begin: Alignment.topCenter,
-                                end: Alignment.bottomCenter,
-                                colors: [AppColors.matteBlack.withOpacity(0.0), AppColors.matteBlack],
-                                stops: const [0.0, 0.4],
+                  child: AnimatedBuilder(
+                          animation: _nav,
+                          builder: (context, child) => Transform.translate(
+                              offset: Offset(0, _nav.value.clamp(0.0, _navTravel)), child: child),
+                          child: RepaintBoundary(
+                            // The glass capsule floats over the pages; a soft
+                            // fade of the page colour under it keeps its
+                            // labels readable over whatever scrolls past.
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                gradient: LinearGradient(
+                                  begin: Alignment.topCenter,
+                                  end: Alignment.bottomCenter,
+                                  colors: [
+                                    (ref.watch(pureBlackProvider)
+                                            ? Colors.black
+                                            : AccentTones.of(themeColor).page)
+                                        .withValues(alpha: 0.0),
+                                    (ref.watch(pureBlackProvider)
+                                            ? Colors.black
+                                            : AccentTones.of(themeColor).page)
+                                        .withValues(alpha: 0.85),
+                                  ],
+                                ),
+                              ),
+                              child: Padding(
+                                padding: EdgeInsets.only(bottom: navBarGap),
+                                child: AuvyNavBar(currentIndex: _selectedIndex, onTap: _onItemTapped),
                               ),
                             ),
                           ),
                         ),
-                      ),
-                      // Tappable Nav Bar
-                      SafeArea(
-                        top: false,
-                        child: Padding(
-                          padding: const EdgeInsets.only(top: 24.0),
-                          child: AuvyNavBar(
-                            currentIndex: _selectedIndex,
-                            onTap: _onItemTapped,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
                 ),
 
               // 4. MiniPlayer — TOPMOST (moved down here so it renders above sub-page Scaffolds)
-              if (hasSong)
+              // (A computer docks the player bar along the bottom instead.)
+              if (hasSong && !computer)
                 Positioned(
-                  left: 0, 
-                  right: 0, 
-                  bottom: totalBottomHeight + 10, 
-                  child: AnimatedSwitcher(
+                  left: 0,
+                  right: 0,
+                  bottom: totalBottomHeight + 10,
+                  child: AnimatedBuilder(
+                    animation: _nav,
+                    // Down as far as the bar's own height, so it rests just
+                    // above the system inset while the bar is away.
+                    builder: (context, child) => Transform.translate(
+                        offset: Offset(0, _nav.value.clamp(0.0, navBarHeight - navBarGap)),
+                        child: child),
+                    child: AnimatedSwitcher(
                     duration: const Duration(milliseconds: 400),
                     transitionBuilder: (Widget child, Animation<double> animation) {
                       return FadeTransition(
@@ -1183,6 +1372,7 @@ class _MainLayoutState extends ConsumerState<MainLayout>
                       ? const MiniPlayer(key: ValueKey('active_miniplayer'))
                       : const SizedBox.shrink(),
                   ),
+                  ),
                 ),
 
               // The connection banner sits ABOVE the mini player: it is a
@@ -1197,10 +1387,79 @@ class _MainLayoutState extends ConsumerState<MainLayout>
               ),
 
             ],
-          ),
+          )),
         ),
       )
     ));
+  }
+
+  /// On a computer, Flow's look in a desktop's arrangement around [content]
+  /// (see flow_desktop.dart): the sidebar, the search bar over the pages, the
+  /// side pane beside them, the player bar along the bottom; and the
+  /// computer's keys (Esc and the mouse's back button go back, Ctrl+F
+  /// searches, the media keys play). On a phone, [content] as it is.
+  /// Search on a computer: the Search tab, its field focused.
+  void _desktopSearch() {
+    _onItemTapped(1);
+    WidgetsBinding.instance.addPostFrameCallback((_) => SearchPage.requestFocus());
+  }
+
+  Widget _computerChrome(bool computer, Widget content) {
+    if (!computer) return content;
+    // Menus open beside the click that asked for them.
+    DesktopPointer.listen();
+    return Listener(
+      onPointerDown: (event) {
+        // Something open above the pages takes the mouse's back button
+        // itself (see _ComputerBack in main.dart); this is the pages' own.
+        if (event.buttons & kBackMouseButton != 0 && !(AppNavigation.rootKey.currentState?.canPop() ?? false)) {
+          _handleBack();
+        }
+      },
+      child: CallbackShortcuts(
+        bindings: {
+          const SingleActivator(LogicalKeyboardKey.escape): _handleBack,
+          DesktopShell.cmd(LogicalKeyboardKey.slash): () =>
+              showKeyboardShortcuts(context),
+        },
+        child: DesktopShell.keyboard(
+          ref,
+          onSearch: _desktopSearch,
+          child: Column(
+            children: [
+              Expanded(
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    FlowDesktopSidebar(currentIndex: _selectedIndex, onTab: _onItemTapped),
+                    // The pages see the room they really have: beside the
+                    // sidebar and, when it is open, the side pane. A page that
+                    // sizes itself from the screen otherwise laid out for the
+                    // whole window and ran on under the pane.
+                    Expanded(
+                      child: LayoutBuilder(
+                        builder: (context, box) => MediaQuery(
+                          data: MediaQuery.of(context).copyWith(size: Size(box.maxWidth, box.maxHeight)),
+                          child: content,
+                        ),
+                      ),
+                    ),
+                    ValueListenableBuilder<DesktopPane?>(
+                      valueListenable: desktopPane,
+                      builder: (context, pane, _) =>
+                          pane == null || MediaQuery.sizeOf(context).width < roomyWidth
+                              ? const SizedBox.shrink()
+                              : FlowDesktopSidePane(pane: pane),
+                    ),
+                  ],
+                ),
+              ),
+              const FlowDesktopPlayerBar(),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 }
 
@@ -1216,7 +1475,10 @@ class _RootEdgeSwipeBack extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (kIsWeb || !Platform.isIOS) return child;
+    // Off the iPhone this wraps nothing, except that the computer layout gives
+    // each page its width here (see DesktopShell.fitPage), since every page
+    // passes through this one route.
+    if (kIsWeb || !Platform.isIOS) return DesktopShell.fitPage(context, child);
     final nav = Navigator.maybeOf(context);
     final root = Navigator.maybeOf(context, rootNavigator: true);
     if (nav == null || !identical(nav, root)) return child;
@@ -1240,3 +1502,69 @@ class _RootEdgeSwipeBack extends StatelessWidget {
   }
 }
 
+
+/// The page a route was built for (MainLayout.smoothRoute).
+class _RoutePage {
+  const _RoutePage(this.page);
+  final Widget page;
+
+  /// The screen's name, for MotionProbeObserver's log lines.
+  @override
+  String toString() => page.runtimeType.toString();
+}
+
+/// The computer layout's rule for detail pages: one opened directly from a
+/// page of the same kind (a playlist from a playlist, an album from an album,
+/// an artist from an artist, a show from a show, a book from a book) takes
+/// that page's place instead of stacking on it. Opening playlists one after
+/// another from the sidebar, Back then returns to wherever the first one was
+/// opened from rather than through each playlist in turn.
+///
+/// The page beneath is removed once the new one has finished coming in, so the
+/// transition still plays over it.
+class _SameKindReplaces extends NavigatorObserver {
+  static const Set<Type> _kinds = {
+    PlaylistPage,
+    AlbumPage,
+    ArtistPage,
+    PodcastShowPage,
+    AudiobookDetailPage,
+  };
+
+  static Type? _kindOf(Route<dynamic>? route) {
+    final arguments = route?.settings.arguments;
+    if (arguments is! _RoutePage) return null;
+    final type = arguments.page.runtimeType;
+    return _kinds.contains(type) ? type : null;
+  }
+
+  @override
+  void didPush(Route<dynamic> route, Route<dynamic>? previousRoute) {
+    final kind = _kindOf(route);
+    if (kind == null || previousRoute == null || _kindOf(previousRoute) != kind) return;
+    // Never the navigator's first page: there must stay something to return to.
+    if (previousRoute.isFirst) return;
+    final nav = navigator;
+    void removeBelow() {
+      if (nav != null && nav.mounted && previousRoute.isActive && route.isActive) {
+        nav.removeRoute(previousRoute);
+      }
+    }
+
+    final animation = route is TransitionRoute ? route.animation : null;
+    if (animation == null || animation.isCompleted) {
+      WidgetsBinding.instance.addPostFrameCallback((_) => removeBelow());
+      return;
+    }
+    late final AnimationStatusListener listener;
+    listener = (status) {
+      if (status == AnimationStatus.completed) {
+        animation.removeStatusListener(listener);
+        removeBelow();
+      } else if (status == AnimationStatus.dismissed) {
+        animation.removeStatusListener(listener);
+      }
+    };
+    animation.addStatusListener(listener);
+  }
+}

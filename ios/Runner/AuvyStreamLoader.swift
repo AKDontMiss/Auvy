@@ -1,5 +1,22 @@
 import AVFoundation
+import CryptoKit
 import Foundation
+
+/// The file-name stem for a song id. Ids also arrive from outside (a Listen
+/// Together guest's track, an imported backup), and one like `../../x` would put
+/// a file outside the cache folder. A plain id (letters, digits, `_`, `-`, as
+/// every YouTube id is) is used as it is, so fetched files keep their names;
+/// anything else becomes `h_` and the first 32 hex digits of its SHA-256 (the
+/// same rule as safe_file_stem.dart and TrackFetcher.kt).
+func auvySafeFileStem(_ id: String) -> String {
+    let allowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
+    let scalars = id.unicodeScalars
+    if !scalars.isEmpty && scalars.count <= 64 && scalars.allSatisfy({ allowed.contains($0) }) {
+        return id
+    }
+    let hex = SHA256.hash(data: Data(id.utf8)).map { String(format: "%02x", $0) }.joined()
+    return "h_" + String(hex.prefix(32))
+}
 
 /// Audio bytes downloaded over the network in this process, for Settings →
 /// Storage & data.
@@ -46,6 +63,8 @@ protocol AuvyStreamResolving: AnyObject {
     func note(_ message: String)
     /// Whether this file URL is currently being played or buffered by the player.
     func isURLInUse(_ url: URL) -> Bool
+    /// Snapshot of all standardized file URLs currently held by the player.
+    func inUseURLs() -> Set<URL>
 }
 
 /// Fetches stream audio from googlevideo, whose URLs can expire underneath it.
@@ -65,6 +84,31 @@ final class AuvyStreamLoader: NSObject {
     private static let minChunk: Int64 = 256 * 1024
     /// The opening bid on a healthy network.
     private static let maxChunk: Int64 = 1024 * 1024
+    /// Tracks over ~20 minutes stream directly instead of blocking on a full download.
+    static let longBytes: Int64 = 24 * 1024 * 1024
+
+    /// Video IDs discovered to exceed [longBytes], remembered so replays stream immediately.
+    private var longIds: Set<String> = []
+
+    func isLong(_ videoId: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        return longIds.contains(videoId)
+    }
+
+    private func markLong(_ videoId: String) {
+        lock.lock()
+        if longIds.count > 64 { longIds.removeAll() }
+        longIds.insert(videoId)
+        lock.unlock()
+    }
+
+    /// True if the URL carries an `expire=` parameter that has already elapsed (or is within 10s).
+    private static func isUrlExpired(_ url: URL) -> Bool {
+        guard let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let expStr = comps.queryItems?.first(where: { $0.name == "expire" })?.value,
+              let exp = TimeInterval(expStr) else { return false }
+        return Date().timeIntervalSince1970 + 10 >= exp
+    }
 
     /// Largest chunk proven to work on this egress path this session.
     ///
@@ -183,8 +227,12 @@ final class AuvyStreamLoader: NSObject {
     /// Blocking is deliberate and matches the design on both sides: this runs on the loader's
     /// own concurrent queue, never the main thread, and the player's loader is meant
     /// to block while bytes are on the way.
-    private func syncGet(url: URL, range: (Int64, Int64), userAgent: String?)
+    private func syncGet(url: URL, range: (Int64, Int64), userAgent: String?,
+                         cancelled: () -> Bool = { false })
         -> (Data?, URLResponse?, Error?) {
+        if cancelled() {
+            return (nil, nil, NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled))
+        }
         var request = URLRequest(url: url)
         request.setValue("bytes=\(range.0)-\(range.1)", forHTTPHeaderField: "Range")
         // googlevideo 403s when the UA does not match the client that produced the URL.
@@ -199,7 +247,13 @@ final class AuvyStreamLoader: NSObject {
             semaphore.signal()
         }
         task.resume()
-        semaphore.wait()
+        while semaphore.wait(timeout: .now() + 0.1) == .timedOut {
+            if cancelled() {
+                task.cancel()
+                _ = semaphore.wait(timeout: .now() + 1.0)
+                return (nil, nil, NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled))
+            }
+        }
         let elapsed = ProcessInfo.processInfo.systemUptime - started
         // out = (data, response, error) — the closure's `error` is out of scope here.
         if out.2 == nil, let bytes = out.0?.count, bytes > 0, elapsed > 0.001 {
@@ -248,16 +302,22 @@ final class AuvyStreamLoader: NSObject {
         queue.async { [weak self] in
             guard let self = self else { completion(nil); return }
             var src = source
-            if src.contentLength <= 0, let actual = self.probeTotalLength(src) {
+            if src.contentLength <= 0, let actual = self.probeTotalLength(src, cancelled: cancelled) {
                 src = AuvyStreamSource(url: src.url, userAgent: src.userAgent, contentLength: actual)
             }
             guard src.contentLength > 0 else { completion(nil); return }
+            if src.contentLength > AuvyStreamLoader.longBytes {
+                self.markLong(videoId)
+                AuvyPlayer.log("fetch: \(videoId) is \(src.contentLength / (1024 * 1024))MB, too long to fetch first; streaming it")
+                completion(nil)
+                return
+            }
 
             // Named by id AND length so a different encode is a different file.
             let dir = FileManager.default.temporaryDirectory
                 .appendingPathComponent("auvy-tracks", isDirectory: true)
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            let target = dir.appendingPathComponent("\(videoId)-\(src.contentLength).m4a")
+            var target = dir.appendingPathComponent("\(auvySafeFileStem(videoId))-\(src.contentLength).m4a")
 
             if let size = (try? FileManager.default.attributesOfItem(atPath: target.path)[.size]) as? Int,
                Int64(size) == src.contentLength {
@@ -270,50 +330,112 @@ final class AuvyStreamLoader: NSObject {
             }
 
             self.evictCacheIfNeeded(in: dir, keeping: target)
-            FileManager.default.createFile(atPath: target.path, contents: nil)
-            guard let handle = try? FileHandle(forWritingTo: target) else { completion(nil); return }
-            defer { try? handle.close() }
+            // Write into a unique temporary file, repair in place, and rename atomically
+            // into target so concurrent skip-away-and-back downloads never clobber each
+            // other and readers/promoters never observe a partial or unrepaired MP4.
+            let tmp = dir.appendingPathComponent(".\(auvySafeFileStem(videoId))-\(UUID().uuidString).tmp")
+            FileManager.default.createFile(atPath: tmp.path, contents: nil)
+            guard let handle = try? FileHandle(forWritingTo: tmp) else {
+                try? FileManager.default.removeItem(at: tmp)
+                completion(nil)
+                return
+            }
+            var handleClosed = false
+            func cleanupTmp() {
+                if !handleClosed {
+                    try? handle.close()
+                    handleClosed = true
+                }
+                try? FileManager.default.removeItem(at: tmp)
+            }
 
             var offset: Int64 = 0
             var attempts = 0
             let started = ProcessInfo.processInfo.systemUptime
             while offset < src.contentLength {
                 if cancelled() {
-                    try? FileManager.default.removeItem(at: target)
+                    cleanupTmp()
                     completion(nil)
                     return
                 }
                 let want = min(self.currentChunk(), src.contentLength - offset)
-                switch self.fetchChunkForDownload(src: src, offset: offset, length: want) {
+                switch self.fetchChunkForDownload(src: src, offset: offset, length: want, cancelled: cancelled) {
                 case .data(let data):
-                    try? handle.write(contentsOf: data)
+                    do {
+                        try handle.write(contentsOf: data)
+                    } catch {
+                        AuvyPlayer.log("fetch: write failed for \(videoId): \(error.localizedDescription)")
+                        cleanupTmp()
+                        completion(nil)
+                        return
+                    }
                     offset += Int64(data.count)
                 case .rejected:
-                    if self.shrinkChunk() { continue }
+                    // Only shrink sessionChunk when the URL itself is still fresh; an expired
+                    // URL always 403s and shouldn't ratchet down the chunk size for the session.
+                    if !AuvyStreamLoader.isUrlExpired(src.url), self.shrinkChunk() { continue }
                     attempts += 1
                     if attempts > AuvyStreamLoader.maxResolveAttempts {
                         AuvyPlayer.log("fetch: giving up on \(videoId)")
-                        try? FileManager.default.removeItem(at: target)
+                        cleanupTmp()
                         completion(nil)
                         return
                     }
-                    guard let fresh = self.reresolve(videoId: videoId, expect: src.contentLength),
-                          fresh.contentLength == src.contentLength else {
-                        try? FileManager.default.removeItem(at: target)
+                    guard let fresh = self.reresolve(videoId: videoId, expect: src.contentLength) else {
+                        cleanupTmp()
                         completion(nil)
                         return
                     }
-                    src = fresh
+                    if fresh.contentLength > 0 && fresh.contentLength != src.contentLength {
+                        // Format changed on re-resolve: restart cleanly from byte 0 rather than failing.
+                        AuvyPlayer.log("fetch: \(videoId) format changed (\(src.contentLength) -> \(fresh.contentLength)); restarting")
+                        do {
+                            try handle.truncate(atOffset: 0)
+                            try handle.seek(toOffset: 0)
+                        } catch {
+                            cleanupTmp()
+                            completion(nil)
+                            return
+                        }
+                        offset = 0
+                        src = fresh
+                        target = dir.appendingPathComponent("\(auvySafeFileStem(videoId))-\(src.contentLength).m4a")
+                    } else {
+                        src = AuvyStreamSource(
+                            url: fresh.url,
+                            userAgent: fresh.userAgent,
+                            contentLength: fresh.contentLength > 0 ? fresh.contentLength : src.contentLength)
+                    }
                 case .failed:
-                    try? FileManager.default.removeItem(at: target)
+                    cleanupTmp()
                     completion(nil)
                     return
                 }
             }
             let secs = ProcessInfo.processInfo.systemUptime - started
             AuvyPlayer.log(String(format: "fetch: %@ %lldB in %.1fs", videoId, offset, secs))
-            try? handle.close()
-            AuvyMP4Repair.repairIfFragmented(at: target)
+            do {
+                try handle.close()
+                handleClosed = true
+            } catch {
+                cleanupTmp()
+                completion(nil)
+                return
+            }
+            AuvyMP4Repair.repairIfFragmented(at: tmp)
+            if FileManager.default.fileExists(atPath: target.path) {
+                try? FileManager.default.removeItem(at: tmp)
+            } else {
+                do {
+                    try FileManager.default.moveItem(at: tmp, to: target)
+                } catch {
+                    try? FileManager.default.removeItem(at: tmp)
+                    if !FileManager.default.fileExists(atPath: target.path) {
+                        completion(nil)
+                        return
+                    }
+                }
+            }
             completion(target)
         }
     }
@@ -332,15 +454,19 @@ final class AuvyStreamLoader: NSObject {
             at: dir, includingPropertiesForKeys: [.contentAccessDateKey, .fileSizeKey]) else { return }
         var entries: [(url: URL, accessed: Date, size: Int64)] = []
         var total: Int64 = 0
-        for url in files where url != keeping {
+        for url in files where url != keeping &&
+            !url.lastPathComponent.hasPrefix(".") &&
+            url.pathExtension != "tmp" {
             let values = try? url.resourceValues(forKeys: [.contentAccessDateKey, .fileSizeKey])
             let size = Int64(values?.fileSize ?? 0)
             entries.append((url, values?.contentAccessDate ?? .distantPast, size))
             total += size
         }
         guard total > AuvyStreamLoader.maxCacheBytes else { return }
+        // Snapshot active URLs once instead of blocking on DispatchQueue.main.sync per file.
+        let inUse = resolver?.inUseURLs() ?? []
         for entry in entries.sorted(by: { $0.accessed < $1.accessed }) {
-            if resolver?.isURLInUse(entry.url) == true {
+            if inUse.contains(entry.url.standardizedFileURL) {
                 AuvyPlayer.log("fetch cache: preserving active playing file \(entry.url.lastPathComponent)")
                 continue
             }
@@ -351,15 +477,21 @@ final class AuvyStreamLoader: NSObject {
         AuvyPlayer.log("fetch cache: evicted down to \(total / 1024 / 1024)MB")
     }
 
-    /// Same retry semantics as playback, without a loading request to cancel against.
-    private func fetchChunkForDownload(src: AuvyStreamSource, offset: Int64, length: Int64) -> ChunkResult {
+    /// Same retry semantics as playback, propagating cancellation to the active URLSessionDataTask.
+    private func fetchChunkForDownload(src: AuvyStreamSource, offset: Int64, length: Int64,
+                                       cancelled: () -> Bool) -> ChunkResult {
         var emptyRetries = 0
         var netWaited: Int64 = 0
         while true {
+            if cancelled() {
+                return .failed(NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled))
+            }
             let (data, response, error) = syncGet(url: src.url,
                                                   range: (offset, offset + length - 1),
-                                                  userAgent: src.userAgent)
+                                                  userAgent: src.userAgent,
+                                                  cancelled: cancelled)
             if let error = error {
+                if cancelled() { return .failed(error) }
                 if AuvyStreamLoader.isConnectivityError(error) {
                     if netWaited >= AuvyStreamLoader.maxNetWaitMs { return .failed(error) }
                     Thread.sleep(forTimeInterval: 1.0)
@@ -387,8 +519,8 @@ final class AuvyStreamLoader: NSObject {
     ///
     /// `Content-Range: bytes 0-1/5440259` names the total after the slash. Falls
     /// back to nil (keep the declared value) if the server answers without one.
-    private func probeTotalLength(_ src: AuvyStreamSource) -> Int64? {
-        let (_, response, error) = syncGet(url: src.url, range: (0, 1), userAgent: src.userAgent)
+    private func probeTotalLength(_ src: AuvyStreamSource, cancelled: () -> Bool = { false }) -> Int64? {
+        let (_, response, error) = syncGet(url: src.url, range: (0, 1), userAgent: src.userAgent, cancelled: cancelled)
         guard error == nil, let http = response as? HTTPURLResponse else { return nil }
         guard let range = http.value(forHTTPHeaderField: "Content-Range"),
               let slash = range.lastIndex(of: "/") else { return nil }

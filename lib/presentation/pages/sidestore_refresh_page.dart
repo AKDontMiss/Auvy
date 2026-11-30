@@ -12,10 +12,9 @@ import 'package:auvy/services/haptic_service.dart';
 /// iOS: everything about keeping the SideStore signature fresh, behind the one
 /// "SideStore refresh" row in Settings → Updates.
 ///
-/// Three rows used to sit in Updates side by side (the reminders switch, "I've
-/// refreshed" and the automation guide), which read as three things to look
-/// after. With a Shortcuts automation there is usually nothing to do, so Updates
-/// shows the status and the controls wait here: the automation first, then the
+/// With a Shortcuts automation there is usually nothing to do, so Updates
+/// shows the status and the controls wait here, rather than as three rows
+/// that read as three things to look after: the automation first, then the
 /// reminders as the net under it, then the by-hand confirmation.
 class SideStoreRefreshPage extends ConsumerWidget {
   const SideStoreRefreshPage({super.key});
@@ -300,12 +299,12 @@ class _SetupTitle extends StatelessWidget {
               borderRadius: BorderRadius.circular(9),
             ),
             child: Text('$number',
-                style: TextStyle(color: accent, fontSize: 13.5, fontWeight: FontWeight.w800)),
+                style: TextStyle(color: accent, fontSize: 13.5, fontWeight: FontWeight.w600)),
           ),
           const SizedBox(width: 10),
           Expanded(
             child: Text(title,
-                style: const TextStyle(color: Colors.white, fontSize: 15.5, fontWeight: FontWeight.w700)),
+                style: const TextStyle(color: Colors.white, fontSize: 15.5, fontWeight: FontWeight.w600)),
           ),
         ],
       );
@@ -362,7 +361,7 @@ class _SetupCard extends StatelessWidget {
                       TextSpan(children: [
                         TextSpan(
                             text: steps[i].$1,
-                            style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w700)),
+                            style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600)),
                         TextSpan(text: '  ${steps[i].$2}', style: dim),
                       ]),
                       style: const TextStyle(fontSize: 13.5, height: 1.35),
@@ -389,7 +388,7 @@ class _SetupCard extends StatelessWidget {
                   border: Border.all(color: accent.withValues(alpha: 0.55)),
                 ),
                 child: Text(button,
-                    style: const TextStyle(color: Colors.white, fontSize: 14.5, fontWeight: FontWeight.w700)),
+                    style: const TextStyle(color: Colors.white, fontSize: 14.5, fontWeight: FontWeight.w600)),
               ),
             ),
           ),

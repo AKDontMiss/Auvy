@@ -131,7 +131,7 @@ class _ConnectionBannerState extends ConsumerState<ConnectionBanner> {
                             : 'Back online',
                         style: TextStyle(
                           color: fg,
-                          fontWeight: FontWeight.w700,
+                          fontWeight: FontWeight.w600,
                           fontSize: 13,
                         ),
                         maxLines: 1,

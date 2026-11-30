@@ -56,17 +56,22 @@ class StreamResolver {
     final cached = _cache.get(cacheKey);
     if (cached != null) return cached;
 
-    final inflight = _pending[cacheKey];
+    // Key in-flight dedup with clientStartIndex so a retry rotating to a
+    // different client does not join an in-flight resolve on client 0, and a
+    // background (non-cancellable) caller does not share a cancellable future.
+    final pendingKey =
+        '$cacheKey:c$clientStartIndex${isStillWanted != null ? ':w' : ''}';
+    final inflight = _pending[pendingKey];
     if (inflight != null) return inflight;
 
     final future = _resolveInner(videoId, lowQuality, clientStartIndex, maxBitrate, preferMp4, isStillWanted);
-    _pending[cacheKey] = future;
+    _pending[pendingKey] = future;
     try {
       final result = await future;
       if (result != null) _cache.put(cacheKey, result);
       return result;
     } finally {
-      _pending.remove(cacheKey);
+      _pending.remove(pendingKey);
     }
   }
 
@@ -95,11 +100,15 @@ class StreamResolver {
           throw StateError('no playable stream for $videoId');
         }
         return res;
-      }, onOpen: () => null);
+      }, onOpen: () => null, countsAsSuccess: (res) => res != null);
     } catch (_) {
       return null;
     }
   }
+
+  /// Resets the stream circuit breaker so an explicit manual play tap always
+  /// gets a real resolve attempt instead of being rejected by a recent cooldown.
+  void resetCircuit() => _breaker.reset();
 
   /// Drops every cached URL for [videoId] (e.g. after a 403 mid-playback) so the
   /// next request resolves a fresh one. Every variant: the ceiling is part of the

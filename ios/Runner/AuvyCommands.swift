@@ -126,13 +126,17 @@ final class AuvyCommands: NSObject, FlutterSceneLifeCycleDelegate {
     }
 
     /// Sends a command now, or holds it until Dart is ready. For links and quick
-    /// actions, which need no answer.
-    func run(_ command: String, _ args: [String: Any]) {
+    /// actions, which need no answer. [trusted] says Auvy itself sent it (a
+    /// quick action); any app or web page can open an auvy:// link, so Dart asks
+    /// before one of those plays anything.
+    func run(_ command: String, _ args: [String: Any], trusted: Bool) {
+        var marked = args
+        marked["trusted"] = trusted
         DispatchQueue.main.async {
             if let ch = self.channel, self.dartReady {
-                ch.invokeMethod("run", arguments: ["command": command, "args": args])
+                ch.invokeMethod("run", arguments: ["command": command, "args": marked])
             } else {
-                self.pending.append((UUID(), command, args, Date()))
+                self.pending.append((UUID(), command, marked, Date()))
             }
         }
     }
@@ -144,6 +148,9 @@ final class AuvyCommands: NSObject, FlutterSceneLifeCycleDelegate {
     /// runs the intent again once it has (the held copy is dropped, so the
     /// command runs once).
     func runFromIntent(_ command: String, _ args: [String: Any]) async -> AuvyIntentOutcome {
+        // Siri and the Shortcuts app's actions run in this process: trusted. A
+        // constant copy, since the closures below capture it.
+        let args = args.merging(["trusted": true], uniquingKeysWith: { _, marked in marked })
         let repeated = await MainActor.run { () -> Bool in
             guard self.dartReady else { return false }
             return self.isLaunchRepeat(Self.intentKey(command, args))
@@ -235,33 +242,33 @@ final class AuvyCommands: NSObject, FlutterSceneLifeCycleDelegate {
             guard let link = query["url"], !link.isEmpty,
                   let scheme = URL(string: link)?.scheme?.lowercased(),
                   scheme == "https" || scheme == "http" else { return false }
-            run("openLink", ["url": link, "from": "link"])
+            run("openLink", ["url": link, "from": "link"], trusted: false)
         case "play", "resume":
-            run("play", ["from": "link"])
+            run("play", ["from": "link"], trusted: false)
         case "pause":
-            run("pause", ["from": "link"])
+            run("pause", ["from": "link"], trusted: false)
         case "toggle":
-            run("togglePlay", ["from": "link"])
+            run("togglePlay", ["from": "link"], trusted: false)
         case "nowplaying":
             // The widget's song: where it's playing from (see the main layout).
-            run("openNowPlaying", ["from": "widget"])
+            run("openNowPlaying", ["from": "widget"], trusted: false)
         case "next":
-            run("next", ["from": "link"])
+            run("next", ["from": "link"], trusted: false)
         case "previous":
-            run("previous", ["from": "link"])
+            run("previous", ["from": "link"], trusted: false)
         case "search":
             if let q = query["q"], !q.isEmpty, q.count <= 200 {
-                run("searchPlay", ["query": q, "from": "link"])
+                run("searchPlay", ["query": q, "from": "link"], trusted: false)
             } else {
-                run("openSearch", ["from": "link"])
+                run("openSearch", ["from": "link"], trusted: false)
             }
         case "collection":
             let id = url.pathComponents.dropFirst().first ?? query["id"] ?? ""
             guard !id.isEmpty, id.count <= 64 else { return false }
-            run("playCollection", ["id": id, "shuffle": truthy(query["shuffle"]), "from": "link"])
+            run("playCollection", ["id": id, "shuffle": truthy(query["shuffle"]), "from": "link"], trusted: false)
         case "playlist":
             guard let name = query["name"], !name.isEmpty, name.count <= 200 else { return false }
-            run("playPlaylist", ["name": name, "shuffle": truthy(query["shuffle"]), "from": "link"])
+            run("playPlaylist", ["name": name, "shuffle": truthy(query["shuffle"]), "from": "link"], trusted: false)
         default:
             return false
         }
@@ -290,10 +297,10 @@ final class AuvyCommands: NSObject, FlutterSceneLifeCycleDelegate {
     @discardableResult
     func handle(shortcut: UIApplicationShortcutItem) -> Bool {
         switch shortcut.type {
-        case "auvy.liked": run("playCollection", ["id": "liked", "shuffle": true, "from": "shortcut"])
-        case "auvy.weekly": run("playCollection", ["id": "weekly", "from": "shortcut"])
-        case "auvy.top50": run("playCollection", ["id": "top50", "from": "shortcut"])
-        case "auvy.search": run("openSearch", ["from": "shortcut"])
+        case "auvy.liked": run("playCollection", ["id": "liked", "shuffle": true, "from": "shortcut"], trusted: true)
+        case "auvy.weekly": run("playCollection", ["id": "weekly", "from": "shortcut"], trusted: true)
+        case "auvy.top50": run("playCollection", ["id": "top50", "from": "shortcut"], trusted: true)
+        case "auvy.search": run("openSearch", ["from": "shortcut"], trusted: true)
         default: return false
         }
         return true

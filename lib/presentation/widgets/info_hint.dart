@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:auvy/services/haptic_service.dart';
+import 'package:auvy/presentation/desktop/desktop_popup.dart';
 
 /// A small ⓘ that shows explanatory text in a sheet instead of inline, so
 /// settings screens stay scannable without losing the explanation.
@@ -21,7 +22,7 @@ class InfoHint extends StatelessWidget {
 
   void _show(BuildContext context) {
     HapticService.selection();
-    showModalBottomSheet(
+    showAdaptiveSheet(
       context: context,
       backgroundColor: Colors.transparent,
       isScrollControlled: true,
@@ -40,6 +41,7 @@ class InfoHint extends StatelessWidget {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                // A dialog on a computer: nothing to drag.
                 Center(
                   child: Container(
                     width: 38,
@@ -60,7 +62,7 @@ class InfoHint extends StatelessWidget {
                         style: const TextStyle(
                             color: Colors.white,
                             fontSize: 16.5,
-                            fontWeight: FontWeight.w800)),
+                            fontWeight: FontWeight.w600)),
                   ),
                 ]),
                 const SizedBox(height: 12),
@@ -88,7 +90,7 @@ class InfoHint extends StatelessWidget {
                     child: const Text('Got it',
                         style: TextStyle(
                             color: Colors.white,
-                            fontWeight: FontWeight.w800,
+                            fontWeight: FontWeight.w600,
                             fontSize: 14)),
                   ),
                 ),

@@ -49,6 +49,9 @@ extension PlayerSmartController on PlayerNotifier {
   }
 
   Future<void> handleSmartSkipDetection(Song skippedSong, double listenPercent) async {
+    // A live station has no length, so its "percent listened" is always 0:
+    // moving to another station is not a skip and says nothing about taste.
+    if (skippedSong.mediaKind == MediaKind.liveStream) return;
     final genre = currentState.contextTitle ?? currentState.contextType ?? "General";
     
     // Count skips.
@@ -206,6 +209,13 @@ extension PlayerSmartController on PlayerNotifier {
         ...currentState.queue.map((s) => '${s.title.toLowerCase()}_${s.artist.toLowerCase()}'),
       };
 
+      // An artist radio plays that artist alone: its picks come from the
+      // artist's own songs, and the general sources below are skipped.
+      if (currentState.contextType == 'artist_radio') {
+        finalPicks = await _artistRadioPicks(targetCount);
+        attempts = 2;
+      }
+
       while (finalPicks.length < (targetCount / 2) && attempts < 2) {
         attempts++;
         List<Song> candidates;
@@ -214,7 +224,7 @@ extension PlayerSmartController on PlayerNotifier {
           // Primary source: YouTube Music's radio for the current track (personalised
           // when signed in). If it comes back empty (guest throttling, network,
           // non-video id), fall back to the contextual or seeded engine.
-          candidates = await _getCatalogRadioRecommendations();
+          candidates = await _getCatalogRadioRecommendations(existingIds, targetCount);
           if (candidates.isEmpty) {
             candidates = (shouldUseContext && currentState.contextType != null)
                 ? await _getContextualRecommendations(
@@ -283,6 +293,11 @@ extension PlayerSmartController on PlayerNotifier {
             print("    Boosted: ${song.title} (${boostMultiplier.toStringAsFixed(1)}x)");
           }
 
+          // A user upload (a fan re-upload, a DJ's edit, a cover) sinks below
+          // the official releases, which a station is made of. Sunk, not
+          // dropped: some music is only ever uploaded by its fans.
+          if (StationPlanner.isUserUpload(song)) score -= 0.5;
+
           // Penalise artists that already appear in the queue.
           final artistCountInQueue = currentState.queue
               .where((q) => q.artist == song.artist)
@@ -296,8 +311,8 @@ extension PlayerSmartController on PlayerNotifier {
           existingSignatures.add(signature); // Track this signature going forward
         }
 
-        scoredRecs.sort((a, b) => b.score.compareTo(a.score));
-        finalPicks.addAll(scoredRecs.take(targetCount - finalPicks.length).map((s) => s.song));
+        finalPicks.addAll(
+            _composeStation(scoredRecs, targetCount - finalPicks.length, taste, finalPicks));
         
         if (finalPicks.length >= targetCount) break;
       }
@@ -359,6 +374,10 @@ extension PlayerSmartController on PlayerNotifier {
         // streams competed for bandwidth and caused stutter. The next track is warmed
         // once, near the end of the current one, in _preloadNextTrack.
         print("OK: Refilled queue with ${finalPicks.length} tracks after $attempts attempts.");
+        // Saved, so a restart comes back to this queue: the lanes were only
+        // written on other actions, and an app closed after a refill reopened
+        // with an empty Up next (or older lanes that mislabelled the songs).
+        _saveSettingsDebounced();
       }
     } catch (e) {
       print("ERROR: Smart Autoplay Error: $e");
@@ -395,16 +414,184 @@ extension PlayerSmartController on PlayerNotifier {
     return false;
   }
 
-  /// Primary autoplay source: YouTube Music's "song radio" for the current track.
-  /// Results still go through the scoring, artist penalty, dedup, junk and block
+  /// Primary autoplay source: YouTube Music's "song radio", from the station
+  /// (after Flow's MusicRadioPlanner) rather than from the song playing.
+  ///
+  /// The station starts from the song the listener chose: its radio, and as
+  /// anchors that song and the songs YouTube placed closest to it (see
+  /// StationPlanner). A refill takes what the seed's radio still has, then the next
+  /// unused anchor's radio, so every pick is one step from the seed. Seeding
+  /// from the playing song chained each radio off autoplay's last pick, and a
+  /// few refills later the station had wandered off the seed's genre.
+  ///
+  /// Results still go through the scoring, artist cap, dedup, junk and block
   /// filters in _topUpQueueInner. Returns [] (so the fallback runs) for radio,
-  /// podcasts, non-video ids, or if the request fails.
-  Future<List<Song>> _getCatalogRadioRecommendations() async {
-    final seed = currentState.currentSong;
-    if (seed == null || seed.id.startsWith('http') || seed.id.length != 11) {
-      return const [];
+  /// podcasts, non-video ids, a station whose anchors are spent, or a failure.
+  Future<List<Song>> _getCatalogRadioRecommendations(Set<String> known, int needed) async {
+    final current = currentState.currentSong;
+    if (_stationSeedId == null) {
+      if (current == null || !StationPlanner.playable(current.id)) return const [];
+      final first = await _searchService.getSongRadio(current.id);
+      if (first.isEmpty) return const [];
+      _stationSeedId = current.id;
+      _stationSeedArtist = current.artist;
+      _stationAnchors = StationPlanner.anchors(current.id, first);
+      _stationAnchorsUsed
+        ..clear()
+        ..add(current.id);
+      print('station: seeded from "${current.title}" (${_stationAnchors.length - 1} anchors)');
+      return first;
     }
-    return _searchService.getSongRadio(seed.id);
+    // The seed's radio first (cached for minutes, so usually free), then the
+    // anchors' in order, until there is enough that hasn't played or queued.
+    final pool = <Song>[...await _searchService.getSongRadio(_stationSeedId!)];
+    int fresh() => pool.where((s) => !known.contains(s.id)).length;
+    while (fresh() < needed) {
+      final next = StationPlanner.nextAnchor(_stationAnchors, _stationAnchorsUsed);
+      if (next == null) break;
+      _stationAnchorsUsed.add(next);
+      pool.addAll(await _searchService.getSongRadio(next));
+      print('station: refilled from anchor $next '
+          '(${_stationAnchorsUsed.length - 1} of ${_stationAnchors.length - 1} used)');
+    }
+    return pool;
+  }
+
+  /// The scored suggestions as a station (StationPlanner.compose): the artist
+  /// cap and spacing count what is queued and [alreadyPicked]; an artist is
+  /// known when the listener has played them (any affinity above zero).
+  List<Song> _composeStation(List<({Song song, double score})> scored, int limit,
+      IntelligenceState taste, List<Song> alreadyPicked) {
+    bool isKnown(Song s) =>
+        (taste.artistAffinities[IntelligenceNotifier.artistKeyOf(s.artist)] ?? 0) > 0;
+    final picks = StationPlanner.compose(
+      scored,
+      limit: limit,
+      upcoming: [
+        ...currentState.userQueue,
+        ...currentState.contextQueue,
+        ...currentState.autoplayQueue,
+        ...alreadyPicked,
+      ],
+      isKnown: isKnown,
+      playing: currentState.currentSong,
+    );
+    print('station: ${picks.length} picks, '
+        '${picks.where((s) => !isKnown(s)).length} new artist(s)');
+    return picks;
+  }
+
+  /// Starts a radio of one artist: [seed] (or one of the artist's songs) first,
+  /// then that artist's songs shuffled, and only theirs as it goes on (see
+  /// [_artistRadioPicks]). [artistId] is a channel id or the artist's name.
+  /// Returns how many songs were queued after the first; 0 when the artist's
+  /// songs couldn't be fetched, and nothing is played then.
+  Future<int> startArtistRadio({
+    required String artistId,
+    required String artistName,
+    Song? seed,
+    String source = 'Artist radio',
+  }) async {
+    final pool = await _searchService.getArtistRadioPool(artistId, name: artistName);
+    final rest = pool.where((s) => s.id != seed?.id).toList()..shuffle();
+    print('startArtistRadio: "$artistName" ($artistId), ${pool.length} songs, '
+        'seed ${seed?.id ?? "none"}');
+    if (rest.isEmpty) return 0;
+    // From the song already playing (the player's menu): it keeps playing and
+    // only what comes after it is replaced. playSong on the current song is a
+    // play/pause toggle, which paused it and left the old queue in place.
+    final playing = currentState.currentSong;
+    if (seed != null && playing != null && playing.id == seed.id) {
+      final next = rest.take(15).toList();
+      await _lockMutation(() async {
+        final prevNext = _upNextId();
+        try {
+          final queue = [playing, ...next];
+          currentState = currentState.copyWith(
+            userQueue: const [],
+            contextQueue: next,
+            autoplayQueue: const [],
+            queue: queue,
+            originalQueue: queue,
+            userQueueEndIndex: 0,
+            playbackSource: source,
+            locationName: '$artistName radio',
+            contextType: 'artist_radio',
+            contextTitle: '$artistName radio',
+            contextId: artistId,
+          );
+        } finally {
+          resyncUpcomingIfChanged(prevNext);
+          _saveSettingsDebounced();
+          _processNextMutation();
+        }
+      });
+      return next.length;
+    }
+    final first = seed ?? rest.removeAt(0);
+    final queue = [first, ...rest.take(15)];
+    await playSong(
+      first,
+      newQueue: queue,
+      source: source,
+      locationName: '$artistName radio',
+      contextType: 'artist_radio',
+      contextTitle: '$artistName radio',
+      contextId: artistId,
+    );
+    return queue.length - 1;
+  }
+
+  /// Whether a radio of [artistName] is playing (the button that starts it
+  /// stops it then).
+  bool artistRadioIsOn(String artistName) =>
+      currentState.contextType == 'artist_radio' &&
+      currentState.contextTitle == '$artistName radio';
+
+  /// Ends an artist radio: the radio's queued songs go (anything queued by
+  /// hand stays) and autoplay goes back to the usual recommendations.
+  Future<void> stopArtistRadio() async {
+    if (currentState.contextType != 'artist_radio') return;
+    await _lockMutation(() async {
+      final prevNext = _upNextId();
+      try {
+        final current = currentState.currentSong;
+        final queue = [?current, ...currentState.userQueue];
+        currentState = currentState.copyWith(
+          clearContext: true,
+          contextQueue: const [],
+          autoplayQueue: const [],
+          queue: queue,
+          originalQueue: queue,
+        );
+      } finally {
+        resyncUpcomingIfChanged(prevNext);
+        _saveSettingsDebounced();
+        _processNextMutation();
+      }
+    });
+    await refreshAutoplay();
+  }
+
+  /// The next songs of an artist radio: the artist's own songs, shuffled, none
+  /// already queued or blocked. Songs heard in the last fifteen come round again
+  /// only when nothing else is left, so a radio of a small catalogue keeps going.
+  Future<List<Song>> _artistRadioPicks(int count) async {
+    final artistId = currentState.contextId ?? '';
+    final title = currentState.contextTitle ?? '';
+    final name = title.endsWith(' radio') ? title.substring(0, title.length - 6) : title;
+    final pool = await _searchService.getArtistRadioPool(artistId, name: name);
+    final queued = <String>{
+      ?currentState.currentSong?.id,
+      for (final s in currentState.queue) s.id,
+    };
+    final blocked = ref.read(intelligenceProvider).blacklistedIds;
+    final recent = currentState.history.take(15).map((s) => s.id).toSet();
+    final open = pool.where((s) => !queued.contains(s.id) && !blocked.contains(s.id));
+    final fresh = open.where((s) => !recent.contains(s.id)).toList()..shuffle();
+    final again = open.where((s) => recent.contains(s.id)).toList()..shuffle();
+    print('Artist radio "$name": ${fresh.length} fresh, ${again.length} heard lately');
+    return [...fresh, ...again].take(count).toList();
   }
 
   /// Contextual recommendations (for albums, playlists, artist pages).
@@ -797,13 +984,17 @@ extension PlayerSmartController on PlayerNotifier {
     }
   }
 
-  Future<void> refreshAutoplay() async {
+  /// Replaces the autoplay suggestions with fresh ones from the station (the
+  /// song the listener chose; see _getCatalogRadioRecommendations) and taste.
+  /// Returns what happened, in words a person can be shown (the queue's
+  /// refresh button says exactly this): never a guess from queue lengths.
+  Future<String> refreshAutoplay() async {
     final currentSong = currentState.currentSong;
-    if (currentSong == null) return;
+    if (currentSong == null) return 'Nothing is playing';
 
     if (currentSong.id.startsWith('http')) {
       print("Live Stream active - cannot refresh autoplay");
-      return;
+      return 'A live station has no suggestions';
     }
 
     // ref.read, not watch: watching here would make playerProvider depend on
@@ -812,7 +1003,9 @@ extension PlayerSmartController on PlayerNotifier {
     final connectivity = ref.read(connectivityProvider);
     if (connectivity.isOffline || !connectivity.shouldPreload) {
       print("Offline or data saver active - skipping autoplay refresh");
-      return;
+      return connectivity.isOffline
+          ? "You're offline"
+          : 'Data saver is on: suggestions wait for Wi-Fi';
     }
 
     // Drive the queue sheet's refresh spinner.
@@ -840,10 +1033,41 @@ extension PlayerSmartController on PlayerNotifier {
 
       print("Refreshing Autoplay - Avoiding ${existingIds.length} queued or played tracks");
 
-      // Seed from the current artist unless it's a placeholder. getSmartSeeds drops
-      // junk seeds and falls back to the user's own affinities.
+      // An artist radio refreshes from that artist's songs alone, with the same
+      // guards as below: the same track still playing, and no repeat.
+      if (currentState.contextType == 'artist_radio') {
+        final picks = await _artistRadioPicks(15);
+        final live = currentState.currentSong;
+        if (!mounted) return '';
+        if (picks.isEmpty) return 'Nothing new found right now';
+        if (live == null || live.id != currentSong.id) return 'The song changed: try again';
+        // Repeat All loops the queue; Repeat One loops only this song, so
+        // new songs after it are harmless.
+        if (currentState.repeatMode == RepeatMode.all) {
+          return 'Repeat All is on: turn it off for new suggestions';
+        }
+        final radioQueue = [
+          live,
+          ...currentState.userQueue,
+          ...currentState.contextQueue,
+          ...picks,
+        ];
+        currentState = currentState.copyWith(
+          autoplayQueue: picks,
+          queue: radioQueue,
+          originalQueue: currentState.isShuffle
+              ? [...currentState.originalQueue, ...picks]
+              : radioQueue,
+        );
+        print('OK: Artist radio refreshed with ${picks.length} tracks');
+        return 'Queued ${picks.length} more from this artist';
+      }
+
+      // Seed from the station's artist (the song the listener chose), else the
+      // current one, unless it's a placeholder. getSmartSeeds drops junk seeds
+      // and falls back to the user's own affinities.
       final seeds = intelNotifier.getSmartSeeds(
-        currentArtist: currentSong.artist,
+        currentArtist: _stationSeedArtist ?? currentSong.artist,
         count: 6,
       );
 
@@ -896,14 +1120,22 @@ extension PlayerSmartController on PlayerNotifier {
           !isJunkMusicTerm(song.artist) &&
           !isJunkMusicTerm(song.title);
 
-      // Primary: YouTube Music's radio for the current track. Its order is
-      // relevance, so it is kept.
-      final radioSongs = await searchService.getSongRadio(currentSong.id);
+      // Primary: the station's radio (see _getCatalogRadioRecommendations), in
+      // YouTube's relevance order. Not the playing song's own: after three skips
+      // that is the suggestion being rejected, and seeding from it walked the
+      // station further off what the listener chose.
+      final radioSongs = await _getCatalogRadioRecommendations(existingIds, kRadioSlots);
       final radioPool = <Song>[];
       for (final song in radioSongs) {
         if (!usable(song) || !seenScoreIds.add(song.id)) continue;
         radioPool.add(song);
       }
+      // User uploads after the official releases, each kind in YouTube's order
+      // (see StationPlanner.isUserUpload).
+      final uploads = radioPool.where(StationPlanner.isUserUpload).toList();
+      radioPool
+        ..removeWhere(StationPlanner.isUserUpload)
+        ..addAll(uploads);
 
       // Secondary: the seed/affinity pool, scored, for breadth.
       final scored = <({Song song, double score})>[];
@@ -965,7 +1197,7 @@ extension PlayerSmartController on PlayerNotifier {
         freshTracks.replaceRange(radioTaken, freshTracks.length, tail);
       }
 
-      print("Autoplay refresh: $radioTaken from this track's radio, "
+      print("Autoplay refresh: $radioTaken from the station's radio, "
           "${freshTracks.length - radioTaken} from taste seeds");
 
       // `currentSong` was captured before the awaits above. If a different track is
@@ -975,19 +1207,21 @@ extension PlayerSmartController on PlayerNotifier {
       if (liveSong == null || liveSong.id != currentSong.id) {
         print('Autoplay refresh discarded: seeded from "${currentSong.title}" '
             'but "${liveSong?.title ?? "nothing"}" is playing now');
-        return;
+        return 'The song changed: try again';
       }
 
       // Don't replace the autoplay lane under repeat: that lane holds the Repeat All
       // loop. The automatic caller checks too; this covers the mode changing while
       // the fetch was in flight.
-      if (!mounted) return;
-      if (currentState.repeatMode != RepeatMode.off) {
-        print('Autoplay refresh discarded: repeat is '
-            '${currentState.repeatMode.name} and its queue is circular — '
-            'replacing the autoplay segment would delete the loop');
-        return;
+      if (!mounted) return '';
+      // Repeat All loops the queue, autoplay lane included; replacing it would
+      // delete the loop. Repeat One loops only this song, so it is fine.
+      if (currentState.repeatMode == RepeatMode.all) {
+        print('Autoplay refresh discarded: repeat is all and its queue is '
+            'circular — replacing the autoplay segment would delete the loop');
+        return 'Repeat All is on: turn it off for new suggestions';
       }
+      if (freshTracks.isEmpty) return 'Nothing new found right now';
 
       final newQueue = [
         liveSong,
@@ -996,7 +1230,7 @@ extension PlayerSmartController on PlayerNotifier {
         ...freshTracks,
       ];
 
-      if (!mounted) return;
+      if (!mounted) return '';
       currentState = currentState.copyWith(
         autoplayQueue: freshTracks,
         queue: newQueue,
@@ -1008,9 +1242,10 @@ extension PlayerSmartController on PlayerNotifier {
       );
 
       print("OK: Autoplay successfully populated with ${freshTracks.length} tracks");
-
+      return 'Queued ${freshTracks.length} more like this';
     } catch (e) {
       print("ERROR: Autoplay refresh failed: $e");
+      return "Couldn't reach YouTube Music";
     } finally {
       final left = minBusy - busySince.elapsed;
       if (left > Duration.zero) await Future.delayed(left);
@@ -1393,6 +1628,7 @@ extension PlayerSmartController on PlayerNotifier {
       return;
     }
 
+    final gen = ++_preloadGen;
     _isPreloading = true;
     // Claim this song up front so repeated position callbacks don't start a second
     // warm-up while this one is in flight.
@@ -1400,6 +1636,7 @@ extension PlayerSmartController on PlayerNotifier {
 
     try {
       final connectivity = ref.read(connectivityProvider);
+      Song upcoming = song;
 
       // 1) Name the next track to the native player: resolve its URL, which native
       //    uses to fetch the whole track in the current one's last 25 seconds, so
@@ -1410,7 +1647,6 @@ extension PlayerSmartController on PlayerNotifier {
         // auto-advance bypasses playSong's audio-only swap, so a music video must be
         // swapped for its audio version here, in the queue too, so the native
         // transition's id matches queue[1].
-        Song upcoming = song;
         if (currentState.gaplessPlayback &&
             !viaHistory &&
             !currentState.processVideosEnabled &&
@@ -1430,6 +1666,7 @@ extension PlayerSmartController on PlayerNotifier {
                     // Audio from the matched twin, edition details from the queued row. See
                     // mergeConformedAudio.
                     : SearchService.mergeConformedAudio(upcoming, a));
+            if (!mounted || gen != _preloadGen) return;
             if (audio != null && audio.id != upcoming.id) {
               _swapInQueues(upcoming, audio);
               upcoming = audio;
@@ -1445,7 +1682,7 @@ extension PlayerSmartController on PlayerNotifier {
           if (currentState.gaplessPlayback && !viaHistory) {
             // Re-check it is still up next: the user may have edited the queue during the
             // awaits above.
-            if (stillNext(upcoming.id)) {
+            if (gen == _preloadGen && stillNext(upcoming.id)) {
               await NativeAudioEngine.setUpcoming(
                 upcoming.id,
                 '', // no URL needed — it plays from the file
@@ -1464,15 +1701,19 @@ extension PlayerSmartController on PlayerNotifier {
           // free. Reading the cached value let one early decision govern playback for
           // hours.
           final ceiling = await _refreshBitrateCeiling();
+          if (!mounted || gen != _preloadGen || !stillNext(upcoming.id)) return;
           final stream = await _audioService
               .getStreamWithFallback(
                 upcoming.id,
                 upcoming.title,
                 upcoming.artist,
+                knownLength: upcoming.duration,
                 lowQuality: warmLowQuality,
                 maxBitrate: ceiling,
+                isStillWanted: () => mounted && gen == _preloadGen && stillNext(upcoming.id),
               )
               .timeout(const Duration(seconds: 8));
+          if (!mounted || gen != _preloadGen) return;
           // Record it under the same pin the resolver reads, so a mid-track re-resolve of
           // this track reproduces the choice.
           _lowQualityPin[upcoming.id] = warmLowQuality;
@@ -1501,20 +1742,24 @@ extension PlayerSmartController on PlayerNotifier {
         }
       }
 
-      // 2) Lyrics, ready when the next track starts. Best-effort.
-      unawaited(Future(() async {
-        try {
-          // Send the catalogue duration. This preload usually runs first and its result
-          // is cached, so without a duration the scorer's version check (which rejects
-          // lyrics timed to a different master) would never run for most tracks.
-          await _lyricsService
-              .getLyrics(song.title, song.artist,
-                  songId: song.id,
-                  trackDurationMs:
-                      LyricsService.durationMsFromDisplay(song.duration))
-              .timeout(const Duration(seconds: 8));
-        } catch (_) {}
-      }));
+      if (!mounted || gen != _preloadGen || !stillNext(upcoming.id)) return;
+
+      // 2) Lyrics, ready when the next track starts. Best-effort (music only).
+      if (!upcoming.isSpokenWord && !_isLiveRadio(upcoming)) {
+        unawaited(Future(() async {
+          try {
+            // Send the catalogue duration. This preload usually runs first and its result
+            // is cached, so without a duration the scorer's version check (which rejects
+            // lyrics timed to a different master) would never run for most tracks.
+            await _lyricsService
+                .getLyrics(upcoming.title, upcoming.artist,
+                    songId: upcoming.id,
+                    trackDurationMs:
+                        LyricsService.durationMsFromDisplay(upcoming.duration))
+                .timeout(const Duration(seconds: 8));
+          } catch (_) {}
+        }));
+      }
 
       // 3) The player-page cover. Each surface requests art at the size it paints,
       // so the large player cover is a different URL from the list thumbnails and
@@ -1526,20 +1771,20 @@ extension PlayerSmartController on PlayerNotifier {
           final allowHighRes =
               ref.read(connectivityProvider).shouldLoadHighResImages;
           final url =
-              AuvyImage.playerArtUrl(song.image, allowHighRes: allowHighRes);
+              AuvyImage.playerArtUrl(upcoming.image, allowHighRes: allowHighRes);
           if (url.isNotEmpty) {
             await CustomImageCacheManager().preloadImage(url);
           }
         } catch (_) {}
       }));
 
-      print('OK: Preloaded next track (stream warmed): ${song.title}');
+      print('OK: Preloaded next track (stream warmed): ${upcoming.title}');
     } catch (e) {
-      // Stream warm-up failed; let the next tick retry.
-      _preloadedSongId = null;
+      // Stream warm-up failed; let the next tick retry (only if still the active generation).
+      if (gen == _preloadGen) _preloadedSongId = null;
       print('WARN: Preload error: $e');
     } finally {
-      _isPreloading = false;
+      if (gen == _preloadGen) _isPreloading = false;
     }
   }
 
@@ -1572,7 +1817,7 @@ extension PlayerSmartController on PlayerNotifier {
         // once the length is known. Returning early here would keep the unverified
         // choice forever.
         print("Preloading lyrics: ${song.title}");
-        await _lyricsService.getLyrics(
+        final result = await _lyricsService.getLyrics(
           song.title,
           song.artist,
           album: song.albumTitle.isNotEmpty && song.albumTitle != 'null' ? song.albumTitle : null,
@@ -1582,7 +1827,9 @@ extension PlayerSmartController on PlayerNotifier {
           // is the one that gets cached.
           trackDurationMs: LyricsService.durationMsFromDisplay(song.duration),
         );
-        print("OK: Lyrics preloaded successfully");
+        print(result != null
+            ? "OK: Lyrics preloaded successfully"
+            : "Lyrics preload: none available for ${song.title}");
       } catch (e) {
         print("WARN: Lyrics preload failed: $e");
       }
@@ -1590,6 +1837,8 @@ extension PlayerSmartController on PlayerNotifier {
   }
 
   static bool _isHealerLoopActive = false;
+  static String? _healerActiveSongId;
+  static int _healerGen = 0;
   // Consecutive heals of the same song with no playback progress between them
   // (see handleStreamLeaseExpiration). Static because extensions can't hold
   // state.
@@ -1619,8 +1868,8 @@ extension PlayerSmartController on PlayerNotifier {
   /// trusted and the network path, with its own limits, takes over.
   Future<bool> _healFromLocalCopy(
       Song song, Duration from, bool? intendedPlaying) async {
-    // A radio stream has no cache entry.
-    if (song.id.startsWith('http')) return false;
+    // A live radio stream has no cache entry (podcasts and audiobooks can be downloaded).
+    if (_isLiveRadio(song)) return false;
     final localPath = _cacheManager.getCachedPath(song.id);
     if (localPath == null) return false;
 
@@ -1673,9 +1922,14 @@ extension PlayerSmartController on PlayerNotifier {
   Future<void> handleStreamLeaseExpiration(
       {bool? intendedPlaying, Duration? resumeFrom}) async {
     final currentSong = currentState.currentSong;
-    if (currentSong == null || _isHealerLoopActive) return;
+    if (currentSong == null) return;
+    // Only deduplicate heals for the SAME song: if the user switched tracks while
+    // an older song's heal was sleeping/resolving, do not block healing the new song.
+    if (_isHealerLoopActive && _healerActiveSongId == currentSong.id) return;
 
+    final myHealerGen = ++_healerGen;
     _isHealerLoopActive = true;
+    _healerActiveSongId = currentSong.id;
     print('[Auvy Native Engine] Stream link lease expired or dropped. Recovering natively...');
 
     try {
@@ -1823,7 +2077,11 @@ extension PlayerSmartController on PlayerNotifier {
         _audioService.markVideoAsFailed(currentSong.id);
         stream = await _audioService.getStreamWithFallback(
           currentSong.id, currentSong.title, currentSong.artist,
+          knownLength: currentSong.duration,
           lowQuality: healLow,
+          maxBitrate: bitrateDecision.ceilingBps,
+          clientStartIndex: (_healCount - 1) + (attempt - 1),
+          isStillWanted: () => mounted && currentState.currentSong?.id == currentSong.id,
         );
         final url = stream?['url'];
         if (url != null && url.toString().isNotEmpty) break;
@@ -1850,6 +2108,7 @@ extension PlayerSmartController on PlayerNotifier {
           contentLength: int.tryParse(stream?['contentLength'] ?? '0'),
           autoPlay: wasPlaying,
         );
+        if (!mounted || currentState.currentSong?.id != currentSong.id) return;
         _nativeLoadedSongId = currentSong.id;
 
         // Seek back to where it dropped out.
@@ -1871,7 +2130,13 @@ extension PlayerSmartController on PlayerNotifier {
       // hold this track paused and heal again when the network wakes. Bounded so a
       // truly unresolvable track still advances.
       final err = recoveryException.toString().toLowerCase();
-      final looksNetwork = !ref.read(connectivityProvider).hasInternet ||
+      // Online, a song every client refused is not a network fault, though its
+      // resolve fails the same way ("no fresh stream"): holding it "waiting for
+      // connectivity" waited minutes on a song that could not play (Windows,
+      // "Heaven"). It takes the transient path below: a few retries, then on.
+      final online = ref.read(connectivityProvider).hasInternet;
+      final refused = online && CatalogApiClient.recentlyRefused(currentSong.id);
+      final looksNetwork = !refused && (!online ||
           err.contains('socket') || err.contains('host') ||
           err.contains('no address') || err.contains('timeout') ||
           err.contains('connection') || err.contains('no fresh stream') ||
@@ -1881,7 +2146,7 @@ extension PlayerSmartController on PlayerNotifier {
           err.contains('handshake') || err.contains('tls') ||
           err.contains('reset') || err.contains('broken pipe') ||
           err.contains('closed') || err.contains('unavailable') ||
-          err.contains('503') || err.contains('502') || err.contains('504') || err.contains('429');
+          err.contains('503') || err.contains('502') || err.contains('504') || err.contains('429'));
       if (looksNetwork && mounted && currentState.currentSong?.id == currentSong.id) {
         if (_healNetHoldSongId != currentSong.id) {
           _healNetHoldSongId = currentSong.id;
@@ -1941,7 +2206,10 @@ extension PlayerSmartController on PlayerNotifier {
       await _handlePersistentFailure(currentSong);
       playNext(autoAdvance: true);
     } finally {
-      _isHealerLoopActive = false;
+      if (myHealerGen == _healerGen) {
+        _isHealerLoopActive = false;
+        _healerActiveSongId = null;
+      }
     }
   }
 }

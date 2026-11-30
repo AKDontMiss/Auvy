@@ -38,7 +38,8 @@ class PlaybackTileService : TileService() {
         super.onClick()
         val prefs = WidgetBridge.prefs(this)
         if (AuvyCommands.isLive && prefs.getBoolean("hasSong", false)) {
-            AuvyCommands.run("togglePlay", mapOf("from" to "tile"))
+            // The tile itself: only the system binds it (BIND_QUICK_SETTINGS_TILE).
+            AuvyCommands.run("togglePlay", mapOf("from" to "tile"), trusted = true)
             // Shown at once rather than after the round trip through Dart; the next
             // state push corrects it if the command didn't take.
             val playing = !prefs.getBoolean("isPlaying", false)

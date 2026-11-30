@@ -4,9 +4,9 @@ import 'package:flutter/widgets.dart';
 
 /// The time the moving seek bars (comet, pulse, flow, liquid) draw from.
 ///
-/// They used to repeat an AnimationController each, which draws on every vsync
-/// (120 a second on these screens) for as long as music plays with the player
-/// open, and on Android every frame renders the whole player page. A slow
+/// An AnimationController each would draw on every vsync (120 a second on
+/// fast screens) for as long as music plays with the player open, and on
+/// Android every frame renders the whole player page. A slow
 /// wave or drifting sparks look the same at 30 steps a second, so they share
 /// this one timer, which runs only while one of them is moving and the app is
 /// in front.

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:auvy/core/utils/html_entities.dart';
 import 'dart:convert';
 
 import 'package:http/http.dart' as http;
@@ -366,12 +367,7 @@ class MusicLinkResolver {
   return (name: name, image: image, queries: queries);
 }
 
-String _htmlUnescape(String s) => s
-    .replaceAll('&amp;', '&')
-    .replaceAll('&quot;', '"')
-    .replaceAll('&#39;', "'")
-    .replaceAll('&lt;', '<')
-    .replaceAll('&gt;', '>');
+String _htmlUnescape(String s) => decodeHtmlEntities(s);
 
 /// Plays a resolved link through the normal player: a single song at once (its
 /// radio carries on after it, as for any song), a collection as soon as its

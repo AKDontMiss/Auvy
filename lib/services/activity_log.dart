@@ -181,6 +181,15 @@ class ActivityLog {
         RegExp(r'(/Containers/(?:Data|Bundle|Shared/AppGroup)/Application/)[0-9A-Fa-f-]{36}'),
         (m) => '${m[1]}<app>');
 
+    // A computer's home folder is named after its account ("C:\Users\Ann",
+    // "/Users/ann"), which says who the user is; the rest of the path is kept.
+    s = s.replaceAllMapped(
+        RegExp(r'\b([A-Za-z]:[\\/](?:Users|Documents and Settings)[\\/])[^\\/\s"<>:|?*]+',
+            caseSensitive: false),
+        (m) => '${m[1]}<user>');
+    s = s.replaceAllMapped(
+        RegExp(r'(^|[\s"(=])(/(?:Users|home)/)[^/\s"]+'), (m) => '${m[1]}${m[2]}<user>');
+
     // Bare IPv4 addresses: the network, not the device.
     s = s.replaceAllMapped(
         RegExp(r'\b((?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d))\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\.(?:25[0-5]|2[0-4]\d|1?\d?\d)\b'),

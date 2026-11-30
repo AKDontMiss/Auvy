@@ -232,7 +232,7 @@ class _SystemPicker extends StatelessWidget {
                                         : Colors.white.withOpacity(0.75),
                                     fontSize: 12.5,
                                     fontWeight: selected
-                                        ? FontWeight.w700
+                                        ? FontWeight.w600
                                         : FontWeight.w500,
                                   )),
                               const SizedBox(height: 1),

@@ -23,7 +23,7 @@ import java.time.Instant
  * What's New's check with Auvy closed, the Android side of AuvyWhatsNewBackground
  * in AuvySystemChannels.swift.
  *
- * A periodic JobScheduler job (twice a day, on a network) that runs without Dart:
+ * A periodic JobScheduler job (every six hours, on a network) that runs without Dart:
  * it reads the list Dart wrote (files/whats_new/watch.json), asks the iTunes
  * catalogue the same questions, applies the same rules as whats_new_logic.dart,
  * posts notifications, and leaves what it found in files/whats_new/bg.json for
@@ -66,13 +66,14 @@ class WhatsNewJobService : JobService() {
             val info = JobInfo.Builder(JOB_ID, ComponentName(context, WhatsNewJobService::class.java))
                 .setRequiredNetworkType(
                     if (dataSaver) JobInfo.NETWORK_TYPE_UNMETERED else JobInfo.NETWORK_TYPE_ANY)
-                .setPeriodic(12 * 3600_000L, 3 * 3600_000L)
+                .setPeriodic(6 * 3600_000L, 3600_000L)
                 .setPersisted(true)
                 .build()
             // Re-scheduling an identical job would restart its period, so only when
             // something changed.
             val existing = scheduler.getPendingJob(JOB_ID)
-            if (existing == null || existing.networkType != info.networkType) scheduler.schedule(info)
+            if (existing == null || existing.networkType != info.networkType ||
+                existing.intervalMillis != info.intervalMillis) scheduler.schedule(info)
         }
 
         private fun dir(context: Context) = File(context.filesDir, "whats_new")

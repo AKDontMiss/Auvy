@@ -1,3 +1,10 @@
+# R8 shrinks and obfuscates but does not optimize, as it did under
+# proguard-android.txt. That file stopped being accepted with Android Gradle
+# plugin 9, so the build uses proguard-android-optimize.txt and turns the
+# optimizer off here. Turning it on rewrites code beyond these keep rules and
+# needs a full release test on a phone first.
+-dontoptimize
+
 # Keep the audio_service and its inner classes
 -keep class com.ryanheise.audioservice.** { *; }
 

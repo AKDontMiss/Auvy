@@ -1,10 +1,13 @@
 import 'package:flutter/material.dart';
+import 'package:auvy/presentation/theme/accent_tones.dart';
+import 'package:auvy/presentation/theme/auvy_tokens.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:auvy/services/lyrics_translation_service.dart';
 import 'package:auvy/providers/lyrics_provider.dart';
 import 'package:auvy/providers/theme_provider.dart';
 import 'package:auvy/core/app_colors.dart';
 import 'package:auvy/data/lyrics_model.dart';
+import 'package:auvy/presentation/desktop/desktop_popup.dart';
 
 class LyricsTranslationSelector extends ConsumerWidget {
   /// Rendered at the right-hand end of the row, opposite the language button.
@@ -33,19 +36,41 @@ class LyricsTranslationSelector extends ConsumerWidget {
     }
   }
 
+  /// The languages offered, by name. 'original' is a key of the table but not
+  /// a language: the lists show it once, on its own above the rest.
+  static List<MapEntry<String, String>> get _languages =>
+      LyricsTranslationService.supportedLanguages.entries
+          .where((e) => e.key != 'original')
+          .toList()
+        ..sort((a, b) => a.value.compareTo(b.value));
+
+
+  /// The language list on its own (the lyrics page's menu opens it directly).
+  static void showPicker(BuildContext context, WidgetRef ref) {
+    final lyricsData = ref.read(lyricsProvider).value;
+    if (lyricsData == null) return;
+    const LyricsTranslationSelector()._showAllLanguagesModal(
+        context,
+        ref,
+        ref.read(themeProvider),
+        lyricsData,
+        ref.read(translatedLyricsProvider),
+        ref.read(currentLyricsLanguageProvider));
+  }
+
   void _showAllLanguagesModal(BuildContext context, WidgetRef ref, Color themeColor, LyricsData lyricsData, Map<String, dynamic> cache, String currentLang) {
-    showModalBottomSheet(
+    final tones = AccentTones.of(themeColor);
+    showAdaptiveSheet(
       context: context,
-      backgroundColor: const Color(0xFF181818),
+      backgroundColor: AppColors.modalPanel,
       isScrollControlled: true,
-      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(28))),
       builder: (context) {
         // Original is the first row, pinned above the divider: this sheet is the route
         // back to the untranslated lyrics, and it isn't one of the languages.
         final langs = <MapEntry<String, String>>[
           const MapEntry('original', 'Original'),
-          ...LyricsTranslationService.supportedLanguages.entries.toList()
-            ..sort((a, b) => a.value.compareTo(b.value)),
+          ..._languages,
         ];
 
         return SizedBox(
@@ -53,17 +78,23 @@ class LyricsTranslationSelector extends ConsumerWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(24, 24, 24, 12),
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                  children: [
-                    const Text("Translate Lyrics", style: TextStyle(color: Colors.white, fontSize: 20, fontWeight: FontWeight.bold)),
-                    IconButton(tooltip: 'Close', icon: const Icon(Icons.close, color: Colors.white54), onPressed: () => Navigator.pop(context)),
-                  ],
+              // Flow's sheet: a handle, a plain title, then the list.
+              Center(
+                child: Container(
+                  margin: const EdgeInsets.only(top: 12, bottom: 8),
+                  width: 36,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: Colors.white.withValues(alpha: 0.2),
+                    borderRadius: BorderRadius.circular(2),
+                  ),
                 ),
               ),
-              const Divider(color: Colors.white10),
+              const Padding(
+                padding: EdgeInsets.fromLTRB(24, 4, 24, 12),
+                child: Text('Translation',
+                    style: TextStyle(color: Colors.white, fontSize: 22, fontWeight: FontWeight.w400)),
+              ),
               Expanded(
                 child: ListView.builder(
                   physics: const BouncingScrollPhysics(),
@@ -73,28 +104,45 @@ class LyricsTranslationSelector extends ConsumerWidget {
                     final isCached = cache.containsKey(lang.key);
                     final isSelected = currentLang == lang.key;
 
-                    final tile = ListTile(
-                      contentPadding: const EdgeInsets.symmetric(horizontal: 24),
-                      title: Text(lang.value, style: TextStyle(color: isSelected ? themeColor : Colors.white, fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500)),
-                      trailing: isCached && !isSelected
-                          ? Icon(Icons.offline_pin, color: themeColor.withOpacity(0.5), size: 18)
-                          : (isSelected ? Icon(Icons.check_circle, color: themeColor, size: 22) : null),
-                      onTap: () {
-                        Navigator.pop(context);
-                        _translateLanguage(ref, lang.key, isCached, lyricsData);
-                      }
+                    // Flow's segmented rows: one group, each row its own block,
+                    // the chosen one in the accent's container colour.
+                    final first = index == 0;
+                    final last = index == langs.length - 1;
+                    return Padding(
+                      padding: EdgeInsets.fromLTRB(16, first ? 0 : 1, 16, last ? 24 : 1),
+                      child: Material(
+                        color: isSelected ? tones.secondaryContainer : Colors.white.withValues(alpha: 0.06),
+                        borderRadius: BorderRadius.vertical(
+                          top: Radius.circular(first ? 20 : 4),
+                          bottom: Radius.circular(last ? 20 : 4),
+                        ),
+                        clipBehavior: Clip.antiAlias,
+                        child: InkWell(
+                          onTap: () {
+                            Navigator.pop(context);
+                            _translateLanguage(ref, lang.key, isCached, lyricsData);
+                          },
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 15),
+                            child: Row(
+                              children: [
+                                Expanded(
+                                  child: Text(lang.value,
+                                      style: TextStyle(
+                                          color: isSelected ? tones.onSecondaryContainer : Colors.white,
+                                          fontSize: AuvyTokens.fontLg,
+                                          fontWeight: FontWeight.w500)),
+                                ),
+                                if (isSelected)
+                                  Icon(Icons.check_rounded, color: tones.onSecondaryContainer, size: 22)
+                                else if (isCached)
+                                  Icon(Icons.offline_pin_outlined, color: tones.primary, size: 18),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
                     );
-
-                    // Keeps "Original" visually apart from the languages it is
-                    // listed above, so the first row does not read as one more
-                    // translation choice.
-                    if (lang.key == 'original') {
-                      return Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [tile, const Divider(color: Colors.white10, height: 1)],
-                      );
-                    }
-                    return tile;
                   }
                 ),
               ),
@@ -127,13 +175,15 @@ class LyricsTranslationSelector extends ConsumerWidget {
         children: [
           // One button that names the current language and opens the full list, instead of
           // a scrolling strip of pills that could hide the active choice.
-          _TranslateButton(
-            label: label,
-            isActive: !isOriginal,
-            isLoading: isLoadingGlobal,
-            themeColor: themeColor,
-            onTap: () => _showAllLanguagesModal(
-                context, ref, themeColor, lyricsData, translatedCache, currentLang),
+          Builder(
+            builder: (anchor) => _TranslateButton(
+              label: label,
+              isActive: !isOriginal,
+              isLoading: isLoadingGlobal,
+              themeColor: themeColor,
+              onTap: () => _showAllLanguagesModal(
+                      context, ref, themeColor, lyricsData, translatedCache, currentLang),
+            ),
           ),
           const Spacer(),
           // One row: the language button on the left and the sync stepper on the right,
@@ -201,8 +251,8 @@ class _TranslateButton extends StatelessWidget {
               label,
               style: TextStyle(
                 color: fg,
-                fontSize: 13,
-                fontWeight: isActive ? FontWeight.w800 : FontWeight.w600,
+                fontSize: AuvyTokens.fontSm,
+                fontWeight: isActive ? FontWeight.w600 : FontWeight.w600,
               ),
             ),
             Padding(

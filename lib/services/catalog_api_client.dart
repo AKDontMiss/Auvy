@@ -30,6 +30,10 @@ import 'package:auvy/logic/adaptive_bitrate.dart';
 class CatalogApiClient {
   static final RateLimiter _limiter =
       RateLimiter(minInterval: const Duration(milliseconds: 220), burst: 5);
+  // Separate, faster limiter for interactive player stream resolution so
+  // background catalog/browse traffic cannot stall a track start.
+  static final RateLimiter _playerLimiter =
+      RateLimiter(minInterval: const Duration(milliseconds: 60), burst: 8);
   static final LruCache<String, Map<String, dynamic>> _metaCache =
       LruCache<String, Map<String, dynamic>>(maxEntries: 120, defaultTtl: const Duration(minutes: 30));
   // Don't add in-flight de-duplication (sharing one Future between identical
@@ -53,8 +57,10 @@ class CatalogApiClient {
   /// Login-free player clients need a usable visitor id (see [_captureVisitor]),
   /// and a stale id gets the same refusals as none. The harvest skips responses
   /// while an id is held, and the id is persisted, so without this a stale id would
-  /// survive forever. The id isn't dropped (a bare request is worse); the next
-  /// response carrying a responseContext replaces it.
+  /// survive forever. A stale id isn't dropped (a bare request is worse); the next
+  /// response carrying a responseContext replaces it. An id YouTube refuses
+  /// outright (HTTP 400, see [rejectsVisitor]) is dropped: a 400 carries no
+  /// replacement, and the guest reply that follows always brings a fresh one.
   static bool _visitorStale = false;
 
   /// Whole-chain refusals in a row, across tracks, with no stream resolved in
@@ -64,6 +70,65 @@ class CatalogApiClient {
   /// the signature of
   /// a visitor id that has gone stale, which affects every video.
   static int _chainRefusalsInARow = 0;
+
+  /// What the last whole-chain refusal was about: that one video (taken down,
+  /// region-locked), or the session (a stale visitor id, a sign-in or bot
+  /// check). Only the first is worth looking for another upload of the song:
+  /// for a refused session every other video is refused too.
+  static ({String videoId, bool sessionWide})? lastRefusal;
+
+  /// How many videos in a row each client has demanded a sign-in for.
+  ///
+  /// A demand is evidence of a stale session only from a client that usually
+  /// serves guests. ANDROID_VR has asked for a sign-in on every video since
+  /// late 2026 ("Sign in to confirm you're not a bot"), so counting its demand
+  /// made every single-video refusal look session-wide: the stand-in upload for
+  /// an unavailable video was never tried, and the visitor id was marked stale
+  /// for nothing. Reset when the client serves a stream again.
+  static final Map<String, int> _signInStreak = {};
+
+  /// Videos in a row after which a client's sign-in demand is taken as its
+  /// standing policy rather than news about this session.
+  static const int _alwaysDemandsSignIn = 3;
+
+  /// Set when a renewed visitor id was refused exactly like the old one: the id
+  /// wasn't the cause, so the self-heal in [getStreamUrl] rests until then.
+  static DateTime? _visitorRenewalPausedUntil;
+
+  /// When each video was last refused by every client, until it resolves.
+  ///
+  /// Per video, unlike [lastRefusal]: a stuck song's refusal must outlive the
+  /// next song's successful prefetch. The player reads it through
+  /// [recentlyRefused] to tell "YouTube won't serve this song" from a network
+  /// fault: the native player only buffers on a refused song, never errors, so
+  /// without it the stall recovery would reload the song forever and the heal
+  /// path would hold one "waiting for connectivity".
+  static final Map<String, DateTime> _refusedAt = {};
+
+  /// Bumped when what decides a refusal changed (the stream sources). Refusals
+  /// and back-offs from before it are void; kept, songs would go on failing on
+  /// refusals from sources that are no longer the ones asked.
+  static int refusalEpoch = 0;
+
+  /// Forgets every refusal; see [refusalEpoch].
+  static void conditionsChanged() {
+    refusalEpoch++;
+    _refusedAt.clear();
+    _chainRefusalsInARow = 0;
+    lastRefusal = null;
+  }
+
+  /// Forgets [videoId]'s refusal, so a song the listener chose is judged by a
+  /// fresh attempt, not an old answer.
+  static void forgetRefusal(String videoId) => _refusedAt.remove(videoId);
+
+  /// True when every client refused [videoId] within [within] and nothing has
+  /// served it since.
+  static bool recentlyRefused(String videoId,
+      {Duration within = const Duration(minutes: 10)}) {
+    final at = _refusedAt[videoId];
+    return at != null && DateTime.now().difference(at) < within;
+  }
 
   /// Signed player requests were answered 400 ("the endpoint rejects
   /// authenticated requests"); until then the signed pass isn't tried again.
@@ -208,6 +273,18 @@ class CatalogApiClient {
       if (playlistId != null) 'playlistId': playlistId,
       if (params != null) 'params': params,
       'isAudioOnly': true,
+    });
+    final parsed = await compute(CatalogApiParser.decodeAndCollect, body);
+    _captureVisitor(parsed);
+    return parsed;
+  }
+
+  /// Several songs by video id in one request (`music/get_queue`, what the web
+  /// client calls to queue songs): each comes back as a queue row with its
+  /// length, artists, album and year. Asked with up to 50 ids at a time.
+  Future<Map<String, dynamic>> getQueueItems(List<String> videoIds) async {
+    final body = await _postRaw(CatalogApiClients.webRemix, 'music/get_queue', {
+      'videoIds': videoIds,
     });
     final parsed = await compute(CatalogApiParser.decodeAndCollect, body);
     _captureVisitor(parsed);
@@ -443,14 +520,32 @@ class CatalogApiClient {
     // (a format/PO-token-gated stream that re-fetching the SAME format can't
     // cure — e.g. a chunk mid-track keeps 403ing), the caller bumps this so a
     // DIFFERENT client/format is resolved instead of hammering the gated one.
-    final order = CatalogApiClients.streamOrder;
+    final baseOrder = CatalogApiClients.streamOrder;
+    // Deprioritize clients that consistently demand sign-in on guest requests
+    // (only on rotation 0, preserving explicit rotation order during retries).
+    final order = clientStartIndex == 0
+        ? [
+            ...baseOrder.where((c) => (_signInStreak[c.clientName] ?? 0) < _alwaysDemandsSignIn),
+            ...baseOrder.where((c) => (_signInStreak[c.clientName] ?? 0) >= _alwaysDemandsSignIn),
+          ]
+        : baseOrder;
     // What each client said, for the decisions after the guest chain.
     final refusals = <String>{};
+    // A refused visitor id is replaced at most once per resolve (see the
+    // rejection branch below); this is the client it was renewed for.
+    CatalogApiClientInfo? renewedFor;
+    // Guest clients that demanded a sign-in for this video (see _signInStreak).
+    final signInAskedBy = <String>{};
+    // The first guest answer whose URL was refused past the opening of the file
+    // (see the rescue after the chain).
+    ({CatalogApiClientInfo client, Map<String, dynamic> raw})? gated;
     // Two passes at most. The first is GUEST and is the only one that normally
     // runs. The second attaches the user's session and only happens when the
     // whole guest chain came back with nothing. See the note below.
     for (int pass = 0; pass < 2; pass++) {
       final authed = pass == 1;
+      int signedTried = 0;
+      int signed400s = 0;
       if (authed) {
         // Last resort: some clients (ANDROID_VR, ANDROID_MUSIC, IOS_MUSIC) refuse guest
         // player requests, and signing the request is the only thing that could change
@@ -468,6 +563,7 @@ class CatalogApiClient {
       }
     for (int ci = 0; ci < order.length; ci++) {
       final client = order[(clientStartIndex + ci) % order.length];
+      if (authed && !client.supportsAuth) continue;
       if (DateTime.now().isAfter(deadline)) {
         print('stream resolve deadline (${_resolveDeadline.inSeconds}s) hit — giving up on remaining clients');
         break;
@@ -479,14 +575,30 @@ class CatalogApiClient {
         print('stream resolve for $videoId abandoned — the track changed');
         return null;
       }
+      if (authed) signedTried++;
       try {
-        final raw = await _postPlayer(client, videoId, authenticated: authed);
+        final raw = await _postPlayer(client, videoId,
+            authenticated: authed, isStillWanted: isStillWanted);
+        // A guest reply, even a refusal, carries a visitor id. It seeds one when
+        // none is held and replaces a stale one; a held, current id is kept.
+        if (!authed) _captureVisitor(raw);
         final status = CatalogApiParser.playabilityStatus(raw);
         if (status != 'OK') {
           final reason = CatalogApiParser.playabilityReason(raw);
           print('${client.clientName}${authed ? " (signed in)" : ""}: playability=$status'
               '${reason.isEmpty ? "" : " — $reason"}');
           refusals.add(status);
+          if (!authed && status == 'LOGIN_REQUIRED') signInAskedBy.add(client.clientName);
+          continue;
+        }
+
+        // The answer must be about the video asked for. A client that answers
+        // with another one (a counterpart upload) would have that audio fetched,
+        // stored and played under this id.
+        final details = raw['videoDetails'];
+        final answeredFor = details is Map ? '${details['videoId'] ?? ''}' : '';
+        if (answeredFor.isNotEmpty && answeredFor != videoId) {
+          print('${client.clientName}: answered for $answeredFor, not $videoId — skipped');
           continue;
         }
 
@@ -498,58 +610,91 @@ class CatalogApiClient {
           continue;
         }
 
+        // And the stream must be as long as the video: a format whose own
+        // length is off by more than a few seconds is another recording.
+        final lengthS = details is Map ? int.tryParse('${details['lengthSeconds'] ?? ''}') ?? 0 : 0;
+        final streamMs = int.tryParse('${fmt?['approxDurationMs'] ?? ''}') ?? 0;
+        if (lengthS > 0 && streamMs > 0) {
+          final tolerance = lengthS * 0.05 > 5 ? lengthS * 0.05 : 5.0;
+          if ((streamMs / 1000 - lengthS).abs() > tolerance) {
+            print('${client.clientName}: stream is ${streamMs ~/ 1000}s for a '
+                '${lengthS}s video — skipped');
+            continue;
+          }
+        }
+
         // Probe the URL with the same Range request ExoPlayer will send, so the
         // player is never handed a URL that 403s (e.g. an IP/age-gated client).
         // Falls through to the next client on failure.
         if (!await _validateStreamUrl(url, client.userAgent,
             contentLength: _audioContentLength(fmt!, url))) {
           print('${client.clientName}: URL failed playback probe (403/expired)');
+          if (!authed) gated ??= (client: client, raw: raw);
           continue;
         }
 
         print('${client.clientName}: stream OK (${fmt['bitrate']} bps)');
-        _chainRefusalsInARow = 0;
-        // Opportunistic: if a stream client ever returns the publish date, keep it.
-        // None do today, so [getPublishDate] does its own WEB_REMIX lookup.
-        final resolvedDate = _publishDateOf(raw);
-        if (resolvedDate != null) cachePublishDate(videoId, resolvedDate);
-        // Free: this response was fetched to play the track, and it carries the
-        // play count that album and playlist rows have no other source for.
-        final views = _viewCountOf(raw);
-        if (views != null && views > 0) _viewCountCache.put(videoId, views);
-        return {
-          'url': url,
-          'userAgent': client.userAgent,
-          'clientName': client.clientName,
-          'mimeType': (fmt['mimeType'] ?? 'audio/mp4').toString(),
-          'bitrate': (fmt['bitrate'] ?? 0).toString(),
-          // Reported per format; surfaced so the details sheet can state the
-          // stream's real properties rather than describe a setting.
-          if (fmt['audioSampleRate'] != null)
-            'sampleRate': fmt['audioSampleRate'].toString(),
-          if (fmt['audioChannels'] != null)
-            'channels': fmt['audioChannels'].toString(),
-          'contentLength': _audioContentLength(fmt, url).toString(),
-          'videoId': videoId,
-          'source': 'youtube',
-          // YouTube publishes each track's measured loudness. Without it the
-          // "Normalize volume" setting had nothing to work from (Song.loudness
-          // was only ever set for podcasts/radio), so it silently did nothing.
-          if (_loudnessDb(raw) != null) 'loudnessDb': _loudnessDb(raw).toString(),
-          // The exact release date (YYYY-MM-DD). Catalogue endpoints only return a year,
-          // so cache it when a player response has it (see [getPublishDate]).
-          if (_publishDateOf(raw) != null) 'publishDate': _publishDateOf(raw)!,
-        };
+        return _resolved(client, raw, fmt, url, videoId);
       } catch (e) {
         print('${client.clientName}${authed ? " (signed in)" : ""}: player error $e');
-        // One HTTP 400 on the signed-in pass ends it: a 400 means the endpoint rejects
-        // the shape of signed player requests, so every remaining client would get it
-        // too. A 403, timeout or playability answer is per-client, so those continue.
+        // YouTube refused the visitor id itself. Keeping it refuses every song
+        // until the app restarts, and a 400 carries no replacement, so drop it,
+        // take the fresh one the next guest reply carries, and ask this client
+        // once more. Once per resolve.
+        //
+        // If the same client refuses the fresh id the same way, the id was not
+        // the cause (a retired client, a request field): stop renewing for an
+        // hour, or every song would cost two extra requests and a new id.
+        if (!authed && renewedFor == client && rejectsVisitor(e)) {
+          _visitorRenewalPausedUntil = DateTime.now().add(const Duration(hours: 1));
+          print('${client.clientName}: a fresh visitor id was refused the same '
+              'way — the id is not the cause; not renewing it again for 1 h');
+        }
+        final renewalPaused = _visitorRenewalPausedUntil != null &&
+            DateTime.now().isBefore(_visitorRenewalPausedUntil!);
+        if (!authed &&
+            renewedFor == null &&
+            !renewalPaused &&
+            rejectsVisitor(e) &&
+            (_visitorData?.isNotEmpty ?? false)) {
+          renewedFor = client;
+          print('${client.clientName}: YouTube refused the visitor id — dropping '
+              'it and asking for a fresh one');
+          _forgetVisitor();
+          Map<String, dynamic>? freshRaw;
+          try {
+            freshRaw = _captureVisitor(await _postPlayer(client, videoId));
+          } catch (_) {}
+          // If the renewal reply already returned a playable stream, validate and
+          // reuse it directly instead of spending a duplicate round-trip.
+          if (freshRaw != null && CatalogApiParser.playabilityStatus(freshRaw) == 'OK') {
+            final details = freshRaw['videoDetails'];
+            final answeredFor = details is Map ? '${details['videoId'] ?? ''}' : '';
+            if (answeredFor.isEmpty || answeredFor == videoId) {
+              final fmt = _bestAudioFormat(freshRaw,
+                  lowQuality: lowQuality, maxBitrate: maxBitrate, preferMp4: preferMp4);
+              final url = (fmt?['url'] ?? '').toString();
+              if (url.isNotEmpty &&
+                  await _validateStreamUrl(url, client.userAgent,
+                      contentLength: _audioContentLength(fmt!, url))) {
+                print('${client.clientName}: stream OK (${fmt['bitrate']} bps)');
+                return _resolved(client, freshRaw, fmt, url, videoId);
+              }
+            }
+          }
+          if (_visitorData?.isNotEmpty ?? false) {
+            print('fresh visitor id from YouTube — asking ${client.clientName} again');
+            ci--;
+          }
+          continue;
+        }
+        // Per-client 400 on the signed-in pass: record it and continue trying the
+        // remaining auth-capable clients; only pause the signed-in pass for 12 h
+        // if EVERY auth-capable client rejected authenticated requests with 400.
         if (authed && e is CatalogApiException && e.statusCode == 400) {
-          _signedPassRejectedUntil = DateTime.now().add(const Duration(hours: 12));
-          print('signed-in pass abandoned: the player endpoint rejects '
-              'authenticated requests (400) — the rest would too; not tried again for 12 h');
-          break;
+          signed400s++;
+          print('${client.clientName} (signed in): rejected authenticated request (400)');
+          continue;
         }
         // A DNS failure ("Failed host lookup") means the device has no working network,
         // which applies to every remaining client, so stop instead of trying each one.
@@ -563,15 +708,49 @@ class CatalogApiClient {
         }
       }
     }
+      if (authed && signedTried > 0 && signed400s == signedTried) {
+        _signedPassRejectedUntil = DateTime.now().add(const Duration(hours: 12));
+        print('signed-in pass abandoned: every auth-capable client rejected '
+            'authenticated requests (400) — not tried again for 12 h');
+      }
     }
+    // A client whose URLs are refused past the opening of the file (a token
+    // check that engages after the start) can still serve a format small enough
+    // to end before that point: its lowest-bitrate audio, when the file's last
+    // byte is served, which proves the whole file is. Metrolist retries at low
+    // quality for the same reason. No further player request: the answer is
+    // already here.
+    final rescue = gated;
+    if (rescue != null && !abandoned()) {
+      final small = _smallestAudioFormat(rescue.raw, preferMp4: preferMp4);
+      final url = (small?['url'] ?? '').toString();
+      final length = small == null ? 0 : _audioContentLength(small, url);
+      if (url.isNotEmpty &&
+          length > 0 &&
+          await _servesTheEnd(url, rescue.client.userAgent, length)) {
+        print('${rescue.client.clientName}: gated past the start, but its '
+            '${small!['bitrate']} bps format ends before the gate — using it');
+        return _resolved(rescue.client, rescue.raw, small, url, videoId);
+      }
+    }
+
     // Every client refused. Twice in a row (two tracks, nothing played in between),
     // or with a sign-in demanded, that is the documented signature of an unusable
     // visitor id (see [_visitorStale]), so let the next response replace it rather
     // than carrying the same one into the same refusal again. Once, for one video,
     // it is that video (see [_chainRefusalsInARow]).
     _chainRefusalsInARow++;
-    final sessionLooksStale =
-        _chainRefusalsInARow >= 2 || refusals.contains('LOGIN_REQUIRED');
+    // A sign-in demand counts only from a client that doesn't demand one for
+    // every video (judged before this video is counted).
+    final signInIsNews = signInAskedBy
+        .any((name) => (_signInStreak[name] ?? 0) < _alwaysDemandsSignIn);
+    for (final name in signInAskedBy) {
+      _signInStreak[name] = (_signInStreak[name] ?? 0) + 1;
+    }
+    final sessionLooksStale = _chainRefusalsInARow >= 2 || signInIsNews;
+    lastRefusal = (videoId: videoId, sessionWide: sessionLooksStale);
+    _refusedAt[videoId] = DateTime.now();
+    if (_refusedAt.length > 200) _refusedAt.remove(_refusedAt.keys.first);
     if (!sessionLooksStale) {
       print('every client refused $videoId (${refusals.join(", ")}) — this video, '
           'not the session: other tracks resolve fine');
@@ -588,40 +767,127 @@ class CatalogApiClient {
     return null;
   }
 
+  /// The stream [getStreamUrl] hands back for [fmt] from [client]'s answer
+  /// [raw], recording what the answer carries for free on the way.
+  Map<String, String> _resolved(CatalogApiClientInfo client, Map<String, dynamic> raw,
+      Map<String, dynamic> fmt, String url, String videoId) {
+    _chainRefusalsInARow = 0;
+    _refusedAt.remove(videoId);
+    _signInStreak.remove(client.clientName);
+    // Opportunistic: if a stream client ever returns the publish date, keep it.
+    // None do today, so [getPublishDate] does its own WEB_REMIX lookup.
+    final resolvedDate = _publishDateOf(raw);
+    if (resolvedDate != null) cachePublishDate(videoId, resolvedDate);
+    // Free: this response was fetched to play the track, and it carries the
+    // play count that album and playlist rows have no other source for.
+    final views = _viewCountOf(raw);
+    if (views != null && views > 0) _viewCountCache.put(videoId, views);
+    return {
+      'url': url,
+      'userAgent': client.userAgent,
+      'clientName': client.clientName,
+      'mimeType': (fmt['mimeType'] ?? 'audio/mp4').toString(),
+      'bitrate': (fmt['bitrate'] ?? 0).toString(),
+      // Reported per format; surfaced so the details sheet can state the
+      // stream's real properties rather than describe a setting.
+      if (fmt['audioSampleRate'] != null)
+        'sampleRate': fmt['audioSampleRate'].toString(),
+      if (fmt['audioChannels'] != null)
+        'channels': fmt['audioChannels'].toString(),
+      'contentLength': _audioContentLength(fmt, url).toString(),
+      'videoId': videoId,
+      'source': 'youtube',
+      // YouTube publishes each track's measured loudness. Without it the
+      // "Normalize volume" setting had nothing to work from (Song.loudness
+      // was only ever set for podcasts/radio), so it silently did nothing.
+      if (_loudnessDb(raw) != null) 'loudnessDb': _loudnessDb(raw).toString(),
+      // The exact release date (YYYY-MM-DD). Catalogue endpoints only return a year,
+      // so cache it when a player response has it (see [getPublishDate]).
+      if (_publishDateOf(raw) != null) 'publishDate': _publishDateOf(raw)!,
+    };
+  }
+
+  /// [raw]'s lowest-bitrate audio format (AAC-in-MP4 where it must be).
+  Map<String, dynamic>? _smallestAudioFormat(Map<String, dynamic> raw, {bool preferMp4 = false}) {
+    final sd = raw['streamingData'];
+    if (sd is! Map) return null;
+    var audio = <dynamic>[
+      ...((sd['adaptiveFormats'] as List?) ?? const []),
+      ...((sd['formats'] as List?) ?? const []),
+    ]
+        .whereType<Map>()
+        .where((f) => (f['mimeType'] ?? '').toString().startsWith('audio/'))
+        .map((f) => Map<String, dynamic>.from(f))
+        .toList();
+    if (preferMp4 || defaultTargetPlatform == TargetPlatform.iOS) {
+      final mp4 = audio
+          .where((f) => (f['mimeType'] ?? '').toString().startsWith('audio/mp4'))
+          .toList();
+      if (mp4.isNotEmpty) audio = mp4;
+    }
+    if (audio.isEmpty) return null;
+    audio.sort((a, b) => (int.tryParse('${a['bitrate'] ?? 0}') ?? 0)
+        .compareTo(int.tryParse('${b['bitrate'] ?? 0}') ?? 0));
+    return audio.first;
+  }
+
+  /// Sends a tiny Range GET and returns only the HTTP status code, aborting the
+  /// response stream immediately so a server that ignores Range and replies 200
+  /// with a multi-MB body never buffers the whole file into memory.
+  Future<int?> _probeRangeStatus(String url, Map<String, String> headers) async {
+    try {
+      final req = http.Request('GET', Uri.parse(url));
+      req.headers.addAll(headers);
+      final resp = await _http.send(req).timeout(_probeTimeout);
+      final code = resp.statusCode;
+      // Close/cancel the body immediately without reading megabytes.
+      try {
+        final sub = resp.stream.listen((_) {});
+        await sub.cancel();
+      } catch (_) {}
+      return code;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Whether [url] serves the last bytes of its [length]-byte file. A gate
+  /// that engages past the opening refuses by position, so a served end means
+  /// the whole file is served.
+  Future<bool> _servesTheEnd(String url, String userAgent, int length) async {
+    if (length < 2) return false;
+    final code = await _probeRangeStatus(
+      url,
+      {'User-Agent': userAgent, 'Range': 'bytes=${length - 2}-${length - 1}'},
+    );
+    return code == 200 || code == 206;
+  }
+
   /// Probes the URL the way the player will use it: the first bytes and a chunk
   /// well inside the track. True only if both are served.
   ///
-  /// Some clients return URLs that serve roughly the first half-megabyte and then
-  /// refuse later chunks (a token check that engages after the start). A
-  /// first-bytes probe would accept those and the track would stall a minute in;
-  /// rejecting here costs one probe and moves to the next client.
-  ///
-  /// [contentLength] places the deep probe about 60% in (a fixed offset could land
-  /// past the end of a short track). The deep probe is skipped when the length is
-  /// unknown or the track is too small for the gate to engage.
+  /// Both Range requests fire in parallel when [contentLength] >= 1 MiB, saving
+  /// a full network round-trip on every cold play.
   Future<bool> _validateStreamUrl(String url, String userAgent,
       {int contentLength = 0}) async {
-    Future<int?> probe(String range) async {
-      try {
-        final resp = await _http.get(
-          Uri.parse(url),
-          headers: {'User-Agent': userAgent, 'Range': range},
-        ).timeout(_probeTimeout);
-        return resp.statusCode;
-      } catch (_) {
-        return null;
-      }
-    }
-
-    final head = await probe('bytes=0-1');
-    if (head != 200 && head != 206) return false;
-
     // 1 MiB: below that a whole track fits inside the ungated opening window, so
     // there is nothing a deep probe could discover.
-    if (contentLength < 1024 * 1024) return true;
+    if (contentLength < 1024 * 1024) {
+      final head = await _probeRangeStatus(
+          url, {'User-Agent': userAgent, 'Range': 'bytes=0-1'});
+      return head == 200 || head == 206;
+    }
 
     final deep = (contentLength * 0.6).round();
-    final code = await probe('bytes=$deep-${deep + 1}');
+    final results = await Future.wait<int?>([
+      _probeRangeStatus(url, {'User-Agent': userAgent, 'Range': 'bytes=0-1'}),
+      _probeRangeStatus(
+          url, {'User-Agent': userAgent, 'Range': 'bytes=$deep-${deep + 1}'}),
+    ]);
+    final head = results[0];
+    if (head != 200 && head != 206) return false;
+
+    final code = results[1];
     // A null (network hiccup) is NOT treated as a gate: the url has already
     // proven it serves bytes, and rejecting on a timeout would throw away a good
     // client over a dropped packet.
@@ -695,29 +961,77 @@ class CatalogApiClient {
   static int _viewCountActive = 0;
   static const int _viewCountMaxParallel = 3;
 
+  /// Lookups waiting for one of the [_viewCountMaxParallel] slots, oldest first.
+  static final List<Completer<void>> _viewCountWaiting = [];
+
+  static Future<void> _takeViewCountSlot() async {
+    if (_viewCountActive < _viewCountMaxParallel) {
+      _viewCountActive++;
+      return;
+    }
+    final turn = Completer<void>();
+    _viewCountWaiting.add(turn);
+    await turn.future; // the slot is handed over, already counted
+  }
+
+  static void _giveViewCountSlot() {
+    if (_viewCountWaiting.isNotEmpty) {
+      _viewCountWaiting.removeAt(0).complete();
+    } else {
+      _viewCountActive--;
+    }
+  }
+
+  /// Who still wants each queued or running lookup. A lookup whose rows have
+  /// all gone (scrolled away) by its turn is skipped, so flinging through a
+  /// long playlist doesn't queue a request for every row it passed.
+  static final Map<String, Set<Object>> _viewCountWanters = {};
+
   /// The play count for one track, fetched on demand and cached (memory and disk).
   /// Album and playlist rows don't include counts, so they're fetched per track;
   /// tracks resolved for playback fill the same cache for free, and a track with no
-  /// count is remembered as a miss. Returns null when the parallel cap is reached;
-  /// the row picks the value up next time.
-  Future<int?> fetchViewCount(String videoId) async {
+  /// count is remembered as a miss. Beyond the parallel cap a lookup waits its
+  /// turn rather than giving up, so every row on screen gets its count, not
+  /// just the first few. [wanter] is the row asking; [releaseViewCount] with
+  /// it when the row goes away.
+  Future<int?> fetchViewCount(String videoId, {Object? wanter}) async {
     if (videoId.isEmpty || videoId.length != 11) return null;
     final cached = _viewCountCache.get(videoId);
     if (cached != null) return cached;
     if (_viewCountMisses.contains(videoId)) return null;
 
+    final w = wanter ?? Object();
+    (_viewCountWanters[videoId] ??= <Object>{}).add(w);
     final inFlight = _viewCountInFlight[videoId];
     if (inFlight != null) return inFlight;
-    if (_viewCountActive >= _viewCountMaxParallel) return null;
 
-    final future = _fetchViewCountInner(videoId);
+    final future = _queuedViewCount(videoId);
     _viewCountInFlight[videoId] = future;
-    _viewCountActive++;
     try {
       return await future;
     } finally {
-      _viewCountActive--;
       _viewCountInFlight.remove(videoId);
+      _viewCountWanters.remove(videoId);
+    }
+  }
+
+  /// The row [wanter] no longer needs [videoId]'s count.
+  static void releaseViewCount(String videoId, Object wanter) {
+    final set = _viewCountWanters[videoId];
+    set?.remove(wanter);
+  }
+
+  Future<int?> _queuedViewCount(String videoId) async {
+    await _takeViewCountSlot();
+    try {
+      // Filled while this waited (a playback resolve, another row).
+      final cached = _viewCountCache.get(videoId);
+      if (cached != null) return cached;
+      // Every row that asked has gone: skipped, and not counted as a miss.
+      if (_viewCountWanters[videoId]?.isEmpty ?? true) return null;
+      return await _fetchViewCountInner(videoId);
+    } finally {
+      _giveViewCountSlot();
     }
   }
 
@@ -1006,7 +1320,7 @@ class CatalogApiClient {
   /// single value it shrinks a ~51 KB response to a few dozen bytes. Omit it to get
   /// the whole response, which stream resolution needs.
   Future<Map<String, dynamic>> _postPlayer(CatalogApiClientInfo client, String videoId,
-      {bool authenticated = false, String fields = ''}) async {
+      {bool authenticated = false, String fields = '', bool Function()? isStillWanted}) async {
     // The login-free clients want a visitor id; without one they answer
     // UNPLAYABLE / LOGIN_REQUIRED and resolution falls through to a client whose
     // URLs googlevideo gates. See _ensureVisitor.
@@ -1038,12 +1352,22 @@ class CatalogApiClient {
     // errors are retried; a non-200 from YouTube is NOT (it's a real rejection).
     http.Response? resp;
     for (var attempt = 0; attempt < _playerRetries; attempt++) {
+      if (isStillWanted != null && !isStillWanted()) {
+        throw StateError('abandoned');
+      }
       try {
-        resp = await _limiter.run(() =>
+        resp = await _playerLimiter.run(() =>
             _http.post(uri, headers: headers, body: payload).timeout(_playerTimeout));
         break;
       } catch (e) {
-        if (attempt == _playerRetries - 1) rethrow;
+        final lower = e.toString().toLowerCase();
+        final isOfflineDns = lower.contains('failed host lookup') ||
+            lower.contains('no address associated') ||
+            lower.contains('network is unreachable');
+        if (isOfflineDns || attempt == _playerRetries - 1 ||
+            (isStillWanted != null && !isStillWanted())) {
+          rethrow;
+        }
         await Future.delayed(Duration(milliseconds: 250 * (attempt + 1)));
       }
     }
@@ -1082,15 +1406,15 @@ class CatalogApiClient {
   /// request at all) the id then stayed empty, the login-free clients refused, and
   /// resolution fell through to a client whose URLs stop after about a minute.
   /// Reading `responseContext` directly lets the first player response seed the id.
-  void _captureVisitor(Map<String, dynamic> parsed) {
+  Map<String, dynamic> _captureVisitor(Map<String, dynamic> parsed) {
     if (!_visitorStale && _visitorData != null && _visitorData!.isNotEmpty) {
-      return;
+      return parsed;
     }
     // Top-level first: that is what the parser hands back, already lifted.
     final lifted = parsed['visitorData'];
     if (lifted is String && lifted.isNotEmpty) {
       _rememberVisitor(lifted);
-      return;
+      return parsed;
     }
     // Otherwise dig where InnerTube actually puts it. This is the branch that
     // player responses need.
@@ -1099,6 +1423,7 @@ class CatalogApiClient {
       final vd = ctx['visitorData'];
       if (vd is String && vd.isNotEmpty) _rememberVisitor(vd);
     }
+    return parsed;
   }
 
   /// Pref holding the harvested visitor id.
@@ -1132,6 +1457,35 @@ class CatalogApiClient {
     }).catchError((_) => false);
   }
 
+  /// Drops an id YouTube has refused outright (see [rejectsVisitor]), in memory
+  /// and on disk, so neither this run nor the next launch sends it again. The
+  /// next guest reply carries a fresh one ([_captureVisitor]).
+  void _forgetVisitor() {
+    _visitorData = null;
+    _visitorStale = false;
+    // The persisted copy is the refused id: never restore it.
+    _visitorRestoreTried = true;
+    SharedPreferences.getInstance().then((p) {
+      p.remove(_kVisitorPref);
+      p.remove(_kVisitorAtPref);
+      return true;
+    }).catchError((_) => false);
+  }
+
+  /// YouTube refusing the visitor id itself, not the video or the client: HTTP
+  /// 400 with a failed precondition (or an invalid argument) on a guest player
+  /// request that carried an id.
+  ///
+  /// A malformed or forged id isn't answered this way (YouTube says UNPLAYABLE);
+  /// this is a real id it no longer accepts. Kept, it makes VISIONOS answer
+  /// FAILED_PRECONDITION to every song until it is replaced, while the same
+  /// request with another id plays.
+  static bool rejectsVisitor(Object e) {
+    if (e is! CatalogApiException || e.statusCode != 400) return false;
+    final r = e.reason ?? '';
+    return r.startsWith('FAILED_PRECONDITION') || r.startsWith('INVALID_ARGUMENT');
+  }
+
   /// Restores the persisted visitor id once per process, so the first resolve of a
   /// cold start (when cached data means no catalogue request has run yet) isn't
   /// sent without one. The id identifies an anonymous session, not the user, so
@@ -1160,7 +1514,7 @@ class CatalogApiClient {
       }
       print('visitor id restored (${(age / 60000).round()}m old)');
     } catch (_) {
-      // No visitor id: behaves exactly as before this fix.
+      // No visitor id: YouTube assigns a fresh one with the next answer.
     }
   }
 
@@ -1173,6 +1527,29 @@ class CatalogApiException implements Exception {
   final String message;
   final String body;
   CatalogApiException({required this.statusCode, required this.message, required this.body});
+
+  /// Google's own reason from an error body (`error.status: error.message`),
+  /// or null. A 400 "player failed" says nothing about WHAT was rejected; the
+  /// body does. Only these two fields, shortened: never the rest of the body.
+  String? get reason {
+    try {
+      final err = (jsonDecode(body) as Map<String, dynamic>)['error'];
+      if (err is! Map) return null;
+      final text = [err['status'], err['message']]
+          .whereType<String>()
+          .where((s) => s.isNotEmpty)
+          .join(': ');
+      if (text.isEmpty) return null;
+      return text.length > 160 ? '${text.substring(0, 160)}…' : text;
+    } catch (_) {
+      return null;
+    }
+  }
+
   @override
-  String toString() => 'CatalogApiException(statusCode: $statusCode, message: $message)';
+  String toString() {
+    final r = reason;
+    return 'CatalogApiException(statusCode: $statusCode, message: $message'
+        '${r == null ? '' : ', reason: $r'})';
+  }
 }

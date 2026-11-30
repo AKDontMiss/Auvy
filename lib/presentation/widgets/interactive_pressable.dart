@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:auvy/core/desktop/desktop_platform.dart';
 import 'package:auvy/services/haptic_service.dart';
 
 /// Wraps a child so it scales down slightly and highlights while pressed,
@@ -66,6 +67,8 @@ class _InteractivePressableState extends State<InteractivePressable> {
               widget.onLongPress!();
             }
           : null,
+      // Computers: a right-click does what a long press does.
+      onSecondaryTap: DesktopPlatform.isComputer ? widget.onLongPress : null,
       child: AnimatedScale(
         scale: _isPressed ? widget.scaleDown : 1.0,
         duration: widget.duration,

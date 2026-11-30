@@ -1,4 +1,5 @@
 import 'dart:math' as math;
+import 'package:auvy/presentation/widgets/auvy_nav_bar.dart';
 
 import 'package:flutter/material.dart';
 import 'package:auvy/presentation/widgets/auvy_image.dart';
@@ -22,13 +23,8 @@ class ItemTransferOverlay {
     if (overlay == null) return;
     final media = MediaQuery.of(overlay.context);
 
-    // Mirror of AuvyNavBar's geometry: three equal-width destinations in a row
-    // 62 high, Library last. So its centre sits five-sixths across, half the row
-    // height up from the safe-area bottom.
-    final target = Offset(
-      media.size.width * 5 / 6,
-      media.size.height - media.padding.bottom - 31,
-    );
+    // The Library tab's centre in the glass bar.
+    final target = AuvyNavBar.tabCentre(2, media.size, media.padding.bottom);
 
     final from = _originIn(context, overlay, origin);
     if (from == null) return;

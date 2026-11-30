@@ -1,5 +1,10 @@
 import 'dart:async';
+import 'dart:ui' as ui;
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/rendering.dart' show RenderRepaintBoundary;
+import 'package:auvy/presentation/theme/accent_tones.dart';
+import 'package:auvy/presentation/widgets/playing_equalizer.dart';
 import 'package:auvy/presentation/widgets/hydrv_transitions.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:auvy/providers/player_provider.dart';
@@ -15,6 +20,7 @@ import 'package:auvy/services/listening_policy.dart';
 import 'package:auvy/core/app_navigation.dart';
 import 'package:auvy/presentation/widgets/coach_marks.dart';
 import 'package:auvy/presentation/widgets/queue_fly_overlay.dart';
+import 'package:auvy/presentation/theme/auvy_tokens.dart';
 
 /// Compact now-playing bar: artwork, title/artist, like and play/pause, with a
 /// thin progress line along the bottom edge. Swipe sideways to skip, swipe up
@@ -103,6 +109,8 @@ class _MiniPlayerState extends ConsumerState<MiniPlayer>
 
   @override
   void dispose() {
+    // Only registered while a pull is under way.
+    if (_pulling != null) _stopRawPull();
     _recenterController.dispose();
     _bounceController.dispose();
     _transitionTimeoutTimer?.cancel();
@@ -155,6 +163,131 @@ class _MiniPlayerState extends ConsumerState<MiniPlayer>
             CurvedAnimation(parent: _recenterController, curve: Curves.elasticOut));
     _recenterController.reset();
     _recenterController.forward();
+  }
+
+  /// The player sheet a finger is pulling up from the bar, and how far.
+  /// Set from the first upward movement until release (Flow's mini player:
+  /// the player follows the finger instead of opening at a threshold).
+  PlayerRoute? _pulling;
+  double _pullDistance = 0;
+
+  void _onVerticalDragUpdate(DragUpdateDetails details) {
+    final dy = details.delta.dy;
+    // While the sheet is being pulled the global listener below follows the
+    // finger; the gesture detector's own callbacks are over by then.
+    if (_pulling != null) return;
+    // The first movement upward pulls the player up with the finger.
+    if (_dragY <= 0 && _dragY + dy < -6) {
+      // A player still closing: the bar moves with the finger instead.
+      if (AppNavigation.isPlayerOpen) {
+        setState(() => _dragY += dy);
+        return;
+      }
+      final route = AppNavigation.playerRoute();
+      if (!route.instant) {
+        _startPull(route, -(_dragY + dy));
+        return;
+      }
+    }
+    setState(() => _dragY += dy);
+  }
+
+  /// Pushing the player cancels every pointer on the screen (the navigator's
+  /// guard against touches leaking onto a new page). A cancelled finger is
+  /// gone for Flutter: its later moves and its release are delivered to no
+  /// one (GestureBinding drops events for a pointer with no hit test), so the
+  /// sheet stayed where the push left it, over the bar, until the next touch.
+  /// The finger is followed instead in the raw touches the engine hands to
+  /// Flutter, ahead of all that, for as long as the pull lasts.
+  VelocityTracker? _pullVelocity;
+  ui.PointerDataPacketCallback? _rawBefore;
+  double? _rawLastY;
+
+  void _startPull(PlayerRoute route, double distance) {
+    HapticService.light();
+    final h = MediaQuery.sizeOf(context).height;
+    _pullDistance = distance;
+    setState(() => _dragY = 0);
+    ref.read(playerProvider.notifier).updateSwipeProgress(0.0);
+    _pulling = route;
+    _pullVelocity = VelocityTracker.withKind(PointerDeviceKind.touch);
+    _rawLastY = null;
+    final dispatcher = ui.PlatformDispatcher.instance;
+    _rawBefore = dispatcher.onPointerDataPacket;
+    dispatcher.onPointerDataPacket = _onRawPackets;
+    Navigator.of(context).push(route);
+    route.beginTracking();
+    route.track(_pullDistance / h);
+  }
+
+  /// The raw touches during a pull: each move moves the sheet, the lift
+  /// settles it. Then handed on unchanged, so the rest of the app sees them
+  /// as it always does.
+  void _onRawPackets(ui.PointerDataPacket packet) {
+    final pulling = _pulling;
+    if (pulling != null && mounted) {
+      final dpr = View.of(context).devicePixelRatio;
+      final h = MediaQuery.sizeOf(context).height;
+      for (final d in packet.data) {
+        if (d.signalKind != null && d.signalKind != ui.PointerSignalKind.none) continue;
+        final y = d.physicalY / dpr;
+        if (d.change == ui.PointerChange.move) {
+          final last = _rawLastY;
+          _rawLastY = y;
+          _pullVelocity?.addPosition(d.timeStamp, Offset(d.physicalX / dpr, y));
+          if (last == null) continue;
+          _pullDistance -= y - last;
+          pulling.track(_pullDistance / h);
+        } else if (d.change == ui.PointerChange.up) {
+          _pullVelocity?.addPosition(d.timeStamp, Offset(d.physicalX / dpr, y));
+          final v = _pullVelocity?.getVelocity().pixelsPerSecond.dy ?? 0;
+          // Settled after this packet is handed on, not in the middle of it.
+          scheduleMicrotask(() => _finishPull(v));
+          break;
+        } else if (d.change == ui.PointerChange.cancel) {
+          // The system took the touch away (the navigator's own cancel never
+          // comes through here).
+          scheduleMicrotask(() => _finishPull(0));
+          break;
+        }
+      }
+    }
+    _rawBefore?.call(packet);
+  }
+
+  /// Gives the raw touches back to Flutter alone.
+  void _stopRawPull() {
+    final before = _rawBefore;
+    if (before != null) ui.PlatformDispatcher.instance.onPointerDataPacket = before;
+    _rawBefore = null;
+  }
+
+  void _finishPull(double velocity) {
+    final pulling = _pulling;
+    _stopRawPull();
+    _pulling = null;
+    _pullVelocity = null;
+    if (pulling == null) return;
+    final h = MediaQuery.sizeOf(context).height;
+    // Flow's resolveMusicSheetDragTarget: moved more than 5 px, the sheet
+    // settles the way the finger went; less, by a flick past 150 px/s; else
+    // by which half it is in.
+    final open = _pullDistance.abs() > PlayerRoute.dragDecidesPx
+        ? _pullDistance > 0
+        : (velocity.abs() > 150 ? velocity < 0 : _pullDistance / h > 0.5);
+    pulling.endTracking(open: open, velocity: velocity);
+    if (mounted) {
+      setState(() {
+        _dragX = 0.0;
+        _dragY = 0.0;
+      });
+    }
+  }
+
+  void _onVerticalDragEnd(DragEndDetails details) {
+    // A pull is finished by the global listener when the finger lifts.
+    if (_pulling != null) return;
+    _handleDragEnd(details.velocity);
   }
 
   void _openPlayer(BuildContext context) {
@@ -246,12 +379,17 @@ class _MiniPlayerState extends ConsumerState<MiniPlayer>
       child: GestureDetector(
       onHorizontalDragUpdate: (details) => setState(() => _dragX += details.delta.dx),
       onHorizontalDragEnd: (details) => _handleDragEnd(details.velocity),
-      onVerticalDragUpdate: (details) {
-        setState(() {
-          _dragY += details.delta.dy;
-        });
+      onVerticalDragStart: (_) {
+        if (_pulling != null) return;
+        if (_recenterController.isAnimating) _recenterController.stop();
+        _dragX = 0.0;
+        _dragY = 0.0;
       },
-      onVerticalDragEnd: (details) => _handleDragEnd(details.velocity),
+      onVerticalDragUpdate: _onVerticalDragUpdate,
+      onVerticalDragEnd: _onVerticalDragEnd,
+      // A pull the system takes away part-way still settles the sheet.
+      // A pull is followed past the push's cancel; see _onRawPackets.
+      onVerticalDragCancel: () {},
       onTap: () => _openPlayer(context),
       child: Stack(
         alignment: Alignment.center,
@@ -268,6 +406,10 @@ class _MiniPlayerState extends ConsumerState<MiniPlayer>
               offset: Offset(_dragX, _dragY),
               child: Padding(
                 padding: EdgeInsets.symmetric(horizontal: m.horizontalMargin),
+                // Its own layer, so the player sheet can take a picture of the
+                // bar to fade out inside the growing card (Flow's mini layer).
+                child: RepaintBoundary(
+                key: MiniBarPicture.key,
                 // Animated so the cover style eases from one song's colour to
                 // the next instead of jumping.
                 child: AnimatedContainer(
@@ -303,6 +445,7 @@ class _MiniPlayerState extends ConsumerState<MiniPlayer>
                       ],
                     ),
                   ),
+                ),
                 ),
               ),
             ),
@@ -356,8 +499,11 @@ class _MiniPlayerState extends ConsumerState<MiniPlayer>
 
   /// One definition of the surface shape, used by the decoration, the clip and
   /// the gesture layer behind it, so they can't disagree.
-  BorderRadius _surfaceRadius(MiniPlayerMetrics m) =>
-      BorderRadius.circular(m.pill ? m.height / 2 : m.radius);
+  BorderRadius _surfaceRadius(MiniPlayerMetrics m) {
+    final r = m.pill ? m.height / 2 : m.radius;
+    MiniBarPicture.radius = r;
+    return BorderRadius.circular(r);
+  }
 
   /// The cover colour darkened until white text reads on it, keeping its hue, so
   /// a pale cover gives a deep tint rather than a grey.
@@ -412,11 +558,30 @@ class _MiniPlayerState extends ConsumerState<MiniPlayer>
           border: Border.all(color: AppColors.whiteFaded08, width: 1.0),
           boxShadow: [grounded],
         ),
+      MiniSurface.tonal => BoxDecoration(
+          color: AccentTones.of(themeColor).bar,
+          borderRadius: radius,
+          boxShadow: [
+            BoxShadow(
+              color: Colors.black.withValues(alpha: 0.35),
+              blurRadius: 12,
+              offset: const Offset(0, 4),
+            ),
+          ],
+        ),
     };
   }
 
   Widget _buildArtwork(
       dynamic song, bool showSpinner, Color themeColor, MiniPlayerMetrics m) {
+    if (m.progress == MiniProgress.artRing) {
+      return MiniRingArtwork(
+        path: overriddenArtwork(ref, song),
+        size: m.artwork,
+        showSpinner: showSpinner,
+        accent: themeColor,
+      );
+    }
     final size = m.artwork;
     return SizedBox(
       width: size,
@@ -430,21 +595,25 @@ class _MiniPlayerState extends ConsumerState<MiniPlayer>
             // a cover past a circle.
             borderRadius: BorderRadius.circular(
                 ListeningPolicy.roundArtwork(m.artworkRadius).clamp(0.0, size / 2)),
-            child: ColorFiltered(
-              colorFilter: showSpinner
-                  ? ColorFilter.mode(Colors.black.withOpacity(0.5), BlendMode.darken)
-                  : const ColorFilter.mode(Colors.transparent, BlendMode.multiply),
-              child: AuvyImage(
-                // Honour a user-chosen cover. The mini-player reads the playing
-                // song from `playerProvider`, so it never passes through
-                // `conformedForDisplay` the way list tiles do — without this it
-                // kept showing the ORIGINAL art while the full player showed the
-                // override, for the same track.
-                path: overriddenArtwork(ref, song),
-                width: size,
-                height: size,
-                fit: BoxFit.cover,
-              ),
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                AuvyImage(
+                  // Honour a user-chosen cover. The mini-player reads the playing
+                  // song from `playerProvider`, so it never passes through
+                  // `conformedForDisplay` the way list tiles do — without this it
+                  // kept showing the ORIGINAL art while the full player showed the
+                  // override, for the same track.
+                  path: overriddenArtwork(ref, song),
+                  width: size,
+                  height: size,
+                  fit: BoxFit.cover,
+                ),
+                // Plain dark tint only while loading — avoids a no-op
+                // ColorFiltered that forces an offscreen Impeller saveLayer on
+                // every mini-player repaint.
+                if (showSpinner) const ColoredBox(color: Color(0x80000000)),
+              ],
             ),
           ),
           if (showSpinner)
@@ -469,21 +638,14 @@ class _MiniPlayerState extends ConsumerState<MiniPlayer>
         children: [
           Text(
             song.title,
-            style: const TextStyle(
-                color: Colors.white,
-                fontWeight: FontWeight.w700,
-                fontSize: 13.5,
-                letterSpacing: -0.2),
+            style: AuvyTokens.rowTitle,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
           ),
           const SizedBox(height: 2),
           Text(
             song.displayArtist,
-            style: TextStyle(
-                color: Colors.white.withOpacity(0.72),
-                fontSize: 11.5,
-                fontWeight: FontWeight.w500),
+            style: AuvyTokens.rowMeta,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
           ),
@@ -544,7 +706,30 @@ class _MiniPlayerState extends ConsumerState<MiniPlayer>
                 }
               }
             },
-            child: Container(
+            child: m.progress == MiniProgress.artRing
+                ? Container(
+                    width: 56,
+                    height: barHeight,
+                    alignment: Alignment.center,
+                    // Flow's play button: filled in the accent's primary tone,
+                    // a rounded square while playing, a circle while paused.
+                    child: AnimatedContainer(
+                      duration: const Duration(milliseconds: 260),
+                      curve: Curves.easeOutBack,
+                      width: 48,
+                      height: 48,
+                      decoration: BoxDecoration(
+                        color: AccentTones.of(themeColor).primary,
+                        borderRadius: BorderRadius.circular(isPlaying ? 14 : 24),
+                      ),
+                      child: Icon(
+                        isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                        color: AccentTones.of(themeColor).onPrimary,
+                        size: 26,
+                      ),
+                    ),
+                  )
+                : Container(
               width: 46,
               height: barHeight,
               alignment: Alignment.center,
@@ -573,8 +758,11 @@ class _MiniPlayerState extends ConsumerState<MiniPlayer>
                 width: 38,
                 height: barHeight,
                 alignment: Alignment.center,
-                child: const Icon(Icons.skip_next_rounded,
-                    color: Colors.white70, size: 26),
+                child: Icon(Icons.skip_next_rounded,
+                    color: m.progress == MiniProgress.artRing
+                        ? AuvyTokens.textSecondary
+                        : Colors.white70,
+                    size: 26),
               ),
             ),
           ),
@@ -714,5 +902,134 @@ class _PlayRing extends StatelessWidget {
         );
       },
     );
+  }
+}
+
+
+/// Flow's mini-player cover: round, inside a ring that fills with the song's
+/// progress, with the playing bars over it while it plays. The phone's mini
+/// player and the computer's player bar both show it.
+class MiniRingArtwork extends ConsumerWidget {
+  const MiniRingArtwork({
+    super.key,
+    required this.path,
+    required this.size,
+    required this.showSpinner,
+    required this.accent,
+  });
+  final String path;
+  final double size;
+  final bool showSpinner;
+  final Color accent;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final duration = ref.watch(playerProvider.select((s) => s.duration));
+    final playing = ref.watch(playerProvider.select((s) => s.isPlaying));
+    final art = size * 43 / 52;
+    final ringColor = AccentTones.of(accent).primary;
+    return SizedBox(
+      width: size,
+      height: size,
+      child: Stack(
+        alignment: Alignment.center,
+        children: [
+          RepaintBoundary(
+            child: ValueListenableBuilder<Duration>(
+              valueListenable: currentPositionProvider,
+              builder: (context, pos, _) => CustomPaint(
+                size: Size.square(size),
+                painter: _ProgressRingPainter(
+                  fraction: duration.inMilliseconds > 0
+                      ? (pos.inMilliseconds / duration.inMilliseconds).clamp(0.0, 1.0)
+                      : 0.0,
+                  color: ringColor,
+                ),
+              ),
+            ),
+          ),
+          ClipOval(
+            child: SizedBox(
+              width: art,
+              height: art,
+              child: Stack(
+                fit: StackFit.expand,
+                children: [
+                  AuvyImage(path: path, width: art, height: art, fit: BoxFit.cover),
+                  if (playing && !showSpinner)
+                    const ColoredBox(
+                      color: Color(0x59000000),
+                      child: Center(child: PlayingEqualizer(size: 12)),
+                    ),
+                  if (showSpinner)
+                    ColoredBox(
+                      color: const Color(0x80000000),
+                      child: Center(
+                        child: SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2, color: ringColor),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ProgressRingPainter extends CustomPainter {
+  _ProgressRingPainter({required this.fraction, required this.color});
+  final double fraction;
+  final Color color;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    const stroke = 2.5;
+    final rect = Rect.fromLTWH(stroke / 2, stroke / 2, size.width - stroke, size.height - stroke);
+    final track = Paint()
+      ..color = const Color(0x1AFFFFFF)
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = stroke;
+    canvas.drawArc(rect, 0, 6.283185307179586, false, track);
+    if (fraction > 0) {
+      final fill = Paint()
+        ..color = color
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = stroke
+        ..strokeCap = StrokeCap.round;
+      canvas.drawArc(rect, -1.5707963267948966, 6.283185307179586 * fraction, false, fill);
+    }
+  }
+
+  @override
+  bool shouldRepaint(_ProgressRingPainter old) => old.fraction != fraction || old.color != color;
+}
+
+/// The mini bar's picture, for the player sheet (Flow's unified card: the
+/// bar's content fades out inside the card as it grows, gone by halfway).
+class MiniBarPicture {
+  const MiniBarPicture._();
+
+  static final GlobalKey key = GlobalKey(debugLabel: 'mini-bar-picture');
+
+  /// The bar's corner radius as last drawn.
+  static double radius = 32;
+
+  /// The bar as an image, or null when it isn't on screen. The caller owns
+  /// the image and disposes it.
+  static ui.Image? capture() {
+    try {
+      final obj = key.currentContext?.findRenderObject();
+      if (obj is! RenderRepaintBoundary || !obj.attached || !obj.hasSize) return null;
+      final dpr = WidgetsBinding.instance.platformDispatcher.views.first.devicePixelRatio;
+      return obj.toImageSync(pixelRatio: dpr);
+    } catch (_) {
+      return null;
+    }
   }
 }

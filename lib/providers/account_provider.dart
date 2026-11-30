@@ -1,4 +1,5 @@
 import 'dart:async' show TimeoutException, Completer;
+import 'package:auvy/logic/autoplay_heard.dart';
 import 'package:auvy/services/event_log.dart';
 import 'package:auvy/core/net/app_token.dart';
 import 'dart:convert';
@@ -13,10 +14,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:auvy/services/page_cache_service.dart';
 import 'package:auvy/services/device_info_service.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
-import 'package:google_sign_in/google_sign_in.dart';
 import 'package:flutter/foundation.dart'; 
 import 'package:http/http.dart' as http;
-import 'package:auvy/services/http_pool.dart';
 import 'package:auvy/data/dummy_data.dart';
 import 'package:auvy/data/artist_model.dart';
 import 'package:auvy/providers/library_provider.dart';
@@ -29,6 +28,7 @@ import 'package:auvy/services/device_presence_service.dart';
 import 'package:auvy/services/database_service.dart';
 import 'package:auvy/providers/intelligence_provider.dart';
 import 'package:auvy/providers/player_provider.dart';
+import 'package:auvy/providers/listen_together_provider.dart';
 import 'package:auvy/providers/data_usage_provider.dart';
 import 'package:auvy/providers/theme_provider.dart';
 import 'package:auvy/providers/artwork_override_provider.dart';
@@ -55,6 +55,11 @@ import 'package:auvy/providers/radio_provider.dart';
 import 'package:auvy/services/recognition_history.dart';
 import 'package:auvy/services/audiobook_service.dart';
 import 'package:auvy/services/lyrics_translation_service.dart';
+
+/// An account id as the log shows it: enough to tell two apart, never the
+/// whole id (the log can be exported and shared).
+String _logId(String? id) =>
+    id == null ? 'none' : (id.length <= 12 ? id : '${id.substring(0, 12)}…');
 
 /// Raised when the Worker returns a verdict about the account (`pending`,
 /// `blocked` or `closed`); MainLayout listens and returns to the sign-in page. A
@@ -342,7 +347,6 @@ class AccountNotifier extends StateNotifier<AccountState> {
     }
     _forgetRemovedDiscordData(); // fire-and-forget: nothing waits on the cleanup
     if (state.youtube != null) {
-      _googleSignIn.signInSilently().catchError((_) => null);
       // Known account → silently enable cloud sync and pull any newer backup.
       enableCloudBackup(interactive: false);
     } else {
@@ -1292,9 +1296,9 @@ class AccountNotifier extends StateNotifier<AccountState> {
       }
 
       // Legacy flow (anonymous session + email-hash key), reached only when no Worker
-      // URL is compiled in, and it can't succeed: the Firestore rules require
-      // `request.auth.uid == userId`, which only the Worker-minted custom token
-      // satisfies. It fails safely (it can't reach any document). Kept for forks that
+      // URL is compiled in, and it can't succeed: the Firestore rules accept a
+      // backup only from the Worker-minted custom-token session, never an
+      // anonymous one. It fails safely (it can't reach any document). Kept for forks that
       // run their own Firebase project with different rules; builds of this project
       // always include the Worker URL.
       print('WARN: enableCloudBackup: no Worker URL compiled in — falling back to '
@@ -1306,9 +1310,9 @@ class AccountNotifier extends StateNotifier<AccountState> {
         final cred = await fb_auth.FirebaseAuth.instance.signInAnonymously();
         fbUser = cred.user;
         print('enableCloudBackup: anonymous Firebase sign-in → '
-            '${fbUser?.uid ?? "null"}');
+            '${_logId(fbUser?.uid)}');
       } else {
-        print('enableCloudBackup: reusing Firebase user ${fbUser.uid} '
+        print('enableCloudBackup: reusing Firebase user ${_logId(fbUser.uid)} '
             '(anon=${fbUser.isAnonymous})');
       }
       if (fbUser == null) {
@@ -1384,10 +1388,10 @@ class AccountNotifier extends StateNotifier<AccountState> {
     'intel_',
     'auvy_lib::',
     // The sync records of what this phone last pushed and which backup parts it
-    // holds, per account. Left behind (as they used to be), a sign-out
-    // and sign-in had the emptied phone believe it still held the old library:
-    // the restore took the emptied sections as current, and the next push sent
-    // the emptiness up over the backup.
+    // holds, per account. Left behind, a sign-out and sign-in would have the
+    // emptied phone believe it still held the old library: the restore would
+    // take the emptied sections as current, and the next push would send the
+    // emptiness up over the backup.
     CloudSyncService.pushedSigPrefix,
     CloudSyncService.appliedGensPrefix,
   ];
@@ -1475,6 +1479,13 @@ class AccountNotifier extends StateNotifier<AccountState> {
     // cookie so it could not be misapplied anyway, but there is no reason to keep
     // a departing account's response body in memory.
     _forgetWorkerAnswer();
+    // 0. Leave any active Listen Together session before clearing playback or
+    //    signing out of Firebase so timers/snapshots stop and presence cleans up.
+    try {
+      if (_ref.read(listenTogetherProvider).active) {
+        await _ref.read(listenTogetherProvider.notifier).leaveSession();
+      }
+    } catch (_) {}
     // 1. In-memory playback session (queue/current track) — reset FIRST so its
     //    debounced save can't re-persist after the prefs wipe.
     try { await _ref.read(playerProvider.notifier).clearAllForAccountReset(); } catch (e) { failed.add('playback session ($e)'); }
@@ -1491,13 +1502,19 @@ class AccountNotifier extends StateNotifier<AccountState> {
           .where((k) =>
               _userDataKeys.contains(k) ||
               _userDataPrefixes.any((p) => k.startsWith(p)))
-          .where((k) => newAccount || k != 'has_onboarded')
+          // Onboarding goes too, on a sign-out as on an account switch: whoever
+          // signs in next is onboarded again unless their own backup restores
+          // (a restore with real data marks them onboarded), so a new account
+          // is never dropped onto an empty Home.
           .toList();
       for (final k in doomed) {
         await prefs.remove(k);
       }
+      // Its prefs went with the intel_ keys; the copy in memory goes too, or
+      // the next mark would save the previous account's songs back.
+      AutoplayHeard.reset();
       print('DIAG: _wipeLocalUserData - wiped ${doomed.length} keys '
-          '(newAccount=$newAccount, wipeAudio=$wipeAudio, preservedOnboarding=${!newAccount})');
+          '(newAccount=$newAccount, wipeAudio=$wipeAudio)');
     } catch (e) {
       failed.add('personal prefs ($e)');
     }
@@ -2056,221 +2073,10 @@ class AccountNotifier extends StateNotifier<AccountState> {
     _saveAccount();
   }
 
-  // ----------------------------------------------------------------
-  // String sanitization helpers
-  // ----------------------------------------------------------------
-  String _cleanArtist(String name) {
-    return name
-        .replaceAll(RegExp(r'\s*-\s*topic$', caseSensitive: false), '') // Removes " - Topic"
-        .replaceAll(RegExp(r'vevo$', caseSensitive: false), '')        // Removes "VEVO"
-        .replaceAll(RegExp(r'\s*official$', caseSensitive: false), '') // Removes " Official"
-        .trim();
-  }
-
-  String _cleanTitle(String title) {
-    return title
-        .replaceAll(RegExp(r'\(.*?(official|video|audio|lyric|visualizer).*?\)', caseSensitive: false), '') 
-        .replaceAll(RegExp(r'\[.*?(official|video|audio|lyric|visualizer).*?\]', caseSensitive: false), '')
-        .trim();
-  }
-
-  // YouTube integration. Base sign-in requests only the non-sensitive `email` scope.
-  // `youtube.readonly` is sensitive, and an unverified app in Testing mode can only
-  // grant it to listed test users, so it's requested incrementally, only when the
-  // user imports their YouTube playlists (see [_ensureMusicScope]).
-  static const String _youtubeReadonlyScope =
-      'https://www.googleapis.com/auth/youtube.readonly';
-  final GoogleSignIn _googleSignIn = GoogleSignIn(scopes: ['email']);
-
-  /// Request the sensitive YouTube read scope on demand (incremental auth),
-  /// only for the optional "import my YouTube playlists" feature. Returns false
-  /// if the user declines or the app isn't allowed to grant it.
-  Future<bool> _ensureMusicScope() async {
-    try {
-      // Call requestScopes directly; canAccessScopes() is unimplemented in this
-      // google_sign_in version and throws. requestScopes is idempotent.
-      return await _googleSignIn.requestScopes([_youtubeReadonlyScope]);
-    } catch (e) {
-      print('WARN: YouTube scope request failed: $e');
-      return false;
-    }
-  }
-
-  // Ensures YouTube token is fresh before syncing
-  Future<String?> _getValidMusicToken() async {
-    if (state.youtube == null) return null;
-    try {
-      final googleUser = _googleSignIn.currentUser ?? await _googleSignIn.signInSilently();
-      if (googleUser != null) {
-        // Import needs the sensitive youtube.readonly scope — request it now
-        // (incremental), not at base sign-in, so plain login stays unblocked.
-        if (!await _ensureMusicScope()) return null;
-        final auth = await googleUser.authentication;
-        if (auth.accessToken != null && auth.accessToken != state.youtube!.accessToken) {
-          state = state.copyWith(youtube: AuthSession(
-            userId: state.youtube!.userId,
-            displayName: state.youtube!.displayName,
-            email: state.youtube!.email,
-            avatarUrl: state.youtube!.avatarUrl,
-            accessToken: auth.accessToken!
-          ));
-          await _saveAccount();
-          return auth.accessToken;
-        }
-      }
-    } catch(e) {
-      print("ERROR: YT Token Refresh Error: $e");
-    }
-    return state.youtube!.accessToken;
-  }
-
-  Future<List<Map<String, dynamic>>> fetchAccountPlaylists() async {
-    final token = await _getValidMusicToken();
-    if (token == null) return [];
-    
-    final response = await HttpPool().getClient().get(
-      Uri.parse('https://www.googleapis.com/youtube/v3/playlists?part=snippet&mine=true&maxResults=50'),
-      headers: {'Authorization': 'Bearer $token'},
-    ).timeout(const Duration(seconds: 12),
-              onTimeout: () => http.Response('', 408));
-    if (response.statusCode != 200) {
-      // Status, not body — an InnerTube error response echoes request context
-      // (visitorData and friends) that has no business in a log.
-      print("ERROR: YouTube Playlists Error: HTTP ${response.statusCode}");
-      return [];
-    }
-    
-    final data = jsonDecode(response.body);
-    return List<Map<String, dynamic>>.from(data['items'] ?? []);
-  }
-
-  Future<List<Song>> fetchAccountPlaylistTracks(String playlistId) async {
-    final token = await _getValidMusicToken();
-    if (token == null) return [];
-    
-    final List<Song> songs = [];
-    final searchService = _ref.read(searchServiceProvider); // <-- Access to primary catalog
-    String? pageToken;
-    
-    do {
-      final uri = Uri.parse(
-        'https://www.googleapis.com/youtube/v3/playlistItems'
-        '?part=snippet&playlistId=$playlistId&maxResults=50'
-        '${pageToken != null ? '&pageToken=$pageToken' : ''}',
-      );
-      final response = await HttpPool().getClient().get(uri, headers: {'Authorization': 'Bearer $token'}).timeout(const Duration(seconds: 12),
-              onTimeout: () => http.Response('', 408));
-      if (response.statusCode != 200) break;
-      final data = jsonDecode(response.body);
-      
-      final items = data['items'] as List? ?? [];
-      
-      // Process tracks concurrently for faster matching
-      final futures = items.map((item) async {
-        final snippet = item['snippet'];
-        final videoId = snippet?['resourceId']?['videoId'];
-        if (videoId == null) return null;
-
-        final rawTitle = snippet['title'] ?? '';
-        final rawArtist = snippet['videoOwnerChannelTitle'] ?? '';
-        final rawImage = snippet['thumbnails']?['high']?['url'] ?? '';
-
-        final cleanTitle = _cleanTitle(rawTitle);
-        final cleanArtist = _cleanArtist(rawArtist);
-
-        // 1. Try to find the real standard track in the main catalog
-        try {
-          // E.g. searches "Get Lucky Daft Punk" instead of "Get Lucky (Official Video) Daft Punk - Topic"
-          final results = await searchService.search('$cleanTitle $cleanArtist', 'track');
-          if (results.isNotEmpty) {
-            return results.first; // Success! Real track with album ID, explicit tags, correct image, etc.
-          }
-        } catch (_) {}
-
-        // 2. Fallback to cleaned YouTube metadata if no match is found
-        return Song(
-          id: videoId, 
-          title: cleanTitle,
-          artist: cleanArtist,
-          image: rawImage,
-        );
-      });
-
-      final resolvedBatch = await Future.wait(futures);
-      songs.addAll(resolvedBatch.whereType<Song>());
-      
-      pageToken = data['nextPageToken'];
-    } while (pageToken != null);
-    
-    return songs;
-  }
-
-  Future<void> _importAccountRegularPlaylists() async {
-    final playlists = await fetchAccountPlaylists();
-    final library = _ref.read(libraryProvider.notifier);
-
-    for (final playlist in playlists) {
-      final id = playlist['id'] as String? ?? '';
-      final name = playlist['snippet']?['title'] as String? ?? 'Untitled';
-      final image = playlist['snippet']?['thumbnails']?['high']?['url'] as String? ?? '';
-
-      final tracks = await fetchAccountPlaylistTracks(id);
-      if (tracks.isEmpty) continue;
-
-      final playlistSong = Song(id: 'imported_$id', title: name, artist: '', image: image);
-      library.savePlaylistFromSearch(playlistSong, tracks);
-    }
-  }
-
-  Future<void> importLikedSongsFromAccount() async {
-    final tracks = await fetchAccountPlaylistTracks('LL');
-    if (tracks.isEmpty) return;
-
-    final library = _ref.read(libraryProvider.notifier);
-    final item = Song(id: 'imported_youtube_liked', title: 'YouTube Liked Videos', artist: '', image: 'https://www.youtube.com/img/desktop/yt_1200.png');
-    library.savePlaylistFromSearch(item, tracks);
-  }
-
-  Future<void> importAccountSubscriptions() async {
-    final token = await _getValidMusicToken();
-    if (token == null) return;
-    final List<Song> channels = [];
-    String? pageToken;
-
-    do {
-      final uri = Uri.parse(
-        'https://www.googleapis.com/youtube/v3/subscriptions?part=snippet&mine=true&maxResults=50${pageToken != null ? '&pageToken=$pageToken' : ''}',
-      );
-      final response = await HttpPool().getClient().get(uri, headers: {'Authorization': 'Bearer $token'}).timeout(const Duration(seconds: 12),
-              onTimeout: () => http.Response('', 408));
-      if (response.statusCode != 200) break;
-      final data = jsonDecode(response.body);
-
-      for (final item in data['items'] ?? []) {
-        final snippet = item['snippet'];
-        final rawTitle = snippet?['title'] ?? '';
-        channels.add(Song(
-          id: snippet?['resourceId']?['channelId'] ?? '',
-          title: _cleanArtist(rawTitle), // Clean the channel name!
-          artist: 'Artist',
-          image: snippet?['thumbnails']?['high']?['url'] ?? '',
-        ));
-      }
-      pageToken = data['nextPageToken'];
-    } while (pageToken != null);
-
-    final library = _ref.read(libraryProvider.notifier);
-    for (final channel in channels) {
-      if (channel.id.isNotEmpty && channel.title.isNotEmpty) {
-        library.toggleArtistSubscription(channel.title, channel.image, channel.id);
-      }
-    }
-  }
-
   /// Import the signed-in user's YT MUSIC library via the WebView COOKIE
   /// session (InnerTube authed browse) — the path that actually works for the
   /// app's normal login. Returns the number of collections imported, or -1
-  /// when there is no cookie session (caller falls back to OAuth).
+  /// when there is no cookie session.
   Future<int> _importViaCatalogApi() async {
     if (!await SessionCookieManager().hasAuthCookies()) return -1;
     final client = CatalogApiClient();
@@ -2417,22 +2223,19 @@ class AccountNotifier extends StateNotifier<AccountState> {
     return imported;
   }
 
-  /// Syncs the user's YouTube Music library into Auvy. Cookie session (InnerTube)
-  /// first; the OAuth/Data API path below needs the sensitive youtube.readonly scope,
-  /// which Google refuses for non-test users while the app is unverified. Returns how
-  /// many collections were imported.
+  /// Syncs the user's YouTube Music library into Auvy through the cookie
+  /// session (InnerTube). Returns how many collections were imported, 0 without
+  /// a session.
+  ///
+  /// There is no OAuth path (google_sign_in + the YouTube Data API): its
+  /// youtube.readonly scope is refused to everyone but listed test users while
+  /// the app is unverified, so it could never run for real users.
   Future<int> importAllAccountPlaylists() async {
     try {
       final viaCookies = await _importViaCatalogApi();
       if (viaCookies >= 0) return viaCookies;
-
-      // No cookie session → legacy OAuth import (test users only).
-      await Future.wait([
-        _importAccountRegularPlaylists(),
-        importLikedSongsFromAccount(),
-        importAccountSubscriptions(),
-      ]);
-      return 1;
+      print('YouTube import: no YouTube session — sign in to YouTube first');
+      return 0;
     } catch (e) {
       print("ERROR: Error importing YouTube: $e");
       return 0;
@@ -2466,9 +2269,9 @@ class AccountNotifier extends StateNotifier<AccountState> {
         await CloudSyncService.instance.pushNow();
         // Held: another device pushed since this one last synced, so that push
         // sent nothing. Merge its copy in (the merge keeps this device's own
-        // unpushed edits) and push again. The wipe used to follow straight away,
-        // while the catch-up the hold starts was still running,
-        // so edits not yet backed up would have gone with it.
+        // unpushed edits) and push again, before the wipe: wiping while the
+        // catch-up the hold starts is still running would lose edits not yet
+        // backed up.
         // Bounded, since a sign-out must not hang.
         if (CloudSyncService.instance.needsRemoteMerge) {
           await () async {
@@ -2519,10 +2322,6 @@ class AccountNotifier extends StateNotifier<AccountState> {
       print('ALERT: logout left user data on this device: '
           '${logoutFailures.join('; ')}');
     }
-    // AWAITED. It was fire-and-forget, so logout could return, and the app
-    // re-route to the splash and re-check the session — while Google was still
-    // signing out.
-    try { await _googleSignIn.signOut(); } catch (_) {}
     // End the YouTube cookie session so the login gate re-appears and the
     // session isn't silently re-registered on next launch.
     await SessionCookieManager().clearCookies();
@@ -2556,6 +2355,11 @@ class AccountNotifier extends StateNotifier<AccountState> {
   /// The data-owner stamps are kept: nothing is wiped here, so they're what lets the
   /// next sign-in notice a different account and clear the previous library.
   Future<void> resetDeviceSession() async {
+    try {
+      if (_ref.read(listenTogetherProvider).active) {
+        await _ref.read(listenTogetherProvider.notifier).leaveSession();
+      }
+    } catch (_) {}
     _deviceInfoMemo = null;
     DeviceInfoService.resetForTest();
     _forgetWorkerAnswer();
@@ -2674,13 +2478,17 @@ class AccountNotifier extends StateNotifier<AccountState> {
 
     // 2. Sign out everywhere + end the YouTube cookie session. The Firebase
     //    Auth USER is deleted too (best-effort — may require a recent login),
-    //    and the Google grant is revoked with disconnect(), so signing in again
-    //    with the same account is a genuine from-scratch registration.
+    //    so signing in again with the same account is a genuine from-scratch
+    //    registration. (Auvy no longer asks Google for an OAuth grant, so there
+    //    is none to revoke; see importAllAccountPlaylists.)
+    try {
+      if (_ref.read(listenTogetherProvider).active) {
+        await _ref.read(listenTogetherProvider.notifier).leaveSession();
+      }
+    } catch (_) {}
     if (CloudSyncService.isAvailable) {
       try { await fb_auth.FirebaseAuth.instance.currentUser?.delete(); } catch (_) {}
     }
-    try { await _googleSignIn.disconnect(); } catch (_) {}
-    try { await _googleSignIn.signOut(); } catch (_) {}
     // A cookie that survives is a session that survives — the account this is
     // deleting could still be used. Worth a line even though nothing here can
     // retry it.

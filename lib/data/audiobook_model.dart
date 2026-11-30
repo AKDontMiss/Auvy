@@ -1,4 +1,5 @@
 import 'package:auvy/data/dummy_data.dart';
+import 'package:auvy/core/utils/html_entities.dart';
 import 'package:auvy/logic/media_kind.dart';
 
 /// One chapter of an audiobook: the unit that plays.
@@ -187,7 +188,12 @@ class Audiobook {
   static String cleanTitle(String title, String author) {
     final t = title.trim();
     final byAuthor = RegExp(r',?\s+by\s+' + RegExp.escape(author) + r'\s*$', caseSensitive: false);
-    final cleaned = t.replaceFirst(byAuthor, '').trim();
+    final cleaned = t
+        .replaceFirst(byAuthor, '')
+        // Which recording it is ("Jane Eyre (version 3)") is not part of the
+        // book's name; the shelves show one recording per book anyway.
+        .replaceAll(RegExp(r'\s*\((?:version|ver\.?)\s*\d+\)', caseSensitive: false), '')
+        .trim();
     return cleaned.isEmpty ? t : cleaned;
   }
 
@@ -254,12 +260,7 @@ class Audiobook {
         .replaceAll(RegExp(r'<br\s*/?>', caseSensitive: false), '\n')
         .replaceAll(RegExp(r'</p>\s*', caseSensitive: false), '\n\n')
         .replaceAll(RegExp(r'<[^>]+>'), '')
-        .replaceAll('&amp;', '&')
-        .replaceAll('&quot;', '"')
-        .replaceAll('&#39;', "'")
-        .replaceAll('&lt;', '<')
-        .replaceAll('&gt;', '>')
-        .replaceAll('&nbsp;', ' ')
+        .replaceAllMapped(RegExp(r'[^\n]+'), (m) => decodeHtmlEntities(m[0]!))
         .replaceAll(RegExp(r'\n{3,}'), '\n\n')
         .trim();
   }

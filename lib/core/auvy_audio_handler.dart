@@ -76,10 +76,10 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
 
   /// Whether [posMs] is off from where the system thinks the track is by more
   /// than a normal tick's drift: a seek, a restart, a heal. The progress itself
-  /// is extrapolated by the system from the last broadcast, so the per-second
-  /// broadcasts the position used to force (four media-session calls a second,
-  /// fanned out to the lock screen, watches and Bluetooth headphones) only
-  /// repeated what it already knew.
+  /// is extrapolated by the system from the last broadcast, so broadcasting
+  /// every second (four media-session calls a second, fanned out to the lock
+  /// screen, watches and Bluetooth headphones) would only repeat what it
+  /// already knows.
   @visibleForTesting
   static bool positionJumped({required int lastPosMs, required int lastAtMs, required bool moving,
       required double speed, required int posMs, required int nowMs}) {
@@ -585,40 +585,118 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
   }
 
   /// How soon after a pause nobody made in the app a headset PLAY is taken for
-  /// the earbud's own doing. Galaxy Buds sent theirs 2.7 to 5.9 s after the
-  /// pause, on iPhone and Android alike.
+  /// the earbud's own doing: earbuds that send one do so about 2.7 to 5.9 s
+  /// after the pause, on iPhone and Android alike.
   static const Duration kEarbudBounceWindow = Duration(seconds: 7);
 
+  /// Sooner than this, a PLAY after the pause is a press: the buds' own come
+  /// 2.7 s and more after it, and a listener re-pressing a headset button is
+  /// quicker (often under 2 s).
+  static const Duration kEarbudBounceMin = Duration(milliseconds: 2500);
+
+  /// How soon after an ignored PLAY another one shows the first was a press.
+  /// An earbud's own PLAY comes once, as it goes into its case; a listener whose
+  /// press did nothing presses again within seconds.
+  static const Duration kRepressWindow = Duration(seconds: 12);
+
+  /// Headsets whose quick PLAY after a pause has turned out to be a press,
+  /// by name. Learned on the device, so it is not backed up.
+  static const String kPressNotBounceDevicesKey = 'auvy_press_not_bounce_devices';
+
   /// Whether a headset PLAY now is an earbud sensor rather than a press: the
-  /// setting is on, headphones are the output, and playback stopped less than
-  /// [kEarbudBounceWindow] ago for a reason other than the listener pausing in
-  /// the app. A deliberate re-tap that soon is caught too; the setting turns it off.
+  /// setting is on, headphones are the output, the headset has not shown that
+  /// its quick plays are presses ([knownPresser]), and playback stopped between
+  /// [kEarbudBounceMin] and [kEarbudBounceWindow] ago for a reason other than
+  /// the listener pausing in the app.
   static bool isEarbudBounce({
     required bool enabled,
     required DateTime? autoPausedAt,
     required DateTime now,
     required String? route,
+    bool knownPresser = false,
   }) {
-    if (!enabled || autoPausedAt == null) return false;
+    if (!enabled || autoPausedAt == null || knownPresser) return false;
     if (route != 'bluetooth' && route != 'headphones' && route != 'usb') return false;
     final since = now.difference(autoPausedAt);
-    return !since.isNegative && since < kEarbudBounceWindow;
+    return since >= kEarbudBounceMin && since < kEarbudBounceWindow;
+  }
+
+  /// Whether a PLAY at [now] is the listener pressing again after the PLAY
+  /// ignored at [ignoredAt] did nothing.
+  static bool isRepress({required DateTime? ignoredAt, required DateTime now}) {
+    if (ignoredAt == null) return false;
+    final since = now.difference(ignoredAt);
+    return !since.isNegative && since < kRepressWindow;
+  }
+
+  /// When the last PLAY was ignored as an earbud's own, and on which headset.
+  DateTime? _bouncedPlayAt;
+  String? _bouncedPlayDevice;
+
+  /// The headset playing now, by its name; null when it has none to give
+  /// (an iPhone, or no headset).
+  static Future<String?> _currentHeadsetName(String? route) async {
+    if (route == null) return null;
+    final outputs = (await AudioOutputService.list()).where((o) => o.kind == route).toList();
+    if (outputs.isEmpty) return null;
+    final current = outputs.firstWhere((o) => o.isDefault, orElse: () => outputs.first);
+    final name = current.name.trim();
+    return name.isEmpty ? null : name;
+  }
+
+  static Future<Set<String>> _knownPressers() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      return (prefs.getStringList(kPressNotBounceDevicesKey) ?? const <String>[]).toSet();
+    } catch (_) {
+      return <String>{};
+    }
+  }
+
+  /// A PLAY that follows one this handler ignored: the first was a press, so
+  /// this headset's quick plays are presses from now on.
+  Future<void> _learnFromRepress() async {
+    final ignoredAt = _bouncedPlayAt;
+    final device = _bouncedPlayDevice;
+    _bouncedPlayAt = null;
+    _bouncedPlayDevice = null;
+    if (!isRepress(ignoredAt: ignoredAt, now: DateTime.now()) || device == null) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final known = (prefs.getStringList(kPressNotBounceDevicesKey) ?? const <String>[]).toSet();
+      if (known.add(device)) {
+        await prefs.setStringList(kPressNotBounceDevicesKey, known.toList());
+        // Not named: a headset's name often carries its owner's ("Ann's
+        // headphones"), and this log is exported to be shared.
+        print('headset: pressed again after an ignored PLAY — its quick plays are '
+            'presses, so they are no longer taken for an earbud');
+      }
+    } catch (_) {}
   }
 
   Future<bool> _isEarbudBounceNow() async {
     final pausedAt = _autoPausedAt;
     if (pausedAt == null || !ListeningPolicy.ignoreEarbudBounce) return false;
     final route = await AudioOutputService.currentRoute();
+    final device = await _currentHeadsetName(route);
+    final knownPresser = device != null && (await _knownPressers()).contains(device);
     final now = DateTime.now();
     if (!isEarbudBounce(
-        enabled: ListeningPolicy.ignoreEarbudBounce, autoPausedAt: pausedAt, now: now, route: route)) {
+        enabled: ListeningPolicy.ignoreEarbudBounce,
+        autoPausedAt: pausedAt,
+        now: now,
+        route: route,
+        knownPresser: knownPresser)) {
       return false;
     }
     print('STOP: Ignoring headset PLAY ${now.difference(pausedAt).inMilliseconds} ms after a pause '
         "nobody made in the app (an earbud going into its case or back in, not a press). "
+        'Pressing play again plays, and teaches Auvy that this headset was pressed. '
         'Settings → Playback → "Ignore earbud play after a pause" turns this off.');
-    // Said once: a second press after this one is honoured.
+    // Said once: a second press after this one is honoured, and learned from.
     _autoPausedAt = null;
+    _bouncedPlayAt = now;
+    _bouncedPlayDevice = device;
     broadcastState();
     return true;
   }
@@ -685,6 +763,8 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
   Future<void> play() async {
     if (await _shouldIgnoreExternalPlay()) return;
     if (await _isEarbudBounceNow()) return;
+    // A PLAY right after one that was ignored: that one was a press.
+    if (_bouncedPlayAt != null) unawaited(_learnFromRepress());
     // Logged like pause() below: without it, music an earbud started looked the
     // same in the activity log as music that started by itself.
     if (!_playerNotifier.currentState.isPlaying) {
@@ -1455,6 +1535,7 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
     );
 
     final isRadio = state.currentSong?.mediaKind == MediaKind.liveStream;
+    final canDialRadio = isRadio && _playerNotifier.radioStations.length >= 2;
 
     // Convert to audio_service constants.
     final repeatMode = state.repeatMode == RepeatMode.one 
@@ -1462,11 +1543,18 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
         : (state.repeatMode == RepeatMode.all ? AudioServiceRepeatMode.all : AudioServiceRepeatMode.none);
 
     playbackState.add(playbackState.value.copyWith(
-      // Live radio: next, previous and repeat do nothing, so show only play/pause.
+      // Live radio: show prev/next when a station dial is available (>=2 stations),
+      // otherwise only play/pause.
       controls: isRadio
-          ? [
-              isPlaying ? MediaControl.pause : MediaControl.play,
-            ]
+          ? (canDialRadio
+              ? [
+                  MediaControl.skipToPrevious,
+                  isPlaying ? MediaControl.pause : MediaControl.play,
+                  MediaControl.skipToNext,
+                ]
+              : [
+                  isPlaying ? MediaControl.pause : MediaControl.play,
+                ])
           : [
               MediaControl.custom(
                 androidIcon: switch (state.repeatMode) {
@@ -1500,6 +1588,8 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
               MediaAction.play,
               MediaAction.pause,
               MediaAction.stop,
+              if (canDialRadio) MediaAction.skipToNext,
+              if (canDialRadio) MediaAction.skipToPrevious,
             }
           : {
               MediaAction.play,
@@ -1513,9 +1603,11 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
               MediaAction.rewind,
               MediaAction.setRating,
             },
-      // Collapsed notification: one button for radio, three transport buttons
-      // otherwise.
-      androidCompactActionIndices: isRadio ? const [0] : const [1, 2, 3],
+      // Collapsed notification: three transport buttons when a radio dial is active,
+      // one button for standalone radio, three transport buttons for normal playback.
+      androidCompactActionIndices: isRadio
+          ? (canDialRadio ? const [0, 1, 2] : const [0])
+          : const [1, 2, 3],
       // Loading counts as playing for the service: during an auto-advance isPlaying
       // is briefly false, and dropping out of the foreground then would let Doze cut
       // the network mid-resolve. The play/pause icon still follows the real isPlaying.

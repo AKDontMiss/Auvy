@@ -7,6 +7,7 @@ import 'package:auvy/logic/audio_cache_manager.dart';
 import 'package:auvy/core/image_cache_manager.dart';
 import 'package:auvy/services/listening_policy.dart';
 import 'package:auvy/core/utils/container_path_resolver.dart';
+import 'package:auvy/core/utils/local_path.dart';
 
 /// Memoised `File.existsSync()`. The local-file branches below run in `build`,
 /// and a blocking stat per visible tile per rebuild causes scroll jank. Only
@@ -54,6 +55,7 @@ class _GaplessArt extends StatefulWidget {
   final BoxFit fit;
   final Widget Function() placeholder;
   final VoidCallback onError;
+  final VoidCallback? onImagePainted;
 
   /// A SHARPER source, loaded alongside [provider] and swapped in only once it
   /// has actually decoded.
@@ -70,6 +72,7 @@ class _GaplessArt extends StatefulWidget {
     required this.fit,
     required this.placeholder,
     required this.onError,
+    this.onImagePainted,
     this.upgradeProvider,
   });
 
@@ -81,6 +84,7 @@ class _GaplessArtState extends State<_GaplessArt> {
   /// Has THIS element ever painted a frame? Only then is there something for
   /// gaplessPlayback to retain, and only then may the placeholder be skipped.
   bool _hasPainted = false;
+  bool _notifiedCurrent = false;
 
   /// True once the sharper variant has actually decoded and can replace the
   /// reliable one. Until then the reliable one is what is on screen.
@@ -102,6 +106,7 @@ class _GaplessArtState extends State<_GaplessArt> {
         old.upgradeProvider != widget.upgradeProvider) {
       _dropProbe();
       _upgraded = false;
+      _notifiedCurrent = false;
       _probeUpgrade();
     }
   }
@@ -155,6 +160,15 @@ class _GaplessArtState extends State<_GaplessArt> {
           // Written directly, NOT through setState: this runs during build and
           // the value is only ever read on a LATER build.
           _hasPainted = true;
+          if (!_notifiedCurrent) {
+            _notifiedCurrent = true;
+            final cb = widget.onImagePainted;
+            if (cb != null) {
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (mounted) cb();
+              });
+            }
+          }
           return child;
         }
         // Mid-swap on an element that is already showing something → render the
@@ -188,6 +202,11 @@ class AuvyImage extends ConsumerWidget {
   /// cache).
   final int? decodeWidth;
 
+  /// Called once after a decoded image frame paints for the current [path]
+  /// (never for the placeholder). Used by baked blur snapshots so they wait
+  /// for real pixels before freezing.
+  final VoidCallback? onImagePainted;
+
   const AuvyImage({
     super.key,
     required this.path,
@@ -196,6 +215,7 @@ class AuvyImage extends ConsumerWidget {
     this.fit = BoxFit.cover,
     this.borderRadius = 0,
     this.decodeWidth,
+    this.onImagePainted,
   });
 
   @override
@@ -268,7 +288,7 @@ class AuvyImage extends ConsumerWidget {
     ImageProvider? upgradeSource;
 
     // 1. Persistent Local File (absolute paths or the cache folder)
-    if (localPath.startsWith('/') || localPath.contains('audio_cache')) {
+    if (isLocalAbsolutePath(localPath) || localPath.contains('audio_cache')) {
       if (!_FileExistsCache.check(localPath)) {
         final rebased = ContainerPathResolver.rebaseIfNeeded(localPath);
         if (rebased != localPath && _FileExistsCache.check(rebased)) {
@@ -356,6 +376,7 @@ class AuvyImage extends ConsumerWidget {
       onError: () {
         if (fileToInvalidate != null) _FileExistsCache.invalidate(fileToInvalidate);
       },
+      onImagePainted: onImagePainted,
     );
   }
 

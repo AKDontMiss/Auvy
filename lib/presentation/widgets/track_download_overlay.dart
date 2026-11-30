@@ -107,7 +107,7 @@ class TrackDownloadBar extends ConsumerWidget {
                   style: TextStyle(
                     color: Colors.white.withOpacity(0.78),
                     fontSize: 11,
-                    fontWeight: FontWeight.w700,
+                    fontWeight: FontWeight.w600,
                     fontFeatures: const [FontFeature.tabularFigures()],
                   ),
                 ),

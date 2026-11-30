@@ -28,7 +28,6 @@ class UpdateState {
   static const _kCheckOnLaunch = 'auvy_update_check_on_launch';
 
   /// User toggle: show the in-app banner when a check finds something.
-  static const _kAnnounce = 'auvy_update_announce';
 
   static Future<String> lastNotifiedTag() async =>
       (await SharedPreferences.getInstance()).getString(_kLastNotifiedTag) ?? '';
@@ -67,11 +66,10 @@ class UpdateState {
   static Future<void> setCheckOnLaunch(bool v) async =>
       (await SharedPreferences.getInstance()).setBool(_kCheckOnLaunch, v);
 
-  static Future<bool> announceUpdates() async =>
-      (await SharedPreferences.getInstance()).getBool(_kAnnounce) ?? true;
-
-  static Future<void> setAnnounceUpdates(bool v) async =>
-      (await SharedPreferences.getInstance()).setBool(_kAnnounce, v);
+  /// New versions are always announced (once each; see [shouldAnnounce]).
+  /// There is no switch for it: an old "off" saved by an earlier version is
+  /// no longer read.
+  static Future<bool> announceUpdates() async => true;
 
   /// Should the banner be shown for [tag]?
   ///

@@ -32,6 +32,15 @@ class BackendConfig {
   /// False when this build has no backend configured.
   static bool get isConfigured => workerHost != unconfiguredHost;
 
+  /// The GitHub repository (owner/name) whose releases are this app's updates.
+  /// The updater accepts github.com addresses under it only. A fork that
+  /// publishes its own releases builds with
+  /// `--dart-define=AUVY_RELEASE_REPO=<owner>/<name>`.
+  static const String releaseRepo = String.fromEnvironment(
+    'AUVY_RELEASE_REPO',
+    defaultValue: 'AKDontMiss/Auvy',
+  );
+
   /// One line for diagnostics or an error screen. Contains no secrets.
   static String describe() => isConfigured
       ? 'backend: $workerHost'

@@ -1,7 +1,10 @@
 import 'dart:async';
 
+import 'package:flutter/gestures.dart' show PointerDeviceKind, kSecondaryMouseButton;
 import 'package:flutter/material.dart';
 
+import 'package:auvy/core/desktop/desktop_platform.dart';
+import 'package:auvy/presentation/desktop/desktop_hover.dart';
 import 'package:auvy/services/haptic_service.dart';
 import 'package:auvy/services/listening_policy.dart';
 
@@ -279,11 +282,9 @@ class _HoldToOpenState extends State<HoldToOpen>
     // The same charge with Reduce motion on. The ink is touch feedback, which
     // the setting leaves alone (an InkWell's ink, Quick Picks' included, shows
     // either way, as iOS's own touch highlights do); only the press-in, a
-    // movement of the tile itself, is left out (see build). This mode used to
-    // draw nothing, so with it on every tile but Quick Picks looked dead. One
-    // path for both modes also retires
-    // the separate timer this mode had, the one that once fired after the
-    // finger had lifted.
+    // movement of the tile itself, is left out (see build), so every tile
+    // still answers the touch. Both modes take this one path, so no separate
+    // timer can fire after the finger has lifted.
     _charge.forward(from: 0);
   }
 
@@ -328,6 +329,14 @@ class _HoldToOpenState extends State<HoldToOpen>
     // slop test is done by hand below.
     return Listener(
       onPointerDown: (e) {
+        // Computers: a right-click opens the menu at once, as on a computer it
+        // should. The phones are left exactly as they were.
+        if (DesktopPlatform.isComputer &&
+            e.kind == PointerDeviceKind.mouse &&
+            e.buttons & kSecondaryMouseButton != 0) {
+          widget.onHold?.call();
+          return;
+        }
         _downAt = e.position;
         _touch = e.localPosition;
         _start();
@@ -367,22 +376,29 @@ class _HoldToOpenState extends State<HoldToOpen>
         ),
         // Built once: the charge only moves the scale, and the ink animates on
         // the Material by itself, so a hold never rebuilds the tile.
+        // On a computer the tile also lights a little under the pointer, as a
+        // computer's tiles do (DesktopHover); a phone's tile is built as before.
         child: widget.ripple
-            ? Stack(
-                children: [
-                  widget.child,
-                  Positioned.fill(
-                    child: IgnorePointer(
-                      child: Material(
-                        type: MaterialType.transparency,
-                        child: Builder(builder: (layer) {
-                          _inkLayer = layer;
-                          return const SizedBox.expand();
-                        }),
+            ? DesktopHover(
+                builder: (context, hovered) => Stack(
+                  children: [
+                    widget.child,
+                    Positioned.fill(
+                      child: IgnorePointer(
+                        child: Material(
+                          type: MaterialType.transparency,
+                          child: Builder(builder: (layer) {
+                            _inkLayer = layer;
+                            return const SizedBox.expand();
+                          }),
+                        ),
                       ),
                     ),
-                  ),
-                ],
+                    // Desktop cards & rows use StreameX's own crisp rim/glare
+                    // hover (StreamexTiltCard / StreamexRowHover); avoid
+                    // washing out the whole card or its title text here.
+                  ],
+                ),
               )
             : widget.child,
       ),

@@ -14,7 +14,10 @@ import 'package:auvy/data/podcast_model.dart';
 import 'package:auvy/providers/podcast_provider.dart'; 
 import 'package:auvy/data/dummy_data.dart';
 import 'package:auvy/logic/audio_cache_manager.dart';
+import 'package:auvy/logic/download_helper.dart';
 import 'package:auvy/logic/library_integrity.dart';
+import 'package:auvy/logic/song_details_completion.dart';
+import 'package:auvy/providers/search_provider.dart';
 import 'package:auvy/core/native_audio_engine.dart';
 import 'package:auvy/providers/keep_fresh_provider.dart';
 import 'package:auvy/providers/whats_new_provider.dart';
@@ -34,8 +37,7 @@ import 'package:auvy/core/utils/container_path_resolver.dart';
 /// (the RECENTLY ADDED run; pinned rows and the built-in folders keep their
 /// own order). Chosen from that run's header.
 ///
-/// There used to be only one, the stored order, shown as "recently added",
-/// which isn't enough. [dateAdded] sorts newest
+/// [dateAdded] sorts newest
 /// first; [recentlyPlayed] puts the collections played lately first (from the
 /// record behind the Home mosaic), the rest after them newest first; [name] is
 /// A to Z; [songCount] biggest first; [custom] is the stored order, the one a
@@ -86,9 +88,7 @@ int Function(LibraryItem, LibraryItem) ownRowOrder(SortOption sort,
 /// The three runs the library page shows, in this order, each under its own
 /// header and reordered only within itself.
 ///
-/// The page used to put one "RECENTS" header over everything, the pinned
-/// folders and the built-in ones included. What each run
-/// really holds:
+/// What each run holds:
 ///  * [pinned]: whatever is pinned, the built-in Liked Songs, Followed Artists
 ///    and the like by default.
 ///  * [folders]: the built-in folders that can't be pinned (Cached, Downloads,
@@ -301,6 +301,12 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
   )) {
     _init(); 
 
+    // User downloads the app was closed in the middle of carry on, once
+    // start-up is out of the way.
+    _resumeTimer = Timer(const Duration(seconds: 20), () {
+      if (mounted && !_accountResetting) resumeUnfinishedDownloads();
+    });
+
     // Safety-net polling only, every 15 minutes: `cacheManager.onCacheUpdated`
     // already fires on every cache/download change, so this only catches files a
     // file manager copied into Music/Auvy. Each tick is two recursive directory
@@ -369,6 +375,7 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
       _refreshTimer?.cancel();
       _cacheEventDebounce?.cancel();
       _filterDebounce?.cancel();
+      _detailsTimer?.cancel();
       // A deferred order change must not die with the notifier. Not awaited —
       // dispose cannot be async — but issuing the write here is the last
       // chance it gets, and prefs persists a write in flight.
@@ -434,8 +441,8 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
     // damaged library and latch _loadFailed.
     if (!mounted) return;
     // The page's own choices (see kLibrarySortKey), read with the library so a
-    // restore that brings another phone's applies with it. The view used to be
-    // kept nowhere, so block view went back to list on every launch.
+    // restore that brings another phone's applies with it. The view is kept
+    // too, so block view stays block view across launches.
     state = state.copyWith(
       sortOption: librarySortFromName(prefs.getString(kLibrarySortKey)),
       isGrid: prefs.getBool(kLibraryGridKey) ?? state.isGrid,
@@ -639,14 +646,37 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
           if (haveRow.contains(name)) return;
           rows.add(LibraryItem(
             title: name,
-            subtitle: 'Playlist • ${songs.length} songs',
+            subtitle: 'Playlist • ${_songCount(songs.length)}',
             image: songs.isNotEmpty ? songs.first.image : '',
             category: LibraryCategory.playlist,
             songCount: songs.length,
             dateAdded: DateTime.now(),
           ));
+          haveRow.add(name);
           rebuilt++;
         });
+        // Also ensure any bookmarked/liked external playlists have a visible
+        // row in Library → Playlists (matches toggleAlbumLike behavior).
+        for (final liked in likedPlaylists) {
+          if (haveRow.contains(liked.title)) continue;
+          final tracks = healedPlaylistSongs[liked.title];
+          final count = tracks?.length ?? liked.songCount;
+          rows.add(LibraryItem(
+            title: liked.title,
+            subtitle: liked.subtitle.isNotEmpty
+                ? liked.subtitle
+                : 'Playlist • ${_songCount(count)}',
+            image: liked.image.isNotEmpty
+                ? liked.image
+                : (tracks != null && tracks.isNotEmpty ? tracks.first.image : ''),
+            category: LibraryCategory.playlist,
+            songCount: count,
+            dateAdded: liked.dateAdded,
+            isSystemFolder: false,
+          ));
+          haveRow.add(liked.title);
+          rebuilt++;
+        }
         if (rebuilt > 0) {
           print('library: rebuilt $rebuilt playlist row(s) whose tracks were '
               'stored but had no row to open them from');
@@ -713,6 +743,8 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
     _reconcileCustomCovers();
     // Delayed so the first refresh doesn't compete with start-up work.
     Future.delayed(const Duration(seconds: 20), _checkFreshPlaylists);
+    // Songs saved before their details were completed on saving.
+    _scheduleDetailsCompletion(const Duration(seconds: 25));
     refreshCachedFolder();
     refreshDownloadsFolder();
     _applyFilterAndSort();
@@ -833,25 +865,59 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
   }
 
   void togglePlaylistLike(LibraryItem item, {List<Song>? tracks}) {
-    final isLiked = state.likedPlaylists.any((p) => p.title == item.title);
-    List<LibraryItem> newLiked = List.from(state.likedPlaylists);
-    
+    final isLiked = state.likedPlaylists.any((p) => p.title == item.title) ||
+        state.allItems.any((i) =>
+            i.title == item.title &&
+            !i.isSystemFolder &&
+            i.category == LibraryCategory.playlist);
+    final List<LibraryItem> newLiked = List.from(state.likedPlaylists);
+    final List<LibraryItem> newAllItems = List.from(state.allItems);
+    final Map<String, List<Song>> newPlaylistSongs =
+        Map<String, List<Song>>.from(state.playlistSongs);
+
     if (isLiked) {
       newLiked.removeWhere((p) => p.title == item.title);
+      newAllItems.removeWhere((i) =>
+          i.title == item.title &&
+          !i.isSystemFolder &&
+          i.category == LibraryCategory.playlist);
+      newPlaylistSongs.remove(item.title);
     } else {
-      newLiked.insert(0, item);
+      final count = tracks?.length ?? item.songCount;
+      final saved = LibraryItem(
+        title: item.title,
+        subtitle: item.subtitle.isNotEmpty
+            ? item.subtitle
+            : 'Playlist • ${_songCount(count)}',
+        image: item.image.isNotEmpty
+            ? item.image
+            : (tracks != null && tracks.isNotEmpty ? tracks.first.image : ''),
+        category: LibraryCategory.playlist,
+        dateAdded: DateTime.now(),
+        songCount: count,
+        isSystemFolder: false,
+      );
+      if (!newLiked.any((p) => p.title == item.title)) {
+        newLiked.insert(0, saved);
+      }
+      if (!newAllItems.any((i) => i.title == item.title)) {
+        newAllItems.insert(0, saved);
+      }
       if (tracks != null) {
-        final newMap = Map<String, List<Song>>.from(state.playlistSongs);
-        newMap[item.title] = tracks;
-        state = state.copyWith(playlistSongs: newMap);
+        newPlaylistSongs[item.title] = tracks;
       }
     }
-    
+
     // Keyed by title because that is what likedPlaylists is keyed by;
     // using a different key here would make the log and the set disagree.
     SetLog.instance.record(SetLog.playlists, item.title, member: !isLiked);
-    state = state.copyWith(likedPlaylists: newLiked);
+    state = state.copyWith(
+      likedPlaylists: newLiked,
+      allItems: newAllItems,
+      playlistSongs: newPlaylistSongs,
+    );
     _updateSystemFolder("Liked Playlists", "${newLiked.length} Playlists", null);
+    _applyFilterAndSort();
     _saveToDisk();
   }
 
@@ -865,7 +931,10 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
           List<Song> failed})>
       _resolveForDownload(List<Song> tracks, AudioCacheManager cache,
           {void Function(int done, int total)? onProgress}) async {
-    final pending = tracks.where((s) => !cache.isCached(s.id)).toList();
+    final pending = tracks
+        .where((s) => !(cache.isExplicitlyDownloaded(s.id) &&
+            cache.getCachedPath(s.id) != null))
+        .toList();
     final batch = <({Song song, String streamUrl, String? userAgent})>[];
     final failed = <Song>[];
     if (pending.isEmpty) return (batch: batch, failed: failed);
@@ -921,6 +990,16 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
     final dl = ref.read(downloadProvider.notifier);
     dl.startDownload(tracks.length, playlistItem.title, kind: 'Playlist');
     int failedCount = 0;
+    // Kept until done or given up on (see downloadAlbumAsPlaylist).
+    final jobKey = 'Playlist|${playlistItem.title}';
+    var retrying = false;
+    await DownloadHelper.rememberJob(jobKey, {
+      'kind': 'Playlist',
+      'title': playlistItem.title,
+      'subtitle': playlistItem.subtitle,
+      'image': playlistItem.image,
+      'songs': [for (final t in tracks) t.toMap()],
+    });
     try {
       final resolved = await _resolveForDownload(tracks, cache,
           onProgress: (done, total) => dl.updateProgress(done));
@@ -936,6 +1015,7 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
         downloadType: 'Playlist',
         collectionName: playlistItem.title,
         onProgress: (done, total) => dl.updateProgress(done),
+        trackNumbers: {for (var i = 0; i < tracks.length; i++) tracks[i].id: i + 1},
       );
 
       // 4. Identify tracks that failed during the actual audio transfer
@@ -953,11 +1033,18 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
         final wait = Duration(minutes: 3 * (attempt + 1));
         print("${totalFailed.length} tracks failed in '${playlistItem.title}'. "
             "Retry ${attempt + 1}/3 in ${wait.inMinutes} min...");
-        Timer(wait, () {
-          if (mounted) {
-            downloadFullPlaylist(playlistItem, totalFailed, attempt: attempt + 1);
-          }
+        late final Timer retryTimer;
+        retryTimer = Timer(wait, () {
+          _downloadRetryTimers.remove(retryTimer);
+          if (!mounted || _accountResetting) return;
+          final stillExists = state.allItems.any((i) =>
+              i.category == LibraryCategory.playlist && i.title == playlistItem.title);
+          if (!stillExists) return;
+          // The whole list again (see downloadAlbumAsPlaylist).
+          downloadFullPlaylist(playlistItem, tracks, attempt: attempt + 1);
         });
+        _downloadRetryTimers.add(retryTimer);
+        retrying = true;
       } else if (totalFailed.isNotEmpty) {
         print("STOP: Giving up on ${totalFailed.length} track(s) in '${playlistItem.title}' after 3 retries.");
       }
@@ -968,6 +1055,7 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
       // The banner is dismissed here and nowhere else, reporting the failure count, so
       // a run that ends early never leaves it on screen.
       dl.finishDownload(failed: failedCount);
+      if (!retrying) await DownloadHelper.forgetJob(jobKey);
 
       // Cleanup progress after this attempt
       Future.delayed(const Duration(seconds: 2), () {
@@ -1584,7 +1672,7 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
       final newMap = Map<String, List<Song>>.from(state.playlistSongs);
       newMap["Cached"] = filteredCached;
       state = state.copyWith(playlistSongs: newMap);
-      _updateSystemFolder("Cached", "${filteredCached.length} songs", null);
+      _updateSystemFolder("Cached", "${_songCount(filteredCached.length)}", null);
       print("Removed ${cachedSongs.length - filteredCached.length} downloads from Cached folder");
     }
   }
@@ -1595,7 +1683,7 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
     // Logic for initializing album container
     final albumItem = LibraryItem(
       title: album.title,
-      subtitle: "Album • $artistName • ${tracks.length} songs",
+      subtitle: "Album • $artistName • ${_songCount(tracks.length)}",
       image: album.image,
       category: LibraryCategory.album,
       dateAdded: DateTime.now(),
@@ -1623,6 +1711,16 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
     final dl = ref.read(downloadProvider.notifier);
     dl.startDownload(tracks.length, album.title, kind: 'Album');
     int failedCount = 0;
+    // Kept until the album is done or given up on, so closing the app part-way
+    // carries on at the next launch (resumeUnfinishedDownloads).
+    final jobKey = 'Album|${album.title}';
+    var retrying = false;
+    await DownloadHelper.rememberJob(jobKey, {
+      'kind': 'Album',
+      'album': album.toMap(),
+      'artist': artistName,
+      'songs': [for (final t in tracks) t.toMap()],
+    });
     try {
       final resolved = await _resolveForDownload(tracks, cache,
           onProgress: (done, total) => dl.updateProgress(done));
@@ -1638,6 +1736,7 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
         downloadType: 'Album',
         collectionName: album.title,
         onProgress: (done, total) => dl.updateProgress(done),
+        trackNumbers: {for (var i = 0; i < tracks.length; i++) tracks[i].id: i + 1},
       );
 
       // 4. Handle failures and schedule retry
@@ -1655,11 +1754,20 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
       if (totalFailed.isNotEmpty && mounted && attempt < 2) {
         print("${totalFailed.length} tracks failed in album '${album.title}'. "
             "Retry ${attempt + 1}/2 in 3 mins...");
-        Timer(const Duration(minutes: 3), () {
-          if (mounted) {
-            downloadAlbumAsPlaylist(album, artistName, totalFailed, attempt: attempt + 1);
-          }
+        late final Timer retryTimer;
+        retryTimer = Timer(const Duration(minutes: 3), () {
+          _downloadRetryTimers.remove(retryTimer);
+          if (!mounted || _accountResetting) return;
+          final stillExists = state.allItems.any((i) =>
+              i.category == LibraryCategory.album && i.title == album.title);
+          if (!stillExists) return;
+          // The whole list again: what is on disk is skipped, and the album keeps
+          // all its tracks and their numbers (the failed ones alone replaced the
+          // album's track list with just those).
+          downloadAlbumAsPlaylist(album, artistName, tracks, attempt: attempt + 1);
         });
+        _downloadRetryTimers.add(retryTimer);
+        retrying = true;
       } else if (totalFailed.isNotEmpty) {
         print("STOP: ${totalFailed.length} tracks in '${album.title}' still failed after "
             "${attempt + 1} attempts — giving up (likely region-blocked/removed).");
@@ -1676,6 +1784,7 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
     } finally {
       // The banner is dismissed here and nowhere else (see downloadFullPlaylist).
       dl.finishDownload(failed: failedCount);
+      if (!retrying) await DownloadHelper.forgetJob(jobKey);
 
       Future.delayed(const Duration(seconds: 2), () {
         if (mounted) {
@@ -1825,7 +1934,7 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
     newMap["Cached"] = filteredSongs;
     state = state.copyWith(playlistSongs: newMap);
     
-    _updateSystemFolder("Cached", "${filteredSongs.length} songs", null);
+    _updateSystemFolder("Cached", "${_songCount(filteredSongs.length)}", null);
     
     print("Cached folder synced: ${filteredSongs.length} auto-cached items (excluding ${songs.length - filteredSongs.length} downloads)");
   }
@@ -1965,7 +2074,7 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
     newMap["Downloads"] = finalList;
 
     state = state.copyWith(playlistSongs: newMap);
-    _updateSystemFolder("Downloads", "${finalList.length} songs", null);
+    _updateSystemFolder("Downloads", "${_songCount(finalList.length)}", null);
     // Not user-initiated: this runs off a disk scan and a 15-minute timer, so it
     // must never be the thing that empties the library. See _saveToDisk.
     _saveToDisk(userInitiated: false);
@@ -2111,6 +2220,44 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
   /// `state = state.copyWith`; a test enforces it). The byte comparison below stays
   /// as a backstop. Cleared alongside [_lastSavedSig].
   LibraryState? _lastEncodedState;
+  final Set<Timer> _downloadRetryTimers = {};
+  Timer? _resumeTimer;
+
+  /// Re-runs unfinished user downloads (see [DownloadHelper.resumePending]).
+  Future<void> resumeUnfinishedDownloads() => DownloadHelper.resumePending(
+        onCollection: (job) async {
+          final songs = DownloadHelper.songsOf(job);
+          if (songs.isEmpty || !mounted || _accountResetting) return;
+          if (job['kind'] == 'Album') {
+            final album = Album.fromMap(Map<String, dynamic>.from(job['album'] as Map));
+            await downloadAlbumAsPlaylist(album, (job['artist'] ?? '').toString(), songs);
+          } else {
+            await downloadFullPlaylist(
+                LibraryItem(
+                  title: (job['title'] ?? '').toString(),
+                  subtitle: (job['subtitle'] ?? '').toString(),
+                  image: (job['image'] ?? '').toString(),
+                  category: LibraryCategory.playlist,
+                  dateAdded: DateTime.now(),
+                ),
+                songs);
+          }
+        },
+      );
+
+  void _cancelDownloadRetries() {
+    for (final t in _downloadRetryTimers) {
+      t.cancel();
+    }
+    _downloadRetryTimers.clear();
+  }
+
+  @override
+  void dispose() {
+    _cancelDownloadRetries();
+    _resumeTimer?.cancel();
+    super.dispose();
+  }
 
   /// Enter the wipe window: drop the in-memory library AND refuse every save
   /// until [endAccountReset].
@@ -2119,6 +2266,8 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
   /// rebuild rows from the cache and persist those; blocking alone leaves the old
   /// account's library on screen until the reload lands.
   void beginAccountReset() {
+    _cancelDownloadRetries();
+    DownloadHelper.forgetAllJobs(); // the last account's
     _accountResetting = true;
     _lastSavedSig = null;
     _lastEncodedState = null;
@@ -2244,6 +2393,8 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
         '${nowHasContent ? ' (+backup)' : ''}');
     // Mirror the library to the cloud (debounced) so it survives a reinstall.
     CloudSyncService.instance.scheduleBackup();
+    // And complete any song this save added without its details.
+    _scheduleDetailsCompletion();
   }
 
   /// Re-read the persisted library from SharedPreferences. Called after a cloud
@@ -2295,7 +2446,7 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
     // decision per track wins (see SetLog). An Undo is recorded too; it's the latest
     // decision.
     SetLog.instance.record(SetLog.songs, song.id, member: nowLiked);
-    _updateSystemFolder("Liked Songs", "${newSongs.length} songs", null);
+    _updateSystemFolder("Liked Songs", "${_songCount(newSongs.length)}", null);
     state = state.copyWith(likedSongs: newSongs, likedSongIds: newIds);
     _saveToDisk();
   }
@@ -2324,6 +2475,124 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
     if (!changed) return;
     state = state.copyWith(likedSongs: liked, playlistSongs: playlists);
     _saveToDisk();
+  }
+
+  /// Fills in what saved songs lack (length, album, artist links, year) from
+  /// the catalogue's copies in [found], keyed by video id, without changing
+  /// anything they already have (see song_details_completion.dart). One state
+  /// change and one save for the whole batch.
+  ///
+  /// [lengthOnly] for copies that carry nothing but a length (see
+  /// [recordMeasuredLength]): those can't speak to an album, so a stamped one
+  /// is left for a catalogue answer.
+  void completeSongDetails(Map<String, Song> found, {bool lengthOnly = false}) {
+    if (found.isEmpty) return;
+    final titles = lengthOnly ? const <String>{} : _playlistTitles();
+    var filled = 0;
+    List<Song> fill(List<Song> list) {
+      List<Song>? out;
+      for (var i = 0; i < list.length; i++) {
+        final saved = list[i];
+        final match = found[saved.id];
+        if (match == null || !needsDetails(saved, listTitles: titles)) continue;
+        final merged = fillMissingDetails(saved, match, listTitles: titles);
+        if (!detailsDiffer(saved, merged)) continue;
+        (out ??= List<Song>.from(list))[i] = merged;
+        filled++;
+      }
+      return out ?? list;
+    }
+
+    final liked = fill(state.likedSongs);
+    final playlists = <String, List<Song>>{
+      for (final e in state.playlistSongs.entries) e.key: fill(e.value),
+    };
+    if (filled == 0) return;
+    state = state.copyWith(likedSongs: liked, playlistSongs: playlists);
+    final looked = found.length;
+    print('song details: filled $filled saved song(s) of $looked looked up');
+    _saveToDisk(userInitiated: false);
+  }
+
+  /// The length the player measured for [song], for saved copies of it with
+  /// none. Some songs the catalogue no longer lists (it answers with a
+  /// placeholder) still play, and this is the only place their length is known.
+  void recordMeasuredLength(Song song, Duration length) {
+    if (length <= Duration.zero || !_savedWithoutLength(song.id)) return;
+    final seconds = length.inSeconds;
+    final text = '${seconds ~/ 60}:${(seconds % 60).toString().padLeft(2, '0')}';
+    completeSongDetails(
+      {song.id: Song(id: song.id, title: '', artist: '', image: '', duration: text)},
+      lengthOnly: true,
+    );
+  }
+
+  /// Whether any saved copy of the song [id] lacks its length.
+  bool _savedWithoutLength(String id) =>
+      state.likedSongs.any((s) => s.id == id && needsDetails(s)) ||
+      state.playlistSongs.values.any((list) => list.any((s) => s.id == id && needsDetails(s)));
+
+  /// The library's playlist names, which an imported song may carry as its
+  /// album (see hasStampedAlbum).
+  Set<String> _playlistTitles() => {
+        ...state.playlistSongs.keys,
+        for (final item in state.allItems)
+          if (item.category == LibraryCategory.playlist) item.title,
+      };
+
+  Timer? _detailsTimer;
+  bool _detailsRunning = false;
+
+  /// Songs already looked up this session, found or not, so one YouTube no
+  /// longer has isn't asked about again on every save.
+  final Set<String> _detailsAsked = {};
+
+  /// Looks up the saved songs that lack details, [delay] after the last call.
+  /// Called once the library has loaded and after every save, so a song saved
+  /// from anywhere (a like, an add, an import, a restore) is completed.
+  void _scheduleDetailsCompletion([Duration delay = const Duration(seconds: 4)]) {
+    _detailsTimer?.cancel();
+    _detailsTimer = Timer(delay, () => unawaited(_completeMissingDetails()));
+  }
+
+  Future<void> _completeMissingDetails() async {
+    if (_detailsRunning || !mounted || !_loaded || _loadFailed || _accountResetting) return;
+    final titles = _playlistTitles();
+    final ids = <String>{};
+    void scan(Iterable<Song> songs) {
+      for (final s in songs) {
+        if (needsDetails(s, listTitles: titles) && !_detailsAsked.contains(s.id)) ids.add(s.id);
+      }
+    }
+
+    scan(state.likedSongs);
+    for (final songs in state.playlistSongs.values) {
+      scan(songs);
+    }
+    if (ids.isEmpty) return;
+    _detailsRunning = true;
+    var finished = false;
+    try {
+      final pending = ids.toList();
+      // A few hundred at a time, each part saved as it lands, so a large
+      // library isn't one long wait that closing the app would lose.
+      for (var i = 0; i < pending.length; i += 200) {
+        final part = pending.sublist(i, i + 200 < pending.length ? i + 200 : pending.length);
+        final found = await ref.read(searchServiceProvider).songDetails(part);
+        _detailsAsked.addAll(part);
+        if (!mounted || !_loaded || _accountResetting) return;
+        completeSongDetails(found);
+      }
+      finished = true;
+    } catch (e) {
+      // Offline or refused: what wasn't answered isn't marked asked, so the
+      // next save tries it again.
+      print('song details: lookup failed ($e)');
+    } finally {
+      _detailsRunning = false;
+      // Songs saved while this ran were skipped by the guard above.
+      if (finished) _scheduleDetailsCompletion();
+    }
   }
 
   // Changes the order of songs within the "Liked Songs" playlist.
@@ -2361,7 +2630,7 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
     if (item.title == playlistTitle) {
       return LibraryItem(
         title: item.title, 
-        subtitle: "Playlist • ${newSongs.length} songs", 
+        subtitle: "Playlist • ${_songCount(newSongs.length)}", 
         image: item.image, 
         isPinned: item.isPinned, 
         category: item.category, 
@@ -2403,7 +2672,7 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
       if (item.title != playlistTitle) return item;
       return LibraryItem(
         title: item.title,
-        subtitle: 'Playlist • ${songs.length} songs',
+        subtitle: 'Playlist • ${_songCount(songs.length)}',
         image: item.image,
         isPinned: item.isPinned,
         category: item.category,
@@ -2442,7 +2711,7 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
     final newMap = Map<String, List<Song>>.from(state.playlistSongs);
     newMap[playlistTitle] = newSongs;
     final newAllItems = state.allItems.map((item) {
-      if (item.title == playlistTitle) return LibraryItem(title: item.title, subtitle: "Playlist • ${newSongs.length} songs", image: item.image, isPinned: item.isPinned, category: item.category, dateAdded: item.dateAdded, songCount: newSongs.length, isSystemFolder: false);
+      if (item.title == playlistTitle) return LibraryItem(title: item.title, subtitle: "Playlist • ${_songCount(newSongs.length)}", image: item.image, isPinned: item.isPinned, category: item.category, dateAdded: item.dateAdded, songCount: newSongs.length, isSystemFolder: false);
       return item;
     }).toList();
     state = state.copyWith(playlistSongs: newMap, allItems: newAllItems);
@@ -2483,7 +2752,7 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
       if (item.title != playlistTitle) return item;
       return LibraryItem(
         title: item.title,
-        subtitle: 'Playlist • ${playlist.length} songs',
+        subtitle: 'Playlist • ${_songCount(playlist.length)}',
         image: item.image,
         isPinned: item.isPinned,
         category: item.category,
@@ -2520,7 +2789,7 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
     newMap[kWeeklyDiscoveryTitle] = songs;
     final row = LibraryItem(
       title: kWeeklyDiscoveryTitle,
-      subtitle: 'Playlist • ${songs.length} songs',
+      subtitle: 'Playlist • ${_songCount(songs.length)}',
       image: 'assets/images/weekly_discovery_cyan.webp',
       isPinned: true,
       category: LibraryCategory.playlist,
@@ -2787,7 +3056,7 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
           0,
           LibraryItem(
             title: name,
-            subtitle: 'Playlist • ${deduped.length} songs',
+            subtitle: 'Playlist • ${_songCount(deduped.length)}',
             image: deduped.isNotEmpty && deduped.first.image.isNotEmpty
                 ? deduped.first.image
                 : 'assets/images/playlist_cyan.webp',
@@ -2844,7 +3113,7 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
 
   bool savePlaylistFromSearch(Song playlistItem, List<Song> initialTracks) {
     if (state.allItems.any((i) => i.title == playlistItem.title && i.category == LibraryCategory.playlist)) return false; 
-    final newItem = LibraryItem(title: playlistItem.title, subtitle: "Playlist • ${initialTracks.length} songs", image: playlistItem.image, category: LibraryCategory.playlist, dateAdded: DateTime.now(), songCount: initialTracks.length);
+    final newItem = LibraryItem(title: playlistItem.title, subtitle: "Playlist • ${_songCount(initialTracks.length)}", image: playlistItem.image, category: LibraryCategory.playlist, dateAdded: DateTime.now(), songCount: initialTracks.length);
     final newMap = Map<String, List<Song>>.from(state.playlistSongs);
     newMap[playlistItem.title] = initialTracks;
     state = state.copyWith(allItems: [newItem, ...state.allItems], playlistSongs: newMap);
@@ -2905,11 +3174,13 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
     // into allItems, and running it before this copyWith (which uses a list captured
     // earlier) threw the new count away.
     state = state.copyWith(likedAlbums: newList, allItems: newAllItems, playlistSongs: newPlaylistSongs);
-    _updateSystemFolder("Liked Albums", "$actualAlbumCount Albums", null);
+    _updateSystemFolder("Liked Albums",
+        actualAlbumCount == 1 ? "1 album" : "$actualAlbumCount albums", null);
     // Followed Podcasts is the OTHER half of the same list, so its count is
     // derived here rather than anywhere else — the two can never disagree.
+    final podcastCount = newList.length - actualAlbumCount;
     _updateSystemFolder("Followed Podcasts",
-        "${newList.length - actualAlbumCount} Podcasts", null);
+        podcastCount == 1 ? "1 podcast" : "$podcastCount podcasts", null);
     // _updateSystemFolder already re-filters, but this path can also change
     // allItems membership, so keep the explicit pass.
     _applyFilterAndSort();
@@ -2989,7 +3260,8 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
     List<Song> newList;
     if (exists) newList = state.subscribedArtists.where((a) => a.title != artistName).toList();
     else newList = [...state.subscribedArtists, Song(title: artistName, artist: "Artist", image: imageUrl, id: artistId)];
-    _updateSystemFolder("Followed Artists", "${newList.length} Artists", null);
+    _updateSystemFolder("Followed Artists",
+        newList.length == 1 ? "1 artist" : "${newList.length} artists", null);
     // Followed/unfollowed, with the moment — so an unfollow on one device
     // is not undone by an older follow on another. See SetLog.
     SetLog.instance.record(SetLog.artists, artistId, member: !exists);
@@ -3117,7 +3389,8 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
         '$missing not here yet');
 
     if (artists != null) {
-      _updateSystemFolder('Followed Artists', '${artists.length} Artists', null);
+      _updateSystemFolder('Followed Artists',
+          artists.length == 1 ? '1 artist' : '${artists.length} artists', null);
     }
     _recomputeCollectionCounts();
     _applyFilterAndSort();
@@ -3233,11 +3506,14 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
   void togglePin(LibraryItem item) { final updated = LibraryItem(title: item.title, subtitle: item.subtitle, image: item.image, isPinned: !item.isPinned, isCircle: item.isCircle, category: item.category, dateAdded: item.dateAdded, songCount: item.songCount, isSystemFolder: item.isSystemFolder); state = state.copyWith(allItems: state.allItems.map((i) => i == item ? updated : i).toList()); _applyFilterAndSort(); _saveToDisk(); }
   
   // Changes the active category filter for the library view.
-  void setCategory(LibraryCategory category) { state = state.copyWith(selectedCategory: category); _applyFilterAndSort(); }
+  void setCategory(LibraryCategory category) {
+    state = state.copyWith(selectedCategory: category);
+    _applyFilterAndSortNowCancellingDebounce();
+  }
   
   // Switches the library display between list and grid views.
-  /// List or block view. Kept in its own setting (it used to be kept nowhere,
-  /// and re-saved the whole library on every switch for nothing).
+  /// List or block view. Kept in its own setting, so a switch never re-saves
+  /// the whole library.
   void toggleView() {
     state = state.copyWith(isGrid: !state.isGrid);
     unawaited(_storeViewChoice());
@@ -3343,16 +3619,17 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
     final albums =
         state.likedAlbums.where((a) => a.recordType != 'podcast').length;
     final podcasts = state.likedAlbums.length - albums;
+    String plural(int n, String one, String many) => n == 1 ? '1 $one' : '$n $many';
     final wanted = <String, String>{
-      'Liked Songs': '${state.likedSongs.length} songs',
-      'Liked Albums': '$albums Albums',
-      'Followed Podcasts': '$podcasts Podcasts',
-      'Liked Playlists': '${state.likedPlaylists.length} Playlists',
-      'Followed Artists': '${state.subscribedArtists.length} Artists',
+      'Liked Songs': _songCount(state.likedSongs.length),
+      'Liked Albums': plural(albums, 'album', 'albums'),
+      'Followed Podcasts': plural(podcasts, 'podcast', 'podcasts'),
+      'Liked Playlists': plural(state.likedPlaylists.length, 'playlist', 'playlists'),
+      'Followed Artists': plural(state.subscribedArtists.length, 'artist', 'artists'),
       // Counted the way the page counts it: playlist_page derives My Top 50 live from
       // the taste profile (`computeTop50(intel.playCounts, …)`), so the row uses the same
       // derivation (a bounded sort over capped metadata).
-      'My Top 50': '${_top50Length()} songs',
+      'My Top 50': _songCount(_top50Length()),
     };
 
     var changed = false;
@@ -3435,7 +3712,7 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
       if (item.title != playlistTitle) return item;
       return LibraryItem(
         title: item.title,
-        subtitle: 'Playlist • ${deduped.length} songs',
+        subtitle: 'Playlist • ${_songCount(deduped.length)}',
         image: item.image,
         isPinned: item.isPinned,
         isCircle: item.isCircle,
@@ -3569,16 +3846,16 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
     _filterSw
       ..reset()
       ..start();
-    // Liked albums and playlists appear inside their folder, not also at the top
-    // level. Filtered here rather than by removing the insert, so libraries that
-    // already contain the duplicates are fixed without a migration, whichever code
-    // path inserted the entry. System folders are never excluded.
-    final likedTitles = <String>{
+    // Liked albums and followed podcasts live in their own pages (Albums /
+    // Podcasts), not inside the Playlists list. Bookmarked/liked external
+    // playlists DO live directly inside Library → Playlists (because the
+    // "Liked Playlists" system folder is hidden in LibraryPage), so they must
+    // remain visible here. System folders are never excluded.
+    final likedAlbumTitles = <String>{
       ...state.likedAlbums.map((a) => a.title),
-      ...state.likedPlaylists.map((p) => p.title),
     };
-    bool isDuplicateOfLiked(LibraryItem i) =>
-        !i.isSystemFolder && likedTitles.contains(i.title);
+    bool isDuplicateOfLikedAlbum(LibraryItem i) =>
+        !i.isSystemFolder && likedAlbumTitles.contains(i.title);
 
     List<LibraryItem> items;
     if (state.selectedCategory == LibraryCategory.all) {
@@ -3586,13 +3863,13 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
         (i.category == LibraryCategory.folder ||
         i.category == LibraryCategory.playlist ||
         i.category == LibraryCategory.album ||
-        i.isSystemFolder == true) && !isDuplicateOfLiked(i)
+        i.isSystemFolder == true) && !isDuplicateOfLikedAlbum(i)
       ).toList();
     } else {
-    // Other categories (playlist, album, etc.) use the standard filter
-    items = state.allItems.where((i) =>
-        i.category == state.selectedCategory && !isDuplicateOfLiked(i)).toList();
-  }
+      // Other categories (playlist, album, etc.) use the standard filter
+      items = state.allItems.where((i) =>
+          i.category == state.selectedCategory && !isDuplicateOfLikedAlbum(i)).toList();
+    }
     
     if (state.searchQuery.isNotEmpty) {
       items = items.where((i) => 
@@ -3715,3 +3992,6 @@ class ImportSummary {
   bool get isEmpty =>
       likedSongs == 0 && playlists == 0 && playlistTracks == 0 && albums == 0;
 }
+
+/// "1 song", "2 songs": a count of songs as the library's rows show it.
+String _songCount(int n) => n == 1 ? '1 song' : '$n songs';

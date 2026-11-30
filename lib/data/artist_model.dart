@@ -59,15 +59,21 @@ class Album {
     );
   }
 
+  /// The record's type as a label: "Album", "Single", "EP". [recordType] is
+  /// stored in lower case, so it is never shown as it is.
+  String get typeLabel {
+    final type = recordType.trim();
+    if (type.isEmpty) return 'Album';
+    if (type.toLowerCase() == 'ep') return 'EP';
+    return type[0].toUpperCase() + type.substring(1).toLowerCase();
+  }
+
   /// A subtitle that always has content: YouTube's own when present, otherwise
   /// "<Type> • <year>".
   String get displaySubtitle {
     if (subtitle.trim().isNotEmpty) return subtitle.trim();
-    final label = recordType.isEmpty
-        ? 'Album'
-        : (recordType == 'ep' ? 'EP' : recordType[0].toUpperCase() + recordType.substring(1));
     final year = releaseDate.isNotEmpty ? releaseDate.split('-')[0] : '';
-    return year.isNotEmpty ? '$label • $year' : label;
+    return year.isNotEmpty ? '$typeLabel • $year' : typeLabel;
   }
 }
 

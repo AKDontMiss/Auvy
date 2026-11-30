@@ -19,7 +19,11 @@ final trackViewCountProvider =
   }
   final cached = CatalogApiClient.cachedViewCount(videoId);
   if (cached != null) return cached;
-  return CatalogApiClient().fetchViewCount(videoId);
+  // This row: its lookup waits its turn while it is on screen, and is dropped
+  // if it scrolls away first.
+  final me = Object();
+  ref.onDispose(() => CatalogApiClient.releaseViewCount(videoId, me));
+  return CatalogApiClient().fetchViewCount(videoId, wanter: me);
 });
 
 /// The formatted play count for a row, or null when nothing is known yet.

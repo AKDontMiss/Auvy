@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:auvy/data/lyrics_model.dart';
+import 'package:auvy/logic/media_kind.dart';
 import 'package:auvy/services/lyrics_service.dart';
 import 'package:auvy/services/lyrics_translation_service.dart';
 import 'package:auvy/services/podcast_extras_service.dart';
@@ -71,12 +72,21 @@ final displayedLyricsProvider = Provider.autoDispose<List<LyricLine>?>((ref) {
   // and the nudge UI only exists on podcast transcripts).
   final podOffset = ref.watch(podcastLyricsOffsetProvider);
 
+  final shift = podOffset - offset;
   final originalLines = lyricsAsync.value!.lines.map((line) {
     // Prevent negative durations for the very first line
-    final newTime = line.startTime + podOffset - offset;
+    final newTime = line.startTime + shift;
     return LyricLine(
         startTime: newTime > Duration.zero ? newTime : Duration.zero,
-        words: line.words);
+        words: line.words,
+        // The per-word times move with the line, so a word fill stays in step
+        // with its line (they were dropped here, and every line fell back to
+        // an estimate).
+        timedWords: line.timedWords
+            ?.map((w) => LyricWord(
+                start: w.start + shift > Duration.zero ? w.start + shift : Duration.zero,
+                text: w.text))
+            .toList());
   }).toList();
 
   if (selectedLang == 'original') return originalLines;
@@ -134,15 +144,27 @@ final lyricsProvider = FutureProvider.autoDispose<LyricsData?>((ref) async {
 
   if (currentSong == null) return null;
 
-  // Live radio: no lyrics exist for a station stream — an LRC search on the
-  // station name only ever matched some unrelated song.
-  if (currentSong.id.startsWith('http') && currentSong.albumTitle != 'Podcast') {
+  // Restore a persisted per-song sync nudge on initial open too (e.g. cold
+  // launch onto a restored track), not only when ref.listen sees a change.
+  if (ref.read(podcastLyricsOffsetProvider) == Duration.zero) {
+    final savedOffset = await loadLyricOffsetForSong(currentSong.id);
+    if (savedOffset != Duration.zero &&
+        ref.read(playerProvider).currentSong?.id == currentSong.id &&
+        ref.read(podcastLyricsOffsetProvider) == Duration.zero) {
+      ref.read(podcastLyricsOffsetProvider.notifier).state = savedOffset;
+    }
+  }
+
+  // Live radio and audiobooks: no LRC song lyrics exist for a radio stream or
+  // spoken-word chapter — searching LRC only matches unrelated songs.
+  final kind = currentSong.mediaKind;
+  if (kind == MediaKind.liveStream || kind == MediaKind.audiobook) {
     return null;
   }
 
   // Podcasts: the "lyrics" are the episode transcript, when the feed ships one
   // (Podcasting 2.0 <podcast:transcript>). Skip the LRC search entirely.
-  if (currentSong.albumTitle == 'Podcast') {
+  if (kind == MediaKind.podcast) {
     final ep = await ref.watch(currentPodcastEpisodeProvider.future);
     final url = ep?.transcriptUrl ?? '';
     if (url.isEmpty) return null;

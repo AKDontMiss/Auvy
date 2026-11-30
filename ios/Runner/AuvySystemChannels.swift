@@ -1486,10 +1486,14 @@ enum AuvyAlarmKit {
         while let buffer = output.copyNextSampleBuffer() {
             guard let block = CMSampleBufferGetDataBuffer(buffer) else { continue }
             let length = CMBlockBufferGetDataLength(block)
-            var chunk = [Float](repeating: 0, count: length / MemoryLayout<Float>.size)
+            let count = length / MemoryLayout<Float>.size
+            guard count > 0 else { continue }
+            var chunk = [Float](repeating: 0, count: count)
+            let copyBytes = count * MemoryLayout<Float>.size
             chunk.withUnsafeMutableBytes { raw in
-                _ = CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: length,
-                                               destination: raw.baseAddress!)
+                guard let base = raw.baseAddress else { return }
+                _ = CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: copyBytes,
+                                               destination: base)
             }
             samples += chunk
         }

@@ -1,4 +1,7 @@
+import 'dart:convert';
+
 import 'package:auvy/services/audio_service.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:auvy/logic/audio_cache_manager.dart';
 import 'package:auvy/data/dummy_data.dart'; // Song model
 
@@ -66,6 +69,18 @@ class DownloadHelper {
     final audio = AudioService();
     int downloaded = 0, skipped = 0;
     final failures = <String>[];
+    // A user download is remembered until each track is done, so one the app
+    // was closed in the middle of carries on at the next launch (resumePending)
+    // instead of quietly never happening.
+    final jobKey = 'helper|$downloadType|${collectionName ?? songs.map((s) => s.id).join(',')}';
+    if (isExplicit && songs.isNotEmpty) {
+      await rememberJob(jobKey, {
+        'kind': 'helper',
+        'type': downloadType,
+        'collection': collectionName,
+        'songs': [for (final s in songs) s.toMap()],
+      });
+    }
 
     // Position in the batch, prefixed to filenames so a file manager sorts them in
     // playing order. Only for albums and playlists.
@@ -127,11 +142,101 @@ class DownloadHelper {
       }
     }
 
+    // Done, failures included: a failure is reported, not retried at every launch.
+    if (isExplicit) await forgetJob(jobKey);
     return DownloadResult(
       requested: songs.length,
       downloaded: downloaded,
       skipped: skipped,
       failures: failures,
     );
+  }
+
+  // User downloads not yet finished, by job: the whole track list and where it
+  // goes. A job is re-run from the top, and tracks already on disk are skipped,
+  // so the files keep their numbers and nothing is fetched twice.
+  static const String _kPending = 'auvy_pending_downloads_v2';
+  static Future<void> _store = Future.value();
+
+  static Future<Map<String, dynamic>> _readPending(SharedPreferences prefs) async {
+    try {
+      final raw = prefs.getString(_kPending);
+      if (raw == null || raw.isEmpty) return {};
+      final m = jsonDecode(raw);
+      return m is Map<String, dynamic> ? m : {};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  // Changes are chained, so two downloads finishing together cannot each read
+  // the store, change it and write back over the other's change.
+  static Future<void> _change(void Function(Map<String, dynamic> pending) edit) {
+    return _store = _store.then((_) async {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        final pending = await _readPending(prefs);
+        edit(pending);
+        if (pending.isEmpty) {
+          await prefs.remove(_kPending);
+        } else {
+          await prefs.setString(_kPending, jsonEncode(pending));
+        }
+      } catch (_) {}
+    });
+  }
+
+  /// Records a user download until [forgetJob], so closing the app in the middle
+  /// of it does not lose it: [resumePending] carries on at the next launch.
+  static Future<void> rememberJob(String key, Map<String, dynamic> job) =>
+      _change((p) => p[key] = job);
+
+  static Future<void> forgetJob(String key) => _change((p) => p.remove(key));
+
+  /// Drops every unfinished download (an account change: they were the last
+  /// account's).
+  static Future<void> forgetAllJobs() => _change((p) => p.clear());
+
+  static List<Song> songsOf(Map job) {
+    final out = <Song>[];
+    for (final m in (job['songs'] as List? ?? const [])) {
+      try {
+        out.add(Song.fromMap(Map<String, dynamic>.from(m as Map)));
+      } catch (_) {}
+    }
+    return out;
+  }
+
+  /// Finishes the user downloads the app was closed in the middle of, one at a
+  /// time. Albums and playlists go back through [onCollection] (the library,
+  /// which owns their banner and retries); the rest are re-run here.
+  static Future<void> resumePending(
+      {required Future<void> Function(Map<String, dynamic> job) onCollection}) async {
+    await _store;
+    final prefs = await SharedPreferences.getInstance();
+    final pending = await _readPending(prefs);
+    for (final e in pending.entries) {
+      final job = e.value;
+      if (job is! Map) {
+        await forgetJob(e.key);
+        continue;
+      }
+      final map = Map<String, dynamic>.from(job);
+      print('downloads: resuming an unfinished ${map['kind']} download');
+      try {
+        if (map['kind'] == 'helper') {
+          await downloadCollection(
+            songsOf(map),
+            downloadType: (map['type'] ?? 'Single').toString(),
+            collectionName: map['collection'] as String?,
+          );
+        } else {
+          await onCollection(map);
+        }
+      } catch (err) {
+        print('WARN: resuming a download failed: ${err.runtimeType}');
+        await forgetJob(e.key);
+      }
+    }
   }
 }

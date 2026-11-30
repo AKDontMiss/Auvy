@@ -1,6 +1,11 @@
 import 'package:auvy/providers/artist_image_provider.dart';
+import 'package:auvy/presentation/desktop/desktop_wide.dart';
 import 'package:auvy/presentation/widgets/item_transfer_overlay.dart';
 import 'package:flutter/material.dart';
+import 'package:auvy/presentation/desktop/desktop_hover.dart';
+import 'package:auvy/presentation/desktop/desktop_popup.dart';
+import 'package:auvy/presentation/desktop/desktop_shell.dart';
+import 'package:auvy/presentation/widgets/flow_menu.dart';
 import 'package:auvy/presentation/widgets/auvy_pill.dart';
 import 'package:auvy/logic/library_integrity.dart';
 import 'package:auvy/presentation/widgets/auvy_search_field.dart';
@@ -11,6 +16,8 @@ import 'package:auvy/data/dummy_data.dart';
 import 'package:auvy/core/app_navigation.dart';
 import 'package:auvy/providers/library_provider.dart';
 import 'package:auvy/core/app_colors.dart';
+import 'package:auvy/presentation/theme/accent_tones.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:auvy/providers/theme_provider.dart'; 
 import 'package:auvy/presentation/pages/artist_page.dart'; 
 import 'package:auvy/services/haptic_service.dart';
@@ -24,10 +31,8 @@ import 'package:auvy/providers/player_provider.dart';
 import 'package:auvy/presentation/pages/settings_page.dart';
 import 'package:auvy/presentation/main_layout.dart';
 import 'package:auvy/presentation/pages/stats_page.dart';
+import 'package:auvy/presentation/widgets/expressive_shapes.dart';
 import 'package:auvy/presentation/pages/history_page.dart';
-import 'package:auvy/presentation/pages/theme_page.dart';
-import 'package:auvy/presentation/pages/privacy_page.dart';
-import 'package:auvy/presentation/pages/about_page.dart';
 import 'package:auvy/presentation/pages/recognition_history_page.dart';
 import 'package:auvy/presentation/pages/hidden_content_page.dart';
 import 'package:auvy/presentation/widgets/sleep_timer_sheet.dart';
@@ -42,7 +47,7 @@ import 'package:auvy/providers/podcast_provider.dart';
 import 'package:auvy/providers/connectivity_provider.dart';
 import 'package:auvy/presentation/widgets/hold_to_open.dart';
 import 'package:auvy/providers/density_provider.dart';
-import 'package:auvy/presentation/widgets/link_import_sheet.dart';
+import 'package:auvy/presentation/desktop/desktop_tokens.dart';
 
 
 String _getThemedIcon(String originalPath, String title, String suffix) {
@@ -71,15 +76,206 @@ String _getThemedIcon(String originalPath, String title, String suffix) {
   return "assets/images/playlist_$suffix.webp";
 }
 
-class LibraryPage extends ConsumerStatefulWidget {
-  const LibraryPage({super.key});
+/// The icon a phone's library row draws for one of Auvy's own folders and
+/// mixes. See [_getThemedIcon] for the pictures they carry elsewhere.
+IconData _folderIcon(String title) => switch (title) {
+      'Liked Songs' => Icons.favorite_border_rounded,
+      'My Top 50' => Icons.leaderboard_rounded,
+      kWeeklyDiscoveryTitle => Icons.auto_awesome_rounded,
+      'Followed Artists' || 'Your Artists' => Icons.person_outline_rounded,
+      'Followed Podcasts' => Icons.podcasts_rounded,
+      'Liked Albums' => Icons.album_outlined,
+      'Liked Playlists' => Icons.playlist_play_rounded,
+      'Cached' => Icons.offline_bolt_outlined,
+      'Downloads' => Icons.download_rounded,
+      _ => Icons.queue_music_rounded,
+    };
+
+/// A row of a phone's Library menu (Flow's): a round icon, the title and
+/// what it holds, a chevron.
+class _MenuRow extends StatelessWidget {
+  const _MenuRow({
+    required this.icon,
+    required this.title,
+    required this.subtitle,
+    required this.onTap,
+  });
+  final IconData icon;
+  final String title;
+  final String subtitle;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final isDesktop = DesktopShell.computer(context);
+    // On desktop, _tileGrid already wraps each _MenuRow in a StreamexTiltCard
+    // (borderRadius: 16). Avoid nesting a second StreamexRowHover border inside
+    // it, which caused double-border corner overlap, and suppress Material's
+    // flat hoverColor so only the clean StreameX glare/rim shows.
+    return InkWell(
+      borderRadius: BorderRadius.circular(16),
+      hoverColor: isDesktop ? Colors.transparent : null,
+      highlightColor: isDesktop ? Colors.transparent : null,
+      onTap: () {
+        HapticService.selection();
+        onTap();
+      },
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
+        child: Row(
+          children: [
+            Container(
+              width: 52,
+              height: 52,
+              decoration: const BoxDecoration(color: AuvyTokens.raised, shape: BoxShape.circle),
+              child: Icon(icon, color: AuvyTokens.textPrimary, size: 24),
+            ),
+            const SizedBox(width: 16),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                          color: AuvyTokens.textPrimary,
+                          fontSize: AuvyTokens.fontLg,
+                          fontWeight: FontWeight.w500)),
+                  if (subtitle.isNotEmpty) ...[
+                    const SizedBox(height: 2),
+                    Text(subtitle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                            color: AuvyTokens.textSecondary, fontSize: AuvyTokens.fontMd)),
+                  ],
+                ],
+              ),
+            ),
+            const Icon(Icons.chevron_right_rounded, color: AuvyTokens.textSecondary),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// The card at the top of a phone's library: listening stats, month by
+/// month, behind a soft many-sided badge (after Flow's recap card).
+class _StatsCard extends StatelessWidget {
+  const _StatsCard({required this.accent, required this.onTap});
+  final Color accent;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+        padding: const EdgeInsets.fromLTRB(16, 0, 16, 18),
+        child: StreamexTiltCard(
+          borderRadius: BorderRadius.circular(24),
+          maxTiltDeg: 4.0,
+          hoverScale: 1.012,
+          restBorderAlpha: 0.0,
+          showRestShadow: false,
+          child: Material(
+            color: AuvyTokens.raised,
+            borderRadius: BorderRadius.circular(24),
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              hoverColor: DesktopShell.computer(context) ? Colors.transparent : null,
+              highlightColor: DesktopShell.computer(context) ? Colors.transparent : null,
+              onTap: onTap,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(16, 16, 12, 16),
+                child: Row(
+                  children: [
+                    ExpressiveShapeBox(
+                      shape: ExpressiveShape.cookie9,
+                      size: 56,
+                      color: Color.alphaBlend(accent.withValues(alpha: 0.30), const Color(0xFF17171A)),
+                      child: const Icon(Icons.insights_rounded, color: Colors.white, size: 26),
+                    ),
+                    const SizedBox(width: 16),
+                    const Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text('Your stats',
+                              style: TextStyle(
+                                  color: AuvyTokens.textPrimary,
+                                  fontSize: AuvyTokens.fontLg,
+                                  fontWeight: FontWeight.w500)),
+                          SizedBox(height: 2),
+                          Text('What you listened to, month by month',
+                              style: TextStyle(
+                                  color: AuvyTokens.textSecondary, fontSize: AuvyTokens.fontSm)),
+                        ],
+                      ),
+                    ),
+                    const Icon(Icons.chevron_right_rounded, color: AuvyTokens.textSecondary),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+}
+
+class LibraryPage extends ConsumerStatefulWidget with DesktopWidePage {
+  const LibraryPage({super.key, this.collections = false});
+
+  /// The list of playlists and albums itself, opened from the menu a phone's
+  /// Library tab shows (after Flow's library: a menu of your content, each
+  /// row opening its own page). The computer always shows the list.
+  final bool collections;
 
   @override
   ConsumerState<LibraryPage> createState() => _LibraryPageState();
 }
 
+/// The sign-out confirmation the account panel shows, for the computer
+/// layout's account panel, which signs out the same way.
+Future<bool?> confirmLogout(BuildContext context, String? displayName) =>
+    _LibraryPageState._confirmLogout(context, displayName);
+
+/// Confirms, signs out and starts over at the splash screen: the Library's
+/// account menu on a phone, the sidebar's account on a computer.
+Future<void> confirmAndSignOut(BuildContext context, WidgetRef ref) async {
+  // Captured first: what opened this can be gone once it returns.
+  final rootNav = Navigator.of(context, rootNavigator: true);
+  final accountNotifier = ref.read(accountProvider.notifier);
+  final confirmed =
+      await _LibraryPageState._confirmLogout(context, ref.read(accountProvider).displayName);
+  if (confirmed != true) return;
+  await accountNotifier.logout();
+  rootNav.pushAndRemoveUntil(
+    MaterialPageRoute(builder: (_) => const SplashScreen()),
+    (route) => false,
+  );
+}
+
 class _LibraryPageState extends ConsumerState<LibraryPage> {
   bool _isSearching = false;
+
+  /// The order of the rows under "Your content" (keys: 'history',
+  /// 'playlists', 'albums', and each folder's title). Rows not in it go last.
+  List<String> _menuOrder = const [];
+  static const _kMenuOrder = 'library_menu_order';
+
+  @override
+  void initState() {
+    super.initState();
+    SharedPreferences.getInstance().then((p) {
+      final saved = p.getStringList(_kMenuOrder);
+      if (saved != null && mounted) setState(() => _menuOrder = saved);
+    });
+  }
+
+  Future<void> _saveMenuOrder(List<String> order) async {
+    setState(() => _menuOrder = order);
+    (await SharedPreferences.getInstance()).setStringList(_kMenuOrder, order);
+  }
   final TextEditingController _searchController = TextEditingController();
   // Anchor for the account menu so it can expand OUT of the avatar icon
   // (top-left) instead of sliding up from the bottom.
@@ -97,344 +293,77 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
   // Opens the account side panel from the avatar (top-left). Settings lives
   // here rather than as a header icon, and opens full-screen on the root
   // navigator so it never gets stuck as a Library-tab sub-page.
-  void _showAccountMenu(BuildContext context) {
-    HapticService.selection();
-
-    // A side panel anchored to the left edge (the avatar's side), 50% of the
-    // screen width and capped at 232px, so the library stays visible behind it
-    // and tapping outside clearly dismisses it.
-    showGeneralDialog(
-      context: context,
-      useRootNavigator: true,
-      barrierDismissible: true,
-      barrierLabel: 'Account',
-      barrierColor: Colors.black.withOpacity(0.55),
-      transitionDuration: const Duration(milliseconds: 260),
-      pageBuilder: (ctx, a, b) => const SizedBox.shrink(),
-      transitionBuilder: (ctx, anim, sec, child) {
-        final curved = CurvedAnimation(
-            parent: anim,
-            // Same curve pair as HydrvTransition: decelerate in, accelerate out.
-            curve: Curves.fastOutSlowIn,
-            reverseCurve: const Cubic(0.4, 0.0, 1.0, 1.0));
-        final width =
-            (MediaQuery.of(ctx).size.width * 0.50).clamp(196.0, 232.0);
-        return Align(
-          alignment: Alignment.centerLeft,
-          child: SlideTransition(
-            position: Tween<Offset>(
-              begin: const Offset(-1, 0),
-              end: Offset.zero,
-            ).animate(curved),
-            child: SizedBox(
-              width: width,
-              height: double.infinity,
-              child: _accountPanel(ctx),
-            ),
-          ),
-        );
-      },
+  /// The account icon's sheet (Flow's): who is signed in, then Settings and
+  /// Sign out. History and Stats are on the Library page itself; Appearance,
+  /// Privacy and About are in Settings; the tools are at the foot of Library.
+  /// Closes [sheet], confirms, signs out and starts over at the splash screen.
+  Future<void> _signOut(BuildContext pageContext, BuildContext sheet) async {
+    // Captured before the sheet closes: closing it can dispose this page, and
+    // `ref` after that throws.
+    final rootNav = Navigator.of(pageContext, rootNavigator: true);
+    final accountNotifier = ref.read(accountProvider.notifier);
+    final name = ref.read(accountProvider).displayName;
+    Navigator.pop(sheet);
+    final confirmed = await _confirmLogout(pageContext, name);
+    if (confirmed != true) return;
+    await accountNotifier.logout();
+    rootNav.pushAndRemoveUntil(
+      MaterialPageRoute(builder: (_) => const SplashScreen()),
+      (route) => false,
     );
   }
 
-  /// The side panel's content: profile header, grouped destinations, sign out.
-  ///
-  /// Rows are label-only; the group headers (You / App / Tools) give the context
-  /// a subtitle would, which keeps the labels short enough for a narrow panel.
-  Widget _accountPanel(BuildContext ctx) {
-    // The Library page's own context — stable after the panel (`ctx`) is closed,
-    // so it's safe to navigate with once the panel has been popped.
+  void _showAccountMenu(BuildContext context) {
+    HapticService.selection();
     final pageContext = context;
-    return Material(
-      color: Colors.transparent,
-      child: Consumer(
-        builder: (context, ref, _) {
-          final account = ref.watch(accountProvider);
-          final themeColor = ref.watch(themeProvider);
-
-          // Rows use the app's ICON-CHIP language (a tinted rounded square behind
-          // the glyph) — the same shape settings_kit uses everywhere else, so the
-          // panel looks like part of Auvy rather than a stock drawer. Subtitles
-          // dropped: at 300px they wrapped to two lines and turned a scannable
-          // list into a wall, and the labels are self-evident.
-          Widget item(IconData icon, String label, VoidCallback onTap,
-              {Color? color}) {
-            final tint = color ?? themeColor;
-            return InkWell(
-              onTap: () {
-                HapticService.selection();
-                onTap();
-              },
-              splashColor: tint.withOpacity(0.06),
-              highlightColor: tint.withOpacity(0.04),
-              child: Padding(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
-                child: Row(
-                  children: [
-                    Container(
-                      width: 31,
-                      height: 31,
-                      decoration: BoxDecoration(
-                        color: tint.withOpacity(0.14),
-                        borderRadius: BorderRadius.circular(9),
-                      ),
-                      child: Icon(icon, size: 17, color: tint),
-                    ),
-                    const SizedBox(width: 11),
-                    // No trailing chevron. It was pure decoration — every row in
-                    // a drawer this narrow is obviously tappable, and it cost
-                    // 17px of the label's width, which is what forced the panel
-                    // wider than it needed to be.
-                    Expanded(
-                      child: Text(label,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                              color: color ?? Colors.white,
-                              fontWeight: FontWeight.w600,
-                              fontSize: 14.5)),
-                    ),
-                  ],
-                ),
-              ),
-            );
-          }
-
-          Widget groupLabel(String text) => Padding(
-                padding: const EdgeInsets.fromLTRB(16, 17, 16, 6),
-                child: Text(text.toUpperCase(),
-                    style: TextStyle(
-                        color: Colors.white.withOpacity(0.55),
-                        fontSize: 9.5,
-                        letterSpacing: 1.9,
-                        fontWeight: FontWeight.w800)),
-              );
-
-          return Container(
-            decoration: BoxDecoration(
-              color: const Color(0xFF17171B),
-              // Rounded on the RIGHT only — the left edge is the screen edge, and
-              // rounding a corner that has nothing beside it just shows the
-              // barrier through the gap.
-              borderRadius: const BorderRadius.only(
-                topRight: Radius.circular(22),
-                bottomRight: Radius.circular(22),
-              ),
-              border: Border(
-                  right: BorderSide(color: Colors.white.withOpacity(0.07))),
-              boxShadow: [
-                BoxShadow(
-                    color: Colors.black.withOpacity(0.6),
-                    blurRadius: 34,
-                    offset: const Offset(8, 0)),
-              ],
+    final tones = AccentTones.of(ref.read(themeProvider));
+    // A phone: the shared menu.
+    {
+      showFlowMenu<void>(context, builder: (sheet) {
+        final account = ref.read(accountProvider);
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            FlowMenuHeader(
+              title: account.displayName ?? 'Signed in',
+              subtitle: account.email,
+              artwork: account.avatarUrl != null
+                  ? Image.network(account.avatarUrl!, fit: BoxFit.cover)
+                  : ColoredBox(
+                      color: tones.secondaryContainer,
+                      child: Icon(Icons.person_rounded, color: tones.onSecondaryContainer)),
             ),
-            // SafeArea + scroll: the panel is full height, so it has to clear the
-            // status bar and the gesture inset, and still work at a large system
-            // font size where the rows no longer fit.
-            child: SafeArea(
-              child: ListView(
-                padding: EdgeInsets.zero,
-                physics: const ClampingScrollPhysics(),
-              children: [
-                // Profile header. Tighter right inset than left: the name/email
-                // ellipsize anyway at this width, so the spare pixels are worth
-                // more to the text than to the margin.
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 16, 12, 12),
-                  child: Row(
-                    children: [
-                      CircleAvatar(
-                        radius: 21,
-                        backgroundColor: const Color(0xFF2A2A2E),
-                        backgroundImage: account.avatarUrl != null
-                            ? NetworkImage(account.avatarUrl!)
-                            : null,
-                        child: account.avatarUrl == null
-                            ? const Icon(Icons.person_rounded,
-                                color: Colors.white70, size: 20)
-                            : null,
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                                account.isLoggedIn
-                                    ? (account.displayName ?? 'User')
-                                    : 'Guest',
-                                style: const TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 15,
-                                    fontWeight: FontWeight.w800),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis),
-                            if (account.email != null)
-                              Text(account.email!,
-                                  style: TextStyle(
-                                      color: Colors.white.withOpacity(0.72),
-                                      fontSize: 11.5),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                Divider(color: Colors.white.withOpacity(0.07), height: 1),
-
-                // You: account-level places for looking back at your own listening.
-                groupLabel('You'),
-                item(Icons.history_rounded, 'History', () {
-                  Navigator.pop(ctx);
-                  Navigator.push(
-                      pageContext, MainLayout.smoothRoute(const HistoryPage()));
-                }),
-                item(Icons.bar_chart_rounded, 'Stats', () {
-                  Navigator.pop(ctx);
-                  Navigator.push(
-                      pageContext, MainLayout.smoothRoute(const StatsPage()));
-                }),
-
-                groupLabel('App'),
-                item(Icons.settings_outlined, 'Settings', () {
-                  Navigator.pop(ctx);
-                  AppNavigation.pushRoot(pageContext, const SettingsPage(),
-                      opaque: true);
-                }),
-                item(Icons.palette_outlined, 'Appearance', () {
-                  Navigator.pop(ctx);
-                  Navigator.push(
-                      pageContext, MainLayout.smoothRoute(const ThemePage()));
-                }),
-                item(Icons.shield_outlined, 'Privacy', () {
-                  Navigator.pop(ctx);
-                  Navigator.push(
-                      pageContext, MainLayout.smoothRoute(const PrivacyPage()));
-                }),
-                item(Icons.info_outline_rounded, 'About', () {
-                  Navigator.pop(ctx);
-                  Navigator.push(
-                      pageContext, MainLayout.smoothRoute(const AboutPage()));
-                }),
-
-                // Tools: quick utilities that are otherwise slow to reach (sleep timer,
-                // alarm, recognition history).
-                groupLabel('Tools'),
-                // Opens the sleep timer sheet directly. While a timer is armed the row
-                // shows the stop time in the accent colour instead of the plain label.
-                Builder(builder: (_) {
-                  final t = ref.watch(playerProvider.select((p) => (
-                        endsAt: p.sleepTimerEndsAt,
-                        endOfTrack: p.sleepAtEndOfTrack,
-                      )));
-                  final armed = t.endsAt != null || t.endOfTrack;
-                  final label = t.endOfTrack
-                      ? 'Stops after track'
-                      : (t.endsAt != null
-                          ? 'Stops '
-                              '${t.endsAt!.hour.toString().padLeft(2, '0')}:'
-                              '${t.endsAt!.minute.toString().padLeft(2, '0')}'
-                          : 'Sleep timer');
-                  return item(Icons.bedtime_outlined, label, () {
-                    Navigator.pop(ctx);
-                    showSleepTimerSheet(pageContext, ref, themeColor);
-                  }, color: armed ? themeColor : null);
-                }),
-                // Wake-up alarm (this is its only entry point; Settings no longer has it).
-                // Shows the armed time in the label, like the sleep timer above.
-                Builder(builder: (_) {
-                  final armed = AlarmService.enabled;
-                  return item(
-                    Icons.alarm_rounded,
-                    armed ? 'Wake ${AlarmService.timeLabel}' : 'Wake up to music',
-                    () async {
-                      Navigator.pop(ctx);
-                      // A PAGE, like Hidden Songs and Recognised Songs beside it.
-                      // A bottom sheet here rendered underneath the mini-player
-                      // (which floats above the tab navigator), leaving its lower
-                      // rows unreachable. See AlarmSettingsPage.
-                      await Navigator.push(pageContext,
-                          MainLayout.smoothRoute(const AlarmSettingsPage()));
-                      // The page edits AlarmService statics, so this row's label
-                      // is stale the moment it closes.
-                      if (context.mounted) setState(() {});
-                    },
-                    color: armed ? themeColor : null,
-                  );
-                }),
-                // There is intentionally no "enable screen audio" row: the recognition tile
-                // records from the microphone, so there is nothing to set up in advance.
-                item(Icons.graphic_eq_rounded, 'Recognised songs', () {
-                  Navigator.pop(ctx);
-                  Navigator.push(pageContext,
-                      MainLayout.smoothRoute(const RecognitionHistoryPage()));
-                }),
-                // Was the most buried destination in the app — several sections
-                // down a long settings scroll, despite being the ONLY way to undo
-                // a "don't recommend this".
-                item(Icons.block_flipped, 'Hidden songs', () {
-                  Navigator.pop(ctx);
-                  Navigator.push(pageContext,
-                      MainLayout.smoothRoute(const HiddenContentPage()));
-                }),
-                // Equalizer is deliberately absent: there is no equalizer PAGE to
-                // link to (its controls live inline in Settings), and a row that
-                // dumps you on a settings screen to go hunting is the kind of
-                // half-link that makes a menu feel unreliable. If it gets its own
-                // page it belongs here.
-
-                // Appearance, Privacy and About are opened only from here (Settings keeps the
-                // switches). Account settings live in Settings → Account.
-
-                if (account.isLoggedIn) ...[
-                  Divider(
-                      color: Colors.white.withOpacity(0.07),
-                      height: 22,
-                      indent: 16,
-                      endIndent: 16),
-                  item(Icons.logout_rounded, 'Log out', () async {
-                    // No guest mode: sign out fully, then hard-reset the stack to
-                    // the splash → sign-in gate (a returning user re-authenticates
-                    // there). Capture the root navigator BEFORE the async gap.
-                    final rootNav =
-                        Navigator.of(pageContext, rootNavigator: true);
-                    // Read the notifier BEFORE closing the panel: the pop below disposes this
-                    // widget, and using `ref` afterwards throws, which would abort the logout.
-                    // Same reason rootNav is captured above.
-                    final accountNotifier = ref.read(accountProvider.notifier);
-                    Navigator.pop(ctx); // close the panel
-
-                    // Ask for confirmation first; signing out wipes downloads and requires
-                    // signing in again to undo.
-                    final confirmed =
-                        await _confirmLogout(pageContext, account.displayName);
-                    if (confirmed != true) return;
-
-                    await accountNotifier.logout();
-                    rootNav.pushAndRemoveUntil(
-                      MaterialPageRoute(builder: (_) => const SplashScreen()),
-                      (route) => false,
-                    );
-                  }, color: Colors.redAccent),
-                ],
-                const SizedBox(height: 12),
-              ],
+            FlowMenuGroup(rows: [
+              FlowMenuRow(
+                icon: Icons.settings_outlined,
+                title: 'Settings',
+                onTap: () {
+                  Navigator.pop(sheet);
+                  // Inside the current tab, as on the computer: the mini
+                  // player and the tab bar stay over Settings and its pages.
+                  AppNavigation.pushOnActiveTab(const SettingsPage(), name: 'settings');
+                },
               ),
-            ),
-          );
-        },
-      ),
-    );
+              if (account.isLoggedIn)
+                FlowMenuRow(
+                  icon: Icons.logout_rounded,
+                  title: 'Sign out',
+                  destructive: true,
+                  onTap: () => _signOut(pageContext, sheet),
+                ),
+            ]),
+          ],
+        );
+      });
+      return;
+    }
   }
 
   /// Sign-out confirmation dialog. Names the account and explains what is lost
   /// (downloads and cached audio) and what comes back on sign-in (library,
   /// playlists and history, from the cloud backup).
-  Future<bool?> _confirmLogout(BuildContext context, String? displayName) {
+  static Future<bool?> _confirmLogout(BuildContext context, String? displayName) {
     return showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
@@ -458,8 +387,8 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
               child: Text('Log out?',
                   style: TextStyle(
                       color: Colors.white,
-                      fontWeight: FontWeight.w800,
-                      fontSize: 17)),
+                      fontWeight: FontWeight.w600,
+                      fontSize: AuvyTokens.fontXl)),
             ),
           ],
         ),
@@ -474,7 +403,7 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                       'with Google again to get back in.',
               style: TextStyle(
                   color: Colors.white.withOpacity(0.78),
-                  fontSize: 13.5,
+                  fontSize: AuvyTokens.fontMd,
                   height: 1.5),
             ),
             const SizedBox(height: 12),
@@ -489,14 +418,14 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                 children: [
                   Icon(Icons.cloud_done_rounded,
                       size: 15, color: Colors.white.withOpacity(0.4)),
-                  const SizedBox(width: 9),
+                  const SizedBox(width: 8),
                   Expanded(
                     child: Text(
                       'Your library, playlists and listening history are backed up '
                       'and restore when you sign back in. Downloads are removed.',
                       style: TextStyle(
                           color: Colors.white.withOpacity(0.66),
-                          fontSize: 11.5,
+                          fontSize: AuvyTokens.fontXs,
                           height: 1.45),
                     ),
                   ),
@@ -511,7 +440,7 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
             onPressed: () => Navigator.pop(ctx, false),
             child: const Text('Stay signed in',
                 style: TextStyle(
-                    color: Colors.white54, fontWeight: FontWeight.w700)),
+                    color: Colors.white54, fontWeight: FontWeight.w600)),
           ),
           TextButton(
             onPressed: () {
@@ -520,7 +449,7 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
             },
             child: const Text('Log out',
                 style: TextStyle(
-                    color: Colors.redAccent, fontWeight: FontWeight.w800)),
+                    color: Colors.redAccent, fontWeight: FontWeight.w600)),
           ),
         ],
       ),
@@ -572,8 +501,8 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                           : 'Importing ${p.done} of ${p.total}',
                       style: TextStyle(
                           color: accent,
-                          fontSize: 13,
-                          fontWeight: FontWeight.w700),
+                          fontSize: AuvyTokens.fontSm,
+                          fontWeight: FontWeight.w600),
                     ),
                     if (!counting && p.name.isNotEmpty) ...[
                       const SizedBox(height: 1),
@@ -583,7 +512,7 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
                             color: Colors.white.withValues(alpha: 0.60),
-                            fontSize: 11.5),
+                            fontSize: AuvyTokens.fontXs),
                       ),
                     ],
                   ],
@@ -600,6 +529,9 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
     final libState = ref.watch(libraryProvider);
     final notifier = ref.read(libraryProvider.notifier);
     final themeColor = ref.watch(themeProvider);
+    if (!widget.collections) {
+      return _buildFlowMenu(libState, notifier, themeColor);
+    }
     final suffix = themedArtSuffix(themeColor); 
     final double keyboardHeight = MediaQuery.of(context).viewInsets.bottom;
     final bool isKeyboardOpen = keyboardHeight > 0;
@@ -611,6 +543,9 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
     // already sorted by zone.
     final zoned = {for (final z in LibraryZone.values) z: <LibraryItem>[]};
     for (final i in libState.filteredItems) {
+      // The Albums and Playlists pages hold their own kind only: Auvy's
+      // folders live on the Library menu.
+      if (widget.collections && i.isSystemFolder) continue;
       zoned[libraryZoneOf(i)]!.add(i);
     }
     final shownZones =
@@ -619,8 +554,11 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
     // run gets its own, in the list. While searching there are none: the
     // results are one short list.
     final firstZone = shownZones.isEmpty ? LibraryZone.recent : shownZones.first;
+    // The computer layout: one toolbar row holds the filters, search, sort and
+    // the view switch, so every run has its own header and rows are a
+    // computer's (see _DesktopLibraryRow).
     bool ownHeader(LibraryZone z) =>
-        !_isSearching && zoned[z]!.isNotEmpty && z != firstZone;
+        !_isSearching && zoned[z]!.isNotEmpty && (z != firstZone);
     // Position-free row keys — see [_libraryRowKeys]. Block mode derives its own
     // inside _gridSection, where the zone's items are what it is handed.
     final zoneKeys = {
@@ -644,11 +582,23 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
             ),
           ),
         ),
+        // Listening stats, month by month, as the card at the top (after
+        // Flow's recap card). The same page the account menu opens.
+        if (!_isSearching && !widget.collections)
+          SliverToBoxAdapter(
+            child: _StatsCard(
+              accent: themeColor,
+              onTap: () {
+                HapticService.selection();
+                Navigator.of(context).push(MainLayout.smoothRoute(const StatsPage()));
+              },
+            ),
+          ),
         // Progress strip for a playlist import that keeps running after its sheet
         // is closed. Rendered only while an import is running.
         SliverToBoxAdapter(child: _importBanner(themeColor)),
 
-        if (!_isSearching)
+        if (!_isSearching && !widget.collections)
           SliverToBoxAdapter(
             child: SingleChildScrollView(
               scrollDirection: Axis.horizontal,
@@ -671,7 +621,10 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
                   _zoneTitle(firstZone,
-                      sort: libState.sortOption, onSort: () => _showSortSheet(notifier)),
+                      sort: libState.sortOption,
+                      onSort: () => _showSortSheet(notifier),
+                      large: true),
+                  if (!DesktopShell.computer(context))
                   Semantics(
                     label: libState.isGrid ? 'Switch to list view' : 'Switch to block view',
                     button: true,
@@ -699,7 +652,7 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
       ],
       body: AnimatedSwitcher(
         duration: const Duration(milliseconds: 300),
-        child: libState.isGrid
+        child: libState.isGrid || DesktopShell.computer(context)
             // Grid mode: pin and reorder.
             //
             // Grids can't swipe or use SliverReorderableList, so each tile gets a pin
@@ -713,7 +666,9 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                   for (final z in shownZones) ...[
                     if (ownHeader(z))
                       _zoneHeader(z,
-                          sort: libState.sortOption, onSort: () => _showSortSheet(notifier)),
+                          sort: libState.sortOption,
+                          onSort: () => _showSortSheet(notifier),
+                          large: true),
                     _gridSection(
                       context: context,
                       ref: ref,
@@ -734,7 +689,9 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                   for (final z in LibraryZone.values) ...[
                     if (ownHeader(z))
                       _zoneHeader(z,
-                          sort: libState.sortOption, onSort: () => _showSortSheet(notifier)),
+                          sort: libState.sortOption,
+                          onSort: () => _showSortSheet(notifier),
+                          large: true),
                     SliverReorderableList(
                       onReorder: (oldIdx, newIdx) => notifier.reorderLibraryItems(zone: z, oldIndex: oldIdx, newIndex: newIdx),
                       itemCount: zoned[z]!.length,
@@ -744,12 +701,12 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                           key: ValueKey(zoneKeys[z]![index]),
                           index: index,
                           child: _SwipeableLibraryTile(
-                            item: item,
-                            suffix: suffix,
-                            onTap: () => _handleItemTap(context, item, ref),
-                            onPin: () => notifier.togglePin(item),
-                            onDelete: (pos) => _showDeleteConfirmation(context, item, notifier, pos),
-                          ),
+                                  item: item,
+                                  suffix: suffix,
+                                  onTap: () => _handleItemTap(context, item, ref),
+                                  onPin: () => notifier.togglePin(item),
+                                  onDelete: (pos) => _showDeleteConfirmation(context, item, notifier, pos),
+                                ),
                         );
                       },
                     ),
@@ -765,79 +722,297 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
   }
 
 
-  /// Picks how the user's own playlists and albums are ordered. A plain list
-  /// of choices, the current one ticked; choosing applies it and closes.
-  void _showSortSheet(LibraryNotifier notifier) {
-    final accent = ref.read(themeProvider);
-    showModalBottomSheet<void>(
-      context: context,
-      backgroundColor: Colors.transparent,
-      elevation: 0,
-      // Root navigator, so the barrier covers the mini player too (see
-      // showCoverPickerSheet).
-      useRootNavigator: true,
-      builder: (sheet) {
-        final current = ref.read(libraryProvider).sortOption;
-        return SafeArea(
-          top: false,
-          child: Container(
-            decoration: const BoxDecoration(
-              color: AppColors.modalPanel,
-              borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-            ),
-            padding: const EdgeInsets.only(bottom: 12),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const SizedBox(height: 10),
-                Container(
-                  width: 38,
-                  height: 4,
-                  decoration: BoxDecoration(
-                    color: Colors.white24,
-                    borderRadius: BorderRadius.circular(2),
+  /// A phone's Library tab, Flow's: the account and title, the stats card,
+  /// "Your content" (history, playlists, albums and each of Auvy's own
+  /// folders, with what they hold), then the app's places.
+  Widget _buildFlowMenu(LibraryState libState, LibraryNotifier notifier, Color themeColor) {
+    final pageContext = context;
+    final followedPodcastTitles = {
+      for (final a in libState.likedAlbums)
+        if (a.recordType == 'podcast') a.title
+    };
+    final playlists = libState.allItems
+        .where((i) =>
+            i.category == LibraryCategory.playlist &&
+            !i.isSystemFolder &&
+            !followedPodcastTitles.contains(i.title))
+        .length;
+    final likedAlbumTitles = {
+      for (final a in libState.likedAlbums)
+        if (a.recordType != 'podcast') a.title
+    };
+    final albums = likedAlbumTitles.length +
+        libState.allItems
+            .where((i) =>
+                i.category == LibraryCategory.album &&
+                !i.isSystemFolder &&
+                !likedAlbumTitles.contains(i.title))
+            .length;
+    // Liked albums and playlists are saved as albums and playlists, so their
+    // folders would only repeat what Albums and Playlists hold.
+    final folders = libState.allItems
+        .where((i) =>
+            i.isSystemFolder && i.title != 'Liked Albums' && i.title != 'Liked Playlists')
+        .toList();
+    String count(int n, String one, String many) => n == 1 ? '1 $one' : '$n $many';
+    // What a folder holds, counted from its songs where they are known (a
+    // stored subtitle can lag behind, e.g. Downloads saying 0 while it has
+    // two); otherwise the stored line without its kind ("Playlist • ").
+    String what(LibraryItem item) {
+      if (item.title == 'Followed Artists' || item.title == 'Your Artists') {
+        return count(libState.subscribedArtists.length, 'artist', 'artists');
+      }
+      if (item.title == 'Followed Podcasts') {
+        final pods = libState.likedAlbums.where((a) => a.recordType == 'podcast').length;
+        return count(pods, 'podcast', 'podcasts');
+      }
+      final n = libState.playlistSongs[item.title]?.length;
+      if (n != null && n > 0) return count(n, 'song', 'songs');
+      return item.subtitle.replaceFirst(RegExp(r'^[A-Za-z ]+\s*[•·]\s*'), '');
+    }
+
+    void openCollections(LibraryCategory category) {
+      notifier.setCategory(category);
+      Navigator.push(pageContext, MainLayout.smoothRoute(const LibraryPage(collections: true)));
+    }
+
+    Widget heading(String text) => Padding(
+          padding: const EdgeInsets.fromLTRB(20, 22, 20, 6),
+          child: Text(text,
+              style: const TextStyle(
+                  color: AuvyTokens.textPrimary, fontSize: AuvyTokens.fontLg, fontWeight: FontWeight.w500)),
+        );
+
+    return DynamicBackground(
+      child: Scaffold(
+        backgroundColor: Colors.transparent,
+        body: Stack(
+          children: [
+            CustomScrollView(
+          physics: const BouncingScrollPhysics(),
+          slivers: [
+            SliverToBoxAdapter(
+              child: SafeArea(
+                bottom: false,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 12, 8, 16),
+                  child: Row(
+                    children: [
+                      Consumer(builder: (context, ref, _) {
+                        final account = ref.watch(accountProvider);
+                        // The computer's sidebar holds the account.
+                        if (DesktopShell.computer(context)) return const SizedBox.shrink();
+                        return Semantics(
+                          label: 'Account',
+                          button: true,
+                          child: GestureDetector(
+                            key: _accountIconKey,
+                            onTap: () => _showAccountMenu(context),
+                            child: CircleAvatar(
+                              backgroundColor: const Color(0xFF2A2A2E),
+                              radius: 17,
+                              backgroundImage: account.avatarUrl != null
+                                  ? NetworkImage(account.avatarUrl!)
+                                  : null,
+                              child: account.avatarUrl == null
+                                  ? const Icon(Icons.person_rounded, color: Colors.white70, size: 18)
+                                  : null,
+                            ),
+                          ),
+                        );
+                      }),
+                      if (!DesktopShell.computer(context)) const SizedBox(width: 14),
+                      const Expanded(
+                        child: Text('LIBRARY',
+                            style: TextStyle(
+                                color: AuvyTokens.textPrimary, fontSize: 22, fontWeight: FontWeight.w400)),
+                      ),
+                      // No + here: a playlist is created from the Playlists page.
+                    ],
                   ),
                 ),
-                const Padding(
-                  padding: EdgeInsets.fromLTRB(20, 16, 20, 4),
-                  child: Align(
-                    alignment: Alignment.centerLeft,
-                    child: Text(
-                      'Sort your playlists and albums',
-                      style: TextStyle(
-                        color: Colors.white,
-                        fontSize: 19,
-                        fontWeight: FontWeight.w800,
-                        letterSpacing: -0.2,
+              ),
+            ),
+            SliverToBoxAdapter(
+              child: _StatsCard(
+                accent: themeColor,
+                onTap: () {
+                  HapticService.selection();
+                  Navigator.of(context).push(MainLayout.smoothRoute(const StatsPage()));
+                },
+              ),
+            ),
+            SliverToBoxAdapter(child: _importBanner(themeColor)),
+            SliverToBoxAdapter(child: heading('Your content')),
+            // Hold a row and drag it to reorder; the order is kept.
+            Builder(builder: (context) {
+              final rows = <String, Widget Function()>{
+                'history': () => _MenuRow(
+                      icon: Icons.history_rounded,
+                      title: 'History',
+                      subtitle: 'What you played, day by day',
+                      onTap: () => Navigator.push(context, MainLayout.smoothRoute(const HistoryPage())),
+                    ),
+                'playlists': () => _MenuRow(
+                      icon: Icons.playlist_play_rounded,
+                      title: 'Playlists',
+                      subtitle: count(playlists, 'playlist', 'playlists'),
+                      onTap: () => openCollections(LibraryCategory.playlist),
+                    ),
+                'albums': () => _MenuRow(
+                      icon: Icons.album_outlined,
+                      title: 'Albums',
+                      subtitle: count(albums, 'album', 'albums'),
+                      // Liked albums live apart from the library's own
+                      // entries, so they get the page that lists them.
+                      onTap: () => Navigator.push(context,
+                          MainLayout.smoothRoute(const _FolderPage(title: 'Albums', type: 'album'))),
+                    ),
+                for (final item in folders)
+                  item.title: () => _MenuRow(
+                        icon: _folderIcon(item.title),
+                        title: item.title,
+                        subtitle: what(item),
+                        onTap: () => openLibraryItem(context, ref, item),
+                      ),
+              };
+              final keys = [
+                for (final k in _menuOrder) if (rows.containsKey(k)) k,
+                for (final k in rows.keys) if (!_menuOrder.contains(k)) k,
+              ];
+              // A computer: tiles, as many across as fit.
+              if (DesktopShell.computer(context)) {
+                // Drag a tile onto another to move it there; the order is kept.
+                return _tileGrid([for (final k in keys) rows[k]!()], onMove: (from, to) {
+                  final next = List<String>.from(keys);
+                  final moved = next.removeAt(from);
+                  next.insert(to, moved);
+                  HapticService.selection();
+                  _saveMenuOrder(next);
+                });
+              }
+              return SliverReorderableList(
+                itemCount: keys.length,
+                onReorder: (from, to) {
+                  final next = List<String>.from(keys);
+                  final moved = next.removeAt(from);
+                  next.insert(to > from ? to - 1 : to, moved);
+                  HapticService.selection();
+                  _saveMenuOrder(next);
+                },
+                itemBuilder: (context, i) => ReorderableDelayedDragStartListener(
+                  key: ValueKey('menu_${keys[i]}'),
+                  index: i,
+                  child: Material(color: Colors.transparent, child: rows[keys[i]]!()),
+                ),
+              );
+            }),
+            SliverToBoxAdapter(child: heading('Tools')),
+            _toolsList(context, [
+                Builder(builder: (_) {
+                  final t = ref.watch(playerProvider.select((p) => (
+                        endsAt: p.sleepTimerEndsAt,
+                        endOfTrack: p.sleepAtEndOfTrack,
+                      )));
+                  final label = t.endOfTrack
+                      ? 'Stops after this track'
+                      : (t.endsAt != null
+                          ? 'Stops at ${t.endsAt!.hour.toString().padLeft(2, '0')}:'
+                              '${t.endsAt!.minute.toString().padLeft(2, '0')}'
+                          : 'Off');
+                  return _MenuRow(
+                    icon: Icons.bedtime_outlined,
+                    title: 'Sleep timer',
+                    subtitle: label,
+                    onTap: () => showSleepTimerSheet(context, ref, themeColor),
+                  );
+                }),
+                _MenuRow(
+                  icon: Icons.alarm_rounded,
+                  title: 'Wake up to music',
+                  subtitle: AlarmService.enabled ? 'At ${AlarmService.timeLabel}' : 'Off',
+                  onTap: () async {
+                    await Navigator.push(context, MainLayout.smoothRoute(const AlarmSettingsPage()));
+                    if (mounted) setState(() {});
+                  },
+                ),
+                _MenuRow(
+                  icon: Icons.graphic_eq_rounded,
+                  title: 'Recognised songs',
+                  subtitle: 'What Auvy heard around you',
+                  onTap: () =>
+                      Navigator.push(context, MainLayout.smoothRoute(const RecognitionHistoryPage())),
+                ),
+                _MenuRow(
+                  icon: Icons.block_flipped,
+                  title: 'Hidden songs',
+                  subtitle: "What you asked not to hear",
+                  onTap: () =>
+                      Navigator.push(context, MainLayout.smoothRoute(const HiddenContentPage())),
+                ),
+              ]),
+            const SliverToBoxAdapter(child: SizedBox(height: 150)),
+          ],
+        ),
+            // Soft top status-bar gradient scrim on phones so scrolled library
+            // rows never clash with status-bar clock/battery icons.
+            if (!DesktopShell.computer(context))
+              Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                height: MediaQuery.paddingOf(context).top + 28,
+                child: IgnorePointer(
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      gradient: LinearGradient(
+                        begin: Alignment.topCenter,
+                        end: Alignment.bottomCenter,
+                        colors: [
+                          Colors.black.withValues(alpha: 0.72),
+                          Colors.black.withValues(alpha: 0.34),
+                          Colors.black.withValues(alpha: 0.0),
+                        ],
                       ),
                     ),
                   ),
                 ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// Picks how the user's own playlists and albums are ordered. A plain list
+  /// of choices, the current one ticked; choosing applies it and closes.
+  void _showSortSheet(LibraryNotifier notifier) {
+    // A phone: the shared menu, the current order picked out.
+    {
+      final current = ref.read(libraryProvider).sortOption;
+      showFlowMenu<void>(context, builder: (sheet) => Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              FlowMenuGroup(title: 'Sort by', rows: [
                 for (final (option, title, detail, icon) in _sortChoices)
-                  ListTile(
-                    leading: Icon(icon,
-                        color: option == current ? accent : Colors.white70),
-                    title: Text(title,
-                        style: TextStyle(
-                            color: option == current ? accent : Colors.white,
-                            fontWeight: FontWeight.w600)),
-                    subtitle: Text(detail,
-                        style: TextStyle(color: Colors.white.withOpacity(0.6))),
-                    trailing: option == current
-                        ? Icon(Icons.check_rounded, color: accent)
-                        : null,
+                  FlowMenuRow(
+                    icon: icon,
+                    title: title,
+                    supporting: detail,
+                    selected: option == current,
+                    trailing: option == current ? const Icon(Icons.check_rounded) : null,
                     onTap: () {
                       HapticService.selection();
                       notifier.setSortOption(option);
                       Navigator.pop(sheet);
                     },
                   ),
-              ],
-            ),
-          ),
-        );
-      },
-    );
+              ]),
+            ],
+          ));
+      return;
+    }
   }
 
   Widget _buildSearchBar(LibraryNotifier notifier) {
@@ -848,7 +1023,7 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
       controller: _searchController,
       hint: "Search library",
       height: 46,
-      fontSize: 14.5,
+      fontSize: AuvyTokens.fontMd,
       hintColor: Colors.white30,
       iconColor: Colors.white30,
       autofocus: true,
@@ -866,6 +1041,7 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
       ),
     );
   }
+
 
   // Header: profile avatar on the left, actions as quiet icons on the right.
   Widget _buildDefaultHeader(LibraryNotifier notifier) {
@@ -892,9 +1068,20 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
     return Row(
       key: const ValueKey('defaultHeader'),
       children: [
+        if (widget.collections) ...[
+          IconButton(
+            tooltip: 'Back',
+            icon: const Icon(Icons.arrow_back_rounded, color: Colors.white),
+            onPressed: () => Navigator.of(context).maybePop(),
+          ),
+          const SizedBox(width: 4),
+        ],
+        // The computer layout keeps the account at the top of its sidebar.
+        if (!widget.collections) ...[
         Consumer(
           builder: (context, ref, _) {
             final account = ref.watch(accountProvider);
+            if (DesktopShell.computer(context)) return const SizedBox.shrink();
             return Semantics(
               label: 'Account',
               button: true,
@@ -927,130 +1114,30 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
           },
         ),
         const SizedBox(width: 12),
-        const Text("Library",
-            style: TextStyle(
-                color: Colors.white,
-                fontSize: 28,
-                fontWeight: FontWeight.w800,
-                letterSpacing: -0.6)),
+        ],
+        Text(
+            widget.collections
+                ? (ref.watch(libraryProvider.select((s) => s.selectedCategory)) ==
+                        LibraryCategory.album
+                    ? 'Albums'
+                    : 'Playlists')
+                : 'Library',
+            style: AuvyTokens.pageTitle),
         const Spacer(),
         action(Icons.search_rounded, 'Search library',
             () => setState(() => _isSearching = true)),
-        action(Icons.add_rounded, 'Create playlist',
-            () => _showAddPlaylistDialog(context, notifier)),
-        // A generic link-plus glyph: the action imports from a pasted link, and a
-        // brand logo would imply a partnership that doesn't exist.
-        action(Icons.add_link_rounded, 'Import from a link',
-            () => showLinkImportSheet(context)),
+        // The computer layout's sidebar has its own + beside Your Playlists.
+        if (ref.watch(libraryProvider.select((s) => s.selectedCategory)) != LibraryCategory.album)
+          action(Icons.add_rounded, 'Create playlist',
+              () => _showAddPlaylistDialog(context, notifier)),
+        // No import button: a pasted or copied link opens the link sheet.
       ],
     );
   }
 
-  /// Resolve a library row back to its live PodcastShow (subscribed stations
-  /// are stored as likedAlbums with recordType 'podcast' and the RSS feed URL
-  /// in Album.id). Null for everything that isn't a podcast.
-  PodcastShow? _podcastShowFor(LibraryItem item, WidgetRef ref) {
-    if (item.isSystemFolder) return null;
-    final libState = ref.read(libraryProvider);
-    for (final a in libState.likedAlbums) {
-      if (a.recordType == 'podcast' && a.title == item.title) {
-        final artist = item.subtitle.startsWith('Podcast • ')
-            ? item.subtitle.substring('Podcast • '.length)
-            : '';
-        return PodcastShow(
-          collectionName: a.title,
-          artistName: artist,
-          artworkUrl: a.image.isNotEmpty ? a.image : item.image,
-          feedUrl: a.id,
-        );
-      }
-    }
-    return null;
-  }
-
   void _handleItemTap(BuildContext context, LibraryItem item, WidgetRef ref) {
     _dismissKeyboard();
-    // Subscribed podcast stations open the LIVE episode sheet (fresh RSS pull)
-    // instead of the frozen snapshot playlist, so new daily episodes show up
-    // the moment you open the show.
-    final podcastShow = _podcastShowFor(item, ref);
-    if (podcastShow != null) {
-      if (!ref.read(connectivityProvider).isOffline) {
-        // Force a re-fetch past the provider's 24h keepAlive so today's
-        // episodes appear; offline keeps serving the cached feed.
-        ref.invalidate(podcastEpisodesProvider(podcastShow));
-      }
-      openPodcastShow(context, podcastShow, ref.read(themeProvider));
-      return;
-    }
-    // Both titles route here: the folder title is persisted, so an install that
-    // has not yet run the rename migration still says "Your Artists".
-    if (item.title == "Followed Artists" || item.title == "Your Artists") {
-      AppNavigation.push(context,
-          _FolderPage(title: item.title, type: 'artist'));
-    }
-    else if (item.title == "Followed Podcasts") {
-      AppNavigation.push(context,
-          const _FolderPage(title: "Followed Podcasts", type: 'podcast'));
-    }
-    else if (item.title == "Liked Albums") {
-      AppNavigation.push(context, const _FolderPage(title: "Liked Albums", type: 'album'));
-    }
-    else if (item.title == "Liked Playlists") {
-      AppNavigation.push(context, const _FolderPage(title: "Liked Playlists", type: 'playlist_liked'));
-    }
-    else if (item.title == "Cached") {
-      AppNavigation.push(context, PlaylistPage(libraryPlaylist: item), name: AppNavigation.playlistTag(item.title));
-    }
-    else if (item.title == "Downloads") {
-      AppNavigation.push(context, PlaylistPage(libraryPlaylist: item), name: AppNavigation.playlistTag(item.title));
-    }
-    else if (item.category == LibraryCategory.album) {
-      // Downloaded/saved albums open as a REAL album page (release header,
-      // year, album chrome), not the playlist editor view. The item stores no
-      // browse id, so the album resolves by name — artist parsed from the
-      // "Album • <artist> • N songs" subtitle, tracks falling back to the
-      // downloaded copies via the album page's name-resolution cache.
-      final parts = item.subtitle.split('•').map((p) => p.trim()).toList();
-      final artistName = parts.length >= 2 ? parts[1] : '';
-      final localTracks =
-          ref.read(libraryProvider).playlistSongs[item.title] ?? const <Song>[];
-      AppNavigation.push(
-        context,
-        AlbumPage(
-          album: Album(
-            id: '',
-            title: item.title,
-            image: item.image,
-            releaseDate: '',
-            recordType: 'album',
-            artist: artistName,
-          ),
-          artistName: artistName.isNotEmpty ? artistName : 'Unknown',
-          fallbackTrack: localTracks.isNotEmpty ? localTracks.first : null,
-        ),
-        name: AppNavigation.albumTag(Album(
-          id: '',
-          title: item.title,
-          image: item.image,
-          releaseDate: '',
-          recordType: 'album',
-        )),
-      );
-    }
-    else if (
-      item.title == "Liked Songs" ||
-      item.title == "My Top 50" ||
-      item.category == LibraryCategory.playlist
-    ) {
-      AppNavigation.push(
-        context,
-        PlaylistPage(
-          libraryPlaylist: item,
-        ),
-        name: AppNavigation.playlistTag(item.title),
-      );
-    }
+    openLibraryItem(context, ref, item);
   }
 
   /// [origin] is where the swipe action was released — the ghost has to start
@@ -1083,53 +1170,232 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
     );
   }
 
+  /// Create a playlist, in Flow's style: a bottom sheet with a handle, a
+  /// title, a filled name field, and a full-width Create button.
   void _showAddPlaylistDialog(BuildContext context, LibraryNotifier notifier) {
     final controller = TextEditingController();
-    final themeColor = ref.read(themeProvider);
-    showDialog(
+    final tones = AccentTones.of(ref.read(themeProvider));
+    showAdaptiveSheet<void>(
       context: context,
-      builder: (context) {
+      useRootNavigator: true,
+      isScrollControlled: true,
+      backgroundColor: Colors.transparent,
+      builder: (sheet) {
         void create() {
-          if (controller.text.isEmpty) return;
+          final name = controller.text.trim();
+          if (name.isEmpty) return;
           _dismissKeyboard();
-          notifier.addPlaylist(controller.text);
-          Navigator.pop(context);
+          notifier.addPlaylist(name);
+          Navigator.pop(sheet);
         }
 
-        return AlertDialog(
-          // Surface/shape/typography come from ThemeData.dialogTheme. See main.dart.
-          title: const Text("Create Playlist",
-              style: TextStyle(color: Colors.white)),
-          // Pressing Enter creates the playlist; the key and the button share the
-          // same `create` function.
-          content: TextField(
-            controller: controller,
-            style: const TextStyle(color: Colors.white),
-            decoration: const InputDecoration(
-                hintText: "Playlist Name",
-                hintStyle: TextStyle(color: Colors.white54)),
-            autofocus: true,
-            textCapitalization: TextCapitalization.sentences,
-            textInputAction: TextInputAction.done,
-            onSubmitted: (_) => create(),
+        return Padding(
+          padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(sheet).bottom),
+          child: ClipRRect(
+            borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
+            child: ColoredBox(
+              color: AppColors.modalPanel,
+              child: SafeArea(
+                top: false,
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(24, 0, 24, 20),
+                  child: StatefulBuilder(
+                    builder: (context, setLocal) => Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Center(
+                          child: Container(
+                            margin: const EdgeInsets.only(top: 12, bottom: 16),
+                            width: 36,
+                            height: 4,
+                            decoration: BoxDecoration(
+                              color: Colors.white.withValues(alpha: 0.2),
+                              borderRadius: BorderRadius.circular(2),
+                            ),
+                          ),
+                        ),
+                        const Text('New playlist',
+                            style: TextStyle(
+                                color: Colors.white, fontSize: 22, fontWeight: FontWeight.w400)),
+                        const SizedBox(height: 16),
+                        TextField(
+                          controller: controller,
+                          autofocus: true,
+                          textCapitalization: TextCapitalization.sentences,
+                          textInputAction: TextInputAction.done,
+                          onSubmitted: (_) => create(),
+                          onChanged: (_) => setLocal(() {}),
+                          cursorColor: tones.primary,
+                          style: const TextStyle(color: Colors.white, fontSize: AuvyTokens.fontLg),
+                          decoration: InputDecoration(
+                            hintText: 'Playlist name',
+                            hintStyle: const TextStyle(color: Colors.white54),
+                            filled: true,
+                            fillColor: Colors.white.withValues(alpha: 0.08),
+                            contentPadding:
+                                const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(16),
+                              borderSide: BorderSide.none,
+                            ),
+                            focusedBorder: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(16),
+                              borderSide: BorderSide(color: tones.primary, width: 2),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 20),
+                        SizedBox(
+                          width: double.infinity,
+                          height: 56,
+                          child: FilledButton(
+                            style: FilledButton.styleFrom(
+                              backgroundColor: tones.primary,
+                              foregroundColor: tones.onPrimary,
+                              disabledBackgroundColor: Colors.white.withValues(alpha: 0.08),
+                              disabledForegroundColor: Colors.white38,
+                              shape: const StadiumBorder(),
+                            ),
+                            onPressed: controller.text.trim().isEmpty ? null : create,
+                            child: const Text('Create',
+                                style: TextStyle(
+                                    fontSize: AuvyTokens.fontLg, fontWeight: FontWeight.w600)),
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Center(
+                          child: TextButton(
+                            onPressed: () => Navigator.pop(sheet),
+                            child: Text('Cancel', style: TextStyle(color: tones.primary)),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
           ),
-          actions: [
-            TextButton(
-                onPressed: () => Navigator.pop(context),
-                child: const Text("Cancel")),
-            TextButton(
-                onPressed: create,
-                child: Text("Create", style: TextStyle(color: themeColor))),
-          ],
         );
       },
     ).whenComplete(() =>
-        // Dispose AFTER the dialog's exit animation finishes. whenComplete fires
-        // the instant pop() is called, but the AlertDialog keeps rebuilding its
-        // TextField during the ~200ms fade-out — disposing right then made it use
-        // a disposed controller ("TextEditingController used after being disposed"
-        // → red screen when tapping the add-playlist + icon).
+        // Disposed after the sheet's exit animation, which still rebuilds the
+        // field (disposing at once used a disposed controller).
         Future.delayed(const Duration(milliseconds: 600), controller.dispose));
+  }
+}
+
+/// Resolve a library row back to its live PodcastShow (subscribed stations
+/// are stored as likedAlbums with recordType 'podcast' and the RSS feed URL
+/// in Album.id). Null for everything that isn't a podcast.
+PodcastShow? _podcastShowFor(LibraryItem item, WidgetRef ref) {
+  if (item.isSystemFolder) return null;
+  final libState = ref.read(libraryProvider);
+  for (final a in libState.likedAlbums) {
+    if (a.recordType == 'podcast' && a.title == item.title) {
+      final artist = item.subtitle.startsWith('Podcast • ')
+          ? item.subtitle.substring('Podcast • '.length)
+          : '';
+      return PodcastShow(
+        collectionName: a.title,
+        artistName: artist,
+        artworkUrl: a.image.isNotEmpty ? a.image : item.image,
+        feedUrl: a.id,
+      );
+    }
+  }
+  return null;
+}
+
+/// Opens [item] as the Library does: a podcast as its live show, a folder as
+/// its folder, an album as an album page, a playlist as a playlist page.
+/// [fromRootRoute] is for a caller outside the tab (the computer's sidebar),
+/// whose pushes must land on the active tab rather than over the shell.
+void openLibraryItem(BuildContext context, WidgetRef ref, LibraryItem item,
+    {bool fromRootRoute = false}) {
+  void push(Widget page, {String? name}) => fromRootRoute
+      ? AppNavigation.pushOnActiveTab(page, name: name)
+      : AppNavigation.push(context, page, name: name);
+  // Subscribed podcast stations open the LIVE episode sheet (fresh RSS pull)
+  // instead of the frozen snapshot playlist, so new daily episodes show up
+  // the moment you open the show.
+  final podcastShow = _podcastShowFor(item, ref);
+  if (podcastShow != null) {
+    if (!ref.read(connectivityProvider).isOffline) {
+      // Force a re-fetch past the provider's 24h keepAlive so today's
+      // episodes appear; offline keeps serving the cached feed.
+      ref.invalidate(podcastEpisodesProvider(podcastShow));
+    }
+    openPodcastShow(context, podcastShow, ref.read(themeProvider),
+        fromRootRoute: fromRootRoute);
+    return;
+  }
+  // Both titles route here: the folder title is persisted, so an install that
+  // has not yet run the rename migration still says "Your Artists".
+  if (item.title == "Followed Artists" || item.title == "Your Artists") {
+    push(
+        _FolderPage(title: item.title, type: 'artist'));
+  }
+  else if (item.title == "Followed Podcasts") {
+    push(
+        const _FolderPage(title: "Followed Podcasts", type: 'podcast'));
+  }
+  else if (item.title == "Liked Albums") {
+    push(const _FolderPage(title: "Liked Albums", type: 'album'));
+  }
+  else if (item.title == "Liked Playlists") {
+    push(const _FolderPage(title: "Liked Playlists", type: 'playlist_liked'));
+  }
+  else if (item.title == "Cached") {
+    push(PlaylistPage(libraryPlaylist: item), name: AppNavigation.playlistTag(item.title));
+  }
+  else if (item.title == "Downloads") {
+    push(PlaylistPage(libraryPlaylist: item), name: AppNavigation.playlistTag(item.title));
+  }
+  else if (item.category == LibraryCategory.album) {
+    // Downloaded/saved albums open as a REAL album page (release header,
+    // year, album chrome), not the playlist editor view. The item stores no
+    // browse id, so the album resolves by name — artist parsed from the
+    // "Album • <artist> • N songs" subtitle, tracks falling back to the
+    // downloaded copies via the album page's name-resolution cache.
+    final parts = item.subtitle.split('•').map((p) => p.trim()).toList();
+    final artistName = parts.length >= 2 ? parts[1] : '';
+    final localTracks =
+        ref.read(libraryProvider).playlistSongs[item.title] ?? const <Song>[];
+    push(
+      AlbumPage(
+        album: Album(
+          id: '',
+          title: item.title,
+          image: item.image,
+          releaseDate: '',
+          recordType: 'album',
+          artist: artistName,
+        ),
+        artistName: artistName.isNotEmpty ? artistName : 'Unknown',
+        fallbackTrack: localTracks.isNotEmpty ? localTracks.first : null,
+      ),
+      name: AppNavigation.albumTag(Album(
+        id: '',
+        title: item.title,
+        image: item.image,
+        releaseDate: '',
+        recordType: 'album',
+      )),
+    );
+  }
+  else if (
+    item.title == "Liked Songs" ||
+    item.title == "My Top 50" ||
+    item.category == LibraryCategory.playlist
+  ) {
+    push(
+      PlaylistPage(
+        libraryPlaylist: item,
+      ),
+      name: AppNavigation.playlistTag(item.title),
+    );
   }
 }
 
@@ -1174,8 +1440,8 @@ class _CloudBackupCardState extends ConsumerState<_CloudBackupCard> {
                 const Text("Cloud backup",
                     style: TextStyle(
                         color: Colors.white,
-                        fontWeight: FontWeight.w700,
-                        fontSize: 14)),
+                        fontWeight: FontWeight.w600,
+                        fontSize: AuvyTokens.fontMd)),
                 const SizedBox(height: 2),
                 Text(
                     _result ??
@@ -1183,7 +1449,7 @@ class _CloudBackupCardState extends ConsumerState<_CloudBackupCard> {
                             ? "Library & settings sync automatically"
                             : "Connecting…"),
                     style: TextStyle(
-                        color: Colors.white.withOpacity(0.72), fontSize: 11.5),
+                        color: Colors.white.withOpacity(0.72), fontSize: AuvyTokens.fontXs),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis),
               ],
@@ -1209,13 +1475,13 @@ class _CloudBackupCardState extends ConsumerState<_CloudBackupCard> {
                     setState(() {
                       _busy = false;
                       _result = ok
-                          ? "Backed up just now ✓"
+                          ? "Backed up just now"
                           : "Backup failed — tap to retry";
                     });
                   },
                   child: Text("Back up now",
                       style: TextStyle(
-                          color: themeColor, fontWeight: FontWeight.w700)),
+                          color: themeColor, fontWeight: FontWeight.w600)),
                 ),
         ],
       ),
@@ -1223,7 +1489,7 @@ class _CloudBackupCardState extends ConsumerState<_CloudBackupCard> {
   }
 }
 
-class _FolderPage extends ConsumerWidget {
+class _FolderPage extends ConsumerWidget with DesktopWidePage {
   final String title;
   final String type;
 
@@ -1248,7 +1514,16 @@ class _FolderPage extends ConsumerWidget {
     } else if (type == 'album') {
       // Followed podcasts are stored in likedAlbums too (recordType 'podcast');
       // filter them out so this folder only lists albums, matching its count.
-      items = libState.likedAlbums.where((a) => a.recordType != 'podcast').toList();
+      final liked = libState.likedAlbums.where((a) => a.recordType != 'podcast').toList();
+      final likedTitles = {for (final a in liked) a.title};
+      items = [
+        ...liked,
+        // Albums saved to the library (downloaded ones) that aren't liked.
+        ...libState.allItems.where((i) =>
+            i.category == LibraryCategory.album &&
+            !i.isSystemFolder &&
+            !likedTitles.contains(i.title)),
+      ];
     } else if (type == 'podcast') {
       items = libState.likedAlbums.where((a) => a.recordType == 'podcast').toList();
     } else if (type == 'playlist_liked') {
@@ -1262,12 +1537,8 @@ class _FolderPage extends ConsumerWidget {
         backgroundColor: Colors.transparent,
         elevation: 0,
         centerTitle: false,
-        title: Text(title,
-            style: const TextStyle(
-                color: Colors.white,
-                fontWeight: FontWeight.w800,
-                fontSize: 22,
-                letterSpacing: -0.4)),
+        // Flow's top bar: the title at 22, regular weight.
+        title: Text(title, style: AuvyTokens.pageTitle),
         iconTheme: const IconThemeData(color: Colors.white),
         actions: [
           if (type == 'cached' || type == 'downloads')
@@ -1295,11 +1566,12 @@ class _FolderPage extends ConsumerWidget {
                 const SizedBox(height: 12),
                 Text("Nothing here yet",
                     style: TextStyle(
-                        color: Colors.white.withOpacity(0.72), fontSize: 14)),
+                        color: Colors.white.withOpacity(0.72), fontSize: AuvyTokens.fontMd)),
               ],
             ),
           )
-        : ListView.builder(
+        : DesktopShell.rows(
+            context,
             padding: const EdgeInsets.only(bottom: 120),
             itemCount: items.length,
             itemBuilder: (context, index) {
@@ -1377,7 +1649,7 @@ class _FolderPage extends ConsumerWidget {
                         path: artworkPath,
                         width: 52,
                         height: 52,
-                        borderRadius: type == 'artist' ? 26 : 22),
+                        borderRadius: type == 'artist' ? 26 : 12),
                     if (isDownloaded || isCached)
                       Positioned(
                         right: -4,
@@ -1399,12 +1671,12 @@ class _FolderPage extends ConsumerWidget {
                 ),
                 title: Text(titleText,
                     style: const TextStyle(
-                        color: Colors.white, fontWeight: FontWeight.w600, fontSize: 15),
+                        color: Colors.white, fontWeight: FontWeight.w500, fontSize: AuvyTokens.fontLg),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis),
                 subtitle: Text(subtitleText,
-                    style: TextStyle(
-                        color: Colors.white.withOpacity(0.66), fontSize: 12.5),
+                    style: const TextStyle(
+                        color: AuvyTokens.textSecondary, fontSize: AuvyTokens.fontMd),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis),
                 onTap: () {
@@ -1412,8 +1684,8 @@ class _FolderPage extends ConsumerWidget {
                     final s = item as Song;
                     AppNavigation.push(context, ArtistPage(artist: s),
                         name: AppNavigation.artistTag(s));
-                  } else if (type == 'album') {
-                    final album = item as Album;
+                  } else if (type == 'album' && item is Album) {
+                    final album = item;
                     // Resolve the REAL artist: stored on the album (new likes),
                     // else recover it from the LibraryItem subtitle
                     // ("Album • <artist>") for albums liked before the artist
@@ -1460,8 +1732,7 @@ class _FolderPage extends ConsumerWidget {
                     }
                     openPodcastShow(context, show, ref.read(themeProvider));
                   } else if (item is LibraryItem) {
-                    AppNavigation.push(context, PlaylistPage(libraryPlaylist: item),
-                        name: AppNavigation.playlistTag(item.title));
+                    openLibraryItem(context, ref, item);
                   } else if (item is Song) {
                     // Kind on the first line, NAME on the second — passing the
                     // shelf title as `source` put it on the kind line and left
@@ -1529,7 +1800,7 @@ class _SwipeableLibraryTile extends ConsumerWidget {
             ? null
             : SwipeAction(
                 icon: Icons.delete_outline_rounded,
-                label: "REMOVE",
+                label: "Remove",
                 color: Colors.redAccent,
                 onTap: (pos) => onDelete(pos),
               ),
@@ -1541,18 +1812,34 @@ class _SwipeableLibraryTile extends ConsumerWidget {
             leading: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                AuvyImage(
-                    path: themedIconPath,
+                // Auvy's own folders and mixes (their picture is one of the
+                // app's) as a round icon, after Flow's library rows; the
+                // user's playlists and albums keep their covers.
+                if (item.image.startsWith('assets/'))
+                  Container(
                     width: densityNow.artwork(54),
                     height: densityNow.artwork(54),
-                    borderRadius: item.isCircle ? (densityNow.artwork(54) / 2) : 25),
+                    decoration: const BoxDecoration(
+                        color: AuvyTokens.raised, shape: BoxShape.circle),
+                    child: Icon(_folderIcon(item.title),
+                        color: AuvyTokens.textPrimary, size: 24),
+                  )
+                else
+                  AuvyImage(
+                      path: themedIconPath,
+                      width: densityNow.artwork(54),
+                      height: densityNow.artwork(54),
+                      borderRadius: item.isCircle ? (densityNow.artwork(54) / 2) : 14),
               ],
             ),
-            trailing: Icon(Icons.drag_handle_rounded, color: Colors.white.withOpacity(0.22), size: 22),
+            // Holding a row still drags it (the reorderable wrapper at the
+            // call site); the chevron says a tap opens it.
+            trailing: withSwipeHover(
+                Icon(Icons.chevron_right_rounded, color: Colors.white.withOpacity(0.55), size: 24)),
             title: Row(
               children: [
                 if (item.isPinned) ...[
-                  Icon(Icons.push_pin_rounded, color: themeColor.withOpacity(0.85), size: 13),
+                  Icon(Icons.push_pin_rounded, color: themeColor.withOpacity(0.85), size: 12),
                   const SizedBox(width: 6),
                 ],
                 Expanded(
@@ -1560,8 +1847,8 @@ class _SwipeableLibraryTile extends ConsumerWidget {
                     item.title,
                     style: const TextStyle(
                         color: Colors.white,
-                        fontWeight: FontWeight.w600,
-                        fontSize: 15),
+                        fontWeight: FontWeight.w500,
+                        fontSize: AuvyTokens.fontLg),
                     overflow: TextOverflow.ellipsis,
                   ),
                 ),
@@ -1575,7 +1862,7 @@ class _SwipeableLibraryTile extends ConsumerWidget {
                   child: Text(item.subtitle,
                       style: TextStyle(
                           color: Colors.white.withOpacity(0.66),
-                          fontSize: 12.5),
+                          fontSize: AuvyTokens.fontSm),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis),
                 ),
@@ -1610,6 +1897,8 @@ class _SwipeableLibraryTile extends ConsumerWidget {
   }
 }
 
+
+
 class _FilterChip extends StatelessWidget {
   final String label; final bool isSelected; final VoidCallback onTap;
   const _FilterChip({required this.label, required this.isSelected, required this.onTap});
@@ -1623,29 +1912,33 @@ class _FilterChip extends StatelessWidget {
 /// holds; the names say it plainly rather than one "RECENTS" over all three.
 /// The user's own run is named by how it is sorted (see [SortOption]).
 String _zoneLabel(LibraryZone z, SortOption sort) => switch (z) {
-      LibraryZone.pinned => 'PINNED',
-      LibraryZone.folders => 'FOLDERS',
+      LibraryZone.pinned => 'Pinned',
+      LibraryZone.folders => 'Your content',
       LibraryZone.recent => _sortLabel(sort),
     };
 
 String _sortLabel(SortOption sort) => switch (sort) {
-      SortOption.dateAdded => 'RECENTLY ADDED',
-      SortOption.recentlyPlayed => 'RECENTLY PLAYED',
-      SortOption.name => 'A TO Z',
-      SortOption.songCount => 'MOST SONGS',
-      SortOption.custom => 'YOUR ORDER',
+      SortOption.dateAdded => 'Recently added',
+      SortOption.recentlyPlayed => 'Recently played',
+      SortOption.name => 'A to Z',
+      SortOption.songCount => 'Most songs',
+      SortOption.custom => 'Your order',
     };
 
-TextStyle get _zoneStyle => TextStyle(
-    color: Colors.white.withOpacity(0.66),
-    fontSize: 11,
-    fontWeight: FontWeight.w800,
-    letterSpacing: 1.4);
+TextStyle get _zoneStyle => AuvyTokens.sectionLabel;
 
 /// A run's header. The user's own run's header is also its sort control: the
 /// label says the order, the arrows say it can change.
-Widget _zoneTitle(LibraryZone z, {required SortOption sort, VoidCallback? onSort}) {
-  final label = Text(_zoneLabel(z, sort), style: _zoneStyle);
+Widget _zoneTitle(LibraryZone z,
+    {required SortOption sort, VoidCallback? onSort, bool large = false}) {
+  // [large]: a phone's header, a plain title as Flow's library has.
+  final label = Text(_zoneLabel(z, sort),
+      style: large
+          ? const TextStyle(
+              color: AuvyTokens.textPrimary,
+              fontSize: AuvyTokens.fontLg,
+              fontWeight: FontWeight.w500)
+          : _zoneStyle);
   if (z != LibraryZone.recent || onSort == null) {
     return Semantics(header: true, child: label);
   }
@@ -1678,13 +1971,14 @@ Widget _zoneTitle(LibraryZone z, {required SortOption sort, VoidCallback? onSort
 
 /// A later run's header, in the list itself. Lined up with the first one,
 /// which sits in the row above the list next to the view toggle.
-Widget _zoneHeader(LibraryZone z, {required SortOption sort, VoidCallback? onSort}) =>
+Widget _zoneHeader(LibraryZone z,
+        {required SortOption sort, VoidCallback? onSort, bool large = false}) =>
     SliverToBoxAdapter(
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(18, 14, 16, 8),
+        padding: EdgeInsets.fromLTRB(18, large ? 22 : 14, 16, 8),
         child: Align(
           alignment: Alignment.centerLeft,
-          child: _zoneTitle(z, sort: sort, onSort: onSort),
+          child: _zoneTitle(z, sort: sort, onSort: onSort, large: large),
         ),
       ),
     );
@@ -1744,8 +2038,10 @@ Widget _gridSection({
   return SliverPadding(
     padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
     sliver: SliverGrid(
-      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-        crossAxisCount: 2,
+      // As many across as fit at a card's size: two on a phone, a row of
+      // them on a wide window, rather than two stretched across it.
+      gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+        maxCrossAxisExtent: 220,
         childAspectRatio: 0.75,
         crossAxisSpacing: 16,
         mainAxisSpacing: 16,
@@ -1799,9 +2095,10 @@ Widget _gridSection({
                     width: 2,
                   ),
                 ),
-                child: LongPressDraggable<int>(
-                  data: index,
-                  onDragStarted: HapticService.medium,
+                // A phone: hold, then drag. A computer: a plain mouse drag,
+                // since holding still before dragging isn't how a mouse works.
+                child: _GridDrag(
+                  index: index,
                   // Half-size ghost so the grid underneath stays readable while
                   // aiming — a full-size one covers the drop target.
                   feedback: Opacity(
@@ -1812,7 +2109,6 @@ Widget _gridSection({
                       child: _LibraryGridItem(item: item, suffix: suffix),
                     ),
                   ),
-                  childWhenDragging: Opacity(opacity: 0.25, child: tile),
                   child: tile,
                 ),
               );
@@ -1846,81 +2142,165 @@ class _LibraryGridItem extends ConsumerWidget {
 
     return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Expanded(
-          child: Container(
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(32),
-              color: Colors.white.withOpacity(0.05),
-              boxShadow: [
-                BoxShadow(
-                    color: Colors.black.withOpacity(0.35),
-                    blurRadius: 14,
-                    offset: const Offset(0, 6)),
-              ],
-            ),
-            child: Stack(
-              children: [
-                // Pin toggle, top-right. Filled + accented when pinned, so the
-                // state is readable at a glance across a grid.
-                if (onPin != null)
-                  Positioned(
-                    top: 6,
-                    right: 6,
-                    child: Material(
-                      color: Colors.black.withOpacity(0.45),
-                      shape: const CircleBorder(),
-                      child: Semantics(
-                        label: item.isPinned ? 'Unpin' : 'Pin',
-                        button: true,
-                        child: InkWell(
-                          customBorder: const CircleBorder(),
-                          onTap: () {
-                            HapticService.selection();
-                            onPin!();
-                          },
-                          child: Padding(
-                            padding: const EdgeInsets.all(7),
-                            child: Icon(
-                              item.isPinned
-                                  ? Icons.push_pin_rounded
-                                  : Icons.push_pin_outlined,
-                              size: 15,
-                              color: item.isPinned ? themeColor : Colors.white70,
+          child: StreamexTiltCard(
+            borderRadius: BorderRadius.circular(32),
+            maxTiltDeg: 12.0,
+            hoverScale: 1.035,
+            child: Container(
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(32),
+                color: Colors.white.withOpacity(0.05),
+              ),
+              child: Stack(
+                children: [
+                  Positioned.fill(
+                    // double.infinity is not FINITE, so _decodeDim returns null and this
+                    // decoded at full source size. 720 matches the ladder cap.
+                    child: AuvyImage(path: displayPath, width: double.infinity, decodeWidth: 720, borderRadius: 32, fit: BoxFit.cover),
+                  ),
+                  // Pin toggle, top-right — MUST sit AFTER the artwork so it is
+                  // visible and receives taps in Grid mode and on Desktop.
+                  if (onPin != null)
+                    Positioned(
+                      top: 8,
+                      right: 8,
+                      child: Material(
+                        color: Colors.black.withOpacity(0.55),
+                        shape: const CircleBorder(),
+                        child: Semantics(
+                          label: item.isPinned ? 'Unpin' : 'Pin',
+                          button: true,
+                          child: InkWell(
+                            customBorder: const CircleBorder(),
+                            onTap: () {
+                              HapticService.selection();
+                              onPin!();
+                            },
+                            child: Padding(
+                              padding: const EdgeInsets.all(8),
+                              child: Icon(
+                                item.isPinned
+                                    ? Icons.push_pin_rounded
+                                    : Icons.push_pin_outlined,
+                                size: 15,
+                                color: item.isPinned ? themeColor : Colors.white70,
+                              ),
                             ),
                           ),
                         ),
                       ),
+                    )
+                  else if (item.isPinned)
+                    Positioned(
+                      top: 10,
+                      right: 10,
+                      child: Container(
+                        padding: const EdgeInsets.all(4),
+                        decoration: const BoxDecoration(color: Colors.black54, shape: BoxShape.circle),
+                        child: Icon(Icons.push_pin_rounded, color: themeColor, size: 12),
+                      ),
                     ),
-                  ),
-                Positioned.fill(
-                  // double.infinity is not FINITE, so _decodeDim returns null and this
-                  // decoded at full source size. 720 matches the ladder cap.
-                  child: AuvyImage(path: displayPath, width: double.infinity, decodeWidth: 720, borderRadius: 32, fit: BoxFit.cover),
-                ),
-                if (item.isPinned)
-                  Positioned(
-                    top: 10,
-                    right: 10,
-                    child: Container(
-                      padding: const EdgeInsets.all(5),
-                      decoration: const BoxDecoration(color: Colors.black54, shape: BoxShape.circle),
-                      child: Icon(Icons.push_pin_rounded, color: themeColor, size: 13),
-                    ),
-                  ),
-              ],
-            )
-          )
+                ],
+              ),
+            ),
+          ),
         ),
-        const SizedBox(height: 9),
+        const SizedBox(height: 8),
         Text(item.title,
             style: const TextStyle(
-                color: Colors.white, fontWeight: FontWeight.w700, fontSize: 14),
+                color: Colors.white, fontWeight: FontWeight.w600, fontSize: AuvyTokens.fontMd),
             maxLines: 1,
             overflow: TextOverflow.ellipsis),
         const SizedBox(height: 2),
         Text(item.subtitle,
-            style: TextStyle(color: Colors.white.withOpacity(0.66), fontSize: 11.5),
+            style: TextStyle(color: Colors.white.withOpacity(0.66), fontSize: AuvyTokens.fontXs),
             maxLines: 1,
             overflow: TextOverflow.ellipsis)
       ]);
+  }
+}
+
+/// [tiles] across a wide window: Flow's tonal cards, as many as fit (about
+/// 380 each), each as tall as its own content needs.
+/// With [onMove], a tile dragged onto another moves to its place.
+Widget _tileGrid(List<Widget> tiles, {void Function(int from, int to)? onMove}) => SliverPadding(
+      padding: const EdgeInsets.symmetric(horizontal: 16),
+      sliver: SliverToBoxAdapter(
+        child: LayoutBuilder(builder: (context, box) {
+          const gap = 8.0;
+          final cols = (box.maxWidth / 380).floor().clamp(1, 4);
+          final w = (box.maxWidth - gap * (cols - 1)) / cols;
+          return Wrap(
+            spacing: gap,
+            runSpacing: gap,
+            children: [
+              for (final (i, t) in tiles.indexed)
+                SizedBox(
+                  width: w,
+                  child: Consumer(builder: (context, ref, _) {
+                    final scheme = AccentTones.of(ref.watch(themeProvider)).scheme;
+                    Widget card(bool target) => StreamexTiltCard(
+                          borderRadius: BorderRadius.circular(16),
+                          maxTiltDeg: 5.0,
+                          hoverScale: 1.016,
+                          restBorderAlpha: 0.0,
+                          showRestShadow: false,
+                          child: Material(
+                            color: target ? scheme.secondaryContainer : scheme.surfaceContainer,
+                            borderRadius: BorderRadius.circular(16),
+                            clipBehavior: Clip.antiAlias,
+                            child: t,
+                          ),
+                        );
+                    if (onMove == null) return card(false);
+                    return DragTarget<int>(
+                      onWillAcceptWithDetails: (d) => d.data != i,
+                      onAcceptWithDetails: (d) => onMove(d.data, i),
+                      builder: (context, candidate, _) => Draggable<int>(
+                        data: i,
+                        feedback: SizedBox(width: w, child: Opacity(opacity: 0.85, child: card(false))),
+                        childWhenDragging: Opacity(opacity: 0.3, child: card(false)),
+                        child: card(candidate.isNotEmpty),
+                      ),
+                    );
+                  }),
+                ),
+            ],
+          );
+        }),
+      ),
+    );
+
+/// The Tools rows: a list on a phone, tiles across a computer's window.
+Widget _toolsList(BuildContext context, List<Widget> rows) => DesktopShell.computer(context)
+    ? _tileGrid(rows)
+    : SliverList(delegate: SliverChildListDelegate(rows));
+
+/// A grid tile that can be dragged to a new place: after a hold on a phone,
+/// at once with a mouse on a computer.
+class _GridDrag extends StatelessWidget {
+  const _GridDrag({required this.index, required this.feedback, required this.child});
+  final int index;
+  final Widget feedback;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final dragging = Opacity(opacity: 0.25, child: child);
+    if (DesktopShell.computer(context)) {
+      return Draggable<int>(
+        data: index,
+        feedback: feedback,
+        childWhenDragging: dragging,
+        child: MouseRegion(cursor: SystemMouseCursors.grab, child: child),
+      );
+    }
+    return LongPressDraggable<int>(
+      data: index,
+      onDragStarted: HapticService.medium,
+      feedback: feedback,
+      childWhenDragging: dragging,
+      child: child,
+    );
   }
 }

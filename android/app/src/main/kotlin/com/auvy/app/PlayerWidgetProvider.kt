@@ -42,6 +42,11 @@ import kotlin.concurrent.thread
 object WidgetBridge {
     @Volatile var channel: MethodChannel? = null
     private val main = Handler(Looper.getMainLooper())
+    // Dedicated single-thread executor so RemoteViews + AppWidgetManager IPC
+    // updates never stall Android's UI thread for 40-50ms on every state change.
+    private val widgetExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "auvy-widget-render").apply { isDaemon = true }
+    }
 
     private const val PREFS = "auvy_widget_state"
     private const val ART_FILE = "widget_art.png"
@@ -141,14 +146,21 @@ object WidgetBridge {
                 } catch (_: Exception) {
                     // Keep the previous art; the launcher icon is the final fallback.
                 }
-                main.post { PlayerWidgetProvider.renderAll(context) }
+                val appCtx = context.applicationContext
+                widgetExecutor.execute { PlayerWidgetProvider.renderAll(appCtx) }
             }
         }
-        PlayerWidgetProvider.renderAll(context)
-        MixesWidgetProvider.renderAll(context)
-        PlaybackTileService.requestUpdate(context)
-        PlayerWidgetProvider.scheduleStaleCheck(context)
-        restartTicker(context)
+        val appCtx = context.applicationContext
+        widgetExecutor.execute {
+            val context = appCtx
+            try {
+                PlayerWidgetProvider.renderAll(context)
+                MixesWidgetProvider.renderAll(context)
+                PlaybackTileService.requestUpdate(context)
+                PlayerWidgetProvider.scheduleStaleCheck(context)
+            } catch (_: Exception) {}
+        }
+        restartTicker(appCtx)
     }
 
     /// Playing, unless the state says so for longer than the song lasts: the
@@ -490,9 +502,9 @@ class PlayerWidgetProvider : AppWidgetProvider() {
         render(context, mgr, id)
     }
 
-    // No custom-action handling here any more. See the note in broadcast().
-    // This receiver now does only what an AppWidgetProvider must do, which is
-    // the whole reason it is allowed to be exported.
+    // No custom-action handling here (see the note in broadcast()): this
+    // receiver does only what an AppWidgetProvider must do, which is the whole
+    // reason it is allowed to be exported.
 }
 
 /**
@@ -509,7 +521,8 @@ class WidgetActionReceiver : android.content.BroadcastReceiver() {
                 PlayerWidgetProvider.sendMediaKey(context, KeyEvent.KEYCODE_MEDIA_PREVIOUS)
             PlayerWidgetProvider.ACTION_TOGGLE ->
                 if (AuvyCommands.isLive) {
-                    AuvyCommands.run("togglePlay", mapOf("from" to "widget"))
+                    // This receiver isn't exported: only Auvy's own widget buttons reach it.
+                    AuvyCommands.run("togglePlay", mapOf("from" to "widget"), trusted = true)
                 } else {
                     // Rendered while Auvy was running, tapped after it closed. Opening
                     // the app is the only way to really play; if the system won't let a
@@ -527,7 +540,7 @@ class WidgetActionReceiver : android.content.BroadcastReceiver() {
                 val mix = intent.getStringExtra(MixesWidgetProvider.EXTRA_MIX) ?: return
                 val shuffle = intent.getBooleanExtra(MixesWidgetProvider.EXTRA_SHUFFLE, false)
                 if (AuvyCommands.isLive) {
-                    AuvyCommands.run("playCollection", mapOf("id" to mix, "shuffle" to shuffle, "from" to "widget"))
+                    AuvyCommands.run("playCollection", mapOf("id" to mix, "shuffle" to shuffle, "from" to "widget"), trusted = true)
                 } else {
                     try {
                         context.startActivity(AuvyCommands.commandIntent(

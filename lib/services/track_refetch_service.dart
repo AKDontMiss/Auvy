@@ -144,9 +144,9 @@ class TrackRefetchService {
       _evictImage(fresh.image);
       providers.read(playerProvider.notifier).applyRefreshedMetadata(fresh);
       providers.read(libraryProvider.notifier).replaceSongEverywhere(fresh);
-      // And the two copies that used to outlive the refresh: the
-      // audio cache's entry, whose saved cover won on the next play, and the
-      // taste data's, which the home page and Quick Picks show.
+      // And the two other copies, which would otherwise outlive the refresh:
+      // the audio cache's entry, whose saved cover would win on the next play,
+      // and the taste data's, which the home page and Quick Picks show.
       try {
         final replaced = await AudioCacheManager().applyRefreshedMetadata(fresh);
         _evictImage(replaced);

@@ -1,4 +1,10 @@
 import 'package:flutter/material.dart';
+import 'package:auvy/presentation/desktop/desktop_wide.dart';
+import 'package:auvy/presentation/desktop/desktop_shell.dart';
+import 'package:auvy/presentation/widgets/flow_motion.dart';
+import 'package:auvy/core/app_colors.dart';
+import 'package:auvy/presentation/theme/auvy_tokens.dart';
+import 'package:auvy/presentation/theme/accent_tones.dart';
 import 'package:auvy/presentation/widgets/auvy_pill.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:auvy/core/app_navigation.dart';
@@ -13,11 +19,11 @@ import 'package:auvy/presentation/widgets/hub_kit.dart';
 import 'package:auvy/presentation/widgets/dynamic_background.dart';
 import 'package:auvy/presentation/widgets/now_playing_row.dart';
 import 'package:auvy/providers/audiobook_provider.dart';
-import 'package:auvy/providers/density_provider.dart';
 import 'package:auvy/providers/player_provider.dart';
 import 'package:auvy/providers/theme_provider.dart';
 import 'package:auvy/services/audiobook_service.dart';
 import 'package:auvy/services/haptic_service.dart';
+import 'package:auvy/presentation/desktop/desktop_popup.dart';
 
 /// Audiobooks: the LibriVox catalogue (about 21,600 free, public-domain books).
 ///
@@ -25,7 +31,7 @@ import 'package:auvy/services/haptic_service.dart';
 /// then rails of what is most listened, best rated and newest (each with a full
 /// list behind "See all"), then genres. A language chip applies to all of it.
 /// Search pages through the whole catalogue.
-class AudiobooksPage extends ConsumerStatefulWidget {
+class AudiobooksPage extends ConsumerStatefulWidget with DesktopWidePage {
   const AudiobooksPage({super.key});
 
   @override
@@ -50,7 +56,7 @@ class _AudiobooksPageState extends ConsumerState<AudiobooksPage> {
 
     return BrowseHubScaffold(
       title: 'Audiobooks',
-      subtitle: 'Free, public-domain books read by LibriVox volunteers',
+      subtitle: 'Free, public-domain books from LibriVox and the Internet Archive',
       accent: accent,
       onRefresh: () async {
         AudiobookService.clearCache();
@@ -146,7 +152,9 @@ class _AudiobookHome extends ConsumerWidget {
               items: [for (final b in library.saved) item(b)],
             ),
           ),
+        SliverToBoxAdapter(child: rail('Classics everyone knows', AudiobookSort.classics)),
         SliverToBoxAdapter(child: rail('Most listened', AudiobookSort.popular)),
+        SliverToBoxAdapter(child: rail('Loved by listeners', AudiobookSort.loved)),
         SliverToBoxAdapter(child: rail('Top rated', AudiobookSort.rated)),
         SliverToBoxAdapter(child: rail('New recordings', AudiobookSort.newest)),
         const SliverToBoxAdapter(child: HubTitle('Browse genres')),
@@ -196,7 +204,7 @@ class _CatalogueRail extends ConsumerWidget {
 }
 
 /// A full catalogue list (a genre, or "See all" behind a rail), sortable.
-class AudiobookListPage extends ConsumerStatefulWidget {
+class AudiobookListPage extends ConsumerStatefulWidget with DesktopWidePage {
   final String title;
   final String? genre;
   final AudiobookSort sort;
@@ -257,7 +265,7 @@ class _AudiobookListPageState extends ConsumerState<AudiobookListPage> {
 Future<void> pickAudiobookLanguage(BuildContext context, WidgetRef ref, Color accent) async {
   HapticService.selection();
   final current = ref.read(audiobookLanguageProvider) ?? '';
-  final picked = await showModalBottomSheet<String>(
+  final picked = await showAdaptiveSheet<String>(
     context: context,
     backgroundColor: const Color(0xFF161616),
     isScrollControlled: true,
@@ -272,7 +280,7 @@ Future<void> pickAudiobookLanguage(BuildContext context, WidgetRef ref, Color ac
             const Padding(
               padding: EdgeInsets.fromLTRB(20, 4, 20, 8),
               child: Text('Language',
-                  style: TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w800)),
+                  style: TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w600)),
             ),
             for (final l in ['', ...AudiobookService.languages.keys])
               ListTile(
@@ -315,11 +323,7 @@ class _SectionTitle extends StatelessWidget {
   final String text;
   const _SectionTitle(this.text);
   @override
-  Widget build(BuildContext context) => Padding(
-        padding: const EdgeInsets.fromLTRB(16, 16, 16, 6),
-        child: Text(text,
-            style: const TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w800)),
-      );
+  Widget build(BuildContext context) => HubTitle(text);
 }
 
 /// A paged list of books. The next page loads as the end comes near.
@@ -356,7 +360,8 @@ class _BookList extends ConsumerWidget {
           else if (s.books.isEmpty && s.done)
             SliverToBoxAdapter(child: BrowseHubStatus(icon: Icons.menu_book_rounded, title: emptyMessage))
           else
-            SliverList.builder(
+            DesktopShell.rowsSliver(
+              context,
               itemCount: s.books.length,
               itemBuilder: (_, i) => _BookRow(book: s.books[i], accent: accent),
             ),
@@ -412,7 +417,8 @@ class _BookRow extends ConsumerWidget {
     final meta = [
       book.author,
       if (book.totalTime > Duration.zero) _hm(book.totalTime),
-    ].join(' · ');
+    ].join(' • ');
+    // A phone: Flow's list row (56 cover, 16/12 text).
     return Material(
       color: Colors.transparent,
       child: InkWell(
@@ -422,17 +428,17 @@ class _BookRow extends ConsumerWidget {
         },
         child: Padding(
           padding: EdgeInsets.symmetric(
-              horizontal: 16, vertical: 4 + densityNow.rowVerticalPadding / 2),
+              horizontal: 16, vertical: 8),
           child: Row(
             children: [
               AuvyImage(
                 path: book.coverUrl,
-                width: densityNow.artwork(58),
-                height: densityNow.artwork(58),
-                borderRadius: 10,
+                width: 56,
+                height: 56,
+                borderRadius: 8,
                 decodeWidth: 120,
               ),
-              const SizedBox(width: 12),
+              SizedBox(width: 16),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -442,12 +448,12 @@ class _BookRow extends ConsumerWidget {
                         maxLines: 2,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
-                            color: Colors.white, fontWeight: FontWeight.w700, fontSize: 14)),
-                    const SizedBox(height: 2),
+                                color: Colors.white, fontWeight: FontWeight.w500, fontSize: 16)),
+                    SizedBox(height: 4),
                     Text(meta,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(color: Colors.white54, fontSize: 12)),
+                        style: TextStyle(color: Colors.white.withValues(alpha: 0.6), fontSize: 12)),
                   ],
                 ),
               ),
@@ -457,7 +463,7 @@ class _BookRow extends ConsumerWidget {
                 const SizedBox(width: 2),
                 Text(book.rating.toStringAsFixed(1),
                     style: const TextStyle(
-                        color: Colors.white70, fontSize: 12, fontWeight: FontWeight.w700)),
+                        color: Colors.white70, fontSize: 12, fontWeight: FontWeight.w600)),
               ],
             ],
           ),
@@ -470,7 +476,7 @@ class _BookRow extends ConsumerWidget {
 /// One book: its description, its chapters with progress, and more by its
 /// author. Plays as one queue from any chapter, and offers to continue where
 /// the listener left off.
-class AudiobookDetailPage extends ConsumerStatefulWidget {
+class AudiobookDetailPage extends ConsumerStatefulWidget with DesktopWidePage {
   final Audiobook book;
   const AudiobookDetailPage({super.key, required this.book});
 
@@ -524,23 +530,12 @@ class _AudiobookDetailPageState extends ConsumerState<AudiobookDetailPage> {
           slivers: [
             SliverAppBar(
               pinned: true,
-              backgroundColor: Colors.transparent,
+              // The page's own colour, as on every page: what scrolls under
+              // the pinned bar never shows through it.
+              backgroundColor: FlowMotion.background(ref),
+              surfaceTintColor: Colors.transparent,
               elevation: 0,
               scrolledUnderElevation: 0,
-              flexibleSpace: DecoratedBox(
-                decoration: BoxDecoration(
-                  gradient: LinearGradient(
-                    begin: Alignment.topCenter,
-                    end: Alignment.bottomCenter,
-                    colors: [
-                      Colors.black.withValues(alpha: 0.92),
-                      Colors.black.withValues(alpha: 0.8),
-                      Colors.black.withValues(alpha: 0),
-                    ],
-                    stops: const [0, 0.62, 1],
-                  ),
-                ),
-              ),
               leading: IconButton(
                 tooltip: 'Back',
                 icon: const Icon(Icons.arrow_back_rounded, color: Colors.white),
@@ -550,7 +545,7 @@ class _AudiobookDetailPageState extends ConsumerState<AudiobookDetailPage> {
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(
-                      color: Colors.white, fontSize: 15.5, fontWeight: FontWeight.w700)),
+                      color: Colors.white, fontSize: 15.5, fontWeight: FontWeight.w600)),
             ),
             SliverToBoxAdapter(
                 child: _hero(book, chapters, accent, saved, progress, resumeIndex)),
@@ -568,7 +563,8 @@ class _AudiobookDetailPageState extends ConsumerState<AudiobookDetailPage> {
               )
             else ...[
               _SliverTitle('${chapters.length} chapters'),
-              SliverList.builder(
+              DesktopShell.rowsSliver(
+                context,
                 itemCount: chapters.length,
                 itemBuilder: (_, i) {
                   final c = chapters[i];
@@ -601,6 +597,8 @@ class _AudiobookDetailPageState extends ConsumerState<AudiobookDetailPage> {
     );
   }
 
+  void _toggleMoreText() => setState(() => _moreText = !_moreText);
+
   Widget _hero(Audiobook book, List<AudiobookChapter> chapters, Color accent, bool saved,
       BookProgress? progress, int resumeIndex) {
     final meta = [
@@ -608,111 +606,173 @@ class _AudiobookDetailPageState extends ConsumerState<AudiobookDetailPage> {
       if (chapters.isNotEmpty) '${chapters.length} ${chapters.length == 1 ? 'chapter' : 'chapters'}',
       book.language,
     ].join(' · ');
+    {
+      return _flowHero(book, chapters, accent, saved, progress, resumeIndex, meta);
+    }
+  }
+}
+
+extension on _AudiobookDetailPageState {
+  /// A phone: the album page's header (after Flow's): the cover centred above
+  /// the words, then Play (or Continue) and Save as a joined pair, the
+  /// description under them.
+  Widget _flowHero(Audiobook book, List<AudiobookChapter> chapters, Color accent, bool saved,
+      BookProgress? progress, int resumeIndex, String meta) {
     final canResume = resumeIndex >= 0;
+    final tones = AccentTones.of(accent);
     return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+      padding: const EdgeInsets.fromLTRB(20, 4, 20, 8),
       child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
+          AuvyImage(path: book.coverUrl, width: 224, height: 224, borderRadius: 20, decodeWidth: 500),
+          const SizedBox(height: 16),
+          Text('Audiobook', style: AuvyTokens.sectionLabel.copyWith(color: AuvyTokens.textSecondary)),
+          const SizedBox(height: 6),
+          Text(book.title,
+              textAlign: TextAlign.center,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                  color: Colors.white, fontSize: AuvyTokens.font3xl, fontWeight: FontWeight.w600, height: 1.15)),
+          const SizedBox(height: 8),
+          GestureDetector(
+            onTap: () {
+              HapticService.light();
+              AppNavigation.push(context, AudiobookAuthorPage(author: book.author),
+                  name: 'audiobook-author:${book.author}');
+            },
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Flexible(
+                  child: Text(book.author,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(color: accent, fontSize: AuvyTokens.fontMd, fontWeight: FontWeight.w600)),
+                ),
+                Icon(Icons.chevron_right_rounded, size: 16, color: accent),
+              ],
+            ),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            [
+              meta,
+              if (book.rating > 0)
+                '★ ${book.rating.toStringAsFixed(1)}${book.reviews > 0 ? ' (${book.reviews})' : ''}',
+            ].where((x) => x.isNotEmpty).join(' · '),
+            textAlign: TextAlign.center,
+            style: const TextStyle(color: AuvyTokens.textSecondary, fontSize: AuvyTokens.fontXs),
+          ),
+          const SizedBox(height: 18),
+          // A button's size on a computer, centred, as the album, playlist
+          // and podcast pages keep theirs (a phone's full width there).
+          DesktopShell.capActions(context, Row(
             children: [
-              AuvyImage(path: book.coverUrl, width: 132, height: 132, borderRadius: 14, decodeWidth: 300),
-              const SizedBox(width: 14),
               Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(book.title,
-                        maxLines: 3,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                            color: Colors.white, fontSize: 18, fontWeight: FontWeight.w800, height: 1.2)),
-                    const SizedBox(height: 6),
-                    GestureDetector(
-                      onTap: () {
-                        HapticService.light();
-                        AppNavigation.push(context, AudiobookAuthorPage(author: book.author),
-                            name: 'audiobook-author:${book.author}');
-                      },
-                      child: Text(book.author,
-                          style: TextStyle(color: accent, fontWeight: FontWeight.w700, fontSize: 13.5)),
+                child: Opacity(
+                  opacity: chapters.isEmpty ? 0.45 : 1,
+                  child: GestureDetector(
+                    onTap: chapters.isEmpty
+                        ? null
+                        : () {
+                            HapticService.medium();
+                            AudiobookDetailPage.playFrom(
+                                ref, book, chapters[canResume ? resumeIndex : 0], chapters);
+                          },
+                    child: Container(
+                      height: 52,
+                      padding: const EdgeInsets.symmetric(horizontal: 12),
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: accent,
+                        borderRadius: const BorderRadius.horizontal(
+                            left: Radius.circular(26), right: Radius.circular(8)),
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          const Icon(Icons.play_arrow_rounded, color: AppColors.matteBlack, size: 22),
+                          const SizedBox(width: 6),
+                          Flexible(
+                            child: Text(canResume ? 'Chapter ${resumeIndex + 1}' : 'Play',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                    color: AppColors.matteBlack,
+                                    fontWeight: FontWeight.w600,
+                                    fontSize: AuvyTokens.fontMd)),
+                          ),
+                        ],
+                      ),
                     ),
-                    const SizedBox(height: 6),
-                    Text(meta, style: const TextStyle(color: Colors.white54, fontSize: 12)),
-                    if (book.rating > 0) ...[
-                      const SizedBox(height: 4),
-                      Row(children: [
-                        Icon(Icons.star_rounded, size: 15, color: accent),
-                        const SizedBox(width: 3),
-                        Text(
-                            '${book.rating.toStringAsFixed(1)}'
-                            '${book.reviews > 0 ? ' (${book.reviews})' : ''}',
-                            style: const TextStyle(color: Colors.white70, fontSize: 12)),
-                      ]),
-                    ],
-                  ],
+                  ),
                 ),
               ),
-            ],
-          ),
-          const SizedBox(height: 14),
-          Row(
-            children: [
+              const SizedBox(width: 4),
               Expanded(
-                child: FilledButton.icon(
-                  onPressed: chapters.isEmpty
-                      ? null
-                      : () {
-                          HapticService.medium();
-                          AudiobookDetailPage.playFrom(
-                              ref, book, chapters[canResume ? resumeIndex : 0], chapters);
-                        },
-                  style: FilledButton.styleFrom(
-                      backgroundColor: accent,
-                      foregroundColor: Colors.black,
-                      padding: const EdgeInsets.symmetric(vertical: 12)),
-                  icon: const Icon(Icons.play_arrow_rounded, size: 22),
-                  label: Text(canResume ? 'Continue chapter ${resumeIndex + 1}' : 'Play',
-                      style: const TextStyle(fontWeight: FontWeight.w800)),
+                child: GestureDetector(
+                  onTap: () async {
+                    HapticService.selection();
+                    await ref.read(audiobookLibraryProvider.notifier).toggleSaved(book);
+                    AnimatedToast.message(saved ? 'Removed from your books' : 'Saved to your books');
+                  },
+                  child: AnimatedContainer(
+                    duration: const Duration(milliseconds: 220),
+                    height: 52,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: saved ? tones.secondaryContainer : AuvyTokens.raised,
+                      borderRadius: const BorderRadius.horizontal(
+                          left: Radius.circular(8), right: Radius.circular(26)),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(saved ? Icons.bookmark_rounded : Icons.bookmark_border_rounded,
+                            size: 22,
+                            color: saved ? tones.onSecondaryContainer : Colors.white.withValues(alpha: 0.85)),
+                        const SizedBox(width: 8),
+                        Text(saved ? 'Saved' : 'Save',
+                            style: TextStyle(
+                                color: saved ? tones.onSecondaryContainer : Colors.white.withValues(alpha: 0.85),
+                                fontWeight: FontWeight.w600,
+                                fontSize: AuvyTokens.fontMd)),
+                      ],
+                    ),
+                  ),
                 ),
               ),
-              const SizedBox(width: 10),
-              IconButton.outlined(
-                tooltip: saved ? 'Remove from your books' : 'Save to your books',
-                onPressed: () async {
-                  HapticService.selection();
-                  await ref.read(audiobookLibraryProvider.notifier).toggleSaved(book);
-                  AnimatedToast.message(saved ? 'Removed from your books' : 'Saved to your books');
-                },
-                icon: Icon(saved ? Icons.bookmark_rounded : Icons.bookmark_border_rounded,
-                    color: saved ? accent : Colors.white),
-              ),
             ],
-          ),
+          )),
           if (canResume)
             Padding(
-              padding: const EdgeInsets.only(top: 8),
+              padding: const EdgeInsets.only(top: 10),
               child: Text(progress!.chapterTitle,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(color: Colors.white54, fontSize: 12)),
+                  style: const TextStyle(color: AuvyTokens.textSecondary, fontSize: AuvyTokens.fontSm)),
             ),
           if (book.description.isNotEmpty) ...[
-            const SizedBox(height: 14),
+            const SizedBox(height: 16),
             GestureDetector(
-              onTap: () => setState(() => _moreText = !_moreText),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(book.description,
-                      maxLines: _moreText ? null : 4,
-                      overflow: _moreText ? null : TextOverflow.ellipsis,
-                      style: const TextStyle(color: Colors.white70, fontSize: 13, height: 1.45)),
-                  const SizedBox(height: 4),
-                  Text(_moreText ? 'Less' : 'More',
-                      style: TextStyle(color: accent, fontSize: 12.5, fontWeight: FontWeight.w700)),
-                ],
+              onTap: _toggleMoreText,
+              child: Container(
+                width: double.infinity,
+                padding: const EdgeInsets.fromLTRB(18, 14, 18, 14),
+                decoration: BoxDecoration(color: tones.surfaceHigh, borderRadius: BorderRadius.circular(24)),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(book.description,
+                        maxLines: _moreText ? null : 4,
+                        overflow: _moreText ? null : TextOverflow.ellipsis,
+                        style: TextStyle(color: Colors.white.withValues(alpha: 0.8), fontSize: 14, height: 1.45)),
+                    const SizedBox(height: 6),
+                    Text(_moreText ? 'Less' : 'More',
+                        style: TextStyle(color: tones.primary, fontSize: 14, fontWeight: FontWeight.w500)),
+                  ],
+                ),
               ),
             ),
           ],
@@ -751,24 +811,34 @@ class _ChapterRow extends ConsumerWidget {
     final frac = total > 0 && progress.positionMs > 0
         ? (progress.positionMs / total).clamp(0.0, 1.0)
         : 0.0;
+    // A phone: Flow's list row type (16 regular-medium titles, 12 details),
+    // its accents in the primary tone.
+    final tint = AccentTones.of(accent).primary;
     return Material(
-      color: Colors.transparent,
+      // The chapter in the player is lit, the same as every row.
+      color: watchIsCurrentRow(ref,
+              rowId: chapter.streamUrl, title: chapter.title, artist: book.author)
+          ? nowPlayingRowFill(ref)
+          : Colors.transparent,
       child: InkWell(
         onTap: () {
           HapticService.light();
           AudiobookDetailPage.playFrom(ref, book, chapter, all);
         },
         child: Padding(
-          padding: EdgeInsets.symmetric(horizontal: 16, vertical: 7 + densityNow.rowVerticalPadding),
+          padding: EdgeInsets.symmetric(
+              horizontal: 16, vertical: 12),
           child: Row(
             children: [
               SizedBox(
-                width: 30,
+                width: 36,
                 child: played
-                    ? Icon(Icons.check_rounded, size: 16, color: accent.withValues(alpha: 0.8))
+                    ? Icon(Icons.check_rounded, size: 20, color: tint.withValues(alpha: 0.8))
                     : Text('${chapter.index + 1}',
-                        style: const TextStyle(
-                            color: Colors.white60, fontSize: 12, fontWeight: FontWeight.w700)),
+                        style: TextStyle(
+                            color: tint,
+                            fontSize: 16,
+                            fontWeight: FontWeight.w600)),
               ),
               Expanded(
                 child: Column(
@@ -780,8 +850,8 @@ class _ChapterRow extends ConsumerWidget {
                       artist: book.author,
                       style: TextStyle(
                           color: played ? Colors.white60 : Colors.white,
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w600),
+                          fontSize: 16,
+                          fontWeight: FontWeight.w500),
                     ),
                     if (frac > 0) ...[
                       const SizedBox(height: 6),
@@ -791,7 +861,7 @@ class _ChapterRow extends ConsumerWidget {
                           value: frac,
                           minHeight: 3,
                           backgroundColor: Colors.white.withValues(alpha: 0.1),
-                          valueColor: AlwaysStoppedAnimation(accent),
+                          valueColor: AlwaysStoppedAnimation(tint),
                         ),
                       ),
                     ],
@@ -801,7 +871,8 @@ class _ChapterRow extends ConsumerWidget {
               const SizedBox(width: 10),
               if (chapter.duration > Duration.zero)
                 Text(_clock(chapter.duration),
-                    style: const TextStyle(color: Colors.white60, fontSize: 11.5)),
+                    style: TextStyle(
+                        color: Colors.white.withValues(alpha: 0.6), fontSize: 12)),
             ],
           ),
         ),
@@ -852,7 +923,7 @@ class _MoreByAuthor extends ConsumerWidget {
 }
 
 /// Everything recorded of one author.
-class AudiobookAuthorPage extends ConsumerWidget {
+class AudiobookAuthorPage extends ConsumerWidget with DesktopWidePage {
   final String author;
   const AudiobookAuthorPage({super.key, required this.author});
 
@@ -868,7 +939,7 @@ class AudiobookAuthorPage extends ConsumerWidget {
           title: Text(author,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700)),
+              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
         ),
         body: _BookList(
           query: (sort: AudiobookSort.popular, genre: null, language: null, search: '', author: author),

@@ -93,18 +93,22 @@ class _AuvySearchFieldState extends State<AuvySearchField> {
 
   @override
   Widget build(BuildContext context) {
+    // A phone draws Flow's search bar: taller, fully round, one surface step
+    // up and no outline. The computer keeps the caller's proportions.
+    final height = 56.0;
     return Container(
-      height: widget.height,
+      height: height,
       decoration: BoxDecoration(
-        color: widget.fillColor,
-        borderRadius: BorderRadius.circular(widget.radius),
-        border: Border.all(color: widget.borderColor),
+        color: Colors.white.withValues(alpha: 0.09),
+        borderRadius: BorderRadius.circular(28),
+        border: null,
       ),
       child: Row(
         children: [
-          SizedBox(width: widget.height * 0.28),
-          Icon(widget.icon, color: widget.iconColor, size: widget.iconSize),
-          const SizedBox(width: 9),
+          SizedBox(width: 18),
+          Icon(widget.icon,
+              color: Colors.white70, size: 24),
+          SizedBox(width: 14),
           Expanded(
             // translucent so the whole text band focuses the field, while the
             // TextField's own (deeper) tap recogniser still wins on the text
@@ -125,11 +129,12 @@ class _AuvySearchFieldState extends State<AuvySearchField> {
                   onChanged: widget.onChanged,
                   onSubmitted: widget.onSubmitted,
                   onTap: widget.onTap,
-                  style: TextStyle(color: Colors.white, fontSize: widget.fontSize),
+                  style: TextStyle(color: Colors.white, fontSize: 16),
                   decoration: InputDecoration(
                     hintText: widget.hint,
-                    hintStyle:
-                        TextStyle(color: widget.hintColor, fontSize: widget.fontSize),
+                    hintStyle: TextStyle(
+                        color: Colors.white54,
+                        fontSize: 16),
                     border: InputBorder.none,
                     // The one line that makes the centring work. See the class
                     // doc. Do not swap this for isDense + contentPadding.
@@ -140,7 +145,7 @@ class _AuvySearchFieldState extends State<AuvySearchField> {
             ),
           ),
           if (widget.trailing != null) widget.trailing!,
-          SizedBox(width: widget.trailing != null ? 6 : widget.height * 0.28),
+          SizedBox(width: widget.trailing != null ? 6 : height * 0.28),
         ],
       ),
     );

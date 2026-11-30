@@ -133,6 +133,8 @@ class LibraryExportService {
     'recent_playlists_v1',
     'auvy_artwork_overrides_v2',
     'auvy_podcast_positions',
+    'auvy_audiobooks_v1',
+    'auvy_lyric_offsets',
     'intel_play_counts',
     'intel_play_history',
     'intel_first_timestamps',
@@ -241,13 +243,18 @@ class LibraryExportService {
     ];
     bool interesting(String path) {
       final lower = path.toLowerCase();
-      if (lower.endsWith('.backup')) return true;
+      if (lower.endsWith('.backup') ||
+          lower.endsWith('.m3u') ||
+          lower.endsWith('.m3u8')) {
+        return true;
+      }
       if (!lower.endsWith('.json') &&
           !lower.endsWith('.csv') &&
+          !lower.endsWith('.tsv') &&
           !lower.endsWith('.zip')) {
         return false;
       }
-      final name = lower.split('/').last;
+      final name = lower.split(RegExp(r'[/\\]')).last;
       return hints.any(name.contains);
     }
 
@@ -449,28 +456,32 @@ class LibraryExportService {
     }
   }
 
-  /// Does this JSON payload carry no user content? Counts list entries at the top
-  /// level and one level down, so it works for the library map and for a bare
-  /// history array without knowing either schema. Unparseable → NOT empty, so
-  /// something unreadable is never used as grounds to overwrite.
-  static bool _isEmptyPayload(String blob) {
-    if (blob.isEmpty) return true;
+  /// Does this JSON payload carry no user content? Recursively checks lists,
+  /// maps (including flat scalar maps like `intel_play_counts`,
+  /// `auvy_podcast_positions`, and `auvy_artwork_overrides_v2`), and strings so
+  /// an empty `{}` in a backup never overwrites real local data. Unparseable →
+  /// NOT empty, so something unreadable is never used as grounds to overwrite.
+  static bool isEmptyPayload(String blob) {
+    if (blob.trim().isEmpty) return true;
     try {
-      final decoded = jsonDecode(blob);
-      if (decoded is List) return decoded.isEmpty;
-      if (decoded is! Map) return false;
-      for (final v in decoded.values) {
-        if (v is List && v.isNotEmpty) return false;
-        if (v is Map) {
-          for (final inner in v.values) {
-            if (inner is List && inner.isNotEmpty) return false;
-          }
-        }
-      }
-      return true;
+      return _isEmptyJsonValue(jsonDecode(blob));
     } catch (_) {
       return false;
     }
+  }
+
+  static bool _isEmptyPayload(String blob) => isEmptyPayload(blob);
+
+  static bool _isEmptyJsonValue(Object? value) {
+    if (value == null) return true;
+    if (value is String) return value.trim().isEmpty;
+    if (value is List) return value.isEmpty || value.every(_isEmptyJsonValue);
+    if (value is Map) {
+      return value.isEmpty || value.values.every(_isEmptyJsonValue);
+    }
+    // Non-null numbers and booleans represent real persisted entries (e.g.
+    // play counts, podcast resume positions, timestamps).
+    return false;
   }
 }
 

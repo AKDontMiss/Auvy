@@ -201,17 +201,17 @@ class DiagnosticsService {
         }
       }
 
-      await Share.shareXFiles(
-        [XFile(file.path, mimeType: 'text/plain')],
+      await SharePlus.instance.share(ShareParams(
+        files: [XFile(file.path, mimeType: 'text/plain')],
         subject: 'Auvy diagnostics',
         sharePositionOrigin: origin,
-      );
+      ));
     } catch (_) {
       // Sharing the file failed: fall back to plain text so the report isn't trapped.
       // Swallowed, because on iOS the Documents copy above is still a valid way out.
       try {
-        await Share.share(report,
-            subject: 'Auvy diagnostics', sharePositionOrigin: origin);
+        await SharePlus.instance.share(ShareParams(
+            text: report, subject: 'Auvy diagnostics', sharePositionOrigin: origin));
       } catch (_) {}
     }
   }

@@ -1,4 +1,6 @@
 import 'package:flutter/material.dart';
+import 'package:auvy/presentation/theme/auvy_tokens.dart';
+import 'package:auvy/presentation/widgets/settings_kit.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:auvy/presentation/widgets/settings_kit.dart' show AuvyPageHeader;
 import 'package:auvy/providers/theme_provider.dart';
@@ -71,7 +73,7 @@ class AboutPage extends ConsumerWidget {
                       "Auvy",
                       style: TextStyle(
                         fontSize: 30,
-                        fontWeight: FontWeight.w800,
+                        fontWeight: FontWeight.w600,
                         color: Colors.white,
                         letterSpacing: -0.8,
                       ),
@@ -97,8 +99,7 @@ class AboutPage extends ConsumerWidget {
                             style: TextStyle(
                               color: themeColor,
                               fontSize: 11.5,
-                              fontWeight: FontWeight.w800,
-                              letterSpacing: 0.6,
+                              fontWeight: FontWeight.w600,
                             ),
                           ),
                         );
@@ -196,6 +197,9 @@ class AboutPage extends ConsumerWidget {
                                   'under GPL-3.0 §7(b) and §7(c): keep this '
                                   'attribution, and do not present a modified '
                                   'version as Auvy.\n\n'
+                                  'The app\'s layout, look and motion follow '
+                                  'Flow by A-EDev (GPL-3.0), whose design Auvy '
+                                  'adopts across the phone and the computer.\n\n'
                                   'The licences of the bundled open-source '
                                   'libraries follow.',
                             ),
@@ -256,38 +260,18 @@ class AboutPage extends ConsumerWidget {
     );
   }
 
+  // The settings kit's card, gap and label: Flow's segmented groups on a
+  // phone, the same block as before on the computer.
   Widget _sectionLabel(String label) {
-    return Align(
-      alignment: Alignment.centerLeft,
-      child: Padding(
-        padding: const EdgeInsets.only(left: 8, bottom: 10),
-        child: Text(
-          label.toUpperCase(),
-          style: TextStyle(
-            color: Colors.white.withOpacity(0.66),
-            fontSize: 11,
-            fontWeight: FontWeight.w800,
-            letterSpacing: 1.4,
-          ),
-        ),
-      ),
-    );
+    return Builder(builder: (context) {
+      return SettingsGroupLabel(label);
+    });
   }
 
-  Widget _card({required Widget child}) {
-    return Container(
-      width: double.infinity,
-      decoration: BoxDecoration(
-        color: Colors.white.withOpacity(0.045),
-        borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: Colors.white.withOpacity(0.055)),
-      ),
-      child: child,
-    );
-  }
 
-  Widget _divider() =>
-      Divider(color: Colors.white.withOpacity(0.06), height: 1, indent: 62);
+  Widget _card({required Widget child}) => SettingsCard(child: child);
+
+  Widget _divider() => const SettingsDivider();
 }
 
 class _SocialRow extends StatelessWidget {
@@ -310,54 +294,43 @@ class _SocialRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return InkWell(
-      onTap: () {
-        HapticService.selection();
-        onTap();
-      },
-      borderRadius: BorderRadius.circular(20),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
-        child: Row(
-          children: [
-            Container(
-              width: 34,
-              height: 34,
-              padding: const EdgeInsets.all(8),
-              decoration: BoxDecoration(
-                color: tint.withOpacity(0.14),
-                borderRadius: BorderRadius.circular(10),
-              ),
-              child: iconPath == null
-                  ? Icon(fallbackIcon, color: tint, size: 18)
-                  : Image.asset(
-                iconPath!,
-                color: tint,
-                errorBuilder: (_, __, ___) => Icon(fallbackIcon, color: tint, size: 18),
+    {
+      // Flow's settings row: the glyph bare, the settings kit's type.
+      return InkWell(
+        onTap: () {
+          HapticService.selection();
+          onTap();
+        },
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 16),
+          child: Row(children: [
+            SizedBox.square(
+              dimension: 34,
+              child: Center(
+                child: iconPath == null
+                    ? Icon(fallbackIcon, color: AuvyTokens.textSecondary, size: 24)
+                    : Image.asset(iconPath!,
+                        width: 22,
+                        height: 22,
+                        color: AuvyTokens.textSecondary,
+                        errorBuilder: (_, _, _) => Icon(fallbackIcon, color: AuvyTokens.textSecondary, size: 24)),
               ),
             ),
-            const SizedBox(width: 12),
+            const SizedBox(width: 14),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(title,
-                      style: const TextStyle(
-                          color: Colors.white,
-                          fontWeight: FontWeight.w600,
-                          fontSize: 14.5)),
+                  Text(title, style: settingsTitleStyle(context)),
                   const SizedBox(height: 2),
-                  Text(subtitle,
-                      style: TextStyle(
-                          color: Colors.white.withOpacity(0.66), fontSize: 11.5)),
+                  Text(subtitle, style: settingsSubtitleStyle(context)),
                 ],
               ),
             ),
-            Icon(Icons.open_in_new_rounded,
-                color: Colors.white.withOpacity(0.25), size: 17),
-          ],
+            Icon(Icons.open_in_new_rounded, color: AuvyTokens.textSecondary, size: 20),
+          ]),
         ),
-      ),
-    );
+      );
+    }
   }
 }

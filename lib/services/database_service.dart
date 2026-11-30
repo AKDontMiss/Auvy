@@ -15,6 +15,14 @@ import 'package:path/path.dart';
 /// before anything opens it. Android keeps the sqflite default.
 Future<String> _databaseFilePath() async {
   const name = 'auvy_internal.db';
+  if (Platform.isWindows || Platform.isMacOS) {
+    // sqflite over FFI resolves its default folder against the working
+    // directory, which for a double-clicked exe is wherever it sits; the Mac
+    // keeps it with the rest of the app's private data.
+    final dir = await getApplicationSupportDirectory();
+    if (!dir.existsSync()) dir.createSync(recursive: true);
+    return join(dir.path, name);
+  }
   if (!Platform.isIOS) return join(await getDatabasesPath(), name);
   final dir = await getApplicationSupportDirectory();
   if (!dir.existsSync()) dir.createSync(recursive: true);
@@ -45,11 +53,15 @@ class DatabaseService {
   DatabaseService._internal();
 
   Database? _database;
+  Future<Database>? _opening;
 
   Future<Database> get database async {
     if (_database != null) return _database!;
-    _database = await _initDatabase();
-    return _database!;
+    _opening ??= _initDatabase().then((db) {
+      _database = db;
+      return db;
+    }).whenComplete(() => _opening = null);
+    return _opening!;
   }
 
   Future<Database> _initDatabase() async {

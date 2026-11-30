@@ -1,10 +1,12 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show Platform;
 import 'dart:math';
 
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/widgets.dart';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -20,6 +22,15 @@ import 'package:auvy/providers/connectivity_provider.dart';
 import 'package:auvy/services/audio_output_service.dart';
 import 'package:auvy/services/cloud_sync_service.dart';
 import 'package:auvy/services/search_service.dart';
+import 'package:auvy/core/desktop/desktop_platform.dart';
+import 'package:auvy/core/native_audio_engine.dart';
+import 'package:auvy/logic/media_kind.dart';
+import 'package:auvy/logic/playhead_estimator.dart';
+
+/// An account id as the log shows it: enough to tell two apart, never the
+/// whole id (the log can be exported and shared).
+String _logId(String? id) =>
+    id == null ? 'none' : (id.length <= 12 ? id : '${id.substring(0, 12)}…');
 
 /// Listen Together
 ///
@@ -545,6 +556,13 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
   // Host-side change detection.
   String? _lastPushedSongId;
   bool? _lastPushedPlaying;
+
+  /// What shapes the sound, as last published (see _onHostPlayerState), and
+  /// the short wait that turns a slider drag into one write.
+  double _lastPushedSpeed = 1.0;
+  double _lastPushedPitch = 1.0;
+  String _lastPushedLoop = '';
+  Timer? _soundPushTimer;
   int _lastPushedPosMs = 0;
   int _lastPushedAtLocalMs = 0;
   int _hostTick = 0;
@@ -555,6 +573,14 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
   bool _applying = false;
   bool _applyQueued = false;
   bool _nudging = false;
+
+  /// The speed and pitch the session last set on this device, so a listener's
+  /// own change is told from the room's. Compared with the ROOM's value
+  /// instead, a host's change the guest hadn't applied yet read as the
+  /// listener choosing the old value, and the guest asked the host to put it
+  /// back: the host's speed change was undone by its own listener.
+  double _engineSpeed = 1.0;
+  double _enginePitch = 1.0;
   int _playMismatchTicks = 0;
   int _songMismatchTicks = 0;
 
@@ -682,49 +708,26 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
     final wasHost = state.role == LtRole.host;
     final code = _code;
     final members = state.members;
-    // Chosen before the teardown below, which clears the roster this reads.
-    final successorUid = wasHost ? _successorUid() : null;
-    final successor = successorUid == null
-        ? null
-        : members.where((m) => m.uid == successorUid).firstOrNull;
     _teardown();
     state = state.copyWith(clearSession: true, clearNotice: true);
     if (code == null) return;
     try {
       if (wasHost) {
-        // Hand over rather than delete if anyone is still listening, so one person
-        // leaving doesn't end everyone's session; the room is only removed when the last
-        // listener leaves. hostSeenMs is set to an ancient value so that if the
-        // successor never arrives, the others see an abandoned room at once and one
-        // claims it.
-        final heir = successor;
-        if (heir != null) {
-          await _roomRef(code).set({
-            'hostId': heir.uid,
-            'hostName': heir.name,
-            // 1, not 0: _checkHostAlive skips `hostSeenMs <= 0` (rooms from builds without
-            // the field), so an ancient but present value is what marks the room abandoned.
-            'hostSeenMs': 1,
-          }, SetOptions(merge: true));
-          if (_uid != null) {
-            await _roomRef(code).collection('members').doc(_uid).delete();
-          }
-          print('LT: handed the session to ${heir.name}');
-        } else {
-          final batch = _fs.batch();
-          for (final m in members) {
-            batch.delete(_roomRef(code).collection('members').doc(m.uid));
-          }
-          batch.delete(_roomRef(code));
-          await batch.commit();
+        // The host ending or leaving ends the session for everyone: the room
+        // goes, and each listener's room watch sees it gone and stops.
+        final batch = _fs.batch();
+        for (final m in members) {
+          batch.delete(_roomRef(code).collection('members').doc(m.uid));
         }
+        batch.delete(_roomRef(code));
+        await batch.commit();
         if (_uid != null) {
           await _roomRef(code).collection('members').doc(_uid).delete();
         }
       } else {
         if (_uid != null) {
           await _roomRef(code).collection('members').doc(_uid).delete();
-          print('LT: guest $_uid removed member presence doc on graceful leave');
+          print('LT: guest ${_logId(_uid)} removed member presence doc on graceful leave');
         }
       }
     } catch (e) {
@@ -753,12 +756,21 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
   // Auth & clock
 
   Future<String?> _ensureAuth() async {
-    if (!CloudSyncService.isAvailable) {
+    if (!_ref.read(connectivityProvider).hasInternet) {
       return 'Listen Together needs an internet connection.';
+    }
+    if (!CloudSyncService.isAvailable) {
+      // Firebase initializes asynchronously during app startup; wait briefly
+      // before concluding this build was compiled without Firebase config.
+      await CloudSyncService.ready
+          .timeout(const Duration(seconds: 4), onTimeout: () {});
+      if (!CloudSyncService.isAvailable) {
+        return 'Listen Together is unavailable because cloud services are not configured in this build.';
+      }
     }
     // Every Auvy user is signed in with Google, but FIREBASE sign-in only
     // happens through the cloud-backup flow — cookie-session logins never ran
-    // it. Reuse that exact flow here (silent when a GoogleSignIn session
+    // it. Reuse that exact flow here (silent when a backup session
     // exists, one account-picker tap when not) instead of bouncing the user
     // to Settings.
     var user = FirebaseAuth.instance.currentUser;
@@ -908,12 +920,11 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
     //
     // Guests extrapolate the playhead from the last push (position, server
     // time, speed), so a push is only news when the host's real playback leaves
-    // that projection. The heartbeat used to run every 4 s regardless: 900 room
-    // writes an hour, each read by every guest, about 6% of the free tier's
-    // daily writes per hour of a two-phone session. The departure
-    // check now uses the smoothed live position (accurate to tens of ms, not
-    // the half-second feed), so it can fire at 250 ms instead of 2 s, well
-    // inside what guests nudge out gently.
+    // that projection. A fixed heartbeat every 4 s would be 900 room writes an
+    // hour, each read by every guest, about 6% of the free tier's daily writes
+    // per hour of a two-phone session. The departure check uses the smoothed
+    // live position (accurate to tens of ms, not the half-second feed), so it
+    // can fire at 250 ms, well inside what guests nudge out gently.
     _hostTicker = Timer.periodic(const Duration(seconds: 1), (_) {
       if (state.role != LtRole.host) return;
       final s = _ref.read(playerProvider);
@@ -1019,8 +1030,32 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
       return; // _pushNow mirrored the queue already
     }
     if (settling) return;
+    // Speed, pitch and the A-B loop change what everyone hears, and a listener
+    // projects the host's position at the room's speed: published at once, not
+    // with the next heartbeat. Left to the heartbeat, listeners ran seconds at
+    // the old speed and then had to jump. A quarter-second wait turns a slider
+    // drag into one write; the push carries a fresh position with the speed.
+    // During a schedule its apply publishes everything, this included.
+    final soundChanged = (s.speed - _lastPushedSpeed).abs() > 0.001 ||
+        (s.pitch - _lastPushedPitch).abs() > 0.001 ||
+        _loopSignature(s) != _lastPushedLoop;
+    if (soundChanged) {
+      _soundPushTimer?.cancel();
+      _soundPushTimer = Timer(const Duration(milliseconds: 250), () {
+        _soundPushTimer = null;
+        if (state.role != LtRole.host || _executingSchedule || _hasPendingExec) {
+          return;
+        }
+        print('LT host: speed/pitch/loop changed — publishing now');
+        _pushNow();
+      });
+      return; // the push mirrors the queue too
+    }
     _pushQueue();
   }
+
+  String _loopSignature(PlayerState s) =>
+      '${s.isLoopActive}|${s.loopStart?.inMilliseconds}|${s.loopEnd?.inMilliseconds}';
 
   // Host migration. The host is a role, not a privilege: it serialises edits so
   // two listeners can't produce two different queues, and losing it shouldn't end
@@ -1082,8 +1117,17 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
     // "now". Negative ages are simply not stale; what
     // matters is that they never wrap into looking stale either.
     if (age < _hostGoneMs) return;
-    // Log when this device defers to another successor (rate-limited like the
-    // claim), so a failed election is visible in the log.
+    // The session belongs to its host: when the host has gone (closed the app
+    // without ending it), the session ends for everyone rather than passing to
+    // a listener.
+    print('LT guest: host stamp is ${age}ms old — the host has left, ending');
+    _endSession('The host left, so the session ended.');
+  }
+
+  /// The listener chosen to carry on after the host, by join order. Unused while
+  /// a session ends with its host; kept for the election rule's tests.
+  // ignore: unused_element
+  void _legacyClaimIfSuccessor(int age) {
     final successor = _successorUid();
     if (successor != _uid) {
       final nowMs = DateTime.now().millisecondsSinceEpoch;
@@ -1093,7 +1137,7 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
       if (nowMs - _lastStandbyLogMs >= 8000) {
         _lastStandbyLogMs = nowMs;
         print('LT: host stamp is ${age}ms old but the successor is '
-            '${successor ?? "nobody"} (this device is $_uid) — standing by');
+            '${successor == null ? "nobody" : _logId(successor)} (this device is ${_logId(_uid)}) — standing by');
       }
       return;
     }
@@ -1115,7 +1159,9 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
     if (code == null || uid == null || _claiming) return;
     _claiming = true;
     try {
-      final won = await FirebaseFirestore.instance
+      final won = DesktopPlatform.isWindows
+          ? await _claimHostWithoutTransaction(code, uid)
+          : await FirebaseFirestore.instance
           .runTransaction<bool>((tx) async {
         final snap = await tx.get(_roomRef(code));
         final data = snap.data();
@@ -1150,6 +1196,27 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
     }
   }
 
+  /// [_claimHost]'s check and write on Windows, without a transaction:
+  /// FlutterFire's Windows plugin runs a transaction's read synchronously on
+  /// the window's own thread and the process died during transactions there
+  /// (see CloudSyncService._writeManifestWithoutTransaction). Not atomic: two
+  /// listeners claiming in the same instant could both win, and the next host
+  /// stamp settles it.
+  Future<bool> _claimHostWithoutTransaction(String code, String uid) async {
+    final snap = await _roomRef(code).get(const GetOptions(source: Source.server));
+    final data = snap.data();
+    if (data == null || data['active'] != true) return false;
+    final seen = (data['hostSeenMs'] as num?)?.toInt() ?? 0;
+    if (seen > _hostSeenObserved) _hostSeenObserved = seen;
+    if (seen > 0 && _nowServerMs() - seen < _hostGoneMs) return false;
+    await _roomRef(code).set({
+      'hostId': uid,
+      'hostName': _displayName,
+      'hostSeenMs': _nowServerMs(),
+    }, SetOptions(merge: true));
+    return true;
+  }
+
   /// Becomes the host, keeping playback where it is. The guest machinery stops
   /// first; otherwise the room subscription would apply this device's own pushes
   /// back to it and the drift loop would chase its own output.
@@ -1164,6 +1231,8 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
     _guestTicker = null;
     _execTimer?.cancel();
     _execTimer = null;
+    _soundPushTimer?.cancel();
+    _soundPushTimer = null;
     _playerUnsub?.call();
     _playerUnsub = null;
     if (_nudging) {
@@ -1241,7 +1310,7 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
       if (pinPlayhead &&
           (target - _livePositionMs(ps.speed)).abs() > _softDriftMs) {
         _lastLocalSeekAtMs = DateTime.now().millisecondsSinceEpoch;
-        notifier.seek(Duration(milliseconds: target));
+        _seekLocal(notifier, target);
       }
       if (playing && !ps.isPlaying) notifier.togglePlay(haptic: false);
       _executingSchedule = false;
@@ -1380,6 +1449,9 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
     _rev++;
     _lastPushedSongId = s.currentSong?.id;
     _lastPushedPlaying = isPlaying;
+    _lastPushedSpeed = s.speed;
+    _lastPushedPitch = s.pitch;
+    _lastPushedLoop = _loopSignature(s);
     _lastPushedPosMs = posMs - heardInMs; // the host's own projection, same instant
     _lastPushedAtLocalMs = DateTime.now().millisecondsSinceEpoch;
     // Logged only when the track or play state changes, not on every heartbeat. A failed
@@ -1449,7 +1521,9 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
     final ctxQ = take(s.contextQueue, _queueMirrorLimit - userQ.length);
     final autoQ =
         take(s.autoplayQueue, _queueMirrorLimit - userQ.length - ctxQ.length);
-    if (userQ.isEmpty && ctxQ.isEmpty && autoQ.isEmpty) return;
+    if (userQ.isEmpty && ctxQ.isEmpty && autoQ.isEmpty && _lastQueueSig == null) {
+      return;
+    }
 
     String ids(List<Song> l) => l.map((e) => e.id).join(',');
     final sig = '${ids(userQ)}/${ids(ctxQ)}/${ids(autoQ)}/${s.contextTitle}';
@@ -1543,20 +1617,26 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
       return; // one intent per notification; the host's push settles the rest
     }
 
-    // Speed, pitch and loop: discrete settings, so any difference from the
-    // room's is this listener changing it. The `_nudging` guard is essential —
-    // during a drift correction this device's speed is deliberately off the shared value,
-    // and without it every correction would be broadcast as a speed change.
+    // Speed and pitch: discrete settings, so the listener changed one when this
+    // device's value differs both from the room's AND from what the session
+    // last set here (_engineSpeed). Differing from the room's alone is also
+    // what a host's change looks like before this device applies it. The
+    // `_nudging` guard stays: during a drift correction this device's speed is
+    // deliberately off the shared value.
     if (!_nudging) {
       final shared = _sharedSpeed();
-      if ((s.speed - shared).abs() > 0.001) {
+      if ((s.speed - shared).abs() > 0.001 &&
+          (s.speed - _engineSpeed).abs() > 0.001) {
         print('LT guest: requesting room speed ${s.speed}x');
+        _engineSpeed = s.speed;
         _sendRequest('set_speed', value: s.speed);
         return;
       }
     }
     final roomPitch = (data['pitch'] as num?)?.toDouble() ?? 1.0;
-    if ((s.pitch - roomPitch).abs() > 0.001) {
+    if ((s.pitch - roomPitch).abs() > 0.001 &&
+        (s.pitch - _enginePitch).abs() > 0.001) {
+      _enginePitch = s.pitch;
       print('LT guest: requesting room pitch ${s.pitch}');
       _sendRequest('set_pitch', value: s.pitch);
       return;
@@ -1612,6 +1692,11 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
         .addListener(_onGuestPlayerState, fireImmediately: false);
     _room = null;
     _nudging = false;
+    // What this device plays at as it joins; the room's settings are applied
+    // over it by the first tick.
+    final joined = _ref.read(playerProvider);
+    _engineSpeed = joined.speed;
+    _enginePitch = joined.pitch;
     _playMismatchTicks = 0;
     _songMismatchTicks = 0;
     _reportedReadyFor = null; // a new session hasn't heard any report
@@ -1670,8 +1755,12 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
       _mirrorContext = parse('context');
       _mirrorAuto = parse('auto');
       _mirrorContextTitle = data['contextTitle']?.toString();
-      if (!_hasMirror) return;
-      _reapplyMirror();
+      _ref.read(playerProvider.notifier).adoptRemoteQueue(
+            userQueue: _mirrorUser,
+            contextQueue: _mirrorContext,
+            autoplayQueue: _mirrorAuto,
+            contextTitle: _mirrorContextTitle,
+          );
       print('LT guest: queue mirrored — ${_mirrorUser.length} queued, '
           '${_mirrorContext.length} from context, ${_mirrorAuto.length} autoplay');
     }, onError: (Object e) {
@@ -1728,7 +1817,7 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
         final target = _targetPositionMs();
         if (target > _hardDriftMs && !_inLastMoments(target)) {
           _lastLocalSeekAtMs = DateTime.now().millisecondsSinceEpoch;
-          notifier.seek(Duration(milliseconds: target));
+          _seekLocal(notifier, target);
         }
         // The queue playSong just built is this device's, not the session's.
         _reapplyMirror();
@@ -1762,7 +1851,7 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
         if (!wantPlaying) notifier.togglePlay(haptic: false);
         if (skew.abs() > _softDriftMs) {
           _lastLocalSeekAtMs = DateTime.now().millisecondsSinceEpoch;
-          notifier.seek(Duration(milliseconds: target));
+          _seekLocal(notifier, target);
         }
         if (wantPlaying) notifier.togglePlay(haptic: false);
         // See _scheduleApply: the window has to be re-armed after the seek.
@@ -1812,9 +1901,16 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
     if (track is! Map) return false;
     final durS =
         SearchService.parseDurationSeconds(track['duration']?.toString() ?? '');
-    if (durS <= 0) return false; // unknown length: no claim either way
-    return _targetPositionMs() >= durS * 1000 + 1000;
+    // A room track without a length: the length this device's player reported
+    // for that song while it played it.
+    final durMs = durS > 0 ? durS * 1000 : (_roomSongLengthMs[track['id']?.toString()] ?? 0);
+    if (durMs <= 0) return false; // unknown length: no claim either way
+    return _targetPositionMs() >= durMs + 1000;
   }
+
+  /// Song lengths this device's player reported, by song id (see
+  /// [_roomSongIsOver]). A handful at most: one per song of the session.
+  final Map<String, int> _roomSongLengthMs = {};
 
   /// Within this much of the end, a seek would finish the track at once and start
   /// this device's own next song.
@@ -1832,6 +1928,16 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
   /// changed (it updates about twice a second, so it can lag by ~500 ms), with
   /// playback speed accounted for so an active nudge doesn't skew the reading.
   int _livePositionMs(double speed) {
+    // Android, while playing: the estimate from the frequent readings, far
+    // closer than the twice-a-second feed below (see _startPlayheadPoll).
+    final playing = _ref.read(playerProvider);
+    if (_playhead.hasEstimate &&
+        playing.isPlaying &&
+        playing.currentSong?.id == _playheadSongId) {
+      final estimate =
+          _playhead.estimateAt(DateTime.now().millisecondsSinceEpoch);
+      if (estimate != null) return estimate.round();
+    }
     final base = currentPositionProvider.value.inMilliseconds;
     if (_positionSeenAtLocalMs <= 0) return base;
     // Paused, the playhead stands where it stopped: the last reading moved on
@@ -1869,6 +1975,62 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
   int _resumedAtSeenMs = 0;
   void Function()? _pauseUnsub;
 
+  /// Android: the playhead from frequent readings (see [_readPlayhead]).
+  final PlayheadEstimator _playhead = PlayheadEstimator();
+  Timer? _playheadPoll;
+  bool _readingPlayhead = false;
+  String? _playheadSongId;
+
+  /// Android only, both roles, for the whole session: the playhead read 10
+  /// times a second. media3 refreshes the position it reports only when it
+  /// wakes to refill the audio buffer (measured: still for ~270 ms, then a
+  /// ~220 ms leap), so the regular twice-a-second feed is up to that much
+  /// behind, by a different amount each time, and the drift loop chased the
+  /// difference (mean error 63-129 ms). Other platforms report a smooth
+  /// position, and the call is never made on them (see
+  /// NativeAudioEngine.positionNow).
+  void _startPlayheadPoll() {
+    if (!Platform.isAndroid || _playheadPoll != null) return;
+    _playheadPoll =
+        Timer.periodic(const Duration(milliseconds: 100), (_) => _readPlayhead());
+  }
+
+  Future<void> _readPlayhead() async {
+    if (_readingPlayhead) return;
+    _readingPlayhead = true;
+    try {
+      final ps = _ref.read(playerProvider);
+      final songId = ps.currentSong?.id;
+      // Projected across a pause or a load, older readings would overshoot.
+      if (!ps.isPlaying || ps.isLoading || songId == null) {
+        _playhead.clear();
+        return;
+      }
+      final before = DateTime.now().millisecondsSinceEpoch;
+      final r = await NativeAudioEngine.positionNow();
+      final after = DateTime.now().millisecondsSinceEpoch;
+      if (r == null || r['isPlaying'] != true || r['videoId'] != songId) {
+        _playhead.clear();
+        return;
+      }
+      if (songId != _playheadSongId) {
+        _playhead.clear();
+        _playheadSongId = songId;
+      }
+      _playhead.add((before + after) ~/ 2, (r['positionMs'] as num).toInt(),
+          (r['speed'] as num).toDouble());
+    } finally {
+      _readingPlayhead = false;
+    }
+  }
+
+  /// A seek the session makes: the estimate restarts from the new place, since
+  /// a small move back would otherwise read as late readings for a while.
+  void _seekLocal(PlayerNotifier notifier, int positionMs) {
+    _playhead.clear();
+    notifier.seek(Duration(milliseconds: positionMs));
+  }
+
   /// Watches the position value so [_livePositionMs] knows how old it is.
   void _watchPosition() {
     // A guest promoted to host is already watching.
@@ -1879,15 +2041,22 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
       _positionSongId = _ref.read(playerProvider).currentSong?.id;
     };
     currentPositionProvider.addListener(_positionListener!);
+    _startPlayheadPoll();
     _wasPlaying = _ref.read(playerProvider).isPlaying;
     _pauseUnsub = _ref.read(playerProvider.notifier).addListener((s) {
       if (_wasPlaying && !s.isPlaying && _positionSeenAtLocalMs > 0) {
         // Measured now, while the time since the last reading is the time it
         // played on for.
-        final since =
-            DateTime.now().millisecondsSinceEpoch - _positionSeenAtLocalMs;
-        _pausedPosMs = currentPositionProvider.value.inMilliseconds +
-            (since.clamp(0, 600) * s.speed).round();
+        final now = DateTime.now().millisecondsSinceEpoch;
+        final since = now - _positionSeenAtLocalMs;
+        // The frequent readings' estimate where there is one (Android), still
+        // from before the pause: the poll clears it on its next read.
+        final estimate = s.currentSong?.id == _playheadSongId
+            ? _playhead.estimateAt(now)
+            : null;
+        _pausedPosMs = estimate?.round() ??
+            currentPositionProvider.value.inMilliseconds +
+                (since.clamp(0, 600) * s.speed).round();
         _pausedAtSeenMs = _positionSeenAtLocalMs;
       } else if (!_wasPlaying && s.isPlaying && _positionSeenAtLocalMs > 0) {
         // Resumed: it moves on from where it stood, from now. Counted from the
@@ -1933,6 +2102,12 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
       return;
     }
     _songMismatchTicks = 0;
+    // The room's song is the one playing here: remember its length.
+    final playingId = ps.currentSong?.id;
+    if (playingId != null && ps.duration.inMilliseconds > 0) {
+      _roomSongLengthMs[playingId] = ps.duration.inMilliseconds;
+      if (_roomSongLengthMs.length > 64) _roomSongLengthMs.remove(_roomSongLengthMs.keys.first);
+    }
 
     // Play/pause: a guest's deviation is sent upstream as a request on its own
     // member document; the host applies it and pushes, so everyone converges.
@@ -1958,11 +2133,23 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
     // Shared audio settings, applied before the playing-only early return below, so
     // a listener joining a paused room is already set up when it resumes. Skipped
     // while nudging, when this device's speed is intentionally off the shared value.
+    //
+    // Except when the room's speed itself changed under a correction: the
+    // correction was a stretch of the OLD speed, so it ends and the new speed
+    // applies now. Kept going, the guest corrected against a tempo the room had
+    // left, fell seconds behind, and had to jump.
+    final wantSpeed = _sharedSpeed();
+    if (_nudging && (wantSpeed - _preNudgeSpeed).abs() > 0.001) {
+      print('LT guest: room speed changed to ${wantSpeed}x during a correction '
+          '— ending it');
+      _nudging = false;
+      _appliedNudgeSpeed = 0;
+      _preNudgeSpeed = wantSpeed;
+    }
     if (!_nudging) {
-      final wantSpeed = _sharedSpeed();
       if ((ps.speed - wantSpeed).abs() > 0.001) {
         print('LT guest: matching room speed ${wantSpeed}x (was ${ps.speed}x)');
-        notifier.setSpeed(wantSpeed);
+        _applySpeed(notifier, wantSpeed);
       }
     }
     final wantPitch = (data['pitch'] as num?)?.toDouble();
@@ -1971,6 +2158,7 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
         wantPitch <= 4.0 &&
         (ps.pitch - wantPitch).abs() > 0.001) {
       print('LT guest: matching room pitch $wantPitch (was ${ps.pitch})');
+      _enginePitch = wantPitch;
       notifier.setPitch(wantPitch);
     }
 
@@ -2148,29 +2336,28 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
         // this correction back to the host as the listener's own scrub (which would
         // move the host, and with it everyone else).
         _lastLocalSeekAtMs = DateTime.now().millisecondsSinceEpoch;
-        notifier.seek(Duration(milliseconds: seekTo));
+        _seekLocal(notifier, seekTo);
       }
     } else {
       // Soft zone: inaudible ±3% time-stretch instead of a jarring seek.
       // Only when the user hasn't chosen a speed of their own (and never
-      // podcasts — their speed choice is a sticky preference).
-      final isPodcast = ps.currentSong?.albumTitle == 'Podcast';
+      // spoken word — podcasts/audiobooks keep their sticky speed preference).
+      final isSpokenWord = ps.currentSong?.isSpokenWord == true;
 
       // "Their own speed" means different from the room's speed, not from 1.0, so drift
       // correction still works when the room listens at 1.25x.
       final shared = _sharedSpeed();
       final atSharedSpeed = (ps.speed - shared).abs() < 0.001;
-      if (!isPodcast && (atSharedSpeed || _nudging)) {
+      if (!isSpokenWord && (atSharedSpeed || _nudging)) {
         if (!_nudging) {
           _nudging = true;
           // Four other paths end a nudge by clearing _nudging directly, so the
           // last applied step is reset HERE, where every nudge starts, rather
           // than trusting each of them to.
           _appliedNudgeSpeed = 0;
-          // Captured BEFORE the first stretch, and only then: after that
-          // `ps.speed` is this device's own nudged value, so re-reading it would ratchet
-          // the base upward every tick.
-          _preNudgeSpeed = ps.speed;
+          // The room's speed, which is what a correction ends on; `ps.speed` is
+          // this device's own value and can carry the last correction's step.
+          _preNudgeSpeed = shared;
         }
         // Proportional, capped at 6% (beyond that the pitch-preserved stretch becomes
         // audible), so large errors close quickly and small ones ease in without
@@ -2185,7 +2372,7 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
         final want = _preNudgeSpeed * (drift > 0 ? 1.0 + rate : 1.0 - rate);
         if ((want - _appliedNudgeSpeed).abs() > 0.0005) {
           _appliedNudgeSpeed = want;
-          notifier.setSpeed(want);
+          _applySpeed(notifier, want);
         }
       }
     }
@@ -2240,7 +2427,16 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
     if (!_nudging) return;
     _nudging = false;
     _appliedNudgeSpeed = 0;
+    _engineSpeed = _preNudgeSpeed;
     notifier.setSpeed(_preNudgeSpeed);
+  }
+
+  /// A speed the session sets on this device (a correction, or the room's
+  /// speed), recorded so the guest's own player listener can tell it from the
+  /// listener's choice. See [_engineSpeed].
+  void _applySpeed(PlayerNotifier notifier, double speed) {
+    _engineSpeed = speed;
+    notifier.setSpeed(speed);
   }
 
   /// The speed the current nudge last applied, so an unchanged step is not
@@ -2263,12 +2459,17 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
       // backgrounded device reappears on its next beat. `_successorUid` applies its own
       // staleness window, so succession is unaffected.
       final nowMs = _nowServerMs();
+      // Who the host is comes from the room, which only the host can write:
+      // a member document is its owner's to write, so a guest could mark
+      // itself host there and be shown as one. Its own flag counts only
+      // until the room has loaded.
+      final roomHost = _room?['hostId'] as String?;
       final all = snap.docs.map((d) {
         final m = d.data();
         return LtMember(
           uid: d.id,
           name: (m['name'] ?? 'Listener').toString(),
-          isHost: m['isHost'] == true,
+          isHost: roomHost != null ? d.id == roomHost : m['isHost'] == true,
           // A member written before lastSeenMs existed, or one whose first beat
           // has not landed yet, falls back to when they joined — otherwise a
           // listener who joined two seconds ago reads as long gone.
@@ -2343,10 +2544,8 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
             return; // room is alive; the row is just missing from this snapshot
           }
           if (_prevMemberCount > 0 && ++_hostRowMisses >= 2) {
-            print('LT guest: no host row in two server snapshots — taking over');
-            // Do NOT end the session: if anyone is still here, one of them should
-            // carry it on. _claimHost declines when the room is not abandoned.
-            _claimHost();
+            print('LT guest: no host row in two server snapshots — the host has left, ending');
+            _endSession('The host left, so the session ended.');
           }
           _prevMemberCount = members.length;
           return;
@@ -2463,19 +2662,47 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
   /// check applies even where the rules aren't deployed yet.
   static const int _maxRequestTrackJson = 16384;
   Song? _requestTrack(Map req) {
+    Song? song;
     try {
       final raw = req['trackJson'];
       if (raw is String) {
         if (raw.length > _maxRequestTrackJson) return null;
         final m = jsonDecode(raw);
-        return m is Map ? Song.fromMap(Map<String, dynamic>.from(m)) : null;
+        song = m is Map ? Song.fromMap(Map<String, dynamic>.from(m)) : null;
+      } else {
+        final t = req['track'];
+        if (t is Map) song = Song.fromMap(Map<String, dynamic>.from(t));
       }
-      final t = req['track'];
-      if (t is Map) return Song.fromMap(Map<String, dynamic>.from(t));
     } catch (e) {
       print('LT host: unreadable track in guest request: $e');
+      return null;
     }
-    return null;
+    if (song == null) return null;
+    final accepted = acceptGuestTrack(song);
+    if (accepted == null) print('LT host: refused a guest track whose id is not a song or an https episode');
+    return accepted;
+  }
+
+  static final RegExp _plainTrackId = RegExp(r'^[A-Za-z0-9_-]{1,64}$');
+
+  /// What a guest may put on the host's queue: a song (a plain id, as every
+  /// YouTube id is) or an episode at an `https://` address. The host plays an
+  /// id that is an address directly, and an id becomes a file name, so a guest
+  /// could otherwise make the host fetch any URL, over plain http too, or name
+  /// a file outside the cache. A cover that isn't https is dropped rather than
+  /// fetched.
+  @visibleForTesting
+  static Song? acceptGuestTrack(Song song) {
+    final id = song.id;
+    final uri = Uri.tryParse(id);
+    final isSong = _plainTrackId.hasMatch(id);
+    final isEpisode = uri != null && uri.scheme == 'https' && uri.host.isNotEmpty &&
+        !id.contains(RegExp(r'\s'));
+    if (!isSong && !isEpisode) return null;
+    if (song.image.isNotEmpty && !song.image.startsWith('https://')) {
+      return song.copyWith(image: '');
+    }
+    return song;
   }
 
   /// Asks the host to do something. Best-effort: if it fails, the enforcement
@@ -2755,9 +2982,8 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
     if (state.role != LtRole.guest) return false;
     // One skip at a time: the next waits until the host's track has changed (or
     // 4 s, so a lost request never jams it). The guest's screen can't move until
-    // the host answers, so taps used to pile up unseen and each one skipped
-    // another song (several "next" in a few seconds). The listener is told why
-    // nothing moved yet.
+    // the host answers, so taps would pile up unseen and each one skip another
+    // song. The listener is told why nothing moved yet.
     final roomTrack = _room?['track'];
     final roomTrackId = roomTrack is Map ? roomTrack['id']?.toString() : null;
     final host = state.hostName ?? 'the host';
@@ -2860,7 +3086,7 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
           break;
         case 'seek':
           final v = (req['valueMs'] as num?)?.toInt();
-          if (v != null && v >= 0) notifier.seek(Duration(milliseconds: v));
+          if (v != null && v >= 0) _seekLocal(notifier, v);
           break;
         // Everything that shapes the sound is applied here and republished by the push
         // below, so every listener hears it at the same moment. Listeners never change
@@ -2987,6 +3213,10 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
       currentPositionProvider.removeListener(posListener);
       _positionListener = null;
     }
+    _playheadPoll?.cancel();
+    _playheadPoll = null;
+    _playhead.clear();
+    _playheadSongId = null;
     _pauseUnsub?.call();
     _pauseUnsub = null;
     _pausedPosMs = -1;
@@ -3015,6 +3245,8 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
     _hostTicker = null;
     _execTimer?.cancel();
     _execTimer = null;
+    _soundPushTimer?.cancel();
+    _soundPushTimer = null;
     _execAtServerMs = 0;
     _guestTicker?.cancel();
     _guestTicker = null;

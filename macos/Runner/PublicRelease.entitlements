@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  The public Mac release's entitlements, applied by tool/release_macos.sh when it
+  signs the app with Auvy's own certificate under the hardened runtime.
+
+  No keychain-access-groups: that entitlement needs a provisioning profile, which
+  only a paid team can issue for other people's Macs; macOS would refuse to start
+  the app. The release keeps its sign-in in the login keychain instead.
+
+  audio-input: song recognition (the hardened runtime blocks the microphone
+  without it; macOS still asks the user).
+  disable-library-validation: the bundled frameworks are signed by the same
+  certificate, but a self-signed certificate has no Team ID, and library
+  validation accepts only matching Team IDs. Everything the app loads is inside
+  the signed bundle; the hardened runtime still refuses DYLD_* injection,
+  debugger attachment and unsigned executable memory.
+-->
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.app-sandbox</key>
+	<false/>
+	<key>com.apple.security.device.audio-input</key>
+	<true/>
+	<key>com.apple.security.cs.disable-library-validation</key>
+	<true/>
+</dict>
+</plist>

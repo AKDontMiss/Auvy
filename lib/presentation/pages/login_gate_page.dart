@@ -1,4 +1,10 @@
+import 'dart:math' as math;
+import 'package:auvy/core/desktop/desktop_platform.dart';
+import 'package:auvy/providers/home_provider.dart';
+import 'dart:async';
+import 'package:auvy/presentation/desktop/desktop_shell.dart';
 import 'package:flutter/material.dart';
+import 'package:auvy/presentation/theme/auvy_tokens.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:auvy/presentation/widgets/splash_screen.dart' show hasEstablishedLocalUser;
@@ -10,10 +16,13 @@ import 'package:auvy/presentation/pages/terms_page.dart';
 import 'package:auvy/presentation/main_layout.dart';
 import 'package:auvy/providers/account_provider.dart';
 import 'package:auvy/providers/theme_provider.dart';
+import 'package:auvy/presentation/widgets/expressive_shapes.dart';
+import 'package:auvy/presentation/widgets/setup_chrome.dart';
 import 'package:auvy/services/haptic_service.dart';
 
 /// Mandatory YouTube sign-in, the first screen a new user sees, so it doubles as
-/// the welcome screen: brand mark, three feature highlights, one call to action.
+/// the welcome screen: Auvy's mark on a hero badge, a headline, one call to
+/// action (laid out after Flow's welcome; see setup_chrome.dart).
 ///
 /// A signed-in session is what unlocks unthrottled, smooth-seeking streaming
 /// (those clients refuse guests), so sign-in is required. Afterwards the user goes
@@ -40,7 +49,7 @@ class LoginGatePage extends ConsumerStatefulWidget {
 }
 
 class _LoginGatePageState extends ConsumerState<LoginGatePage>
-    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
+    with WidgetsBindingObserver {
   final _auth = SessionAuthService();
   bool _busy = false;
   bool _failed = false;
@@ -85,10 +94,6 @@ class _LoginGatePageState extends ConsumerState<LoginGatePage>
   /// pause is explained rather than mysterious.
   String? _busyNote;
 
-  // One controller drives the whole staggered entrance (icon → title →
-  // features → CTA). Cheap: implicit per-frame work is just opacity/translate.
-  late final AnimationController _intro;
-
   @override
   void initState() {
     super.initState();
@@ -96,9 +101,6 @@ class _LoginGatePageState extends ConsumerState<LoginGatePage>
     _gateStatus = widget.initialStatus;
     _gateIdentity = widget.initialIdentity;
     _canSwitchAccount = widget.initialStatus != null;
-    _intro = AnimationController(
-        vsync: this, duration: const Duration(milliseconds: 1100))
-      ..forward();
     WidgetsBinding.instance.addObserver(this);
     // Someone told to wait may have been approved since. Check without being
     // asked, so being let in costs them nothing.
@@ -122,7 +124,6 @@ class _LoginGatePageState extends ConsumerState<LoginGatePage>
   void dispose() {
     _inviteCtrl.dispose();
     WidgetsBinding.instance.removeObserver(this);
-    _intro.dispose();
     super.dispose();
   }
 
@@ -280,6 +281,9 @@ class _LoginGatePageState extends ConsumerState<LoginGatePage>
     if (hasOnboarded && !(prefs.getBool('has_onboarded') ?? false)) {
       await prefs.setBool('has_onboarded', true);
     }
+    // Into the app: the feed is built now if nothing else has started it (see
+    // HomeNotifier.ensureLoaded). Onboarding builds its own.
+    if (hasOnboarded) unawaited(ref.read(homeProvider.notifier).ensureLoaded());
 
     // "No local data" isn't the same as "new user". If the restore failed because the
     // service couldn't be reached, running onboarding would write a fresh profile over
@@ -309,49 +313,199 @@ class _LoginGatePageState extends ConsumerState<LoginGatePage>
     ));
   }
 
-  /// Fade + gentle rise, staggered across the intro timeline.
-  Widget _entrance({required double from, required double to, required Widget child}) {
-    final curved = CurvedAnimation(
-        parent: _intro, curve: Interval(from, to, curve: Curves.easeOutCubic));
-    return AnimatedBuilder(
-      animation: curved,
-      builder: (context, c) => Opacity(
-        opacity: curved.value,
-        child: Transform.translate(offset: Offset(0, 18 * (1 - curved.value)), child: c),
+  Widget _column(BuildContext context, Widget page) =>
+      DesktopShell.phoneColumn(page);
+
+  /// Auvy's mark: the app icon as a rounded tile, [size] across.
+  Widget _mark(double size) => ClipRRect(
+        borderRadius: BorderRadius.circular(size * 0.24),
+        child: Image.asset('assets/icons/app_icon.webp',
+            width: size, height: size, fit: BoxFit.cover, filterQuality: FilterQuality.high),
+      );
+
+  /// The hero: the mark on its badge, with what Auvy plays (songs, podcasts,
+  /// radio) on three small shapes around it. Sizes and offsets are for a
+  /// 300 px stage and scale with [size].
+  Widget _stage(SetupColors colors, double size) {
+    final k = size / 300;
+    Widget badge(int index, ExpressiveShape shape, IconData icon, double across, Offset at) =>
+        Transform.translate(
+          offset: at * k,
+          child: SetupPopIn(
+            index: index,
+            child: SetupBadge(shape: shape, icon: icon, size: across * k),
+          ),
+        );
+    return SizedBox.square(
+      dimension: size,
+      child: Stack(
+        alignment: Alignment.center,
+        clipBehavior: Clip.none,
+        children: [
+          SetupHero(
+            step: SetupStep.welcome,
+            size: SetupHero.large * k,
+            colors: colors,
+            mark: _mark(SetupHero.large * k * 0.46),
+          ),
+          badge(1, ExpressiveShape.cookie6, Icons.music_note_outlined, 64, const Offset(-112, -96)),
+          badge(2, ExpressiveShape.clover4, Icons.podcasts_rounded, 56, const Offset(116, -104)),
+          badge(3, ExpressiveShape.circle, Icons.radio_outlined, 60, const Offset(118, 96)),
+        ],
       ),
-      child: child,
     );
   }
 
-  Widget _featureRow(Color themeColor, IconData icon, String title, String detail) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 10),
-      child: Row(
+  /// The small mark and the name, above the headline.
+  Widget _brand(SetupColors colors) => Row(
+        mainAxisSize: MainAxisSize.min,
         children: [
-          Container(
-            width: 44,
-            height: 44,
-            decoration: BoxDecoration(
-              color: themeColor.withOpacity(0.14),
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(color: themeColor.withOpacity(0.18)),
-            ),
-            child: Icon(icon, color: themeColor, size: 21),
+          _mark(26),
+          const SizedBox(width: 8),
+          Text('Auvy',
+              style: TextStyle(
+                  color: colors.primary,
+                  fontSize: AuvyTokens.fontLg,
+                  fontWeight: FontWeight.w600)),
+        ],
+      );
+
+  /// A quiet line with a glyph: the small print under the button, or a
+  /// warning above it.
+  Widget _line(IconData icon, String text, {Color color = AuvyTokens.textMuted}) => Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(top: 1),
+            child: Icon(icon, size: 15, color: color),
           ),
-          const SizedBox(width: 16),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(text,
+                style: TextStyle(color: color, fontSize: AuvyTokens.fontXs, height: 1.4)),
+          ),
+        ],
+      );
+
+  /// The Worker's answer about this account, on a card above the button. The
+  /// account signed in fine and was then refused, so it never reads as a
+  /// failed sign-in (that would send someone waiting on approval into a retry
+  /// loop that cannot succeed).
+  Widget _verdict() {
+    final status = _gateStatus;
+    final (IconData icon, String message) = switch (status) {
+      'pending' => (
+          Icons.hourglass_top_rounded,
+          'This account needs to be approved before Auvy can be used.'
+        ),
+      'device_revoked' => (
+          Icons.devices_other_rounded,
+          'This device was signed out from another device.'
+        ),
+      'invite_required' => (
+          Icons.key_rounded,
+          'Auvy is invite-only. Enter the code you were given, then sign in again.'
+        ),
+      'blocked' => (Icons.block_rounded, 'Access for this account has been removed.'),
+      'closed' => (
+          Icons.do_not_disturb_on_outlined,
+          'Auvy is not accepting new accounts right now.'
+        ),
+      'unavailable' => (Icons.cloud_off_rounded, "Couldn't reach the approval service."),
+      'throttled' => (
+          Icons.schedule_rounded,
+          'Too many sign-ins for this account today. Try again tomorrow.'
+        ),
+      'capacity' => (Icons.schedule_rounded, 'Auvy is at capacity today. Try again tomorrow.'),
+      _ => (Icons.info_outline_rounded, 'This account cannot use Auvy at the moment.'),
+    };
+    const detail = TextStyle(color: AuvyTokens.textSecondary, fontSize: AuvyTokens.fontXs, height: 1.45);
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(16),
+      decoration: AuvyTokens.card(radius: 20),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(icon, size: 20, color: AuvyTokens.textPrimary),
+          const SizedBox(width: 12),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text(title,
+                Text(message,
                     style: const TextStyle(
-                        color: Colors.white, fontSize: 15, fontWeight: FontWeight.w700)),
-                const SizedBox(height: 2),
-                Text(detail,
-                    style: TextStyle(
-                        color: Colors.white.withOpacity(0.72),
-                        fontSize: 12.5,
-                        height: 1.35)),
+                        color: AuvyTokens.textPrimary,
+                        fontSize: AuvyTokens.fontMd,
+                        fontWeight: FontWeight.w600,
+                        height: 1.4)),
+                // The raw reason, for the unreachable case: the only channel
+                // that tells a refusal from an outage on the screen itself.
+                if (status == 'unavailable' && _gateDetail != null) ...[
+                  const SizedBox(height: 6),
+                  Text(_gateDetail!,
+                      style: TextStyle(
+                          color: Colors.orange.withValues(alpha: 0.85),
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600)),
+                ],
+                if (_gateIdentity != null) ...[
+                  const SizedBox(height: 8),
+                  Text(_gateIdentity!,
+                      style: const TextStyle(
+                          color: AuvyTokens.textPrimary,
+                          fontSize: AuvyTokens.fontSm,
+                          fontWeight: FontWeight.w600)),
+                ],
+                if (status == 'pending') ...[
+                  const SizedBox(height: 8),
+                  const Text(
+                      'Send that address to whoever gave you Auvy. '
+                      'Once approved, just reopen Auvy — you are let '
+                      'straight in, with no need to sign in again.',
+                      style: detail),
+                ],
+                // The code is typed here, not on a screen of its own: the
+                // person is already looking at the refusal that asked for it.
+                if (status == 'invite_required') ...[
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: _inviteCtrl,
+                    autocorrect: false,
+                    textCapitalization: TextCapitalization.characters,
+                    textAlign: TextAlign.center,
+                    // The last field on this screen: the action key submits
+                    // rather than hunting for a button.
+                    textInputAction: TextInputAction.done,
+                    style: const TextStyle(
+                        color: AuvyTokens.textPrimary,
+                        fontSize: 15,
+                        letterSpacing: 2,
+                        fontWeight: FontWeight.w600),
+                    decoration: InputDecoration(
+                      hintText: 'XXXX-XXXX-XXXX',
+                      // The hint shows the code's shape (its only clue to
+                      // length), so it has to meet 4.5:1 contrast.
+                      hintStyle:
+                          TextStyle(color: Colors.white.withValues(alpha: 0.6), letterSpacing: 2),
+                      filled: true,
+                      fillColor: AuvyTokens.raised,
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(14),
+                        borderSide: BorderSide.none,
+                      ),
+                    ),
+                    onChanged: (v) {
+                      // Carried to the next sign-in attempt. Uppercased
+                      // because the code alphabet is, and a lowercase paste
+                      // should not read as a wrong code.
+                      AccountNotifier.pendingInviteCode =
+                          v.trim().isEmpty ? null : v.trim().toUpperCase();
+                    },
+                  ),
+                  const SizedBox(height: 8),
+                  const Text('Enter the code, then sign in again.', style: detail),
+                ],
               ],
             ),
           ),
@@ -360,456 +514,238 @@ class _LoginGatePageState extends ConsumerState<LoginGatePage>
     );
   }
 
-  @override
-  Widget build(BuildContext context) {
-    final themeColor = ref.watch(themeProvider);
+  /// Everything about signing in: what it ran into (if anything), the
+  /// button, and the small print.
+  Widget _signIn(SetupColors colors) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (_failed)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 14),
+            child: _line(Icons.error_outline_rounded,
+                _failureNote ?? "Sign-in didn't complete. Give it another try.",
+                color: Colors.orange.withValues(alpha: 0.95)),
+          ),
+        if (_gateStatus != null && _recheckingVerdict)
+          const Padding(
+            padding: EdgeInsets.only(bottom: 14),
+            child: Row(
+              children: [
+                SizedBox.square(
+                  dimension: 14,
+                  child: CircularProgressIndicator(strokeWidth: 2, color: AuvyTokens.textPrimary),
+                ),
+                SizedBox(width: 10),
+                Text('Checking your account…',
+                    style: TextStyle(
+                        color: AuvyTokens.textPrimary,
+                        fontSize: AuvyTokens.fontMd,
+                        fontWeight: FontWeight.w600)),
+              ],
+            ),
+          ),
+        if (_gateStatus != null && !_recheckingVerdict)
+          Padding(padding: const EdgeInsets.only(bottom: 14), child: _verdict()),
+        if (_busyNote != null)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 14),
+            child: Text(_busyNote!,
+                style: const TextStyle(
+                    color: AuvyTokens.textSecondary,
+                    fontSize: AuvyTokens.fontSm,
+                    fontWeight: FontWeight.w600)),
+          ),
+        SetupActionButton(
+          colors: colors,
+          busy: _busy,
+          label: _gateStatus == 'device_revoked'
+              ? 'Sign in again'
+              : (_canSwitchAccount ? 'Try a different account' : 'Continue with YouTube'),
+          leading: _gateStatus == 'device_revoked'
+              ? Icons.login_rounded
+              : (_canSwitchAccount ? Icons.switch_account_rounded : null),
+          trailing: _gateStatus == 'device_revoked' || _canSwitchAccount
+              ? null
+              : Icons.arrow_forward_rounded,
+          onPressed: () async {
+            // Clearing here, not on the verdict, keeps a pending session
+            // alive while still giving the chooser back on request: the
+            // sign-in window skips it whenever a live Google session sits in
+            // its cookie jar.
+            if (_canSwitchAccount || _gateStatus == 'device_revoked') {
+              await SessionCookieManager().clearCookies();
+              await ref.read(accountProvider.notifier).resetDeviceSession();
+            }
+            await _startLogin();
+          },
+        ),
+        const SizedBox(height: 18),
+        _line(
+            Icons.lock_outline_rounded,
+            'Auvy never sees your password. Signing in registers '
+            'this account and ${DesktopPlatform.isComputer ? 'computer' : 'phone'} '
+            'with Auvy for approval.'),
+        const SizedBox(height: 10),
+        // Use-at-your-own-risk notice, on this screen because this is where a
+        // person hands over an account. Auvy uses interfaces the service
+        // doesn't publish for third-party apps, and any consequence falls on
+        // the signed-in account, so people should know before signing in.
+        // Deliberately generic about the mechanism. Quiet text beside the
+        // privacy line, not a blocking consent dialog.
+        _line(
+            Icons.info_outline_rounded,
+            'Use at your own risk. Auvy is an independent, '
+            'unofficial app and is not affiliated with any '
+            'music service. It reaches them through interfaces '
+            'not intended for third-party apps, which may stop '
+            'working or affect the account you sign in with.'),
+        // What is sent and kept, readable before anything is: the same
+        // statement as Settings → Privacy → Terms & data.
+        Align(
+          alignment: Alignment.centerLeft,
+          child: TextButton(
+            onPressed: () {
+              HapticService.selection();
+              Navigator.of(context)
+                  .push(MaterialPageRoute(builder: (_) => const TermsPage()));
+            },
+            style: TextButton.styleFrom(
+              padding: const EdgeInsets.only(left: 23, right: 8),
+              foregroundColor: AuvyTokens.textSecondary,
+            ),
+            child: const Text('What Auvy sends and keeps',
+                style: TextStyle(
+                    fontSize: AuvyTokens.fontXs,
+                    fontWeight: FontWeight.w600,
+                    decoration: TextDecoration.underline,
+                    decorationColor: AuvyTokens.textMuted)),
+          ),
+        ),
+      ],
+    );
+  }
 
+
+  /// The computer's sign-in: the artwork large in the left half of the
+  /// window, and Auvy, the welcome and signing in, vertically centred in a
+  /// reading-width column on the right, as a desktop app's first screen is.
+  Widget _computerLayout(SetupColors colors, Widget copy) {
     return DynamicBackground(
       child: Scaffold(
         backgroundColor: Colors.transparent,
         body: Stack(
           children: [
-            // Soft ambient glow behind the hero — pure gradient, no blur cost.
-            Positioned(
-              top: -120,
-              left: -80,
-              right: -80,
-              height: 420,
-              child: IgnorePointer(
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    gradient: RadialGradient(
-                      colors: [themeColor.withOpacity(0.22), Colors.transparent],
-                    ),
-                  ),
-                ),
-              ),
-            ),
+            Positioned.fill(child: SetupBackdrop(step: SetupStep.welcome)),
             SafeArea(
-              child: LayoutBuilder(
-                builder: (context, viewport) {
-                  // Proportional so the hero still sits low on a tall screen,
-                  // clamped so it cannot eat the page on a short one.
-                  final topGap =
-                      (viewport.maxHeight * 0.055).clamp(14.0, 58.0);
-                  final midGap =
-                      (viewport.maxHeight * 0.05).clamp(14.0, 52.0);
-                  return SingleChildScrollView(
-                    padding: EdgeInsets.only(
-                      left: 28,
-                      right: 28,
-                      top: topGap,
-                      // Room under the notice so it doesn't look cut off.
-                      bottom: 34,
-                    ),
-                    child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-
-                    // Brand mark
-                    _entrance(
-                      from: 0.0,
-                      to: 0.45,
-                      child: Row(
-                        children: [
-                          Container(
-                            width: 64,
-                            height: 64,
-                            decoration: BoxDecoration(
-                              borderRadius: BorderRadius.circular(18),
-                              boxShadow: [
-                                BoxShadow(
-                                    color: themeColor.withOpacity(0.35),
-                                    blurRadius: 34,
-                                    spreadRadius: 1),
-                                BoxShadow(
-                                    color: Colors.black.withOpacity(0.5),
-                                    blurRadius: 18,
-                                    offset: const Offset(0, 8)),
-                              ],
-                            ),
-                            child: ClipRRect(
-                              borderRadius: BorderRadius.circular(18),
-                              child: Image.asset('assets/icons/app_icon.webp',
-                                  fit: BoxFit.cover, filterQuality: FilterQuality.high),
-                            ),
-                          ),
-                        ],
+              child: Row(
+                children: [
+                  Expanded(
+                    flex: 11,
+                    child: LayoutBuilder(
+                      builder: (context, box) => Center(
+                        child: _stage(colors,
+                            math.min(box.maxWidth * 0.72, box.maxHeight * 0.62).clamp(240.0, 440.0)),
                       ),
                     ),
-                    const SizedBox(height: 26),
-
-                    // Headline
-                    _entrance(
-                      from: 0.1,
-                      to: 0.55,
-                      child: const Text(
-                        'Millions of songs.\nZero interruptions.',
-                        style: TextStyle(
-                          color: Colors.white,
-                          fontSize: 34,
-                          fontWeight: FontWeight.w900,
-                          height: 1.12,
-                          letterSpacing: -1.0,
+                  ),
+                  Expanded(
+                    flex: 10,
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 460),
+                        child: SingleChildScrollView(
+                          padding: const EdgeInsets.fromLTRB(8, 40, 48, 40),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              _brand(colors),
+                              const SizedBox(height: 14),
+                              copy,
+                              const SizedBox(height: 32),
+                              _signIn(colors),
+                            ],
+                          ),
                         ),
                       ),
                     ),
-                    const SizedBox(height: 12),
-                    _entrance(
-                      from: 0.18,
-                      to: 0.62,
-                      child: Text(
-                        'Welcome to Auvy — your music, podcasts and radio, beautifully in one place.',
-                        style: TextStyle(
-                            color: Colors.white.withOpacity(0.78),
-                            fontSize: 15,
-                            height: 1.45,
-                            fontWeight: FontWeight.w500),
-                      ),
-                    ),
-                    const SizedBox(height: 34),
-
-                    // Feature highlights
-                    _entrance(
-                      from: 0.3,
-                      to: 0.75,
-                      child: _featureRow(themeColor, Icons.graphic_eq_rounded,
-                          'Full-quality streaming', 'Smooth, ad-free playback powered by your YouTube account.'),
-                    ),
-                    _entrance(
-                      from: 0.38,
-                      to: 0.83,
-                      child: _featureRow(themeColor, Icons.lyrics_rounded,
-                          'Live synced lyrics', 'Word-for-word lyrics that follow every track as it plays.'),
-                    ),
-                    _entrance(
-                      from: 0.46,
-                      to: 0.9,
-                      child: _featureRow(themeColor, Icons.download_rounded,
-                          'Made yours, offline', 'Download songs, albums and playlists — listen anywhere.'),
-                    ),
-
-                    SizedBox(height: midGap),
-
-                    // Cta
-                    _entrance(
-                      from: 0.55,
-                      to: 1.0,
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.center,
-                        children: [
-                          if (_failed)
-                            Padding(
-                              padding: const EdgeInsets.only(bottom: 12),
-                              child: Text(
-                                _failureNote ??
-                                    "Sign-in didn't complete. Give it another try.",
-                                textAlign: TextAlign.center,
-                                style: TextStyle(
-                                    color: Colors.orange.withOpacity(0.9),
-                                    fontSize: 12.5,
-                                    fontWeight: FontWeight.w600),
-                              ),
-                            ),
-                          // The account signed in FINE and was then refused. Kept
-                          // visually distinct from _failed above, because telling
-                          // someone "sign-in didn't complete" when it did — and
-                          // they're simply waiting on approval — sends them into a
-                          // retry loop that can never succeed.
-                          if (_gateStatus != null && _recheckingVerdict)
-                            Padding(
-                              padding: const EdgeInsets.only(bottom: 14),
-                              child: Row(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                children: [
-                                  const SizedBox(
-                                    width: 14,
-                                    height: 14,
-                                    child: CircularProgressIndicator(
-                                        strokeWidth: 2, color: Colors.white),
-                                  ),
-                                  const SizedBox(width: 10),
-                                  Text(
-                                    'Checking your account…',
-                                    style: TextStyle(
-                                        color: Colors.white.withOpacity(0.9),
-                                        fontSize: 14,
-                                        fontWeight: FontWeight.w700),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          if (_gateStatus != null && !_recheckingVerdict)
-                            Padding(
-                              padding: const EdgeInsets.only(bottom: 14),
-                              child: Column(
-                                children: [
-                                  Text(
-                                    switch (_gateStatus) {
-                                      'pending' => 'This account needs to be approved before Auvy can be used.',
-                                      'device_revoked' =>
-                                        'This device was signed out from another device.',
-                                      'invite_required' =>
-                                        'Auvy is invite-only. Enter the code you were given, then sign in again.',
-                                      'blocked' => 'Access for this account has been removed.',
-                                      'closed' => 'Auvy is not accepting new accounts right now.',
-                                      'unavailable' => "Couldn't reach the approval service.",
-                                      'throttled' => 'Too many sign-ins for this account today. Try again tomorrow.',
-                                      'capacity' => "Auvy is at capacity today. Try again tomorrow.",
-                                      _ => 'This account cannot use Auvy at the moment.',
-                                    },
-                                    textAlign: TextAlign.center,
-                                    style: const TextStyle(
-                                        color: Colors.white,
-                                        fontSize: 14,
-                                        fontWeight: FontWeight.w700,
-                                        height: 1.4),
-                                  ),
-                                  // The raw reason, for the unreachable case. Ugly
-                                  // on purpose — it is the only channel that
-                                  // survives a release build.
-                                  if (_gateStatus == 'unavailable' &&
-                                      _gateDetail != null) ...[
-                                    const SizedBox(height: 6),
-                                    Text(
-                                      _gateDetail!,
-                                      textAlign: TextAlign.center,
-                                      style: TextStyle(
-                                          color: Colors.orange.withOpacity(0.75),
-                                          fontSize: 11,
-                                          fontWeight: FontWeight.w600),
-                                    ),
-                                  ],
-                                  if (_gateIdentity != null) ...[
-                                    const SizedBox(height: 8),
-                                    Text(
-                                      _gateIdentity!,
-                                      textAlign: TextAlign.center,
-                                      style: TextStyle(
-                                          color: Colors.white.withOpacity(0.66),
-                                          fontSize: 12,
-                                          fontWeight: FontWeight.w600),
-                                    ),
-                                  ],
-                                  if (_gateStatus == 'pending') ...[
-                                    const SizedBox(height: 8),
-                                    Text(
-                                      'Send that address to whoever gave you Auvy. '
-                                      'Once approved, just reopen Auvy — you are let '
-                                      'straight in, with no need to sign in again.',
-                                      textAlign: TextAlign.center,
-                                      style: TextStyle(
-                                          color: Colors.white.withOpacity(0.66),
-                                          fontSize: 11.5,
-                                          height: 1.45),
-                                    ),
-                                  ],
-                                  // The code is typed HERE, not on a screen of
-                                  // its own: the person is already looking at
-                                  // the refusal that asked for it, and a second
-                                  // screen would separate the question from the
-                                  // answer.
-                                  if (_gateStatus == 'invite_required') ...[
-                                    const SizedBox(height: 12),
-                                    TextField(
-                                      controller: _inviteCtrl,
-                                      autocorrect: false,
-                                      textCapitalization:
-                                          TextCapitalization.characters,
-                                      textAlign: TextAlign.center,
-                                      // The last field on this screen: the
-                                      // action key submits rather than hunting
-                                      // for a button.
-                                      textInputAction: TextInputAction.done,
-                                      style: const TextStyle(
-                                          color: Colors.white,
-                                          fontSize: 15,
-                                          letterSpacing: 2,
-                                          fontWeight: FontWeight.w700),
-                                      decoration: InputDecoration(
-                                        hintText: 'XXXX-XXXX-XXXX',
-                                        // 0.6 opacity: the hint shows the code's shape (its only clue to length), so
-                                        // it carries information and has to meet 4.5:1 contrast.
-                                        hintStyle: TextStyle(
-                                            color: Colors.white.withOpacity(0.6),
-                                            letterSpacing: 2),
-                                        filled: true,
-                                        fillColor: Colors.white.withOpacity(0.06),
-                                        border: OutlineInputBorder(
-                                          borderRadius: BorderRadius.circular(12),
-                                          borderSide: BorderSide.none,
-                                        ),
-                                      ),
-                                      onChanged: (v) {
-                                        // Carried to the NEXT sign-in attempt.
-                                        // Uppercased because the code alphabet
-                                        // is, and a lowercase paste should not
-                                        // read as a wrong code.
-                                        AccountNotifier.pendingInviteCode =
-                                            v.trim().isEmpty
-                                                ? null
-                                                : v.trim().toUpperCase();
-                                      },
-                                    ),
-                                    const SizedBox(height: 8),
-                                    Text(
-                                      'Enter the code, then sign in again.',
-                                      textAlign: TextAlign.center,
-                                      style: TextStyle(
-                                          color: Colors.white.withOpacity(0.66),
-                                          fontSize: 11.5,
-                                          height: 1.45),
-                                    ),
-                                  ],
-                                ],
-                              ),
-                            ),
-                          if (_busyNote != null) ...[
-                            Padding(
-                              padding: const EdgeInsets.only(bottom: 14),
-                              child: Text(
-                                _busyNote!,
-                                textAlign: TextAlign.center,
-                                style: TextStyle(
-                                    color: Colors.white.withOpacity(0.72),
-                                    fontSize: 12.5,
-                                    fontWeight: FontWeight.w600),
-                              ),
-                            ),
-                          ],
-                          SizedBox(
-                            width: double.infinity,
-                            height: 56,
-                            child: ElevatedButton(
-                              style: ElevatedButton.styleFrom(
-                                backgroundColor: Colors.white,
-                                foregroundColor: Colors.black,
-                                elevation: 10,
-                                shadowColor: Colors.white.withOpacity(0.25),
-                                shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(28)),
-                              ),
-                              onPressed: _busy
-                                  ? null
-                                  : () async {
-                                      // Clearing HERE, not on the verdict, keeps a
-                                      // pending session alive while still giving the
-                                      // chooser back on request — LoginActivity
-                                      // skips it whenever a live Google session sits
-                                      // in the WebView jar.
-                                      if (_canSwitchAccount ||
-                                          _gateStatus == 'device_revoked') {
-                                        await SessionCookieManager().clearCookies();
-                                        await ref
-                                            .read(accountProvider.notifier)
-                                            .resetDeviceSession();
-                                      }
-                                      await _startLogin();
-                                    },
-                              child: _busy
-                                  ? const SizedBox(
-                                      width: 22,
-                                      height: 22,
-                                      child: CircularProgressIndicator(
-                                          strokeWidth: 2.4, color: Colors.black54),
-                                    )
-                                  : Row(
-                                      mainAxisAlignment: MainAxisAlignment.center,
-                                      children: [
-                                        Icon(
-                                            _gateStatus == 'device_revoked'
-                                                ? Icons.login_rounded
-                                                : (_canSwitchAccount
-                                                    ? Icons.switch_account_rounded
-                                                    : Icons.play_circle_fill_rounded),
-                                            size: 22),
-                                        const SizedBox(width: 10),
-                                        Text(
-                                            _gateStatus == 'device_revoked'
-                                                ? 'Sign in again'
-                                                : (_canSwitchAccount
-                                                    ? 'Try a different account'
-                                                    : 'Continue with YouTube'),
-                                            style: const TextStyle(
-                                                fontSize: 16,
-                                                fontWeight: FontWeight.w800)),
-                                      ],
-                                    ),
-                            ),
-                          ),
-                          const SizedBox(height: 14),
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
-                              Icon(Icons.lock_rounded,
-                                  size: 13, color: Colors.white.withOpacity(0.4)),
-                              const SizedBox(width: 6),
-                              Flexible(
-                                child: Text(
-                                  'Auvy never sees your password. Signing in registers '
-                                  'this account and phone with Auvy for approval.',
-                                  textAlign: TextAlign.center,
-                                  style: TextStyle(
-                                      color: Colors.white.withOpacity(0.66),
-                                      fontSize: 11.5,
-                                      height: 1.3),
-                                ),
-                              ),
-                            ],
-                          ),
-                          // What is sent and kept, readable before anything is: the
-                          // same statement as Settings → Privacy → Terms & data.
-                          TextButton(
-                            onPressed: () {
-                              HapticService.selection();
-                              Navigator.of(context).push(
-                                  MaterialPageRoute(builder: (_) => const TermsPage()));
-                            },
-                            child: Text('What Auvy sends and keeps',
-                                style: TextStyle(
-                                    color: Colors.white.withOpacity(0.8),
-                                    fontSize: 11.5,
-                                    decoration: TextDecoration.underline,
-                                    decorationColor: Colors.white.withOpacity(0.5))),
-                          ),
-                          const SizedBox(height: 4),
-                          // Use-at-your-own-risk notice, on this screen because this is where a person hands
-                          // over an account. Auvy uses interfaces the service doesn't publish for
-                          // third-party apps, and any consequence falls on the signed-in account, so people
-                          // should know before signing in. Deliberately generic about the mechanism. Shown
-                          // as quiet text alongside the privacy line, not as a blocking consent dialog.
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
-                              Icon(Icons.info_outline_rounded,
-                                  size: 13, color: Colors.white.withOpacity(0.32)),
-                              const SizedBox(width: 6),
-                              Flexible(
-                                child: Text(
-                                  'Use at your own risk. Auvy is an independent, '
-                                  'unofficial app and is not affiliated with any '
-                                  'music service. It reaches them through interfaces '
-                                  'not intended for third-party apps, which may stop '
-                                  'working or affect the account you sign in with.',
-                                  textAlign: TextAlign.center,
-                                  style: TextStyle(
-                                      color: Colors.white.withOpacity(0.66),
-                                      fontSize: 10.5,
-                                      height: 1.4),
-                                ),
-                              ),
-                            ],
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                    ),
-                  );
-                },
+                  ),
+                ],
               ),
             ),
           ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = SetupColors(ref.watch(themeProvider));
+    // The computer layout says plainly what Auvy is; the phones keep their
+    // headline.
+    final copy = SetupCopy(
+      display: true,
+      title: 'Millions of songs.\nZero interruptions.',
+      subtitle: 'Welcome to Auvy — your music, podcasts and radio, beautifully in one place.',
+    );
+
+    // A computer window: the artwork and the words side by side
+    // (_computerLayout). The phones, and a narrow computer window (a
+    // phone-width column centred in it, DesktopShell.phoneColumn), stack them.
+    if (DesktopShell.computer(context)) return _computerLayout(colors, copy);
+    return DynamicBackground(
+      child: _column(
+        context,
+        Scaffold(
+          backgroundColor: Colors.transparent,
+          body: Stack(
+            children: [
+              Positioned.fill(child: SetupBackdrop(step: SetupStep.welcome)),
+              SafeArea(
+                child: LayoutBuilder(
+                        builder: (context, viewport) {
+                          final stage = (viewport.maxHeight * 0.36).clamp(180.0, 300.0);
+                          // A tall screen (a tablet): the artwork and the words
+                          // together in the middle, not at the two ends with
+                          // the screen's height between them.
+                          final tall = viewport.maxHeight > 960;
+                          return SingleChildScrollView(
+                            child: ConstrainedBox(
+                              constraints: BoxConstraints(minHeight: viewport.maxHeight),
+                              child: Padding(
+                                padding: const EdgeInsets.fromLTRB(24, 20, 24, 12),
+                                child: Column(
+                                  mainAxisAlignment:
+                                      tall ? MainAxisAlignment.center : MainAxisAlignment.spaceBetween,
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Center(child: _stage(colors, stage)),
+                                    Column(
+                                      crossAxisAlignment: CrossAxisAlignment.start,
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        const SizedBox(height: 24),
+                                        _brand(colors),
+                                        const SizedBox(height: 10),
+                                        copy,
+                                        const SizedBox(height: 24),
+                                        _signIn(colors),
+                                      ],
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+              ),
+            ],
+          ),
         ),
       ),
     );

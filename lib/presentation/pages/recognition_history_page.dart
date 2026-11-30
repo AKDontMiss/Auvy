@@ -1,33 +1,33 @@
-import 'package:auvy/services/listening_policy.dart';
-import 'package:auvy/presentation/widgets/dynamic_background.dart';
-import 'package:auvy/presentation/widgets/content_menus.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import 'package:auvy/data/dummy_data.dart';
+import 'package:auvy/presentation/theme/accent_tones.dart';
 import 'package:auvy/presentation/widgets/animated_toast.dart';
 import 'package:auvy/presentation/widgets/auvy_image.dart';
+import 'package:auvy/presentation/widgets/content_menus.dart';
+import 'package:auvy/presentation/widgets/dynamic_background.dart';
+import 'package:auvy/presentation/widgets/flow_menu.dart';
+import 'package:auvy/presentation/widgets/hold_to_open.dart';
+import 'package:auvy/presentation/widgets/settings_kit.dart';
 import 'package:auvy/providers/player_provider.dart';
 import 'package:auvy/providers/search_provider.dart';
 import 'package:auvy/providers/theme_provider.dart';
 import 'package:auvy/services/haptic_service.dart';
 import 'package:auvy/services/recognition_history.dart';
-import 'package:auvy/presentation/widgets/hold_to_open.dart';
 
-/// Everything Auvy has identified, newest first.
-///
-/// Recognition without a log is a feature you can only use in the moment — the
-/// song you identified in a shop is gone as soon as the sheet closes. This is the
-/// other half of it.
+/// Everything Auvy has identified, newest first, under day headers (Flow's
+/// lists). Recognition without a log is a feature you can only use in the
+/// moment: the song identified in a shop is gone once the sheet closes. This
+/// is the other half of it.
 class RecognitionHistoryPage extends ConsumerStatefulWidget {
   const RecognitionHistoryPage({super.key});
 
   @override
-  ConsumerState<RecognitionHistoryPage> createState() =>
-      _RecognitionHistoryPageState();
+  ConsumerState<RecognitionHistoryPage> createState() => _RecognitionHistoryPageState();
 }
 
-class _RecognitionHistoryPageState
-    extends ConsumerState<RecognitionHistoryPage> {
+class _RecognitionHistoryPageState extends ConsumerState<RecognitionHistoryPage> {
   List<RecognitionEntry>? _entries;
   String? _resolving;
 
@@ -42,302 +42,280 @@ class _RecognitionHistoryPageState
     if (mounted) setState(() => _entries = e);
   }
 
-  /// Recognition results only carry a title and artist, so playback resolves the
-  /// track on YouTube Music first — the same path the recognition sheet uses.
+  /// A recognition carries only a title and artist (no YouTube id), so the
+  /// song is found by search: the result whose title and artist match what
+  /// was heard, not simply the first (often a cover, a remix or a video).
+  Future<Song?> _find(RecognitionEntry e) async {
+    final songs = await ref.read(searchServiceProvider).search('${e.title} ${e.artist}'.trim(), 'track');
+    if (songs.isEmpty) return null;
+    String norm(String s) => s
+        .toLowerCase()
+        .replaceAll(RegExp(r'\(.*?\)|\[.*?\]'), ' ')
+        .replaceAll(RegExp(r'[^a-z0-9 ]'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    final title = norm(e.title);
+    final artist = norm(e.artist);
+    bool titleMatches(Song s) {
+      final t = norm(s.title);
+      return t == title || t.startsWith(title) || title.startsWith(t);
+    }
+
+    bool artistMatches(Song s) {
+      if (artist.isEmpty) return true;
+      final a = norm(s.artist);
+      return a.contains(artist) || artist.contains(a) ||
+          ContentMenus.splitArtists(s.artist).any((n) => artist.contains(norm(n)));
+    }
+
+    return songs.where((s) => titleMatches(s) && artistMatches(s)).firstOrNull ??
+        songs.where(titleMatches).firstOrNull ??
+        songs.first;
+  }
 
   Future<void> _play(RecognitionEntry e) async {
     if (_resolving != null) return;
     HapticService.selection();
-    final theme = ref.read(themeProvider);
-
-
-    setState(() => _resolving = e.title);
+    setState(() => _resolving = '${e.title}|${e.at.millisecondsSinceEpoch}');
     try {
-      final songs = await ref
-          .read(searchServiceProvider)
-          .search('${e.title} ${e.artist}'.trim(), 'track');
+      final song = await _find(e);
       if (!mounted) return;
-      if (songs.isNotEmpty) {
-        ref
-            .read(playerProvider.notifier)
-            .playSong(songs.first, source: 'Recognition history');
-        Navigator.of(context).maybePop();
+      if (song == null) {
+        AnimatedToast.message("Couldn't find this song");
         return;
       }
-      AnimatedToast.show(context,
-          text: "Couldn't find this track on Auvy.",
-          icon: Icons.search_off_rounded,
-          color: theme);
+      ref.read(playerProvider.notifier).playSong(song, source: 'Recognition history');
     } catch (_) {
-      if (!mounted) return;
-      AnimatedToast.show(context,
-          text: 'Something went wrong. Try again.',
-          icon: Icons.error_outline_rounded,
-          color: Colors.orange);
+      if (mounted) AnimatedToast.message('Something went wrong. Try again.');
     } finally {
       if (mounted) setState(() => _resolving = null);
     }
   }
 
-  Future<void> _clear() async {
-    final theme = ref.read(themeProvider);
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        // Surface/shape/typography come from ThemeData.dialogTheme. See main.dart.
-        title: const Text('Clear recognition history?',
-            style: TextStyle(color: Colors.white, fontSize: 17)),
-        content: Text('This removes every song Auvy has identified.',
-            style: TextStyle(
-                color: Colors.white.withOpacity(0.78), fontSize: 13.5)),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel',
-                style: TextStyle(color: Colors.white54)),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: Text('Clear',
-                style:
-                    TextStyle(color: theme, fontWeight: FontWeight.w800)),
-          ),
-        ],
-      ),
-    );
-    if (ok != true) return;
-    await RecognitionHistory.clear();
-    await _load();
+  Future<void> _openMenu(RecognitionEntry e) async {
+    if (_resolving != null) return;
+    HapticService.medium();
+    setState(() => _resolving = '${e.title}|${e.at.millisecondsSinceEpoch}');
+    try {
+      final song = await _find(e);
+      if (!mounted) return;
+      if (song == null) {
+        AnimatedToast.message("Couldn't find this song");
+        return;
+      }
+      ContentMenus.showSongMenu(context, song, ref);
+    } catch (_) {
+      if (mounted) AnimatedToast.message("Couldn't find this song");
+    } finally {
+      if (mounted) setState(() => _resolving = null);
+    }
   }
 
-  static String _when(DateTime at) {
+  Future<void> _showPageMenu() async {
+    HapticService.selection();
+    final picked = await showFlowMenu<String>(context, builder: (sheet) {
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const FlowMenuHeader(title: 'Recognised songs', subtitle: 'What Auvy heard around you'),
+          FlowMenuGroup(rows: [
+            FlowMenuRow(
+              icon: Icons.delete_outline_rounded,
+              title: 'Clear all',
+              supporting: 'Removes every song Auvy has identified',
+              destructive: true,
+              onTap: () => Navigator.pop(sheet, 'clear'),
+            ),
+          ]),
+        ],
+      );
+    });
+    if (picked != 'clear' || !mounted) return;
+    await RecognitionHistory.clear();
+    await _load();
+    AnimatedToast.message('Recognised songs cleared');
+  }
+
+  static String _ago(DateTime at) {
     final d = DateTime.now().difference(at);
     if (d.inMinutes < 1) return 'Just now';
-    if (d.inMinutes < 60) return '${d.inMinutes}m ago';
-    if (d.inHours < 24) return '${d.inHours}h ago';
-    if (d.inDays < 7) return '${d.inDays}d ago';
-    const months = [
-      'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
-      'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'
-    ];
-    return '${months[at.month - 1]} ${at.day}';
+    if (d.inMinutes < 60) return '${d.inMinutes} min ago';
+    if (d.inHours < 24) return '${d.inHours} h ago';
+    final h = at.hour == 0 ? 12 : (at.hour > 12 ? at.hour - 12 : at.hour);
+    return '$h:${at.minute.toString().padLeft(2, '0')} ${at.hour < 12 ? 'AM' : 'PM'}';
+  }
+
+  static String _day(DateTime d) {
+    final now = DateTime.now();
+    final diff = DateTime(now.year, now.month, now.day).difference(DateTime(d.year, d.month, d.day)).inDays;
+    if (diff == 0) return 'Today';
+    if (diff == 1) return 'Yesterday';
+    const week = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+    if (diff < 7) return week[d.weekday - 1];
+    const months = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August',
+        'September', 'October', 'November', 'December'];
+    return '${months[d.month - 1]} ${d.day}, ${d.year}';
   }
 
   @override
   Widget build(BuildContext context) {
-    final theme = ref.watch(themeProvider);
+    final tones = AccentTones.of(ref.watch(themeProvider));
     final entries = _entries;
 
-    // Transparent over DynamicBackground, with the collapsing large title the rest of
-    // the app uses, rather than an opaque Scaffold that would hide the shared
-    // background.
+    final children = <Widget>[];
+    if (entries != null) {
+      String? lastDay;
+      for (final e in entries) {
+        final day = _day(e.at);
+        if (day != lastDay) {
+          lastDay = day;
+          children.add(Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+            child: Text(day,
+                style: const TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w600)),
+          ));
+        }
+        children.add(Padding(padding: const EdgeInsets.only(bottom: 4), child: _row(e, tones)));
+      }
+    }
+
     return DynamicBackground(
       child: Scaffold(
         backgroundColor: Colors.transparent,
-        body: entries == null
-            ? Center(
-                child: SizedBox(
-                  width: 24,
-                  height: 24,
-                  child:
-                      CircularProgressIndicator(strokeWidth: 2.2, color: theme),
-                ),
-              )
-            : CustomScrollView(
-                physics: const BouncingScrollPhysics(),
-                slivers: [
-                  SliverAppBar(
-                    backgroundColor: Colors.transparent,
-                    surfaceTintColor: Colors.transparent,
-                    elevation: 0,
-                    pinned: true,
-                    expandedHeight: 128,
-                    iconTheme: const IconThemeData(color: Colors.white),
-                    flexibleSpace: FlexibleSpaceBar(
-                      titlePadding: const EdgeInsets.fromLTRB(20, 0, 20, 14),
-                      expandedTitleScale: 1.6,
-                      title: const Text('Identified songs',
-                          style: TextStyle(
-                              color: Colors.white,
-                              fontWeight: FontWeight.w800,
-                              fontSize: 18)),
+        body: SafeArea(
+          bottom: false,
+          child: Column(
+            children: [
+              AuvyPageHeader(
+                title: 'Recognised songs',
+                actions: [
+                  if (entries != null && entries.isNotEmpty)
+                    IconButton(
+                      tooltip: 'More options',
+                      icon: const Icon(Icons.more_vert_rounded, color: Colors.white),
+                      onPressed: _showPageMenu,
                     ),
-                    actions: [
-                      if (entries.isNotEmpty)
-                        IconButton(
-                          tooltip: 'Clear',
-                          icon: const Icon(Icons.delete_outline_rounded),
-                          onPressed: _clear,
-                        ),
-                    ],
-                  ),
-                  if (entries.isEmpty)
-                    SliverFillRemaining(hasScrollBody: false, child: _empty())
-                  else ...[
-                    // A count, in the app's small-caps section voice. Cheap, and
-                    // it makes the page feel like a collection rather than a log.
-                    SliverToBoxAdapter(
-                      child: Padding(
-                        padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
-                        child: Row(children: [
-                          Container(
-                            width: 3,
-                            height: 13,
-                            decoration: BoxDecoration(
-                                color: theme,
-                                borderRadius: BorderRadius.circular(2)),
-                          ),
-                          const SizedBox(width: 9),
-                          Text(
-                            entries.length == 1
-                                ? '1 SONG'
-                                : '${entries.length} SONGS',
-                            style: TextStyle(
-                                color: Colors.white.withOpacity(0.66),
-                                fontSize: 9.5,
-                                letterSpacing: 1.8,
-                                fontWeight: FontWeight.w800),
-                          ),
-                        ]),
-                      ),
-                    ),
-                    SliverPadding(
-                      padding: const EdgeInsets.fromLTRB(14, 0, 14, 130),
-                      sliver: SliverList(
-                        delegate: SliverChildBuilderDelegate(
-                          // No per-item gap: rows are ListTiles on the shared
-                          // background now, not floating cards, so spacing comes
-                          // from the tile's own padding (and therefore from the
-                          // density setting) rather than from a gap between cards.
-                          (ctx, i) => _row(entries[i], theme),
-                          childCount: entries.length,
-                        ),
-                      ),
-                    ),
-                  ],
                 ],
               ),
+              Expanded(
+                child: entries == null
+                    ? Center(
+                        child: SizedBox.square(
+                          dimension: 24,
+                          child: CircularProgressIndicator(strokeWidth: 2.2, color: tones.primary),
+                        ),
+                      )
+                    : entries.isEmpty
+                        ? _empty(tones)
+                        : ListView(
+                            physics: const BouncingScrollPhysics(),
+                            padding: const EdgeInsets.only(bottom: 180),
+                            children: children,
+                          ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }
 
-  /// Long-press opens the app's standard track menu. A recognition entry has only a
-  /// title and artist (Shazam returns no YouTube id), so the track is resolved on
-  /// long-press rather than for every row up front. Uses the same resolve path and
-  /// spinner as tapping to play.
-  Future<void> _openMenu(RecognitionEntry e) async {
-    if (_resolving != null) return;
-    HapticService.medium();
-    setState(() => _resolving = e.title);
-    try {
-      final songs = await ref
-          .read(searchServiceProvider)
-          .search('${e.title} ${e.artist}'.trim(), 'track');
-      if (!mounted) return;
-      if (songs.isEmpty) {
-        AnimatedToast.message('Could not find that track');
-        return;
-      }
-      ContentMenus.showSongMenu(context, songs.first, ref);
-    } catch (_) {
-      if (mounted) AnimatedToast.message('Could not find that track');
-    } finally {
-      if (mounted) setState(() => _resolving = null);
-    }
-  }
-
-  Widget _empty() => Center(
+  /// Flow's empty state: the icon on a large rounded tile, then the line.
+  Widget _empty(AccentTones tones) => Center(
         child: Padding(
           padding: const EdgeInsets.all(32),
           child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
+            mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(Icons.graphic_eq_rounded,
-                  size: 42, color: Colors.white.withOpacity(0.22)),
-              const SizedBox(height: 14),
-              Text(
-                'Nothing identified yet.\nTap the Shazam icon in Search to '
-                'recognise what\'s playing.',
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                    color: Colors.white.withOpacity(0.66),
-                    fontSize: 13.5,
-                    height: 1.5),
+              Container(
+                width: 96,
+                height: 96,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(color: tones.surfaceHigh, borderRadius: BorderRadius.circular(28)),
+                child: Icon(Icons.graphic_eq_rounded, size: 44, color: Colors.white.withValues(alpha: 0.7)),
               ),
+              const SizedBox(height: 12),
+              Text('Nothing recognised yet',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: Colors.white.withValues(alpha: 0.7), fontSize: 16)),
+              const SizedBox(height: 12),
+              Text('Tap the recognise button in Search, or the Quick Settings tile, while a song plays.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: Colors.white.withValues(alpha: 0.7), fontSize: 14, height: 1.4)),
             ],
           ),
         ),
       );
 
-
-  /// One identified song as a flat ListTile, like other song lists: 42 px artwork,
-  /// artist and time on one subtitle line ("Daft Punk · 2h ago"). Being a ListTile
-  /// also means it follows Appearance → List spacing.
-  Widget _row(RecognitionEntry e, Color theme) {
-    final busy = _resolving == e.title;
-    // Long-press = the same track menu every other list in the app has, and it
-    // charges visibly like the rest of them now. See HoldToOpen.
-    // The ListTile's own ripple is the hold animation here, so HoldToOpen
-    // draws none of its own.
+  /// Flow's list row: 72 tall, a 56 cover, the title over "artist • when",
+  /// the song's menu at the end. Tap plays; a long press opens the menu too.
+  Widget _row(RecognitionEntry e, AccentTones tones) {
+    final busy = _resolving == '${e.title}|${e.at.millisecondsSinceEpoch}';
     return HoldToOpen(
-      borderRadius: BorderRadius.circular(10),
+      borderRadius: BorderRadius.circular(16),
       ripple: false,
       onHold: busy ? null : () => _openMenu(e),
-      child: ListTile(
-      contentPadding: const EdgeInsets.symmetric(horizontal: 6),
-      onTap: busy ? null : () => _play(e),
-      leading: ClipRRect(
-        borderRadius:
-            BorderRadius.circular(ListeningPolicy.roundArtwork(42 * 0.24)),
-        child: SizedBox(
-          width: 42,
-          height: 42,
-          // A local hit has no artwork by design (it came from the device, not
-          // Shazam), so it gets a glyph rather than a broken image.
-          child: e.coverArtUrl != null
-              ? AuvyImage(path: e.coverArtUrl!)
-              : ColoredBox(
-                  color: Colors.white.withOpacity(0.06),
-                  child: Icon(Icons.music_note_rounded,
-                      color: Colors.white.withOpacity(0.35), size: 20),
-                ),
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: busy ? null : () => _play(e),
+          child: SizedBox(
+            height: 72,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(16, 8, 4, 8),
+              child: Row(
+                children: [
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(8),
+                    child: SizedBox.square(
+                      dimension: 56,
+                      // An on-device match has no artwork: a glyph, not a broken image.
+                      child: e.coverArtUrl != null
+                          ? AuvyImage(path: e.coverArtUrl!, width: 56, height: 56, fit: BoxFit.cover)
+                          : ColoredBox(
+                              color: tones.surfaceHigh,
+                              child: Icon(Icons.music_note_rounded,
+                                  color: Colors.white.withValues(alpha: 0.5), size: 24),
+                            ),
+                    ),
+                  ),
+                  const SizedBox(width: 16),
+                  Expanded(
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(e.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w500)),
+                        const SizedBox(height: 4),
+                        Text([if (e.artist.isNotEmpty) e.artist, _ago(e.at)].join(' • '),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(color: Colors.white.withValues(alpha: 0.6), fontSize: 12)),
+                      ],
+                    ),
+                  ),
+                  busy
+                      ? Padding(
+                          padding: const EdgeInsets.all(14),
+                          child: SizedBox.square(
+                              dimension: 20,
+                              child: CircularProgressIndicator(strokeWidth: 2, color: tones.primary)),
+                        )
+                      : IconButton(
+                          tooltip: 'More options',
+                          icon: Icon(Icons.more_vert_rounded, color: Colors.white.withValues(alpha: 0.7), size: 22),
+                          onPressed: () => _openMenu(e),
+                        ),
+                ],
+              ),
+            ),
+          ),
         ),
       ),
-      title: Text(e.title,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: const TextStyle(
-              color: Colors.white, fontSize: 14, fontWeight: FontWeight.w700)),
-      // Artist AND time on one line. The timestamp is the quieter half — it is
-      // context, not identity, so it takes a dimmer colour after a separator
-      // rather than a line of its own.
-      subtitle: Row(
-        children: [
-          Flexible(
-            child: Text(e.artist,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                    color: Colors.white.withOpacity(0.72), fontSize: 11.5)),
-          ),
-          Text('  ·  ',
-              style: TextStyle(
-                  color: Colors.white.withOpacity(0.55), fontSize: 11.5)),
-          Text(_when(e.at),
-              style: TextStyle(
-                  color: Colors.white.withOpacity(0.55),
-                  fontSize: 10.5,
-                  fontWeight: FontWeight.w600)),
-        ],
-      ),
-      trailing: busy
-          ? SizedBox(
-              width: 16,
-              height: 16,
-              child: CircularProgressIndicator(strokeWidth: 2, color: theme),
-            )
-          : Icon(Icons.play_arrow_rounded,
-              color: Colors.white.withOpacity(0.35), size: 20),
-    ));
+    );
   }
 }

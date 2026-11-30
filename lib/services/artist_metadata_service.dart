@@ -9,6 +9,7 @@
 // discography and cover art.
 
 import 'dart:convert';
+import 'package:auvy/core/utils/html_entities.dart';
 import 'package:http/http.dart' as http;
 import 'package:auvy/services/http_pool.dart';
 import 'package:auvy/data/dummy_data.dart';
@@ -50,7 +51,8 @@ class ArtistMetadataService {
   /// is caught and logged like any other failure.
   Future<http.Response> _get(Uri uri,
       {Duration timeout = const Duration(seconds: 5)}) async {
-    final method = uri.queryParameters['method'] ?? 'unknown';
+    final method = uri.queryParameters['method'] ??
+        (uri.path.endsWith('/batch') ? 'batch' : 'unknown');
     try {
       final resp = await _client.get(uri).timeout(timeout);
       if (resp.statusCode != 200) {
@@ -185,14 +187,11 @@ class ArtistMetadataService {
       final raw = (bioMap?['content'] ?? bioMap?['summary'] ?? '').toString();
       if (raw.isEmpty) return null;
 
-      var bio = raw
-          // "Read more on Last.fm" anchor + license boilerplate tail.
-          .split('User-contributed text').first
-          .replaceAll(RegExp(r'<a href[^>]*>.*?</a>\.?', dotAll: true), '')
-          .replaceAll(RegExp(r'<[^>]*>'), ' ')
-          .replaceAll('&amp;', '&')
-          .replaceAll('&quot;', '"')
-          .replaceAll('&#39;', "'")
+      var bio = decodeHtmlEntities(raw
+              // "Read more on Last.fm" anchor + license boilerplate tail.
+              .split('User-contributed text').first
+              .replaceAll(RegExp(r'<a href[^>]*>.*?</a>\.?', dotAll: true), '')
+              .replaceAll(RegExp(r'<[^>]*>'), ' '))
           .replaceAll(RegExp(r'\s+'), ' ')
           .trim();
       if (bio.length < 60) return null;
@@ -297,26 +296,61 @@ class ArtistMetadataService {
           await _get(uri, timeout: const Duration(seconds: 5));
       if (response.statusCode != 200) return [];
 
-      final artists =
-          ((jsonDecode(response.body) as Map)['similarartists']?['artist']
-                  as List?) ??
-              [];
-
-      return artists
-          .where((a) => (a['name'] as String?)?.isNotEmpty == true)
-          .map((a) {
-        final match = double.tryParse(a['match']?.toString() ?? '0') ?? 0.0;
-        return Song(
-          id: 'artist_lfm_${Uri.encodeComponent(a['name'])}',
-          title: a['name'] as String,
-          artist: 'Artist',
-          image: _extractImage(a['image']),
-          // match is a 0.0–1.0 similarity score from Last.fm
-          popularity: (match * 100).toInt().clamp(0, 100),
-        );
-      }).toList();
+      return _parseSimilar((jsonDecode(response.body) as Map)['similarartists']);
     } catch (_) {
       return [];
+    }
+  }
+
+  /// Last.fm's `similarartists` object as artist rows.
+  List<Song> _parseSimilar(dynamic similarartists) {
+    final artists =
+        (similarartists is Map ? similarartists['artist'] as List? : null) ?? [];
+    return artists
+        .where((a) => (a['name'] as String?)?.isNotEmpty == true)
+        .map((a) {
+      final match = double.tryParse(a['match']?.toString() ?? '0') ?? 0.0;
+      return Song(
+        id: 'artist_lfm_${Uri.encodeComponent(a['name'])}',
+        title: a['name'] as String,
+        artist: 'Artist',
+        image: _extractImage(a['image']),
+        // match is a 0.0–1.0 similarity score from Last.fm
+        popularity: (match * 100).toInt().clamp(0, 100),
+      );
+    }).toList();
+  }
+
+  /// Several artists' genre tags and, when [similarLimit] is above zero, their
+  /// similar artists, in ONE request (the Worker's /lastfm/batch, at most 20
+  /// artists). Keyed by the name as given. Null when the batch answered nothing
+  /// usable (an older Worker, an outage): the caller then asks one artist at a
+  /// time, as before.
+  Future<Map<String, ({List<String> tags, List<Song> similar})>?> getTagsAndSimilar(
+      List<String> artistNames,
+      {int similarLimit = 0}) async {
+    final names = artistNames.map((a) => a.trim()).where((a) => a.isNotEmpty).toSet().toList();
+    if (names.isEmpty || names.length > 20) return null;
+    try {
+      final uri = Uri.parse('$_baseUrl/batch').replace(queryParameters: {
+        'artist': names,
+        if (similarLimit > 0) 'similar': similarLimit.toString(),
+      });
+      final response = await _get(uri, timeout: const Duration(seconds: 8));
+      if (response.statusCode != 200) return null;
+      final list = (jsonDecode(response.body) as Map)['artists'];
+      if (list is! List) return null;
+      final out = <String, ({List<String> tags, List<Song> similar})>{};
+      for (final e in list) {
+        if (e is! Map || e['name'] is! String) continue;
+        out[e['name'] as String] = (
+          tags: _parseTopTags(e['toptags']),
+          similar: _parseSimilar(e['similarartists']),
+        );
+      }
+      return out.isEmpty ? null : out;
+    } catch (_) {
+      return null;
     }
   }
 
@@ -348,24 +382,25 @@ class ArtistMetadataService {
           await _get(_buildUri(params), timeout: const Duration(seconds: 4));
       if (response.statusCode != 200) return [];
 
-      final tags =
-          ((jsonDecode(response.body) as Map)['toptags']?['tag'] as List?) ??
-              [];
-
-      // Top 5, lowercased. This drops only the tags that are junk for ANY
-      // consumer; deciding what counts as a genre is the caller's job — see
-      // IntelligenceNotifier.isGenreLikeTag, which also has the artist name to
-      // compare against.
-      final junk = {'seen live', 'favorites', 'favourite', 'love', 'awesome'};
-      return tags
-          .take(10)
-          .map((t) => (t['name'] as String? ?? '').toLowerCase().trim())
-          .where((t) => t.isNotEmpty && !junk.contains(t))
-          .take(5)
-          .toList();
+      return _parseTopTags((jsonDecode(response.body) as Map)['toptags']);
     } catch (_) {
       return [];
     }
+  }
+
+  /// Last.fm's `toptags` object as up to five lower-cased tags. This drops only
+  /// the tags that are junk for ANY consumer; deciding what counts as a genre
+  /// is the caller's job — see IntelligenceNotifier.isGenreLikeTag, which also
+  /// has the artist name to compare against.
+  static List<String> _parseTopTags(dynamic toptags) {
+    final tags = (toptags is Map ? toptags['tag'] as List? : null) ?? [];
+    const junk = {'seen live', 'favorites', 'favourite', 'love', 'awesome'};
+    return tags
+        .take(10)
+        .map((t) => (t['name'] as String? ?? '').toLowerCase().trim())
+        .where((t) => t.isNotEmpty && !junk.contains(t))
+        .take(5)
+        .toList();
   }
 
 

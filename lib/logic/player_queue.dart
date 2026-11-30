@@ -107,6 +107,7 @@ extension PlayerQueueController on PlayerNotifier {
   // Adds an album. If the album is already the playing context, its remaining
   // tracks replace the upcoming ones instead of being added twice.
   Future<void> addAlbumToQueue(List<Song> albumTracks, {String? albumId}) async {
+    if (albumTracks.isEmpty) return;
     HapticService.selection();
 
     if (currentState.queue.isEmpty) {
@@ -198,6 +199,7 @@ extension PlayerQueueController on PlayerNotifier {
           userQueue:     List.from(currentState.userQueue),
           contextQueue:  List.from(currentState.contextQueue),
           autoplayQueue: List.from(currentState.autoplayQueue),
+          originalQueue: List.from(currentState.originalQueue),
         );
 
         final rel      = index - 1;
@@ -228,7 +230,11 @@ extension PlayerQueueController on PlayerNotifier {
           autoplayQueue:     newAuto,
           queue:             newQueue,
           originalQueue: currentState.isShuffle
-              ? currentState.originalQueue.where((s) => s.id != songToRemove.id).toList()
+              ? currentState.originalQueue
+                  .where((s) =>
+                      s.id != songToRemove.id ||
+                      s.id == currentState.currentSong?.id)
+                  .toList()
               : List.from(newQueue),
           userQueueEndIndex: newUser.length,
         );
@@ -270,7 +276,9 @@ extension PlayerQueueController on PlayerNotifier {
           autoplayQueue: lastRemoved.autoplayQueue,
           queue:         newQueue,
           originalQueue: currentState.isShuffle
-              ? currentState.originalQueue
+              ? (lastRemoved.originalQueue.isNotEmpty
+                  ? List.from(lastRemoved.originalQueue)
+                  : currentState.originalQueue)
               : List.from(newQueue),
           userQueueEndIndex: lastRemoved.userQueue.length,
         );
@@ -375,10 +383,16 @@ extension PlayerQueueController on PlayerNotifier {
           ...currentState.autoplayQueue,
         ];
 
+        final clearedIds = currentState.userQueue.map((s) => s.id).toSet();
+        final currentId = currentState.currentSong?.id;
         currentState = currentState.copyWith(
           userQueue:         [],
           queue:             newQueue,
-          originalQueue:     List.from(newQueue),
+          originalQueue: currentState.isShuffle
+              ? currentState.originalQueue
+                  .where((s) => !clearedIds.contains(s.id) || s.id == currentId)
+                  .toList()
+              : List.from(newQueue),
           userQueueEndIndex: 0,
         );
         print('Queue: cleared user queue (prevUpNext=$prevNext, newUpNext=${_upNextId()})');
@@ -420,14 +434,47 @@ extension PlayerQueueController on PlayerNotifier {
     final isAutoJump  = index >  cBound;
     final newSource   = isAutoJump ? 'Discovery' : (isUserJump ? 'Your Queue' : currentState.playbackSource);
     final newLocation = isAutoJump
-        ? "Based on ${jumpedSong.artist}"
+        ? _autoplayLabel(currentState, jumpedSong)
         : (isUserJump ? 'Manually Added' : (currentState.contextTitle ?? currentState.locationName));
 
     final newQueue = [jumpedSong, ...newUser, ...newCtx, ...newAuto];
 
+    final prevSong = currentState.currentSong;
+    if (prevSong != null && prevSong.isSpokenWord) {
+      _savePodcastPosition(prevSong, currentPositionProvider.value);
+    }
+    _playDebounceTimer?.cancel();
+    _lyricsDwellTimer?.cancel();
+    _recoveryTimer?.cancel();
+    _pendingNetworkRetry = null;
+    _currentPlayRecorded = false;
+    _navIndex = 0;
+    _preloadedSongId = null;
+    _isPreloading = false;
+    _preloadGen++;
+    NativeAudioEngine.clearUpcoming();
+    currentPositionProvider.value = Duration.zero;
+    if (currentState.loopStart != null || currentState.loopEnd != null) {
+      clearLoopRegion();
+    }
+    if (currentState.pitch != 1.0) {
+      try {
+        NativeAudioEngine.setPitch(1.0);
+      } catch (_) {}
+    }
+    final jumpSpeed = jumpedSong.isSpokenWord ? currentState.podcastSpeed : 1.0;
+    try {
+      NativeAudioEngine.setSpeed(jumpSpeed);
+    } catch (_) {}
+
     currentState = currentState.copyWith(
       currentSong:       jumpedSong,
       currentIndex:      0,
+      historyCursor:     0,
+      position:          Duration.zero,
+      duration:          Duration.zero,
+      pitch:             1.0,
+      speed:             jumpSpeed,
       queue:             newQueue,
       userQueue:         newUser,
       contextQueue:      newCtx,
@@ -439,6 +486,8 @@ extension PlayerQueueController on PlayerNotifier {
     );
 
     _loadAndPlay(jumpedSong, playImmediately: true);
+    _preloadNextTrack();
+    _startCacheTimer(jumpedSong);
   }
 
   /// The genre this play should be credited to.
@@ -456,8 +505,36 @@ extension PlayerQueueController on PlayerNotifier {
     return ref.read(intelligenceProvider.notifier).genresFor(song).firstOrNull;
   }
 
+  /// The song Next would go to (for showing its cover beside the current one,
+  /// as the player's artwork does): back toward the newest after stepping back
+  /// through history, else the queue's next. Null when there is none.
+  Song? get peekNextSong {
+    if (_navIndex > 0) {
+      final i = _navIndex - 1;
+      return i < currentState.history.length ? currentState.history[i] : null;
+    }
+    return currentState.queue.length > 1 ? currentState.queue[1] : null;
+  }
+
+  /// The song Previous goes to (the one played before this), or null.
+  Song? get peekPreviousSong {
+    final i = _navIndex + 1;
+    return i < currentState.history.length ? currentState.history[i] : null;
+  }
+
   Future<void> playNext({bool autoAdvance = false, bool alreadyPlayingNatively = false}) async {
+    // A live station: the next station (from the screen, the notification, a
+    // headset or the car), never the queue's end or song autoplay.
+    if (!autoAdvance && currentState.currentSong?.mediaKind == MediaKind.liveStream) {
+      await stepStation(1);
+      return;
+    }
     if (autoAdvance) _lastAutoAdvanceAtMs = DateTime.now().millisecondsSinceEpoch;
+    // Skipping by hand while one song loops means moving on: the loop is
+    // switched off rather than left on for the next song.
+    if (!autoAdvance && currentState.repeatMode == RepeatMode.one) {
+      setRepeatMode(RepeatMode.off);
+    }
     if (_navIndex > 0) {
       if (!autoAdvance) {
         HapticService.light();
@@ -613,12 +690,21 @@ extension PlayerQueueController on PlayerNotifier {
     }
 
     if (currentState.repeatMode == RepeatMode.one && autoAdvance) {
+      final loopingSong = currentState.currentSong;
       _currentPlayRecorded = false;
       _pendingSeekTarget = null;
       _pendingSeekAt = null;
       currentPositionProvider.value = Duration.zero;
-      await NativeAudioEngine.seek(Duration.zero);
-      await NativeAudioEngine.resume();
+      if (alreadyPlayingNatively && loopingSong != null) {
+        try {
+          NativeAudioEngine.clearUpcoming();
+        } catch (_) {}
+        _preloadedSongId = null;
+        await _loadAndPlay(loopingSong, playImmediately: true);
+      } else {
+        await NativeAudioEngine.seek(Duration.zero);
+        await NativeAudioEngine.resume();
+      }
       return;
     }
 
@@ -644,20 +730,34 @@ extension PlayerQueueController on PlayerNotifier {
        var nativelyAdvanced = alreadyPlayingNatively;
        if (!autoAdvance &&
            !alreadyPlayingNatively &&
+           !_advancingNext &&
            currentState.isPlaying &&
            currentState.gaplessPlayback &&
            !effectiveBlacklist.contains(nextSong.id)) {
          // Set before the call: the transition can arrive before the await returns, and
          // a flag set afterwards would be too late to suppress the duplicate advance.
+         _advancingNext = true;
          _skipConsumesNextAdvance = true;
-         nativelyAdvanced = await NativeAudioEngine.advanceToUpcoming(nextSong.id);
+         try {
+           nativelyAdvanced = await NativeAudioEngine.advanceToUpcoming(nextSong.id);
+         } finally {
+           _advancingNext = false;
+         }
+         if (!mounted) return;
+         // If a second rapid skip already advanced past nextSong while awaiting native,
+         // bail out instead of re-playing the stale track.
+         if (currentState.queue.length <= 1 || currentState.queue[1].id != nextSong.id) {
+           _skipConsumesNextAdvance = false;
+           return;
+         }
          if (!nativelyAdvanced) {
            _skipConsumesNextAdvance = false;
          } else {
            print('instant skip → "${nextSong.title}" (already buffered, no resolve)');
            // Release the flag if no transition arrives, or it would swallow the next real
            // gapless advance.
-           Timer(const Duration(milliseconds: 1500), () {
+           _skipAdvanceTimer?.cancel();
+           _skipAdvanceTimer = Timer(const Duration(milliseconds: 1500), () {
              if (!_skipConsumesNextAdvance) return;
              _skipConsumesNextAdvance = false;
              // Log it: playback is fine, but the two sides briefly disagreed about which
@@ -778,7 +878,7 @@ extension PlayerQueueController on PlayerNotifier {
     final pool = currentState.originalQueue;
     if (current == null || pool.length < 2) return false;
     // Live radio has no context to loop.
-    if (current.id.startsWith('http')) return false;
+    if (_isLiveRadio(current)) return false;
 
     final idx = pool.indexWhere((s) => s.id == current.id);
     // Everything after the current track, then everything before it, so the
@@ -826,6 +926,7 @@ extension PlayerQueueController on PlayerNotifier {
       return;
     }
 
+    final prevNext = _upNextId();
     final isTurningOn = !currentState.isShuffle;
 
     if (isTurningOn) {
@@ -919,6 +1020,7 @@ extension PlayerQueueController on PlayerNotifier {
       );
     }
 
+    resyncUpcomingIfChanged(prevNext);
     _saveSettings();
   }
 
@@ -1009,6 +1111,60 @@ extension PlayerQueueController on PlayerNotifier {
     return added;
   }
 
+  /// Puts [songs] right after the current song, in their order, in one change
+  /// of the queue (an album or playlist's "Play next"); a song already queued
+  /// moves up rather than appearing twice. Returns how many were placed.
+  Future<int> playListNext(List<Song> songs) async {
+    if (songs.isEmpty) return 0;
+    if (currentState.queue.isEmpty) {
+      playSong(songs.first, newQueue: songs, source: 'Queue');
+      return songs.length;
+    }
+    var placed = 0;
+    await _lockMutation(() async {
+      final prevNext = _upNextId();
+      try {
+        final current = currentState.currentSong?.id;
+        final seen = <String>{};
+        final toPlace = [
+          for (final s in songs)
+            if (s.id != current && seen.add(s.id)) s,
+        ];
+        if (toPlace.isEmpty) return;
+        placed = toPlace.length;
+        final ids = toPlace.map((s) => s.id).toSet();
+        final newUser = [...toPlace, ...currentState.userQueue.where((s) => !ids.contains(s.id))];
+        final newContext = currentState.contextQueue.where((s) => !ids.contains(s.id)).toList();
+        final newAutoplay = currentState.autoplayQueue.where((s) => !ids.contains(s.id)).toList();
+        currentState = currentState.copyWith(
+          userQueue: newUser,
+          contextQueue: newContext,
+          autoplayQueue: newAutoplay,
+          queue: [
+            if (currentState.currentSong != null) currentState.currentSong!,
+            ...newUser,
+            ...newContext,
+            ...newAutoplay,
+          ],
+          originalQueue: [
+            if (currentState.currentSong != null) currentState.currentSong!,
+            ...toPlace,
+            ...currentState.originalQueue
+                .where((s) => !ids.contains(s.id) && s.id != current),
+          ],
+          userQueueEndIndex: newUser.length,
+        );
+      } catch (e) {
+        print('ERROR: playListNext error: $e');
+      } finally {
+        resyncUpcomingIfChanged(prevNext);
+        _saveSettingsDebounced();
+        _processNextMutation();
+      }
+    });
+    return placed;
+  }
+
   /// Removes [songs] from the queue and returns how many were removed.
   ///
   /// Matches by id and by title+artist, like [_pendingQueueIndexOf] and
@@ -1052,7 +1208,10 @@ extension PlayerQueueController on PlayerNotifier {
           autoplayQueue: newAuto,
           queue: newQueue,
           originalQueue: currentState.isShuffle
-              ? currentState.originalQueue.where((s) => !targeted(s)).toList()
+              ? currentState.originalQueue
+                  .where((s) =>
+                      !targeted(s) || s.id == currentState.currentSong?.id)
+                  .toList()
               : List.from(newQueue),
           userQueueEndIndex: newUser.length,
         );

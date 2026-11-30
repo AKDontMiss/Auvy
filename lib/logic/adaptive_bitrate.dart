@@ -104,6 +104,26 @@ BitrateDecision nextBitrateDecision({
   final estimate =
       estimateBps > kImplausibleEstimate ? kNoEstimate : estimateBps;
 
+  int minAllowedRung = 0;
+  if (dataSaver) {
+    for (var i = 0; i < kBitrateLadder.length; i++) {
+      final c = kBitrateLadder[i];
+      if (c != 0 && c <= kDataSaverCeiling) {
+        if (i > minAllowedRung) minAllowedRung = i;
+        break;
+      }
+    }
+  }
+  if (userQualityCeiling != null && userQualityCeiling > 0) {
+    for (var i = 0; i < kBitrateLadder.length; i++) {
+      final c = kBitrateLadder[i];
+      if (c != 0 && c <= userQualityCeiling) {
+        if (i > minAllowedRung) minAllowedRung = i;
+        break;
+      }
+    }
+  }
+
   if (stalls > 0) {
     // A stall: step down one rung (not straight to the lowest, since one stall can
     // be a brief dropout) and reset the climb streak. Limited to one downgrade per
@@ -121,52 +141,36 @@ BitrateDecision nextBitrateDecision({
     lastDowngradeMs = nowMs;
     clean = 0;
   } else {
-    // A clean run: no stall and nothing measured as failing. Cold start lands here
-    // too (at rung 0 there is nothing to climb to). An unmeasurable reading does not
-    // reset the streak, since that is the normal state when playing from cache.
-    clean = current.cleanRuns + 1;
-    final measured = estimate != kNoEstimate;
-    final needRuns = measured ? kRunsBeforeUpgrade : kRunsBeforeBlindUpgrade;
-    if (rung > 0 && clean >= needRuns) {
-      if (!measured) {
-        // Climbing on the absence of stalls alone (see [kRunsBeforeBlindUpgrade]).
-        rung -= 1;
-        clean = 0;
-      } else {
-        final target = kBitrateLadder[rung - 1];
-        // Rung 0 is uncapped, so require comfortable margin over the highest format.
-        final needed = (target == 0 ? 160000 : target) * kHeadroom;
-        if (estimate >= needed) {
+    // A clean run: no stall and nothing measured as failing. Only accumulate
+    // climb progress when we are genuinely below our allowed ceiling (not pinned
+    // by data saver or user quality preference).
+    if (rung > minAllowedRung) {
+      clean = current.cleanRuns + 1;
+      final measured = estimate != kNoEstimate;
+      final needRuns = measured ? kRunsBeforeUpgrade : kRunsBeforeBlindUpgrade;
+      if (clean >= needRuns) {
+        if (!measured) {
+          // Climbing on the absence of stalls alone (see [kRunsBeforeBlindUpgrade]).
           rung -= 1;
           clean = 0;
+        } else {
+          final target = kBitrateLadder[rung - 1];
+          // Rung 0 is uncapped, so require comfortable margin over the highest format.
+          final needed = (target == 0 ? 160000 : target) * kHeadroom;
+          if (estimate >= needed) {
+            rung -= 1;
+            clean = 0;
+          }
         }
       }
+    } else {
+      clean = 0;
     }
   }
 
-  if (dataSaver) {
-    // Find the first rung at or below the data-saver cap.
-    var pinned = rung;
-    for (var i = 0; i < kBitrateLadder.length; i++) {
-      final c = kBitrateLadder[i];
-      if (c != 0 && c <= kDataSaverCeiling) {
-        pinned = i;
-        break;
-      }
-    }
-    if (rung < pinned) rung = pinned;
-  }
-
-  if (userQualityCeiling != null && userQualityCeiling > 0) {
-    var pinned = rung;
-    for (var i = 0; i < kBitrateLadder.length; i++) {
-      final c = kBitrateLadder[i];
-      if (c != 0 && c <= userQualityCeiling) {
-        pinned = i;
-        break;
-      }
-    }
-    if (rung < pinned) rung = pinned;
+  if (rung < minAllowedRung) {
+    rung = minAllowedRung;
+    clean = 0;
   }
 
   return BitrateDecision(

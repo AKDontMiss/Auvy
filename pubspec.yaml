@@ -17,10 +17,15 @@ publish_to: 'none' # Remove this line if you wish to publish to pub.dev
 # https://developer.apple.com/library/archive/documentation/General/Reference/InfoPlistKeyReference/Articles/CoreFoundationKeys.html
 # In Windows, build-name is used as the major, minor, and patch parts
 # of the product and file versions while build-number is used as the build suffix.
-version: 1.4.2+2211
+version: 1.5.0+2213
 
 environment:
   sdk: ^3.10.4
+  # Floor, not a target: Flutter 3.47.8 (Dart 3.13.7) is the first release whose
+  # TLS distrusts the compromised eMudhra intermediates (Dart advisory
+  # GHSA-frr6-h895-5pxp). An older SDK resolves nothing and fails here, rather
+  # than building an app that trusts them.
+  flutter: ">=3.47.8"
 
 # Dependencies specify other packages that your package needs in order to work.
 # To automatically upgrade your package dependencies to the latest versions
@@ -45,12 +50,12 @@ dependencies:
   rxdart: ^0.28.0
   audio_session: ^0.2.2
   spotify: ^0.16.0
-  package_info_plus: ^9.0.1 
+  package_info_plus: ^10.2.2
   http: ^1.6.0
   scrollable_positioned_list: ^0.3.8
   url_launcher: ^6.3.1
   webview_flutter: ^4.0.7
-  open_filex: ^4.4.0
+  open_filex: ^5.0.0
   path_provider: ^2.1.5
   # Declared explicitly even though it already arrived transitively. Two files
   # import it (database_service and audio_cache_manager, the latter for the
@@ -66,40 +71,66 @@ dependencies:
   shared_preferences: ^2.5.4
   # The store interface, for LargePrefsStore (lib/core/large_prefs_store.dart).
   shared_preferences_platform_interface: ^2.4.1
-  share_plus: ^12.0.1
+  share_plus: ^13.3.1
   crypto: ^3.0.3
-  permission_handler: ^12.0.1
+  # 13 brings permission_handler_android 14.1: on Android `status` never says
+  # permanentlyDenied any more, only request() can (see whats_new_provider).
+  permission_handler: ^13.0.2
   # Microphone PCM streaming for Shazam-style song recognition (see
-  # SongRecognitionService). Needs RECORD_AUDIO in AndroidManifest.
-  record: ^6.2.1
+  # SongRecognitionService). Needs RECORD_AUDIO in AndroidManifest. Raw PCM
+  # keeps the requested 44.1 kHz on every platform; 7.x only clamps the rate
+  # for encoded formats, which recognition doesn't use.
+  record: ^7.1.2
   encrypt: ^5.0.3  
-  google_sign_in: ^6.2.1 
-  cached_network_image: ^3.3.0
+  cached_network_image: ^4.0.6
   # Cloud backup/restore of user data (history, stats, intelligence, library)
   # keyed by the signed-in account, so a reinstall + same-account login restores
   # everything. Initialization is guarded — the app runs fine until a Firebase
   # project is configured (google-services.json + the google-services gradle
   # plugin); see CloudSyncService.
-  firebase_core: ^3.6.0
-  cloud_firestore: ^5.4.4
-  firebase_auth: ^5.3.1
+  firebase_core: ^5.1.0
+  cloud_firestore: ^7.1.0
+  firebase_auth: ^7.0.1
   # App Check attests requests to Firebase so only the genuine app can read/write
   # Firestore (blocks scraping/abuse of user_backups). Client activation is SAFE
-  # before you turn on enforcement in the console — see main.dart. 0.3.x is the
-  # line compatible with firebase_core 3.x.
-  firebase_app_check: ^0.3.1
+  # before you turn on enforcement in the console — see main.dart. 0.5.x is the
+  # line compatible with firebase_core 5.x.
+  firebase_app_check: ^0.5.1
   flutter_cache_manager: ^3.3.1
   connectivity_plus: ^7.0.0
-  device_info_plus: ^12.3.0
+  device_info_plus: ^13.3.0
   metadata_god: ^1.1.0
   flutter_dotenv: ^6.0.0
-  flutter_secure_storage: ^10.0.0
+  flutter_secure_storage: ^11.2.0
+  # iPhone: 0.4.3 is the first that finds a keychain item at ANY accessibility
+  # level. The app stores items "this device only" (session_cookie_manager.dart);
+  # with an older one, items stored before that switch would not be found and
+  # every user would be signed out. Never lower.
+  flutter_secure_storage_darwin: ^0.4.3
+  # The public Mac release swaps the storage implementation for a private file
+  # (lib/core/desktop/mac_file_secure_storage.dart), which extends this
+  # interface. Pinned: a new interface method must be implemented there first.
+  flutter_secure_storage_platform_interface: 2.1.1
   image_picker: ^1.2.1
-  # web_socket_channel removed 2026-08-24: its only consumer was the dead
-  # SyncService (a WebSocket listen-together implementation superseded by the
-  # Firestore one in listen_together_provider).
-  # flutter_web_auth_2 removed 2026-09-23 with the Discord integration, its
-  # only consumer.
+
+  # Computers only. The phones play through their own native players; on
+  # Windows and the Mac the player is libmpv (media_kit), driven by
+  # lib/core/desktop/windows_player.dart. Each libs package carries one
+  # computer's libraries and has no Android or iOS part, so the phones'
+  # builds don't change.
+  media_kit: ^1.2.6
+  media_kit_libs_windows_audio: ^1.0.9
+  media_kit_libs_macos_audio: ^1.1.4
+  # sqflite has no Windows plugin; the same API over SQLite through FFI. The
+  # SQLite it loads is Windows' own (see hooks below), so nothing is bundled.
+  sqflite_common_ffi: ^2.4.0+3
+  # Imported by the Windows hosts directly (Win32 calls, the file picker, the
+  # Music known folder); all three already arrived transitively.
+  ffi: ^2.2.0
+  file_selector_platform_interface: ^2.7.0
+  path_provider_windows: ^2.3.0
+  # Not dependencies: web_socket_channel (listen together runs over Firestore,
+  # see listen_together_provider) and flutter_web_auth_2 (no code uses it).
 
 
   
@@ -119,20 +150,58 @@ dev_dependencies:
 # For information on the generic Dart part of this file, see the
 # following page: https://dart.dev/tools/pub/pubspec
 
+# package:sqlite3 (under sqflite_common_ffi, Windows only) would otherwise
+# download and bundle its own SQLite into every build, the phones' included.
+# Windows ships SQLite as winsqlite3.dll; elsewhere the system library is named
+# and never loaded, since the phones use sqflite's own plugin.
+hooks:
+  user_defines:
+    sqlite3:
+      source: system
+      name_windows: winsqlite3
+      name: sqlite3
+
 # The following section is specific to Flutter packages.
 dependency_overrides:
   # metadata_god's Rust core is generated with flutter_rust_bridge =2.11.1 (its
   # Cargo.toml pins it exactly), and the Dart side of the bridge must be the same
   # version or the two can disagree on the wire format at run time. An in-range
-  # `flutter pub upgrade` moved the Dart side to 2.13.0 (2026-10-16); held here
+  # `flutter pub upgrade` would move the Dart side ahead (to 2.13); held here
   # until metadata_god itself moves.
   flutter_rust_bridge: 2.11.1
   # 2.3.x replaced the Android plugin class with a JNI implementation, but the
   # song-recognition service registers `io.flutter.plugins.pathprovider
   # .PathProviderPlugin` by hand in its headless engine (AudioCaptureService.kt),
-  # so the build broke (2026-10-16). Held at the last plugin-class release until
-  # that engine is moved to the JNI one.
-  path_provider_android: 2.2.22
+  # so 2.3.x does not build. Held at the last plugin-class release
+  # (2.2.23, which still has the class) until that engine is moved to the JNI
+  # one. 2.3.x carries no security fix (the JNI move and its release fix).
+  path_provider_android: 2.2.23
+  # 2.5.0 moved to Pigeon JNI: each plugin instance registers itself in a
+  # PROCESS-WIDE table and an engine that detaches removes the entry. That
+  # includes the classic SharedPreferences.getInstance() API Auvy uses
+  # (LegacySharedPreferencesPlugin registers with the same registrar, as of
+  # 2.5.4). The song-recognition headless engine registers
+  # SharedPreferencesPlugin by hand (AudioCaptureService.kt) and is torn down
+  # after each identification, which would unregister preferences for the main
+  # app (settings and library saves failing). 2.4.28 → 2.5.4 has no security
+  # fix. Held on the 2.4 line (2.4.28 is its last published release) until
+  # that engine stops using the plugin and is tested with a recognition run.
+  shared_preferences_android: ">=2.4.28 <2.5.0"
+  # Patched so only trusted apps (Android Auto, Wear, Assistant, the system)
+  # can browse the library through the exported media browser service; any
+  # other app is refused. See third_party/audio_service/AUVY_PATCH.md.
+  audio_service:
+    path: third_party/audio_service
+  # Windows only. Upstream ships libmpv/FFmpeg from September 2023 and no longer
+  # updates it; patched to a current LGPL build pinned by SHA-256, plus the
+  # Vulkan loader it imports. See third_party/media_kit_libs_windows_audio/AUVY_PATCH.md.
+  media_kit_libs_windows_audio:
+    path: third_party/media_kit_libs_windows_audio
+  # Its Android build step called Project.exec, which Gradle 9 removed, could
+  # not read API 37's platform name, and it compiled against SDK 33, which
+  # Android Gradle plugin 9 refuses. See third_party/metadata_god/AUVY_PATCH.md.
+  metadata_god:
+    path: third_party/metadata_god
 
 flutter:
 

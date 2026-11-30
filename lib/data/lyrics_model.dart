@@ -68,11 +68,12 @@ class LyricsData {
   }
 
   /// Milliseconds from an LRC fraction, whose digit count is not fixed:
-  /// `.5` = 500ms, `.05` = 50ms, `.005` = 5ms.
+  /// `.5` = 500ms, `.05` = 50ms, `.005` = 5ms, `.5000` = 500ms.
   static int _fractionToMs(String? s) {
     if (s == null || s.isEmpty) return 0;
-    final v = int.tryParse(s) ?? 0;
-    switch (s.length) {
+    final trimmed = s.length > 3 ? s.substring(0, 3) : s;
+    final v = int.tryParse(trimmed) ?? 0;
+    switch (trimmed.length) {
       case 1: return v * 100;
       case 2: return v * 10;
       case 3: return v;
@@ -85,38 +86,52 @@ class LyricsData {
   ///     [00:12.34] <00:12.34>Never <00:12.71>gonna <00:13.02>give
   ///
   /// Only these enable word-by-word highlighting (see [LyricLine]).
-  static final RegExp _wordTag = RegExp(r'<(\d+):(\d+)(?:\.(\d+))?>');
+  static final RegExp _wordTag = RegExp(r'<(\d+):(\d+)(?:[.:](\d+))?>');
+
+  /// Leading LRC line timestamp, supporting `[m:s]`, `[mm:ss.xx]`, `[mm:ss.xxx]`
+  /// and NetEase/KuGou's colon-fraction variant `[mm:ss:xx]`.
+  static final RegExp _lineTag = RegExp(r'^\[(\d+):(\d+)(?:[.:](\d+))?\]');
 
   static List<LyricLine> _parseSyncedLyrics(String syncedLyrics) {
     final lines = <LyricLine>[];
-    // Accepts [m:s], [mm:ss.xx], [mm:ss.xxx] and similar.
-    final regex = RegExp(r'\[(\d+):(\d+)(?:\.(\d+))?\](.*)');
 
-    for (final line in syncedLyrics.split('\n')) {
-      final match = regex.firstMatch(line);
-      if (match != null) {
+    for (final rawLine in syncedLyrics.split('\n')) {
+      var rest = rawLine.trimLeft();
+      final starts = <Duration>[];
+      // Compressed LRC repeats a chorus across multiple timestamps on one line:
+      //   [00:12.34][01:23.45]Repeated chorus
+      // Consume every leading timestamp so neither the second cue is dropped
+      // nor its raw `[01:23.45]` tag leaks into the displayed text.
+      while (true) {
+        final match = _lineTag.firstMatch(rest);
+        if (match == null) break;
         final minutes = int.parse(match.group(1)!);
         final seconds = int.parse(match.group(2)!);
-        final raw = match.group(4)!;
         final milliseconds = _fractionToMs(match.group(3));
-
-        final start = Duration(
+        starts.add(Duration(
           minutes: minutes,
           seconds: seconds,
           milliseconds: milliseconds,
-        );
+        ));
+        rest = rest.substring(match.end);
+      }
+      if (starts.isEmpty) continue;
 
-        // Word timings when the source supplies them. `text` always has the tags
-        // removed, so plain rendering, sharing, translation and romanisation are
-        // unaffected.
-        final timed = _parseWords(raw);
-        final text = raw.replaceAll(_wordTag, '').trim();
+      // Word timings when the source supplies them. `text` always has the tags
+      // removed, so plain rendering, sharing, translation and romanisation are
+      // unaffected.
+      final timed = _parseWords(rest);
+      final text = rest.replaceAll(_wordTag, '').trim();
 
-        if (text.isNotEmpty) {
+      if (text.isNotEmpty) {
+        for (final start in starts) {
           lines.add(LyricLine(
             startTime: start,
             words: text,
-            timedWords: timed,
+            // Only attach word timings when the line has a single timestamp;
+            // multi-timestamp repeated lines share text at different times, so
+            // absolute word timestamps wouldn't align on the repeated cues.
+            timedWords: starts.length == 1 ? timed : null,
           ));
         }
       }

@@ -16,7 +16,8 @@ import 'package:auvy/providers/player_provider.dart' show audioIntensityProvider
 /// ([acquire]/[release]) and the app is in front, and smooths it into a light
 /// that rises with each beat and falls back gently. The glow draws exactly
 /// this value, with no animation of its own, so it costs at most one frame per
-/// reading and none once the music has gone quiet.
+/// reading and none once the music has gone quiet. While paused it stops
+/// reading altogether once the glow is dark ([setPlaying]).
 class AudioLevelMeter with WidgetsBindingObserver {
   AudioLevelMeter._();
   static final AudioLevelMeter instance = AudioLevelMeter._();
@@ -39,6 +40,30 @@ class AudioLevelMeter with WidgetsBindingObserver {
   bool _polling = false;
   double _value = 0;
   double _floor = 0.02;
+
+  /// Whether music is playing, as the holders report it ([setPlaying]). The
+  /// native side answers 0 while nothing plays, so once the glow has faded out
+  /// there is nothing left to read: polling sleeps until playback resumes,
+  /// instead of asking 20 times a second for as long as a paused player page
+  /// stays open. Assumed true until told, so a holder that never reports
+  /// keeps the meter as it was.
+  bool _playing = true;
+
+  void setPlaying(bool playing) {
+    if (playing == _playing) return;
+    _playing = playing;
+    if (playing && _users > 0 && _inFront) _start();
+  }
+
+  bool get _inFront {
+    final s = WidgetsBinding.instance.lifecycleState;
+    return s == null || s == AppLifecycleState.resumed;
+  }
+
+  /// Whether the meter is reading the music now; false while nobody holds it,
+  /// in the background, and once a pause has faded out.
+  @visibleForTesting
+  bool get polling => _timer != null;
 
   void acquire() {
     _users++;
@@ -112,6 +137,13 @@ class AudioLevelMeter with WidgetsBindingObserver {
       // A slowly learned floor, so a quiet track still pulses rather than
       // sitting dark: it follows the quiet parts down quickly and up slowly.
       if (rms > 0) _floor = rms < _floor ? _floor * 0.9 + rms * 0.1 : _floor * 0.999 + rms * 0.001;
+      // Paused, and the glow's gentle fall has reached dark: every further
+      // reading would be 0. [setPlaying] wakes it. Native metering stays armed,
+      // which costs nothing while no audio flows through it.
+      if (!_playing && _value == 0) {
+        _timer?.cancel();
+        _timer = null;
+      }
     } finally {
       _polling = false;
     }

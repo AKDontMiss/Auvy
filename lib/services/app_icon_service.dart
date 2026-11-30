@@ -99,9 +99,9 @@ class AppIconService {
 
   /// After a restore: puts the launcher icon in step with the SAVED variant,
   /// which is synced and may be the user's own pick (Settings → App icon) rather
-  /// than the accent's. It used to re-derive the icon from the accent after every
-  /// restore, overwriting a hand-picked icon and making each restore look like a
-  /// change here, so the icon went up again every sync. The pref isn't touched;
+  /// than the accent's. Re-deriving it from the accent would overwrite a
+  /// hand-picked icon and make each restore look like a change, sending the
+  /// icon up again every sync. The pref isn't touched;
   /// with no saved variant at all (an older backup) the accent decides.
   static Future<void> applySaved(Color accent) async {
     final prefs = await SharedPreferences.getInstance();

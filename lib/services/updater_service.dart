@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:path_provider/path_provider.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:auvy/logic/session_cookie_manager.dart';
 import 'package:http/http.dart' as http;
 import 'package:auvy/services/http_pool.dart';
@@ -51,12 +52,37 @@ class UpdaterService {
         updateHost,
       };
 
-  /// True only for an https URL on a GitHub release host.
+  static const MethodChannel _apkCheck = MethodChannel('com.auvy.app/updater');
+
+  /// Null when the downloaded APK at [path] is this app, signed with the
+  /// installed app's own key (asked of Android, see MainActivity.apkProblem);
+  /// otherwise why it must not be installed. Android only refuses a different
+  /// key for the same package, so an APK of another app would otherwise install
+  /// under Auvy's "install unknown apps" permission. A check that can't run
+  /// refuses: nothing is installed unverified.
+  static Future<String?> apkProblem(String path) async {
+    try {
+      return await _apkCheck.invokeMethod<String>('checkApk', {'path': path});
+    } catch (_) {
+      return 'it could not be checked';
+    }
+  }
+
+  /// True only for an https URL on a GitHub release host, and on github.com's
+  /// own hosts only under this app's repository ([BackendConfig.releaseRepo]):
+  /// any repository's releases are on the same hosts. GitHub's storage hosts
+  /// serve signed, numbered paths that name no repository; what reaches the
+  /// installer is checked for this app's package and signing key as well.
   static bool isTrustedReleaseUrl(String url) {
     final uri = Uri.tryParse(url);
     if (uri == null || uri.scheme != 'https') return false;
     final host = uri.host.toLowerCase();
-    return _releaseHosts.any((h) => host == h || host.endsWith('.$h'));
+    if (!_releaseHosts.any((h) => host == h || host.endsWith('.$h'))) return false;
+    final repo = '/${BackendConfig.releaseRepo.toLowerCase()}/';
+    final path = uri.path.toLowerCase();
+    if (host == 'api.github.com') return path.startsWith('/repos$repo');
+    if (host == 'github.com' || host.endsWith('.github.com')) return path.startsWith(repo);
+    return true;
   }
 
   /// A trusted host and actually an APK: the bar for anything handed to the
@@ -91,9 +117,23 @@ class UpdaterService {
     return Uri.parse(url).path.toLowerCase().endsWith('source.json');
   }
 
+  /// A trusted host and the Mac's disk image (`Auvy-<version>-mac.dmg`, made by
+  /// tool/release_macos.sh).
+  ///
+  /// The Mac app never downloads or replaces itself: the image is opened in the
+  /// browser, so it arrives quarantined and macOS checks its signature when the
+  /// person opens it, as it does any download. An update cannot skip that.
+  static bool isMacDiskImageUrl(String url) {
+    if (!isTrustedReleaseUrl(url)) return false;
+    return Uri.parse(url).path.toLowerCase().endsWith('-mac.dmg');
+  }
+
   /// The asset this PLATFORM can actually act on.
-  static bool isInstallableAssetUrl(String url) =>
-      Platform.isIOS ? isSideloadSourceUrl(url) : isApkDownloadUrl(url);
+  static bool isInstallableAssetUrl(String url) => Platform.isIOS
+      ? isSideloadSourceUrl(url)
+      : Platform.isMacOS
+          ? isMacDiskImageUrl(url)
+          : isApkDownloadUrl(url);
 
   /// Hands a sideload source to SideStore, then AltStore, then the browser.
   /// `canLaunchUrl` on a custom scheme is false when that app isn't installed, so
@@ -137,9 +177,10 @@ class UpdaterService {
   static Future<void> checkForUpdates(BuildContext context, Color themeColor,
       {bool manualCheck = false, bool reminderMode = false}) async {
     // Android installs an `.apk` asset through the system installer; iOS opens the
-    // release's `source.json` in SideStore/AltStore (see [isSideloadSourceUrl]).
+    // release's `source.json` in SideStore/AltStore (see [isSideloadSourceUrl]);
+    // the Mac opens its `.dmg` in the browser (see [isMacDiskImageUrl]).
     // Other platforms have no update path.
-    if (!Platform.isAndroid && !Platform.isIOS) {
+    if (!Platform.isAndroid && !Platform.isIOS && !Platform.isMacOS) {
       if (manualCheck) {
         AnimatedToast.show(context,
             text: "In-app updates are not available on this platform",
@@ -184,7 +225,11 @@ class UpdaterService {
         final assets = data['assets'] as List? ?? [];
         // The asset name looked for here and the one the validator accepts come from
         // the same place, so they can't drift apart.
-        final wantedSuffix = Platform.isIOS ? 'source.json' : '.apk';
+        final wantedSuffix = Platform.isIOS
+            ? 'source.json'
+            : Platform.isMacOS
+                ? '-mac.dmg'
+                : '.apk';
         for (final asset in assets) {
           final name = (asset['name'] as String? ?? '').toLowerCase();
           if (!name.endsWith(wantedSuffix)) continue;
@@ -588,6 +633,22 @@ class _UpdateDialogState extends State<_UpdateDialog> {
   }
 
   Future<void> _startDownload() async {
+    // The Mac hands the disk image to the browser (see isMacDiskImageUrl).
+    if (Platform.isMacOS) {
+      final ok = UpdaterService.isMacDiskImageUrl(widget.downloadUrl) &&
+          await launchUrl(Uri.parse(widget.downloadUrl),
+                  mode: LaunchMode.externalApplication)
+              .catchError((_) => false);
+      if (!mounted) return;
+      Navigator.of(context).pop();
+      AnimatedToast.show(context,
+          text: ok
+              ? 'Downloading in your browser. Open it and drag Auvy into Applications'
+              : "Couldn't open the update download",
+          icon: ok ? Icons.open_in_new_rounded : Icons.error_outline,
+          color: ok ? widget.themeColor : Colors.orange);
+      return;
+    }
     // iOS downloads nothing here: only SideStore/AltStore can install the app, from
     // a source, so iOS hands over the source and the Android download/verify/install
     // code below is skipped.
@@ -640,7 +701,10 @@ class _UpdateDialogState extends State<_UpdateDialog> {
     // the time went. Hosts only: the signed GitHub link carries a token.
     final watch = Stopwatch()..start();
     try {
-      final dir = await getExternalStorageDirectory() ?? await getTemporaryDirectory();
+      // The app's private cache. External app storage (/sdcard/Android/data) was
+      // writable by other apps before Android 10, so one could swap the file
+      // between the download and the install tap.
+      final dir = await getTemporaryDirectory();
       final path = '${dir.path}/auvy_update.apk';
       // Never install over a leftover from a failed/cancelled run.
       try {
@@ -1079,6 +1143,18 @@ class _UpdateDialogState extends State<_UpdateDialog> {
                               ? null
                               : () async {
                                   if (_isDone && _apkPath != null) {
+                                    final problem = await UpdaterService.apkProblem(_apkPath!);
+                                    if (problem != null) {
+                                      try { await File(_apkPath!).delete(); } catch (_) {}
+                                      if (context.mounted) {
+                                        setState(() { _isDone = false; _isDownloading = false; _apkPath = null; });
+                                        AnimatedToast.show(context,
+                                            text: 'Not installed: $problem.',
+                                            icon: Icons.gpp_bad_rounded,
+                                            color: Colors.red);
+                                      }
+                                      return;
+                                    }
                                     final result = await OpenFilex.open(_apkPath!,
                                         type: 'application/vnd.android.package-archive');
                                     // context.mounted, not mounted: identical

@@ -442,10 +442,9 @@ class DevicePresenceService {
   }
 
   /// Takes this phone off the account's device list, on sign-out, while it is
-  /// still signed in (the list belongs to the account). The entry used to stay
-  /// for a week, and the phone signing back in, with a new id, got a second
-  /// one beside it, so the phone listed itself as another device. Sign-in
-  /// publishes a fresh one as usual.
+  /// still signed in (the list belongs to the account). Left there, the phone
+  /// signing back in with a new id would get a second entry and list itself as
+  /// another device. Sign-in publishes a fresh one as usual.
   Future<void> leave() async {
     final col = _devices;
     try {

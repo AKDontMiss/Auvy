@@ -165,7 +165,7 @@ class SigningReminderCard extends ConsumerWidget {
                     children: [
                       Text(title,
                           style: const TextStyle(
-                              color: Colors.white, fontSize: 14.5, fontWeight: FontWeight.w700)),
+                              color: Colors.white, fontSize: 14.5, fontWeight: FontWeight.w600)),
                       const SizedBox(height: 4),
                       Text(body,
                           style: TextStyle(
@@ -213,7 +213,7 @@ class SigningReminderCard extends ConsumerWidget {
                     onPrimary();
                   },
                   child: Text(primary,
-                      style: TextStyle(color: accent, fontWeight: FontWeight.w700)),
+                      style: TextStyle(color: accent, fontWeight: FontWeight.w600)),
                 ),
               ],
             ),

@@ -1,5 +1,6 @@
 import 'dart:convert';
-import 'package:http/http.dart' as http;
+import 'package:auvy/core/utils/html_entities.dart';
+import 'package:auvy/services/http_pool.dart';
 import 'package:auvy/data/podcast_model.dart';
 import 'package:auvy/data/lyrics_model.dart';
 
@@ -32,8 +33,9 @@ class PodcastExtrasService {
   /// `{"chapters":[{"startTime":123.0,"title":"...","endTime":...}, ...]}`.
   Future<List<PodcastChapter>> _fetchChaptersJson(String url) async {
     try {
-      final res = await http
-          .get(Uri.parse(url))
+      final res = await HttpPool()
+          .getClient()
+          .get(Uri.parse(url), headers: const {'User-Agent': 'Auvy/1.0'})
           .timeout(const Duration(seconds: 10));
       if (res.statusCode != 200) return [];
       final data = jsonDecode(utf8.decode(res.bodyBytes));
@@ -42,8 +44,11 @@ class PodcastExtrasService {
       for (final c in raw) {
         if (c is! Map) continue;
         final startSec = (c['startTime'] as num?)?.toDouble();
-        if (startSec == null) continue;
-        final endSec = (c['endTime'] as num?)?.toDouble();
+        if (startSec == null || !startSec.isFinite || startSec < 0) continue;
+        final rawEndSec = (c['endTime'] as num?)?.toDouble();
+        final endSec = (rawEndSec != null && rawEndSec.isFinite && rawEndSec >= startSec)
+            ? rawEndSec
+            : null;
         final title = (c['title'] ?? '').toString().trim();
         chapters.add(PodcastChapter(
           start: Duration(milliseconds: (startSec * 1000).round()),
@@ -70,10 +75,7 @@ class PodcastExtrasService {
     var text = notesHtml
         .replaceAll(RegExp(r'<\s*(br|/p|/li|/div|/h\d)\s*/?>', caseSensitive: false), '\n')
         .replaceAll(RegExp(r'<[^>]*>'), '')
-        .replaceAll('&amp;', '&')
-        .replaceAll('&nbsp;', ' ')
-        .replaceAll('&#39;', "'")
-        .replaceAll('&quot;', '"');
+        .replaceAllMapped(RegExp(r'[^\n]+'), (m) => decodeHtmlEntities(m[0]!));
 
     // (00:02:12) Title • 00:02:12 Title • [1:02:12] Title • 02:12 - Title
     final line = RegExp(
@@ -125,8 +127,9 @@ class PodcastExtrasService {
   Future<List<LyricLine>> fetchTranscript(String url) async {
     if (url.isEmpty) return [];
     try {
-      final res = await http
-          .get(Uri.parse(url))
+      final res = await HttpPool()
+          .getClient()
+          .get(Uri.parse(url), headers: const {'User-Agent': 'Auvy/1.0'})
           .timeout(const Duration(seconds: 15));
       if (res.statusCode != 200) return [];
       final body = utf8.decode(res.bodyBytes, allowMalformed: true);
@@ -164,8 +167,8 @@ class PodcastExtrasService {
 
   /// SRT (`00:00:01,000 --> …`) and WebVTT (`00:00:01.000 --> …`) both reduce
   /// to "timestamp line, then text lines until a blank".
-  List<LyricLine> _parseSrtVtt(String body) {
-    final ts = RegExp(r'(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[.,](\d{1,3})\s*-->');
+  List<LyricLine> parseSrtVtt(String body) {
+    final ts = RegExp(r'(?:(\d+):)?(\d{1,2}):(\d{2})(?:[.,](\d+))?\s*-->');
     final lines = <LyricLine>[];
     Duration? current;
     final buf = StringBuffer();
@@ -184,11 +187,17 @@ class PodcastExtrasService {
       if (m != null) {
         flush();
         final h = int.tryParse(m.group(1) ?? '') ?? 0;
+        final frac = m.group(4);
+        final ms = frac == null
+            ? 0
+            : int.tryParse((frac.length > 3 ? frac.substring(0, 3) : frac)
+                    .padRight(3, '0')) ??
+                0;
         current = Duration(
           hours: h,
           minutes: int.parse(m.group(2)!),
           seconds: int.parse(m.group(3)!),
-          milliseconds: int.parse(m.group(4)!.padRight(3, '0')),
+          milliseconds: ms,
         );
         continue;
       }
@@ -199,12 +208,16 @@ class PodcastExtrasService {
       }
       // Skip cue indexes ("42"), VTT headers and metadata rows.
       if (current == null) continue;
+      final cleaned = decodeHtmlEntities(row.replaceAll(RegExp(r'<[^>]*>'), '')).trim();
+      if (cleaned.isEmpty) continue;
       if (buf.isNotEmpty) buf.write(' ');
-      buf.write(row.replaceAll(RegExp(r'<[^>]*>'), ''));
+      buf.write(cleaned);
     }
     flush();
     return _mergeShortLines(lines);
   }
+
+  List<LyricLine> _parseSrtVtt(String body) => parseSrtVtt(body);
 
   /// Speech-recognition transcripts often come word by word or in tiny
   /// fragments, which are unreadable as scrolling lines, so merge them into

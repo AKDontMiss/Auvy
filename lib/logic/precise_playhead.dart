@@ -1,0 +1,81 @@
+import 'dart:async';
+import 'dart:io' show Platform;
+
+import 'package:auvy/core/native_audio_engine.dart';
+import 'package:auvy/logic/playhead_estimator.dart';
+
+/// Where the song really is, to within a couple of milliseconds, for what has
+/// to keep time with the music (the lyrics' fill and the line that is lit).
+///
+/// Android's reported position moves in steps of about 270 ms (media3 1.11
+/// refreshes it only when the player wakes to fill its buffer), and the app
+/// samples it twice a second, so anything drawn from those samples runs
+/// behind the music by a varying amount. Here the playhead is read on demand
+/// ten times a second (NativeAudioEngine.positionNow) into a PlayheadEstimator
+/// (the freshest reading of the last three seconds, projected), as Listen
+/// Together does. Measured there: 1-2 ms mean error.
+///
+/// Read only while something holds it ([acquire]/[release]), so it costs
+/// nothing with the lyrics closed. Other platforms report a smooth position
+/// and get null from [nowMs], which tells callers to use their own.
+class PrecisePlayhead {
+  PrecisePlayhead._();
+  static final PrecisePlayhead instance = PrecisePlayhead._();
+
+  final PlayheadEstimator _estimator = PlayheadEstimator();
+  Timer? _poll;
+  int _holders = 0;
+  bool _reading = false;
+  String? _songId;
+
+  void acquire() {
+    if (!Platform.isAndroid) return;
+    _holders++;
+    _poll ??= Timer.periodic(const Duration(milliseconds: 100), (_) => _read());
+    _read();
+  }
+
+  void release() {
+    if (!Platform.isAndroid || _holders == 0) return;
+    _holders--;
+    if (_holders == 0) {
+      _poll?.cancel();
+      _poll = null;
+      _estimator.clear();
+    }
+  }
+
+  /// The playhead now, in ms of the song, or null when there is no fresh
+  /// estimate (paused, loading, another platform).
+  int? nowMs() {
+    if (!_estimator.hasEstimate) return null;
+    return _estimator.estimateAt(DateTime.now().millisecondsSinceEpoch)?.round();
+  }
+
+  /// A seek or a song change made here: the estimate starts over.
+  void reset() => _estimator.clear();
+
+  Future<void> _read() async {
+    if (_reading) return;
+    _reading = true;
+    try {
+      final before = DateTime.now().millisecondsSinceEpoch;
+      final r = await NativeAudioEngine.positionNow();
+      final after = DateTime.now().millisecondsSinceEpoch;
+      // Projected across a pause or a load, older readings would overshoot.
+      if (r == null || r['isPlaying'] != true) {
+        _estimator.clear();
+        return;
+      }
+      final song = r['videoId'] as String?;
+      if (song != _songId) {
+        _estimator.clear();
+        _songId = song;
+      }
+      _estimator.add((before + after) ~/ 2, (r['positionMs'] as num).toInt(),
+          (r['speed'] as num?)?.toDouble() ?? 1.0);
+    } finally {
+      _reading = false;
+    }
+  }
+}

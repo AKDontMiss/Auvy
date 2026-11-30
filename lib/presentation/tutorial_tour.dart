@@ -72,19 +72,16 @@ List<CoachStep> auvyPlayerTourSteps({
             "Hold — half speed, for catching a fast line.",
       ),
       const CoachStep(
-        // The artwork, not the hint badge in the top bar — this step asks for
-        // the swipe, so the hole has to be over the thing that handles it. See
-        // the note on the anchor in player_page.
-        targetId: 'player.artwork',
+        // The lyrics button in the row under the transport: the only way to the
+        // lyrics (the artwork does not swipe to them). The step unlocks on any
+        // touch inside the spotlight, and "Skip this step" is always there.
+        targetId: 'player.lyrics',
+        circular: true,
         requireAction: true,
-        // The direction is part of the instruction: the flip responds to one direction
-        // per face (see _handleFlip). The step unlocks on any touch inside the spotlight,
-        // and "Skip this step" is always there.
-        actionHint: 'Swipe the artwork from right to left',
+        actionHint: 'Tap the lyrics button',
         title: 'Lyrics',
         body:
-            "Swipe the artwork right to left for synced lyrics, and back the "
-            "other way.\n"
+            "Tap the lyrics button for synced lyrics.\n"
             "Tap any line to jump straight to it.",
       ),
     ];

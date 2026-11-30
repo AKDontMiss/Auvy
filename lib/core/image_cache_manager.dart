@@ -1,4 +1,9 @@
+import 'dart:io';
+
 import 'package:flutter_cache_manager/flutter_cache_manager.dart';
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:auvy/services/http_pool.dart';
 
 /// Counts image downloads for the diagnostics log.
@@ -53,7 +58,12 @@ class CustomImageCacheManager extends CacheManager {
       // still on screen and re-downloads it on scroll-back. 2500 covers is a couple of
       // hundred MB at most, and old entries are still pruned by `stalePeriod`.
       maxNrOfCacheObjects: 2500,
-      repo: JsonCacheInfoRepository(databaseName: key),
+      // The index is kept in SQLite, a row per cover. The JSON index rewrites
+      // the whole list (thousands of entries) on the UI thread each time covers
+      // arrive, a dropped frame on any screen loading new art. On the computer
+      // the same API runs on SQLite through FFI, on its own isolate (see
+      // DesktopPlatform.install).
+      repo: CacheObjectProvider(databaseName: key),
       // Uses the app's shared, tracked HTTP client, so image bytes show up in the
       // Storage & data screen and reuse pooled connections.
       fileService: _CountingFileService(
@@ -61,6 +71,44 @@ class CustomImageCacheManager extends CacheManager {
     ),
   );
   
+  /// Once, a while after launch: removes the covers the old JSON index knew
+  /// about, which the SQLite index doesn't (they would otherwise stay in the
+  /// cache folder untracked), and the old index file. Only files the current
+  /// index doesn't list are touched.
+  static Future<void> dropUntrackedOnce() async {
+    const flag = 'auvy_image_cache_sqlite_migrated';
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (prefs.getBool(flag) == true) return;
+      final repo = CacheObjectProvider(databaseName: key);
+      await repo.open();
+      final Set<String> tracked;
+      try {
+        tracked = {for (final o in await repo.getAllObjects()) o.relativePath};
+      } finally {
+        await repo.close();
+      }
+      final dir = Directory(p.join((await getTemporaryDirectory()).path, key));
+      var removed = 0;
+      if (await dir.exists()) {
+        await for (final e in dir.list()) {
+          if (e is File && !tracked.contains(p.basename(e.path))) {
+            try {
+              await e.delete();
+              removed++;
+            } catch (_) {}
+          }
+        }
+      }
+      await JsonCacheInfoRepository(databaseName: key).deleteDataFile();
+      await prefs.setBool(flag, true);
+      print('images: moved the cover index to SQLite, removed $removed untracked file(s)');
+    } catch (e) {
+      // Tried again next launch; the files are in a cache folder either way.
+      print('images: cover index clean-up failed ($e)');
+    }
+  }
+
   Future<void> preloadImage(String url) async {
     if (url.isEmpty || !url.startsWith('http')) return;
     try {

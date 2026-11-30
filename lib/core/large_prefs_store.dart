@@ -23,7 +23,10 @@ import 'package:shared_preferences_platform_interface/types.dart';
 /// SharedPreferences exactly as before, and native code, which only ever reads
 /// small values (the alarm, the icon), still finds them where it did.
 ///
-/// iOS only for now: Android's preferences file has no such limit.
+/// Also on Windows, where the platform store is one JSON file rewritten whole,
+/// in place, on every change: with the library in it, each save rewrote
+/// megabytes, and a crash mid-write could lose every setting at once. Android's
+/// preferences file has neither problem.
 class LargePrefsStore extends SharedPreferencesStorePlatform {
   LargePrefsStore(this._inner, this._dir);
 
@@ -39,7 +42,7 @@ class LargePrefsStore extends SharedPreferencesStorePlatform {
   /// before the first SharedPreferences.getInstance(), which caches everything
   /// it reads. Any failure leaves the platform store in charge, as before.
   static Future<void> install() async {
-    if (kIsWeb || !Platform.isIOS) return;
+    if (kIsWeb || !(Platform.isIOS || Platform.isWindows || Platform.isMacOS)) return;
     try {
       final support = await getApplicationSupportDirectory();
       final dir = Directory('${support.path}/prefs_large');
@@ -48,11 +51,11 @@ class LargePrefsStore extends SharedPreferencesStorePlatform {
       final moved = await store.migrate();
       SharedPreferencesStorePlatform.instance = store;
       startupNote = moved > 0
-          ? 'prefs: moved $moved large value(s) out of the iOS settings store into files'
+          ? 'prefs: moved $moved large value(s) out of the platform settings store into files'
           : null;
     } catch (e) {
       startupNote =
-          'WARN: prefs: large-value store not installed ($e) — the iOS settings store keeps everything';
+          'WARN: prefs: large-value store not installed ($e) — the platform settings store keeps everything';
     }
   }
 
@@ -140,6 +143,7 @@ class LargePrefsStore extends SharedPreferencesStorePlatform {
 
   @override
   Future<bool> clearWithParameters(ClearParameters parameters) async {
+    await flush();
     final filter = parameters.filter;
     for (final key in _fileKeys()) {
       if (_matches(key, filter)) _deleteFile(key);
@@ -161,6 +165,7 @@ class LargePrefsStore extends SharedPreferencesStorePlatform {
 
   @override
   Future<Map<String, Object>> getAllWithParameters(GetAllParameters parameters) async {
+    await flush();
     Map<String, Object> fromPlatform;
     try {
       fromPlatform = await _inner.getAllWithParameters(parameters);
@@ -168,12 +173,48 @@ class LargePrefsStore extends SharedPreferencesStorePlatform {
       fromPlatform = await _inner.getAll();
     }
     final out = <String, Object>{...fromPlatform};
-    for (final key in _fileKeys()) {
+    for (final key in _keys()) {
       if (!_matches(key, parameters.filter)) continue;
-      final value = _readFile(key);
-      if (value != null) out[key] = value;
+      final value = _value(key);
+      if (value is List) {
+        out[key] = List<String>.of(value.cast<String>());
+      } else if (value != null) {
+        out[key] = value;
+      }
     }
     return out;
+  }
+
+  // ── In memory (Windows) ──
+
+  /// On Windows the large values and the list of their files are kept in
+  /// memory once read, and updated by every write and removal, so a getAll
+  /// (SharedPreferences.reload reads everything) doesn't read and decode
+  /// megabytes from disk again, synchronously, on the thread that runs the
+  /// app. Only there: this process is the only one writing these files. On an
+  /// iPhone another engine can write them, so it reads them each time.
+  static bool get _inMemory => !kIsWeb && Platform.isWindows;
+  final Map<String, Object?> _values = {};
+  Set<String>? _knownKeys;
+
+  Iterable<String> _keys() => _inMemory ? (_knownKeys ??= _fileKeys().toSet()) : _fileKeys();
+
+  Object? _value(String key) {
+    if (!_inMemory) return _readFile(key);
+    if (_values.containsKey(key)) return _values[key];
+    return _values[key] = _readFile(key);
+  }
+
+  void _remember(String key, Object value) {
+    if (!_inMemory) return;
+    _values[key] = value is String ? value : (value as List).map((e) => e.toString()).toList();
+    _knownKeys?.add(key);
+  }
+
+  void _forget(String key) {
+    if (!_inMemory) return;
+    _values.remove(key);
+    _knownKeys?.remove(key);
   }
 
   // ── Files ──
@@ -233,6 +274,7 @@ class LargePrefsStore extends SharedPreferencesStorePlatform {
       });
       await tmp.writeAsString(body, flush: true);
       await tmp.rename(file.path);
+      _remember(key, value);
       return true;
     } catch (e) {
       print('WARN: prefs: could not write the file for a large value ($e)');
@@ -256,6 +298,7 @@ class LargePrefsStore extends SharedPreferencesStorePlatform {
   }
 
   void _deleteFile(String key) {
+    _forget(key);
     try {
       final file = _fileFor(key);
       if (file.existsSync()) file.deleteSync();

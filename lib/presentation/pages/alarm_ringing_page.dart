@@ -5,6 +5,7 @@ import 'dart:ui' show ImageFilter;
 import 'package:flutter/material.dart';
 
 import 'package:auvy/data/dummy_data.dart';
+import 'package:auvy/presentation/theme/accent_tones.dart';
 import 'package:auvy/presentation/widgets/auvy_image.dart';
 import 'package:auvy/services/alarm_service.dart';
 import 'package:auvy/services/haptic_service.dart';
@@ -90,11 +91,14 @@ class _AlarmRingingPageState extends State<AlarmRingingPage>
   Widget build(BuildContext context) {
     final song = widget.song;
     final accent = widget.accent;
+    // The app's own page colour (the accent diluted with black), as every
+    // page has, rather than a separate near-black.
+    final page = AccentTones.of(accent).page;
 
     return PopScope(
       canPop: false,
       child: Scaffold(
-        backgroundColor: const Color(0xFF080808),
+        backgroundColor: page,
         body: Stack(
           children: [
             // Background, the user's choice: 'art' paints the blurred cover behind
@@ -138,10 +142,12 @@ class _AlarmRingingPageState extends State<AlarmRingingPage>
                     gradient: RadialGradient(
                       center: const Alignment(0, 0.15),
                       radius: 1.1,
+                      // Fading into the page's colour: ending on another
+                      // colour drew a dark ring round the cover.
                       colors: [
-                        accent.withOpacity(0.20),
-                        accent.withOpacity(0.06),
-                        const Color(0xFF080808),
+                        Color.alphaBlend(accent.withValues(alpha: 0.20), page),
+                        Color.alphaBlend(accent.withValues(alpha: 0.06), page),
+                        page,
                       ],
                       stops: const [0.0, 0.45, 1.0],
                     ),
@@ -161,12 +167,11 @@ class _AlarmRingingPageState extends State<AlarmRingingPage>
                     children: [
                       Icon(Icons.alarm_rounded, color: accent, size: 18),
                       const SizedBox(width: 8),
-                      Text('ALARM',
+                      Text('Alarm',
                           style: TextStyle(
                               color: accent,
                               fontSize: 12,
-                              letterSpacing: 3,
-                              fontWeight: FontWeight.w800)),
+                              fontWeight: FontWeight.w600)),
                     ],
                   ),
                   const SizedBox(height: 10),
@@ -226,7 +231,7 @@ class _AlarmRingingPageState extends State<AlarmRingingPage>
                             color: Colors.white,
                             fontSize: 19,
                             height: 1.25,
-                            fontWeight: FontWeight.w700),
+                            fontWeight: FontWeight.w600),
                       ),
                       const SizedBox(height: 5),
                       Text(
@@ -257,7 +262,7 @@ class _AlarmRingingPageState extends State<AlarmRingingPage>
                           style: TextStyle(
                               color: Colors.white,
                               fontSize: 19,
-                              fontWeight: FontWeight.w700)),
+                              fontWeight: FontWeight.w600)),
                       const SizedBox(height: 5),
                       Text('Your music was not ready — this is the\n'
                           'default alarm sound',
@@ -308,27 +313,29 @@ class _StopButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final scheme = AccentTones.of(accent).scheme;
     return SizedBox(
       width: double.infinity,
       child: Material(
-        color: accent,
-        borderRadius: BorderRadius.circular(20),
+        color: scheme.primary,
+        // Flow's buttons are pills.
+        shape: const StadiumBorder(),
+        clipBehavior: Clip.antiAlias,
         child: InkWell(
-          borderRadius: BorderRadius.circular(20),
           onTap: onTap,
           // 64px tall: the target has to be findable without aiming.
-          child: const Padding(
-            padding: EdgeInsets.symmetric(vertical: 21),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 21),
             child: Row(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                Icon(Icons.stop_rounded, color: Colors.black, size: 24),
-                SizedBox(width: 10),
+                Icon(Icons.stop_rounded, color: scheme.onPrimary, size: 24),
+                const SizedBox(width: 10),
                 Text('Stop alarm',
                     style: TextStyle(
-                        color: Colors.black,
+                        color: scheme.onPrimary,
                         fontSize: 17,
-                        fontWeight: FontWeight.w800,
+                        fontWeight: FontWeight.w600,
                         letterSpacing: 0.2)),
               ],
             ),
@@ -347,21 +354,22 @@ class _SnoozeButton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final scheme = AccentTones.of(accent).scheme;
     return SizedBox(
       width: double.infinity,
       child: Material(
-        color: Colors.white.withOpacity(0.06),
-        borderRadius: BorderRadius.circular(20),
+        // Flow's tonal button: the accent's container, a pill.
+        color: scheme.secondaryContainer,
+        shape: const StadiumBorder(),
+        clipBehavior: Clip.antiAlias,
         child: InkWell(
-          borderRadius: BorderRadius.circular(20),
           onTap: onTap,
           child: Padding(
             padding: const EdgeInsets.symmetric(vertical: 17),
             child: Row(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                Icon(Icons.snooze_rounded,
-                    color: Colors.white.withOpacity(0.85), size: 21),
+                Icon(Icons.snooze_rounded, color: scheme.onSecondaryContainer, size: 21),
                 const SizedBox(width: 10),
                 // The CONFIGURED length, not a hardcoded "9 minutes". The snooze
                 // duration has been a setting for a while and this label went on
@@ -369,7 +377,7 @@ class _SnoozeButton extends StatelessWidget {
                 // wrong number by the one button that states it.
                 Text('Snooze ${AlarmService.snoozeMinutes} minutes',
                     style: TextStyle(
-                        color: Colors.white.withOpacity(0.85),
+                        color: scheme.onSecondaryContainer,
                         fontSize: 15,
                         fontWeight: FontWeight.w600)),
               ],

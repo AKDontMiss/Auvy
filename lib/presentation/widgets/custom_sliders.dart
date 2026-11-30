@@ -39,6 +39,7 @@ class _TrackWaveformSliderState extends State<TrackWaveformSlider> {
     TrackWaveform.instance.watch();
     TrackWaveform.instance.current.addListener(_onWaveform);
     AudioLevelMeter.instance.addReadingListener(_onReading);
+    AudioLevelMeter.instance.setPlaying(widget.isPlaying);
     unawaited(TrackWaveform.instance.show(widget.songId));
     _onWaveform();
   }
@@ -48,6 +49,10 @@ class _TrackWaveformSliderState extends State<TrackWaveformSlider> {
     super.didUpdateWidget(old);
     if (old.songId != widget.songId) {
       unawaited(TrackWaveform.instance.show(widget.songId));
+    }
+    // Paused, the meter reads until the glow has faded, then sleeps.
+    if (old.isPlaying != widget.isPlaying) {
+      AudioLevelMeter.instance.setPlaying(widget.isPlaying);
     }
   }
 

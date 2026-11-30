@@ -525,6 +525,19 @@ class NativeAudioEngine {
   }
   static Future<void> setSpeed(double speed) async =>
       _call<void>('setSpeed', {'speed': speed});
+
+  /// The playhead read on demand, with the native monotonic clock and the song
+  /// it belongs to (Android only; callers check the platform first). Not
+  /// through [_call]: a platform without the method must not latch
+  /// [_platformGone], which would silence every other player call.
+  static Future<Map<Object?, Object?>?> positionNow() async {
+    if (_platformGone) return null;
+    try {
+      return await _channel.invokeMethod<Map<Object?, Object?>>('positionNow');
+    } catch (_) {
+      return null;
+    }
+  }
   static Future<void> setVolume(double volume) async =>
       _call<void>('setVolume', {'volume': volume});
 

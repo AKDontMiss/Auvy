@@ -5,9 +5,9 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 /// Which device each play happened on, for the history page.
 ///
-/// The history lists every play, but the device used to be looked up per SONG
-/// (the device of its latest play), so every play of a song showed that one
-/// device, sometimes the wrong one, and older plays showed none. A play is
+/// The history lists every play, so the device is looked up per PLAY, not per
+/// song (the device of its latest play would be shown on every play of it,
+/// sometimes wrongly, and older plays would show none). A play is
 /// identified by its song and the exact
 /// stamp in `playHistory` (`<songId>@<ms>`), which every device holds the same
 /// once the ledger has synced.

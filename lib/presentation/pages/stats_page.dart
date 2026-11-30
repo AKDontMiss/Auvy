@@ -1,5 +1,7 @@
 import 'package:auvy/services/listening_policy.dart';
 import 'package:flutter/material.dart';
+import 'package:auvy/presentation/theme/accent_tones.dart';
+import 'package:auvy/presentation/theme/auvy_tokens.dart';
 import 'package:auvy/presentation/widgets/spoken_word_nav.dart';
 import 'package:auvy/presentation/widgets/now_playing_row.dart';
 import 'package:auvy/services/search_service.dart';
@@ -20,25 +22,20 @@ import 'package:auvy/providers/artist_image_provider.dart';
 import 'package:auvy/providers/search_provider.dart';
 import 'package:auvy/providers/theme_provider.dart';
 import 'package:auvy/services/haptic_service.dart';
+import 'dart:io';
+import 'dart:ui' as ui;
+import 'package:flutter/rendering.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:share_plus/share_plus.dart';
+import 'package:auvy/presentation/widgets/animated_toast.dart';
+import 'package:auvy/presentation/widgets/expressive_shapes.dart';
+
+part 'stats_story.dart';
 
 // YOUR STATS — complete makeover.
 // One clean scroll: time-range chips → overview cards → taste profile →
 // listening clock → weekday activity → top tracks / artists / albums →
 // podcasts & radio → fun facts. All computed from the intelligence ledger.
-
-class _RangeOption {
-  final String label;
-  final Duration? span; // null = all time
-  const _RangeOption(this.label, this.span);
-}
-
-const List<_RangeOption> _kRanges = [
-  _RangeOption('All Time', null),
-  _RangeOption('Week', Duration(days: 7)),
-  _RangeOption('Month', Duration(days: 30)),
-  _RangeOption('6 Months', Duration(days: 180)),
-  _RangeOption('Year', Duration(days: 365)),
-];
 
 class _RankedItem {
   final String title;
@@ -68,6 +65,13 @@ class _StatsData {
   List<_RankedItem> podcasts = [];
   List<_RankedItem> radio = [];
   int streakDays = 0;
+
+  /// Days in the period with at least one play.
+  int activeDays = 0;
+
+  /// Songs and artists first heard in the period (none for all time).
+  int newTracks = 0;
+  int newArtists = 0;
   String busiestDay = '—';
   int busiestDayPlays = 0;
   int get uniqueTracks => topTracks.length;
@@ -83,14 +87,80 @@ class StatsPage extends ConsumerStatefulWidget {
 }
 
 class _StatsPageState extends ConsumerState<StatsPage> {
-  int _rangeIndex = 0;
+  /// Flow's recap filters: the scope (0 a month, 1 a year, 2 all time), the
+  /// month or year chosen (its first day), and the source (0 everything,
+  /// 1 music, 2 podcasts and radio).
+  int _scope = 0;
+  DateTime? _period;
+  int _source = 0;
+
+  /// The period's bounds, from the filters; null for all time.
+  (DateTime?, DateTime?) _window(DateTime? period) {
+    final p = period;
+    if (_scope == 2 || p == null) return (null, null);
+    return _scope == 0
+        ? (DateTime(p.year, p.month), DateTime(p.year, p.month + 1))
+        : (DateTime(p.year), DateTime(p.year + 1));
+  }
+
+  /// The one before the chosen period, for "vs last month".
+  DateTime? _previous(DateTime? period) {
+    final p = period;
+    if (_scope == 2 || p == null) return null;
+    return _scope == 0 ? DateTime(p.year, p.month - 1) : DateTime(p.year - 1);
+  }
+
+  /// Months and years with plays, newest first. Cached per ledger.
+  IntelligenceState? _periodsFrom;
+  List<DateTime> _months = const [];
+  List<DateTime> _years = const [];
+
+  void _collectPeriods(IntelligenceState intel) {
+    if (identical(_periodsFrom, intel)) return;
+    final months = <DateTime>{};
+    intel.playHistory.forEach((_, timestamps) {
+      for (final raw in timestamps) {
+        var ts = raw;
+        if (ts <= 0) continue;
+        if (ts < 10000000000) ts *= 1000;
+        final d = DateTime.fromMillisecondsSinceEpoch(ts);
+        months.add(DateTime(d.year, d.month));
+      }
+    });
+    _months = months.toList()..sort((a, b) => b.compareTo(a));
+    _years = {for (final m in _months) DateTime(m.year)}.toList()
+      ..sort((a, b) => b.compareTo(a));
+    _periodsFrom = intel;
+  }
+  /// The period on screen, for the story.
+  DateTime? _storyPeriod, _storyFrom, _storyTo;
+
+  /// Opens the story: on a phone, Flow's recap story of the period on screen;
+  /// on the computer, Auvy Wrapped.
+  void _openStory(_StatsData d) {
+    HapticService.medium();
+    final p = _storyPeriod;
+    if (p == null) {
+      Navigator.push(context, MainLayout.smoothRoute(const WrappedPage()));
+      return;
+    }
+    const months = ['January', 'February', 'March', 'April', 'May', 'June', 'July',
+        'August', 'September', 'October', 'November', 'December'];
+    final label = _scope == 0 ? '${months[p.month - 1]} ${p.year}' : '${p.year}';
+    AppNavigation.pushRoot(
+        context,
+        _RecapStory(
+            data: d, periodLabel: label, from: _storyFrom, to: _storyTo, month: _scope == 0 ? p : null),
+        opaque: true);
+  }
+
   bool _tracksExpanded = false;
   bool _artistsExpanded = false;
   bool _albumsExpanded = false;
   /// The two "when do I listen" charts are collapsed by DEFAULT. Stacked open,
   /// they pushed the actual rankings (top tracks/artists/albums) below the fold
   /// behind four heavy blocks — the "too much going on" problem.
-  bool _patternsExpanded = false;
+
 
   // Data crunching
 
@@ -100,21 +170,92 @@ class _StatsPageState extends ConsumerState<StatsPage> {
   /// [_compute] is pure, so an identical state gives an identical aggregate, and any
   /// real change invalidates it.
   IntelligenceState? _statsFrom;
-  _StatsData? _statsMemo;
+  final Map<String, _StatsData> _statsMemo = {};
 
-  _StatsData _compute(IntelligenceState intel) {
-    if (_statsMemo != null && identical(_statsFrom, intel)) return _statsMemo!;
+  /// Periods whose aggregate is being worked out, so each is asked for once.
+  final Set<String> _statsPending = {};
+
+  /// The aggregate for [from]..[to], or null until it is worked out. A long
+  /// history takes tens of milliseconds, so it waits for the page to finish
+  /// sliding in (a pause on a still page is unseen; during the slide it is a
+  /// dropped frame) and then takes one frame per period. A background isolate
+  /// doesn't help: sending it the history costs more than the work.
+  _StatsData? _compute(IntelligenceState intel, DateTime? from, DateTime? to) {
+    if (!identical(_statsFrom, intel)) {
+      _statsMemo.clear();
+      _statsPending.clear();
+      _statsFrom = intel;
+    }
+    final memoKey = '${from?.millisecondsSinceEpoch}-${to?.millisecondsSinceEpoch}';
+    final memo = _statsMemo[memoKey];
+    if (memo != null) return memo;
+    if (_statsPending.add(memoKey)) {
+      final history = intel.playHistory;
+      final counts = intel.playCounts;
+      final meta = intel.trackMetadata;
+      void done(_StatsData data) {
+        if (!mounted || !identical(_statsFrom, intel)) return;
+        setState(() => _statsMemo[memoKey] = data);
+      }
+      _whenStill(() => done(_aggregate(history, counts, meta, from, to)));
+    }
+    return null;
+  }
+
+  /// Runs [work] after the page's opening transition has finished, each call
+  /// in a frame of its own.
+  void _whenStill(VoidCallback work) {
+    final anim = ModalRoute.of(context)?.animation;
+    // One piece per event-loop turn, in order, so two periods never share
+    // a frame.
+    void enqueue() => _stillQueue = _stillQueue.then((_) => Future<void>(() {
+          if (mounted) work();
+        }));
+    if (anim == null || anim.isCompleted) {
+      enqueue();
+      return;
+    }
+    late final AnimationStatusListener listener;
+    listener = (status) {
+      if (status == AnimationStatus.completed || status == AnimationStatus.dismissed) {
+        anim.removeStatusListener(listener);
+        enqueue();
+      }
+    };
+    anim.addStatusListener(listener);
+  }
+
+  /// Work waiting for the page to be still, one piece per event-loop turn.
+  Future<void> _stillQueue = Future<void>.value();
+
+  /// The aggregate itself: pure, so it runs on any isolate.
+  static _StatsData _aggregate(
+    Map<String, List<int>> playHistory,
+    Map<String, int> playCounts,
+    Map<String, Song> trackMetadata,
+    DateTime? from,
+    DateTime? to,
+  ) {
     final data = _StatsData();
     final now = DateTime.now();
-    final span = _kRanges[_rangeIndex].span;
-    final cutoff = span == null ? null : now.subtract(span);
+    final Set<String> firstHeardIn = {};
 
     final Map<String, int> windowPlays = {};
     final Map<String, int> playsPerDay = {}; // dayKey → plays (in range)
     final Set<String> allDays = {}; // every day ever played (for streak)
 
-    intel.playHistory.forEach((id, timestamps) {
+    playHistory.forEach((id, timestamps) {
       int plays = 0;
+      int earliest = 1 << 62;
+      for (final raw in timestamps) {
+        var e = raw;
+        if (e > 0 && e < 10000000000) e *= 1000;
+        if (e > 0 && e < earliest) earliest = e;
+      }
+      if (from != null && earliest != 1 << 62) {
+        final first = DateTime.fromMillisecondsSinceEpoch(earliest);
+        if (!first.isBefore(from) && (to == null || first.isBefore(to))) firstHeardIn.add(id);
+      }
       for (final raw in timestamps) {
         int ts = raw;
         if (ts <= 0) continue;
@@ -122,7 +263,8 @@ class _StatsPageState extends ConsumerState<StatsPage> {
         final date = DateTime.fromMillisecondsSinceEpoch(ts);
         final dayKey = '${date.year}-${date.month}-${date.day}';
         allDays.add(dayKey);
-        if (cutoff != null && date.isBefore(cutoff)) continue;
+        if (from != null && date.isBefore(from)) continue;
+        if (to != null && !date.isBefore(to)) continue;
         plays++;
         data.hourly[date.hour]++;
         data.weekday[date.weekday - 1]++;
@@ -133,8 +275,8 @@ class _StatsPageState extends ConsumerState<StatsPage> {
 
     // All-time: lifetime playCounts is authoritative (the timestamp ledger
     // lags/under-counts legacy plays) — take the larger of the two.
-    if (cutoff == null) {
-      intel.playCounts.forEach((id, count) {
+    if (from == null) {
+      playCounts.forEach((id, count) {
         if (count > (windowPlays[id] ?? 0)) windowPlays[id] = count;
       });
     }
@@ -149,6 +291,8 @@ class _StatsPageState extends ConsumerState<StatsPage> {
       data.streakDays++;
       cursor = cursor.subtract(const Duration(days: 1));
     }
+
+    data.activeDays = playsPerDay.length;
 
     // Busiest day in range.
     playsPerDay.forEach((day, plays) {
@@ -168,7 +312,7 @@ class _StatsPageState extends ConsumerState<StatsPage> {
     final Map<String, _RankedItem> radio = {};
 
     windowPlays.forEach((id, plays) {
-      final song = intel.trackMetadata[id];
+      final song = trackMetadata[id];
       if (song == null || song.title.isEmpty) return;
       if (song.id.startsWith('onb_') || song.id.startsWith('dummy')) return;
 
@@ -209,6 +353,7 @@ class _StatsPageState extends ConsumerState<StatsPage> {
 
       data.totalPlays += plays;
       data.totalMinutes += minutes;
+      if (firstHeardIn.contains(id)) data.newTracks++;
 
       // One row per recording, not per id. A song doesn't have one stable id (audio-only
       // mode swaps a music video for its audio version, and different rows can carry
@@ -285,8 +430,19 @@ class _StatsPageState extends ConsumerState<StatsPage> {
     data.topAlbums = albums.values.toList()..sort(byPlays);
     data.podcasts = podcasts.values.toList()..sort(byPlays);
     data.radio = radio.values.toList()..sort(byPlays);
-    _statsFrom = intel;
-    _statsMemo = data;
+    // An artist is new when every song of theirs heard in the period was a
+    // first hearing.
+    if (from != null) {
+      final seenBefore = <String>{};
+      windowPlays.forEach((id, _) {
+        if (firstHeardIn.contains(id)) return;
+        final song = trackMetadata[id];
+        if (song == null) return;
+        seenBefore.addAll(ContentMenus.splitArtists(song.artist));
+      });
+      data.newArtists =
+          data.topArtists.where((a) => !seenBefore.contains(a.title)).length;
+    }
     // Logs how much work a recompute is; its absence shows the page isn't
     // re-aggregating on every track event.
     print('stats aggregated: ${data.topTracks.length} track(s), '
@@ -412,7 +568,48 @@ class _StatsPageState extends ConsumerState<StatsPage> {
   Widget build(BuildContext context) {
     final theme = ref.watch(themeProvider);
     final intel = ref.watch(intelligenceProvider);
-    final data = _compute(intel);
+    _collectPeriods(intel);
+    // The chosen month or year, or the newest one with plays.
+    final periods = _scope == 0 ? _months : (_scope == 1 ? _years : const <DateTime>[]);
+    final period = _scope == 2
+        ? null
+        : (periods.contains(_period) ? _period : (periods.isEmpty ? null : periods.first));
+    final (from, to) = _window(period);
+    final data = _compute(intel, from, to);
+    _storyPeriod = period;
+    _storyFrom = from;
+    _storyTo = to;
+    final prevPeriod = _previous(period);
+    final (pFrom, pTo) = _window(prevPeriod);
+    final previous = prevPeriod == null ? null : _compute(intel, pFrom, pTo);
+    final music = _source != 2;
+    final spoken = _source != 1;
+
+    // Still being worked out: the header and filters, and a spinner below.
+    if (data == null) {
+      return DynamicBackground(
+        child: Scaffold(
+          backgroundColor: Colors.transparent,
+          body: SafeArea(
+            child: Column(
+              children: [
+                _header(theme),
+                _controls(theme, periods, period),
+                Expanded(
+                  child: Center(
+                    child: SizedBox(
+                      width: 26,
+                      height: 26,
+                      child: CircularProgressIndicator(strokeWidth: 2.4, color: theme),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
 
     return DynamicBackground(
       child: Scaffold(
@@ -422,49 +619,56 @@ class _StatsPageState extends ConsumerState<StatsPage> {
             physics: const BouncingScrollPhysics(),
             slivers: [
               SliverToBoxAdapter(child: _header(theme)),
-              SliverToBoxAdapter(child: _rangeChips(theme)),
+              SliverToBoxAdapter(child: _controls(theme, periods, period)),
               if (data.isEmpty)
                 SliverFillRemaining(
                   hasScrollBody: false,
                   child: _emptyState(),
                 )
-              else ...[
-                // ONE compact strip instead of a 2×2 grid of tall cards, then
-                // the two "when" charts folded into a single collapsible card.
-                // Net effect: the rankings people actually come here for are
-                // reachable without scrolling past four full-height blocks.
-                // Auvy Wrapped entry — the recap belongs where the stats live.
-                SliverToBoxAdapter(child: _wrappedBanner(theme)),
-                SliverToBoxAdapter(child: _overviewStrip(data, theme)),
-                const SliverToBoxAdapter(child: _TasteProfileCard()),
-                SliverToBoxAdapter(child: _patternsCard(data, theme)),
-                SliverToBoxAdapter(child: _topSection(
-                  'Top Tracks', data.topTracks, _tracksExpanded,
-                  () => setState(() => _tracksExpanded = !_tracksExpanded),
-                  theme, _TopKind.track,
-                )),
-                SliverToBoxAdapter(child: _topSection(
-                  'Top Artists', data.topArtists, _artistsExpanded,
-                  () => setState(() => _artistsExpanded = !_artistsExpanded),
-                  theme, _TopKind.artist,
-                )),
-                SliverToBoxAdapter(child: _topSection(
-                  'Top Albums', data.topAlbums, _albumsExpanded,
-                  () => setState(() => _albumsExpanded = !_albumsExpanded),
-                  theme, _TopKind.album,
-                )),
-                if (data.podcasts.isNotEmpty)
-                  SliverToBoxAdapter(child: _compactSection(
-                      'Podcasts', data.podcasts, theme, 'episodes')),
-                if (data.radio.isNotEmpty)
-                  SliverToBoxAdapter(child: _compactSection(
-                      'Radio', data.radio, theme, 'sessions')),
-                SliverToBoxAdapter(child: _funFacts(data, intel, theme)),
-                // Fills the lower page with something actually informative and
-                // TAPPABLE, instead of trailing off into padding.
-                const SliverToBoxAdapter(child: _DayPartHeatmap()),
-                const SliverToBoxAdapter(child: SizedBox(height: 140)),
-              ],
+              else
+                // Flow's recap, card by card, then Auvy's own (the taste it has
+                // learnt, a few facts, the day-part map). One lazy list: a card
+                // is built only as it scrolls into view, so the page doesn't
+                // lay out every card when the numbers arrive.
+                SliverList(
+                  delegate: SliverChildListDelegate.fixed([
+                    for (final card in <Widget Function()>[
+                      () => _overviewStrip(data, theme, previous),
+                      () => _insightsCard(data, theme),
+                      () => _clockCard(data, theme),
+                      if (_scope == 0 && period != null)
+                        () => _calendarCard(intel, period, theme),
+                      () => _weekdayCard(data, theme),
+                      if (music) ...[
+                        () => _topSection(
+                              'Top artists', data.topArtists, _artistsExpanded,
+                              () => setState(() => _artistsExpanded = !_artistsExpanded),
+                              theme, _TopKind.artist,
+                            ),
+                        () => _topSection(
+                              'Top tracks', data.topTracks, _tracksExpanded,
+                              () => setState(() => _tracksExpanded = !_tracksExpanded),
+                              theme, _TopKind.track,
+                            ),
+                        () => _topSection(
+                              'Top albums', data.topAlbums, _albumsExpanded,
+                              () => setState(() => _albumsExpanded = !_albumsExpanded),
+                              theme, _TopKind.album,
+                            ),
+                      ],
+                      if (spoken && data.podcasts.isNotEmpty)
+                        () => _compactSection('Top podcasts', data.podcasts, theme, 'episodes'),
+                      if (spoken && data.radio.isNotEmpty)
+                        () => _compactSection('Top stations', data.radio, theme, 'sessions'),
+                      if (_scope != 2) () => _discoveriesCard(data, theme),
+                      () => const _TasteProfileCard(),
+                      () => _funFacts(data, intel, theme),
+                      () => const _DayPartHeatmap(),
+                      () => const SizedBox(height: 140),
+                    ])
+                      Builder(builder: (_) => card()),
+                  ]),
+                ),
             ],
           ),
         ),
@@ -483,53 +687,10 @@ class _StatsPageState extends ConsumerState<StatsPage> {
             onPressed: () => Navigator.of(context).pop(),
           ),
           const SizedBox(width: 4),
-          const Text('Your Stats',
-              style: TextStyle(fontSize: 26, fontWeight: FontWeight.w800, color: Colors.white)),
-          const Spacer(),
-          Icon(Icons.insights_rounded, color: theme, size: 24),
+          const Text('Your stats',
+              style: TextStyle(
+                  color: AuvyTokens.textPrimary, fontSize: 22, fontWeight: FontWeight.w400)),
         ],
-      ),
-    );
-  }
-
-  Widget _rangeChips(Color theme) {
-    return SizedBox(
-      height: 44,
-      child: ListView.builder(
-        scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 4),
-        itemCount: _kRanges.length,
-        itemBuilder: (context, i) {
-          final selected = i == _rangeIndex;
-          return Padding(
-            padding: const EdgeInsets.only(right: 8),
-            child: GestureDetector(
-              onTap: () {
-                HapticService.selection();
-                setState(() => _rangeIndex = i);
-              },
-              child: AnimatedContainer(
-                duration: const Duration(milliseconds: 200),
-                padding: const EdgeInsets.symmetric(horizontal: 16),
-                alignment: Alignment.center,
-                decoration: BoxDecoration(
-                  color: selected ? theme : Colors.white.withOpacity(0.06),
-                  borderRadius: BorderRadius.circular(20),
-                  border: Border.all(
-                      color: selected ? theme : Colors.white.withOpacity(0.10)),
-                ),
-                child: Text(
-                  _kRanges[i].label,
-                  style: TextStyle(
-                    color: selected ? Colors.black : Colors.white70,
-                    fontWeight: selected ? FontWeight.w800 : FontWeight.w500,
-                    fontSize: 13,
-                  ),
-                ),
-              ),
-            ),
-          );
-        },
       ),
     );
   }
@@ -541,337 +702,402 @@ class _StatsPageState extends ConsumerState<StatsPage> {
         children: [
           Icon(Icons.equalizer_rounded, size: 56, color: Colors.white.withOpacity(0.2)),
           const SizedBox(height: 16),
-          Text('Nothing played in this period',
-              style: TextStyle(color: Colors.white.withOpacity(0.72), fontSize: 16)),
-          const SizedBox(height: 6),
-          Text('Play some music and come back!',
-              style: TextStyle(color: Colors.white.withOpacity(0.66), fontSize: 13)),
+          const Text('Nothing played in this period', style: AuvyTokens.message),
+          const SizedBox(height: 8),
+          const Text('Your stats fill in as you listen', style: AuvyTokens.rowMeta),
         ],
-      ),
-    );
-  }
-
-  /// Entry point for Auvy Wrapped. A single gradient banner rather than a buried
-  /// menu row — it's the most shareable thing in the app, so it should be the
-  /// first thing on the stats screen.
-  Widget _wrappedBanner(Color theme) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 6, 16, 2),
-      child: GestureDetector(
-        onTap: () {
-          HapticService.medium();
-          Navigator.push(
-              context, MainLayout.smoothRoute(const WrappedPage()));
-        },
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 15),
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              colors: [theme.withOpacity(0.42), theme.withOpacity(0.12)],
-              begin: Alignment.centerLeft,
-              end: Alignment.centerRight,
-            ),
-            borderRadius: BorderRadius.circular(18),
-            border: Border.all(color: theme.withOpacity(0.35)),
-          ),
-          child: Row(children: [
-            Icon(Icons.auto_awesome_rounded, color: Colors.white, size: 22),
-            const SizedBox(width: 13),
-            const Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text('Auvy Wrapped',
-                      style: TextStyle(
-                          color: Colors.white,
-                          fontSize: 15.5,
-                          fontWeight: FontWeight.w900)),
-                  SizedBox(height: 2),
-                  Text('Your listening, as a story',
-                      style: TextStyle(color: Colors.white70, fontSize: 12)),
-                ],
-              ),
-            ),
-            const Icon(Icons.chevron_right_rounded,
-                color: Colors.white70, size: 22),
-          ]),
-        ),
       ),
     );
   }
 
   // Overview
 
-  /// Four headline numbers in ONE compact row.
-  ///
-  /// Replaces a 2×2 grid of tall cards that ate roughly a third of the first
-  /// screen to show four integers. Same information, a quarter of the height, and
-  /// it reads as a single summary rather than four competing tiles.
-  Widget _overviewStrip(_StatsData d, Color theme) {
-    Widget cell(IconData icon, String value, String label) {
-      return Expanded(
-        child: Column(
+  /// The opening card (Flow's recap overview): the time listened as the large
+  /// figure, plays, tracks and artists beneath it, and Auvy Wrapped as its
+  /// button.
+  Widget _overviewStrip(_StatsData d, Color theme, _StatsData? previous) {
+    final tones = AccentTones.of(theme);
+    Widget figure(String value, String label) => Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(icon, color: theme, size: 16),
-            const SizedBox(height: 6),
-            FittedBox(
-              fit: BoxFit.scaleDown,
-              child: Text(value,
-                  style: const TextStyle(
-                      color: Colors.white,
-                      fontSize: 17,
-                      fontWeight: FontWeight.w800,
-                      height: 1.1)),
-            ),
-            const SizedBox(height: 2),
+            Text(value,
+                style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: 28,
+                    fontWeight: FontWeight.w400,
+                    fontFeatures: [FontFeature.tabularFigures()])),
             Text(label,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                    color: Colors.white.withOpacity(0.66),
-                    fontSize: 10,
-                    fontWeight: FontWeight.w600)),
+                style: const TextStyle(
+                    color: AuvyTokens.textSecondary, fontSize: AuvyTokens.fontMd, fontWeight: FontWeight.w500)),
           ],
-        ),
-      );
+        );
+    // Flow's line under the figure: up, down or about the same as before.
+    String delta() {
+      final p = previous?.totalMinutes ?? 0;
+      if (previous == null || p <= 0) return 'Time listened';
+      final diff = d.totalMinutes - p;
+      if (diff.abs() <= p * 0.05) return 'About the same as the period before';
+      return diff > 0
+          ? '${_formatListeningTime(diff)} more than the period before'
+          : '${_formatListeningTime(-diff)} less than the period before';
     }
-
-    return Container(
-      margin: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-      padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 8),
-      decoration: BoxDecoration(
-        color: Colors.white.withOpacity(0.05),
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: Colors.white.withOpacity(0.06)),
-      ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          cell(Icons.play_circle_fill_rounded, '${d.totalPlays}', 'Plays'),
-          _stripDivider(),
-          cell(Icons.schedule_rounded, _formatListeningTime(d.totalMinutes), 'Listened'),
-          _stripDivider(),
-          cell(Icons.music_note_rounded, '${d.uniqueTracks}', 'Tracks'),
-          _stripDivider(),
-          cell(Icons.people_alt_rounded, '${d.uniqueArtists}', 'Artists'),
-        ],
-      ),
-    );
-  }
-
-  Widget _stripDivider() => Container(
-        width: 1,
-        height: 34,
-        color: Colors.white.withOpacity(0.07),
-      );
-
-  /// The listening clock + active days, folded into ONE collapsible card.
-  ///
-  /// Both answer the same question ("when do I listen"), and open by default
-  /// they pushed the rankings off the first two screens. Collapsed, the header
-  /// still carries the two headline answers (peak hour, busiest day) so the
-  /// summary survives without the charts.
-  Widget _patternsCard(_StatsData d, Color theme) {
-    final maxHour = d.hourly.fold<int>(0, (m, v) => v > m ? v : m);
-    final maxDay = d.weekday.fold<int>(0, (m, v) => v > m ? v : m);
-    if (maxHour == 0 && maxDay == 0) return const SizedBox.shrink();
-
-    int peak = 0;
-    for (int h = 0; h < 24; h++) {
-      if (d.hourly[h] > d.hourly[peak]) peak = h;
-    }
-    int best = 0;
-    for (int i = 0; i < 7; i++) {
-      if (d.weekday[i] > d.weekday[best]) best = i;
-    }
-    const dayNames = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
-
-    return Container(
-      margin: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-      padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        color: Colors.white.withOpacity(0.05),
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: Colors.white.withOpacity(0.06)),
-      ),
+    return _sectionCard(
+      title: 'Total time',
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: () {
-              HapticService.selection();
-              setState(() => _patternsExpanded = !_patternsExpanded);
-            },
-            child: Row(
-              children: [
-                const Text('When you listen',
-                    style: TextStyle(
-                        color: Colors.white,
-                        fontSize: 16,
-                        fontWeight: FontWeight.w800)),
-                const Spacer(),
-                if (!_patternsExpanded && maxHour > 0)
-                  Text('${_hourLabel(peak)} · ${dayNames[best]}',
-                      style: TextStyle(
-                          color: theme,
-                          fontSize: 12,
-                          fontWeight: FontWeight.w700)),
-                const SizedBox(width: 6),
-                AnimatedRotation(
-                  turns: _patternsExpanded ? 0.5 : 0,
-                  duration: const Duration(milliseconds: 220),
-                  child: Icon(Icons.expand_more_rounded,
-                      color: Colors.white.withOpacity(0.5), size: 20),
+          Text(_formatListeningTime(d.totalMinutes),
+              style: TextStyle(
+                  color: tones.primary,
+                  fontSize: 36,
+                  fontWeight: FontWeight.w400,
+                  fontFeatures: const [FontFeature.tabularFigures()])),
+          Text(delta(),
+              style: const TextStyle(
+                  color: AuvyTokens.textSecondary, fontSize: AuvyTokens.fontMd, fontWeight: FontWeight.w500)),
+          const SizedBox(height: 14),
+          Row(
+            children: [
+              Expanded(child: figure('${d.totalPlays}', 'Plays')),
+              Expanded(child: figure('${d.activeDays}', 'Active days')),
+              Expanded(child: figure('${d.streakDays} ${d.streakDays == 1 ? 'day' : 'days'}', 'Streak')),
+            ],
+          ),
+          if (_scope != 2) ...[
+          const SizedBox(height: 18),
+          // Wrapped, as Flow's "Play story" button.
+          FilledButton.icon(
+            style: FilledButton.styleFrom(
+              backgroundColor: tones.primary,
+              foregroundColor: tones.onPrimary,
+              minimumSize: const Size(0, 44),
+            ),
+            onPressed: () => _openStory(d),
+            icon: const Icon(Icons.auto_stories_outlined, size: 20),
+            label: const Text('Play your story',
+                style: TextStyle(fontWeight: FontWeight.w600, fontSize: AuvyTokens.fontMd)),
+          ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  // Flow's controls: scope, period, source.
+
+  Widget _toggleGroup(List<String> labels, int selected, Color theme, ValueChanged<int> onTap) {
+    final tones = AccentTones.of(theme);
+    const full = Radius.circular(20);
+    const edge = Radius.circular(6);
+    return Row(
+      children: [
+        for (var i = 0; i < labels.length; i++) ...[
+          if (i > 0) const SizedBox(width: 3),
+          Expanded(
+            child: GestureDetector(
+              onTap: () {
+                HapticService.selection();
+                onTap(i);
+              },
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 200),
+                height: 44,
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: i == selected ? tones.secondaryContainer : Colors.white.withValues(alpha: 0.08),
+                  borderRadius: i == selected
+                      ? const BorderRadius.all(full)
+                      : BorderRadius.horizontal(
+                          left: i == 0 ? full : edge, right: i == labels.length - 1 ? full : edge),
                 ),
-              ],
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      if (i == selected) ...[
+                        Icon(Icons.check_rounded, size: 15, color: tones.onSecondaryContainer),
+                        const SizedBox(width: 4),
+                      ],
+                      Text(labels[i],
+                          maxLines: 1,
+                          style: TextStyle(
+                              color: i == selected ? tones.onSecondaryContainer : Colors.white70,
+                              fontSize: AuvyTokens.fontSm,
+                              fontWeight: FontWeight.w500)),
+                    ],
+                  ),
+                ),
+              ),
             ),
           ),
-          AnimatedCrossFade(
-            duration: const Duration(milliseconds: 240),
-            firstCurve: Curves.easeOut,
-            secondCurve: Curves.easeOut,
-            sizeCurve: Curves.easeOutCubic,
-            crossFadeState: _patternsExpanded
-                ? CrossFadeState.showSecond
-                : CrossFadeState.showFirst,
-            firstChild: const SizedBox(width: double.infinity),
-            secondChild: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+        ],
+      ],
+    );
+  }
+
+  Widget _controls(Color theme, List<DateTime> periods, DateTime? period) {
+    const months = ['January', 'February', 'March', 'April', 'May', 'June', 'July',
+      'August', 'September', 'October', 'November', 'December'];
+    String label(DateTime p) => _scope == 0 ? '${months[p.month - 1]} ${p.year}' : '${p.year}';
+    final tones = AccentTones.of(theme);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _toggleGroup(const ['Month', 'Year', 'All time'], _scope, theme,
+              (i) => setState(() {
+                    _scope = i;
+                    _period = null;
+                  })),
+          if (_scope != 2 && periods.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            SizedBox(
+              height: 36,
+              child: ListView.separated(
+                scrollDirection: Axis.horizontal,
+                itemCount: periods.length,
+                separatorBuilder: (_, __) => const SizedBox(width: 8),
+                itemBuilder: (context, i) {
+                  final on = periods[i] == period;
+                  return GestureDetector(
+                    onTap: () {
+                      HapticService.selection();
+                      setState(() => _period = periods[i]);
+                    },
+                    child: AnimatedContainer(
+                      duration: const Duration(milliseconds: 200),
+                      padding: const EdgeInsets.symmetric(horizontal: 14),
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: on ? tones.secondaryContainer : Colors.transparent,
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(
+                            color: on ? Colors.transparent : Colors.white.withValues(alpha: 0.22)),
+                      ),
+                      child: Text(label(periods[i]),
+                          style: TextStyle(
+                              color: on ? tones.onSecondaryContainer : Colors.white70,
+                              fontSize: AuvyTokens.fontSm,
+                              fontWeight: FontWeight.w500)),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ],
+          const SizedBox(height: 12),
+          _toggleGroup(const ['Everything', 'Music', 'Podcasts & radio'], _source, theme,
+              (i) => setState(() => _source = i)),
+        ],
+      ),
+    );
+  }
+
+  // Flow's cards.
+
+  Widget _insightsCard(_StatsData d, Color theme) {
+    final tones = AccentTones.of(theme);
+    final insights = <(String, String)>[];
+    if (d.topArtists.isNotEmpty) {
+      final a = d.topArtists.first;
+      insights.add(('${a.title} led the way', '${a.plays} plays, more than anyone else'));
+    }
+    var peak = 0;
+    for (var h = 1; h < 24; h++) {
+      if (d.hourly[h] > d.hourly[peak]) peak = h;
+    }
+    if (d.totalPlays > 0) {
+      insights.add(('Most at ${_hourLabel(peak)}', 'The hour you listened to the most'));
+    }
+    if (d.busiestDayPlays > 0) {
+      insights.add(('Busiest day: ${d.busiestDay}', '${d.busiestDayPlays} plays in one day'));
+    }
+    if (insights.isEmpty) return const SizedBox.shrink();
+    return _sectionCard(
+      title: 'Insights',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          for (final (title, body) in insights)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(title,
+                      style: TextStyle(
+                          color: tones.primary, fontSize: AuvyTokens.fontLg, fontWeight: FontWeight.w500)),
+                  const SizedBox(height: 2),
+                  Text(body,
+                      style: const TextStyle(color: AuvyTokens.textSecondary, fontSize: AuvyTokens.fontMd)),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  /// Bars for a list of counts, the largest full height, in the primary tone.
+  Widget _bars(List<int> values, Color theme, {List<String>? labels, double height = 110}) {
+    final tones = AccentTones.of(theme);
+    final peak = values.fold<int>(1, (m, v) => v > m ? v : m);
+    return Column(
+      children: [
+        SizedBox(
+          height: height,
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              for (final v in values)
+                Expanded(
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 1.5),
+                    child: Container(
+                      height: v == 0 ? 3 : (height * v / peak).clamp(3, height).toDouble(),
+                      decoration: BoxDecoration(
+                        color: v == 0 ? Colors.white.withValues(alpha: 0.08) : tones.primary,
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+        if (labels != null) ...[
+          const SizedBox(height: 8),
+          Row(
+            children: [
+              for (final l in labels)
+                Expanded(
+                  child: Text(l,
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(color: AuvyTokens.textSecondary, fontSize: AuvyTokens.fontXs)),
+                ),
+            ],
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _clockCard(_StatsData d, Color theme) => _sectionCard(
+        title: 'When you listen',
+        child: Column(
+          children: [
+            _bars(d.hourly, theme),
+            const SizedBox(height: 8),
+            const Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                const SizedBox(height: 14),
-                if (maxHour > 0) ..._clockChart(d, theme, peak),
-                if (maxDay > 0) ..._weekdayChart(d, theme, best),
+                Text('12 AM', style: TextStyle(color: AuvyTokens.textSecondary, fontSize: AuvyTokens.fontXs)),
+                Text('6 AM', style: TextStyle(color: AuvyTokens.textSecondary, fontSize: AuvyTokens.fontXs)),
+                Text('12 PM', style: TextStyle(color: AuvyTokens.textSecondary, fontSize: AuvyTokens.fontXs)),
+                Text('6 PM', style: TextStyle(color: AuvyTokens.textSecondary, fontSize: AuvyTokens.fontXs)),
               ],
             ),
+          ],
+        ),
+      );
+
+  Widget _weekdayCard(_StatsData d, Color theme) => _sectionCard(
+        title: 'Days of the week',
+        child: _bars(d.weekday, theme,
+            labels: const ['M', 'T', 'W', 'T', 'F', 'S', 'S'], height: 90),
+      );
+
+  /// The month's days, each tinted by how much was played that day.
+  Widget _calendarCard(IntelligenceState intel, DateTime month, Color theme) {
+    final tones = AccentTones.of(theme);
+    final perDay = <int, int>{};
+    intel.playHistory.forEach((_, timestamps) {
+      for (final raw in timestamps) {
+        var ts = raw;
+        if (ts <= 0) continue;
+        if (ts < 10000000000) ts *= 1000;
+        final d = DateTime.fromMillisecondsSinceEpoch(ts);
+        if (d.year == month.year && d.month == month.month) {
+          perDay[d.day] = (perDay[d.day] ?? 0) + 1;
+        }
+      }
+    });
+    final days = DateTime(month.year, month.month + 1, 0).day;
+    final lead = DateTime(month.year, month.month, 1).weekday - 1;
+    final peak = perDay.values.fold<int>(1, (m, v) => v > m ? v : m);
+    return _sectionCard(
+      title: 'Calendar',
+      child: Column(
+        children: [
+          Row(
+            children: [
+              for (final l in const ['M', 'T', 'W', 'T', 'F', 'S', 'S'])
+                Expanded(
+                  child: Center(
+                    child: Text(l,
+                        style: TextStyle(color: AuvyTokens.textSecondary, fontSize: AuvyTokens.fontXs)),
+                  ),
+                ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          GridView.count(
+            crossAxisCount: 7,
+            shrinkWrap: true,
+            physics: const NeverScrollableScrollPhysics(),
+            mainAxisSpacing: 4,
+            crossAxisSpacing: 4,
+            children: [
+              for (var i = 0; i < lead; i++) const SizedBox.shrink(),
+              for (var day = 1; day <= days; day++)
+                Container(
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    color: (perDay[day] ?? 0) == 0
+                        ? Colors.white.withValues(alpha: 0.05)
+                        : Color.lerp(tones.primaryContainer, tones.primary,
+                            ((perDay[day] ?? 0) / peak).clamp(0.0, 1.0)),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Text('$day',
+                      style: TextStyle(
+                          color: (perDay[day] ?? 0) == 0 ? AuvyTokens.textSecondary : tones.onPrimary,
+                          fontSize: AuvyTokens.fontXs,
+                          fontWeight: FontWeight.w500)),
+                ),
+            ],
           ),
         ],
       ),
     );
   }
 
-  // Listening clock (24h)
-
-  /// 24-hour bar chart body only; the card and heading come from [_patternsCard],
-  /// which also hosts the weekday chart.
-  List<Widget> _clockChart(_StatsData d, Color theme, int peak) {
-    final maxCount = d.hourly.fold<int>(0, (m, v) => v > m ? v : m);
-    if (maxCount == 0) return const [];
-
-    return [
-      Row(children: [
-        Text('Across the day',
-            style: TextStyle(
-                color: Colors.white.withOpacity(0.72),
-                fontSize: 11.5,
-                fontWeight: FontWeight.w700)),
-        const Spacer(),
-        Text('peak ${_hourLabel(peak)}',
-            style: TextStyle(
-                color: theme, fontSize: 11.5, fontWeight: FontWeight.w700)),
-      ]),
-      const SizedBox(height: 8),
-      Column(
-        children: [
-          SizedBox(
-            height: 72,
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.end,
-              children: List.generate(24, (h) {
-                final frac = d.hourly[h] / maxCount;
-                final isPeak = h == peak;
-                return Expanded(
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 1.5),
-                    child: AnimatedContainer(
-                      duration: const Duration(milliseconds: 350),
-                      curve: Curves.easeOutCubic,
-                      height: 6 + 62 * frac,
-                      decoration: BoxDecoration(
-                        color: isPeak
-                            ? theme
-                            : theme.withOpacity(0.18 + 0.45 * frac),
-                        borderRadius: BorderRadius.circular(3),
-                      ),
-                    ),
-                  ),
-                );
-              }),
-            ),
+  Widget _discoveriesCard(_StatsData d, Color theme) {
+    final tones = AccentTones.of(theme);
+    Widget figure(String value, String label) => Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(value,
+                  style: TextStyle(color: tones.primary, fontSize: 28, fontWeight: FontWeight.w400)),
+              Text(label,
+                  style: const TextStyle(color: AuvyTokens.textSecondary, fontSize: AuvyTokens.fontMd)),
+            ],
           ),
-          const SizedBox(height: 6),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: ['12AM', '6AM', '12PM', '6PM', '11PM']
-                .map((t) => Text(t,
-                    style: TextStyle(
-                        color: Colors.white.withOpacity(0.66), fontSize: 10)))
-                .toList(),
-          ),
-        ],
-      ),
-    ];
-  }
-
-  /// Weekday bar chart, chart body only (see [_clockChart]).
-  List<Widget> _weekdayChart(_StatsData d, Color theme, int best) {
-    final maxCount = d.weekday.fold<int>(0, (m, v) => v > m ? v : m);
-    if (maxCount == 0) return const [];
-    const labels = ['M', 'T', 'W', 'T', 'F', 'S', 'S'];
-    const fullNames = ['Mondays', 'Tuesdays', 'Wednesdays', 'Thursdays', 'Fridays', 'Saturdays', 'Sundays'];
-
-    return [
-      const SizedBox(height: 18),
-      Row(children: [
-        Text('Across the week',
-            style: TextStyle(
-                color: Colors.white.withOpacity(0.72),
-                fontSize: 11.5,
-                fontWeight: FontWeight.w700)),
-        const Spacer(),
-        Text('mostly ${fullNames[best]}',
-            style: TextStyle(
-                color: theme, fontSize: 11.5, fontWeight: FontWeight.w700)),
+        );
+    return _sectionCard(
+      title: 'Discoveries',
+      child: Row(children: [
+        figure('${d.newTracks}', d.newTracks == 1 ? 'New song' : 'New songs'),
+        figure('${d.newArtists}', d.newArtists == 1 ? 'New artist' : 'New artists'),
       ]),
-      const SizedBox(height: 8),
-      SizedBox(
-        height: 84,
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.end,
-          children: List.generate(7, (i) {
-            final frac = d.weekday[i] / maxCount;
-            return Expanded(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 8),
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.end,
-                  children: [
-                    AnimatedContainer(
-                      duration: const Duration(milliseconds: 350),
-                      curve: Curves.easeOutCubic,
-                      height: 6 + 54 * frac,
-                      decoration: BoxDecoration(
-                        color: i == best ? theme : theme.withOpacity(0.18 + 0.45 * frac),
-                        borderRadius: BorderRadius.circular(4),
-                      ),
-                    ),
-                    const SizedBox(height: 6),
-                    Text(labels[i],
-                        style: TextStyle(
-                            color: Colors.white.withOpacity(i == best ? 0.9 : 0.35),
-                            fontSize: 11,
-                            fontWeight: i == best ? FontWeight.w800 : FontWeight.w500)),
-                  ],
-                ),
-              ),
-            );
-          }),
-        ),
-      ),
-    ];
+    );
   }
-
-  // Top lists
 
   Widget _topSection(String title, List<_RankedItem> items, bool expanded,
       VoidCallback onToggle, Color theme, _TopKind kind) {
@@ -888,14 +1114,26 @@ class _StatsPageState extends ConsumerState<StatsPage> {
                 onToggle();
               },
               child: Text(expanded ? 'Show less' : 'Show all',
-                  style: TextStyle(color: theme, fontSize: 12, fontWeight: FontWeight.w700)),
+                  style: TextStyle(color: theme, fontSize: 12, fontWeight: FontWeight.w600)),
             )
           : null,
-      child: Column(
-        children: [
-          for (int i = 0; i < visible.length; i++)
-            _rankedRow(i + 1, visible[i], maxPlays, theme, kind),
-        ],
+      // Flow's ranked rows: one group, each row its own block with a thin gap.
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(18),
+        child: Column(
+          children: [
+            for (int i = 0; i < visible.length; i++) ...[
+              if (i > 0) const SizedBox(height: 2),
+              ColoredBox(
+                color: Colors.white.withValues(alpha: 0.06),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  child: _rankedRow(i + 1, visible[i], maxPlays, theme, kind),
+                ),
+              ),
+            ],
+          ],
+        ),
       ),
     );
   }
@@ -918,16 +1156,17 @@ class _StatsPageState extends ConsumerState<StatsPage> {
         }
       },
       child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 7),
+        padding: const EdgeInsets.symmetric(vertical: 10),
         child: Row(
           children: [
             SizedBox(
               width: 26,
               child: Text('$rank',
+                  textAlign: TextAlign.center,
                   style: TextStyle(
-                      color: rank <= 3 ? theme : Colors.white.withOpacity(0.66),
-                      fontSize: 13,
-                      fontWeight: rank <= 3 ? FontWeight.w800 : FontWeight.w600)),
+                      color: AccentTones.of(theme).primary,
+                      fontSize: 16,
+                      fontWeight: FontWeight.w500)),
             ),
             Stack(children: [
             ClipRRect(
@@ -1004,7 +1243,7 @@ class _StatsPageState extends ConsumerState<StatsPage> {
               children: [
                 Text('${item.plays}',
                     style: const TextStyle(
-                        color: Colors.white, fontSize: 14, fontWeight: FontWeight.w800)),
+                        color: Colors.white, fontSize: 14, fontWeight: FontWeight.w600)),
                 Text('plays',
                     style: TextStyle(color: Colors.white.withOpacity(0.66), fontSize: 10)),
               ],
@@ -1048,7 +1287,7 @@ class _StatsPageState extends ConsumerState<StatsPage> {
                   ),
                   Text('${item.plays} $unit',
                       style: TextStyle(
-                          color: theme, fontSize: 12, fontWeight: FontWeight.w700)),
+                          color: theme, fontSize: 12, fontWeight: FontWeight.w600)),
                 ],
               ),
             ),
@@ -1073,7 +1312,7 @@ class _StatsPageState extends ConsumerState<StatsPage> {
             Text(value,
                 textAlign: TextAlign.center,
                 style: const TextStyle(
-                    color: Colors.white, fontSize: 15, fontWeight: FontWeight.w800)),
+                    color: Colors.white, fontSize: 15, fontWeight: FontWeight.w600)),
             const SizedBox(height: 3),
             Text(label,
                 textAlign: TextAlign.center,
@@ -1084,16 +1323,11 @@ class _StatsPageState extends ConsumerState<StatsPage> {
     }
 
     return Container(
-      margin: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-      padding: const EdgeInsets.symmetric(vertical: 18, horizontal: 8),
+      margin: const EdgeInsets.fromLTRB(16, 6, 16, 6),
+      padding: const EdgeInsets.symmetric(vertical: 20, horizontal: 8),
       decoration: BoxDecoration(
-        gradient: LinearGradient(
-          colors: [theme.withOpacity(0.16), theme.withOpacity(0.03)],
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-        ),
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: theme.withOpacity(0.22)),
+        color: AccentTones.of(theme).surfaceHigh,
+        borderRadius: BorderRadius.circular(28),
       ),
       child: Row(
         children: [
@@ -1110,13 +1344,14 @@ class _StatsPageState extends ConsumerState<StatsPage> {
   // Shared section card
 
   Widget _sectionCard({required String title, Widget? trailing, required Widget child}) {
+    // Flow's stat card: one surface step above the page in the accent's tone,
+    // large corners, the title at 16.
     return Container(
-      margin: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-      padding: const EdgeInsets.all(16),
+      margin: const EdgeInsets.fromLTRB(16, 6, 16, 6),
+      padding: const EdgeInsets.all(20),
       decoration: BoxDecoration(
-        color: Colors.white.withOpacity(0.05),
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: Colors.white.withOpacity(0.06)),
+        color: AccentTones.of(ref.read(themeProvider)).surfaceHigh,
+        borderRadius: BorderRadius.circular(28),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -1126,12 +1361,12 @@ class _StatsPageState extends ConsumerState<StatsPage> {
               Expanded(
                 child: Text(title,
                     style: const TextStyle(
-                        color: Colors.white, fontSize: 16, fontWeight: FontWeight.w800)),
+                        color: Colors.white, fontSize: 16, fontWeight: FontWeight.w500)),
               ),
               if (trailing != null) trailing,
             ],
           ),
-          const SizedBox(height: 14),
+          const SizedBox(height: 16),
           child,
         ],
       ),
@@ -1186,15 +1421,7 @@ class _TasteProfileCard extends ConsumerWidget {
     return Container(
       margin: const EdgeInsets.fromLTRB(16, 8, 16, 8),
       padding: const EdgeInsets.all(16),
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          colors: [theme.withOpacity(0.20), theme.withOpacity(0.04)],
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-        ),
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: theme.withOpacity(0.28)),
-      ),
+      decoration: AuvyTokens.card(radius: 18),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -1203,7 +1430,7 @@ class _TasteProfileCard extends ConsumerWidget {
             const SizedBox(width: 8),
             Expanded(
               child: Text('Your Taste · $personality',
-                  style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold, fontSize: 15),
+                  style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600, fontSize: 15),
                   overflow: TextOverflow.ellipsis),
             ),
           ]),
@@ -1317,13 +1544,13 @@ class _DayPartHeatmapState extends ConsumerState<_DayPartHeatmap> {
                   style: TextStyle(
                       color: Colors.white.withOpacity(0.9),
                       fontSize: 15,
-                      fontWeight: FontWeight.w800)),
+                      fontWeight: FontWeight.w600)),
               const Spacer(),
               Text('tap a slot',
                   style: TextStyle(
                       color: Colors.white.withOpacity(0.55),
                       fontSize: 10.5,
-                      fontWeight: FontWeight.w700)),
+                      fontWeight: FontWeight.w600)),
             ]),
             const SizedBox(height: 14),
 
@@ -1337,7 +1564,7 @@ class _DayPartHeatmapState extends ConsumerState<_DayPartHeatmap> {
                       style: TextStyle(
                           color: Colors.white.withOpacity(0.66),
                           fontSize: 10.5,
-                          fontWeight: FontWeight.w800,
+                          fontWeight: FontWeight.w600,
                           letterSpacing: 0.4)),
                 ),
             ]),
@@ -1406,12 +1633,11 @@ class _DayPartHeatmapState extends ConsumerState<_DayPartHeatmap> {
         ),
         child: isNow
             ? Center(
-                child: Text('NOW',
+                child: Text('Now',
                     style: TextStyle(
                         color: Colors.white.withOpacity(0.85),
                         fontSize: 8.5,
-                        fontWeight: FontWeight.w900,
-                        letterSpacing: 0.8)),
+                        fontWeight: FontWeight.w600)),
               )
             : null,
       ),
@@ -1461,7 +1687,7 @@ class _DayPartHeatmapState extends ConsumerState<_DayPartHeatmap> {
       children: [
         Text(isNow ? '$pretty · right now' : pretty,
             style: TextStyle(
-                color: theme, fontSize: 12, fontWeight: FontWeight.w800)),
+                color: theme, fontSize: 12, fontWeight: FontWeight.w600)),
         const SizedBox(height: 6),
         Wrap(
           spacing: 6,
@@ -1514,7 +1740,7 @@ class _ArtistAvatar extends ConsumerWidget {
         color: Colors.white.withOpacity(0.08),
         child: Text(initial,
             style: const TextStyle(
-                color: Colors.white54, fontSize: 18, fontWeight: FontWeight.w700)),
+                color: Colors.white54, fontSize: 18, fontWeight: FontWeight.w600)),
       );
     }
     return AuvyImage(path: path, width: 46, height: 46, fit: BoxFit.cover);

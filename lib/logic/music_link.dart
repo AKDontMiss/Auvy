@@ -88,8 +88,11 @@ class MusicLink {
 
     // ── Spotify ──
     if (host == 'open.spotify.com' || host == 'play.spotify.com') {
-      // Localised links put the language first: /intl-de/track/ID.
-      final parts = segs.isNotEmpty && segs.first.startsWith('intl-') ? segs.sublist(1) : segs;
+      // Localised and embedded links put prefixes before the kind:
+      // /intl-de/track/ID, /embed/track/ID, /intl-es/embed/album/ID.
+      var parts = segs;
+      if (parts.isNotEmpty && parts.first.startsWith('intl-')) parts = parts.sublist(1);
+      if (parts.isNotEmpty && parts.first == 'embed') parts = parts.sublist(1);
       if (parts.length >= 2) {
         final kind = switch (parts[0]) {
           'track' => MusicLinkKind.track,
@@ -115,7 +118,8 @@ class MusicLink {
     if (host == 'music.apple.com' || host == 'geo.music.apple.com' || host == 'itunes.apple.com') {
       // /{country}/{type}/{slug}/{id}; the slug is sometimes missing.
       if (segs.length < 3) return null;
-      final country = RegExp(r'^[a-z]{2}$').hasMatch(segs[0]) ? segs[0] : 'us';
+      final firstLower = segs[0].toLowerCase();
+      final country = RegExp(r'^[a-z]{2}$').hasMatch(firstLower) ? firstLower : 'us';
       final typeIndex = segs.indexWhere(
           (s) => const {'album', 'song', 'playlist', 'artist', 'music-video'}.contains(s));
       if (typeIndex < 0) return null;

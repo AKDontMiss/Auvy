@@ -1,6 +1,10 @@
 import 'dart:io';
 import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
+import 'package:auvy/presentation/desktop/desktop_popup.dart';
+import 'package:auvy/presentation/widgets/flow_sheet.dart';
+import 'package:auvy/services/artwork_export_service.dart';
+import 'package:auvy/presentation/theme/accent_tones.dart';
 import 'package:flutter/rendering.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
@@ -79,6 +83,9 @@ class SharePostcard extends StatelessWidget {
   }
 
   static const double _w = 340;
+
+  /// The card's width, so what sits under it (the share buttons) can match.
+  static const double cardWidth = _w;
   static const double _h = 604; // 9:16
 
   Widget _artwork({required double size}) {
@@ -115,35 +122,17 @@ class SharePostcard extends StatelessWidget {
           child: Stack(
             fit: StackFit.expand,
             children: [
-              const ColoredBox(color: Color(0xFF0A0A0C)),
-
-              // Ambient wash. Transform stays OUTSIDE the filter — inside,
-              // Impeller mis-computes the filter bounds and paints a sharp copy
-              // on top of the blur.
-              if (song.image.isNotEmpty)
-                ClipRect(
-                  child: Transform.scale(
-                    scale: 1.35,
-                    child: ImageFiltered(
-                      imageFilter: ui.ImageFilter.blur(
-                          sigmaX: 60, sigmaY: 60, tileMode: ui.TileMode.clamp),
-                      child: _artwork(size: _h),
-                    ),
-                  ),
-                ),
-
-              // Readability scrim, theme-tinted at the base so the card reads as
-              // part of the artwork rather than a black box over it.
+              // Flow's flat tones: the accent's container colour at the top,
+              // running into its dark page tone.
               DecoratedBox(
                 decoration: BoxDecoration(
                   gradient: LinearGradient(
                     begin: Alignment.topCenter,
                     end: Alignment.bottomCenter,
-                    stops: const [0.0, 0.45, 1.0],
+                    stops: const [0.0, 0.7],
                     colors: [
-                      Colors.black.withOpacity(0.55),
-                      Colors.black.withOpacity(0.30),
-                      const Color(0xFF07070A).withOpacity(0.92),
+                      AccentTones.of(themeColor).primaryContainer,
+                      AccentTones.of(themeColor).page,
                     ],
                   ),
                 ),
@@ -170,24 +159,12 @@ class SharePostcard extends StatelessWidget {
         const Spacer(),
         Center(
           child: Container(
-            decoration: BoxDecoration(
+            decoration: const BoxDecoration(
               // 34, not 20. On a 284px cover a 20px radius reads as "square with
               // the corners knocked off"; 34 (~12% of the side) is enough to read
               // as a deliberately rounded card, which is what the rest of the
               // postcard already looks like — the card itself is 28 at a much
               // larger size. Artists stay fully round (`isRound`).
-              borderRadius: BorderRadius.circular(kind.isRound ? 142 : 34),
-              boxShadow: [
-                BoxShadow(
-                    color: themeColor.withOpacity(0.28),
-                    blurRadius: 44,
-                    spreadRadius: -6,
-                    offset: const Offset(0, 10)),
-                BoxShadow(
-                    color: Colors.black.withOpacity(0.5),
-                    blurRadius: 30,
-                    offset: const Offset(0, 20)),
-              ],
             ),
             child: ClipRRect(
               // 34, not 20. On a 284px cover a 20px radius reads as "square with
@@ -205,10 +182,9 @@ class SharePostcard extends StatelessWidget {
           song.title,
           style: const TextStyle(
             color: Colors.white,
-            fontSize: 26,
-            fontWeight: FontWeight.w800,
-            height: 1.12,
-            letterSpacing: -0.7,
+            fontSize: 28,
+            fontWeight: FontWeight.w500,
+            height: 1.15,
           ),
           maxLines: 2,
           overflow: TextOverflow.ellipsis,
@@ -218,10 +194,9 @@ class SharePostcard extends StatelessWidget {
           Text(
             _secondary,
             style: TextStyle(
-              color: Colors.white.withOpacity(0.78),
-              fontSize: 15.5,
-              fontWeight: FontWeight.w600,
-              letterSpacing: -0.2,
+              color: AccentTones.of(themeColor).primary,
+              fontSize: 17,
+              fontWeight: FontWeight.w500,
             ),
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
@@ -380,19 +355,24 @@ class SharePostcard extends StatelessWidget {
         const Text('Auvy',
             style: TextStyle(
                 color: Colors.white,
-                fontSize: 14,
-                fontWeight: FontWeight.w800,
-                letterSpacing: -0.3)),
+                fontSize: 15,
+                fontWeight: FontWeight.w500)),
         const SizedBox(width: 10),
-        Container(width: 1, height: 11, color: Colors.white.withOpacity(0.18)),
-        const SizedBox(width: 10),
-        Text(
-          kind.label,
-          style: TextStyle(
-            color: Colors.white.withOpacity(0.66),
-            fontSize: 9.5,
-            fontWeight: FontWeight.w800,
-            letterSpacing: 1.8,
+        // What it is, as Flow's tonal chip.
+        Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+          decoration: BoxDecoration(
+            color: AccentTones.of(themeColor).secondaryContainer,
+            borderRadius: BorderRadius.circular(8),
+          ),
+          child: Text(
+            kind.label,
+            style: TextStyle(
+              color: AccentTones.of(themeColor).onSecondaryContainer,
+              fontSize: 11,
+              fontWeight: FontWeight.w600,
+              letterSpacing: 0.6,
+            ),
           ),
         ),
         // The link, printed on the card. The tappable link travels as share text (see
@@ -570,15 +550,15 @@ Future<void> _handlePostcardShare(
     // (A QR code on the card was dropped: the recipient would need a second device to
     // scan it.)
     final link = _universalLink(song, kind);
-    await Share.shareXFiles(
-      [XFile(file.path, mimeType: 'image/png')],
+    await SharePlus.instance.share(ShareParams(
+      files: [XFile(file.path, mimeType: 'image/png')],
       // Title and artist too: targets that keep only the text (SMS, notes) would
       // otherwise reduce the share to a bare URL.
       text: link.isEmpty ? null : '${song.title} — ${song.displayArtist}\n$link',
       // Required on iPad, ignored elsewhere (see shareOriginOf); without it sharing
       // fails on iPad.
       sharePositionOrigin: shareOriginOf(context),
-    );
+    ));
   } catch (e) {
     AnimatedToast.message('Failed to share: $e');
   }
@@ -593,7 +573,6 @@ void showSharePostcardDialog(
   String lyricLanguage = 'original',
   @Deprecated('Use kind: PostcardKind.artist') bool isArtist = false,
 }) {
-  final GlobalKey repaintKey = GlobalKey();
   // Back-compat for call sites still passing the old flag.
   var resolved = isArtist ? PostcardKind.artist : kind;
   // Upgrade ONLY a plain `track`. Everything else — album, playlist, artist,
@@ -601,98 +580,775 @@ void showSharePostcardDialog(
   // `track` is the default, which is how episodes and stations ended up labelled
   // SONG. Resolving it here fixes every share entry point at once.
   if (resolved == PostcardKind.track) resolved = postcardKindForSong(song);
+  // A phone: Flow's share sheet.
+  {
+    _showFlowShareSheet(context, song, themeColor, resolved, lyricLines, lyricLanguage);
+    return;
+  }
 
-  showDialog(
+}
+
+
+// ── Flow's share sheet (phones) ─────────────────────────────────────────────
+//
+// As Flow shares lyrics (LyricsShareSheet + LyricsShareStyler): a sheet with a
+// header, the card as it will be shared, its colours as swatches, connected
+// toggles for its size (and, for lyrics, layout and alignment), then Share,
+// Save image and Copy as one connected row.
+
+enum _CardStyle { cover, surface, inverse, primary, primaryContainer, secondaryContainer, tertiary, tertiaryContainer }
+
+enum _CardSize { fit, square, story }
+
+enum _CardLayout { classic, poster }
+
+/// The card's ground and ink in [style]. `cover` is the artwork itself,
+/// blurred and darkened until white reads on it.
+(Color, Color) _cardColors(_CardStyle style, ColorScheme s) => switch (style) {
+      _CardStyle.cover => (Colors.black, Colors.white),
+      _CardStyle.surface => (s.surfaceContainerHighest, s.onSurface),
+      _CardStyle.inverse => (s.inverseSurface, s.onInverseSurface),
+      _CardStyle.primary => (s.primary, s.onPrimary),
+      _CardStyle.primaryContainer => (s.primaryContainer, s.onPrimaryContainer),
+      _CardStyle.secondaryContainer => (s.secondaryContainer, s.onSecondaryContainer),
+      _CardStyle.tertiary => (s.tertiary, s.onTertiary),
+      _CardStyle.tertiaryContainer => (s.tertiaryContainer, s.onTertiaryContainer),
+    };
+
+void _showFlowShareSheet(BuildContext context, Song song, Color themeColor, PostcardKind kind,
+    List<String> lyricLines, String lyricLanguage) {
+  showAdaptiveSheet<void>(
     context: context,
-    barrierColor: Colors.black.withOpacity(0.75),
-    builder: (ctx) => Dialog(
-      backgroundColor: Colors.transparent,
-      insetPadding: const EdgeInsets.symmetric(horizontal: 24),
+    useRootNavigator: true,
+    isScrollControlled: true,
+    backgroundColor: Colors.transparent,
+    builder: (_) => _FlowShareSheet(
+      song: song,
+      themeColor: themeColor,
+      kind: kind,
+      lyricLines: lyricLines,
+      lyricLanguage: lyricLanguage,
+    ),
+  );
+}
+
+class _FlowShareSheet extends StatefulWidget {
+  const _FlowShareSheet({
+    required this.song,
+    required this.themeColor,
+    required this.kind,
+    required this.lyricLines,
+    required this.lyricLanguage,
+  });
+  final Song song;
+  final Color themeColor;
+  final PostcardKind kind;
+  final List<String> lyricLines;
+  final String lyricLanguage;
+
+  @override
+  State<_FlowShareSheet> createState() => _FlowShareSheetState();
+}
+
+class _FlowShareSheetState extends State<_FlowShareSheet> {
+  final _key = GlobalKey();
+  var _style = _CardStyle.cover;
+  late var _size = widget.kind == PostcardKind.lyrics ? _CardSize.fit : _CardSize.story;
+  var _layout = _CardLayout.classic;
+  var _align = TextAlign.left;
+  bool _busy = false;
+
+  bool get _lyrics => widget.kind == PostcardKind.lyrics;
+
+  Future<Uint8List?> _capture() async {
+    final boundary = _key.currentContext?.findRenderObject() as RenderRepaintBoundary?;
+    if (boundary == null) return null;
+    final image = await boundary.toImage(pixelRatio: 3.0);
+    final data = await image.toByteData(format: ui.ImageByteFormat.png);
+    image.dispose();
+    return data?.buffer.asUint8List();
+  }
+
+  Future<void> _share() async {
+    if (_busy) return;
+    HapticService.medium();
+    setState(() => _busy = true);
+    try {
+      await _handlePostcardShare(context, _key, widget.song, widget.kind);
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _save() async {
+    if (_busy) return;
+    HapticService.light();
+    setState(() => _busy = true);
+    try {
+      final bytes = await _capture();
+      if (bytes == null) {
+        AnimatedToast.message("Couldn't make the image");
+        return;
+      }
+      final song = widget.song;
+      final r = await ArtworkExportService.savePng(
+          bytes, 'Auvy - ${song.title}${song.displayArtist.isEmpty ? '' : ' - ${song.displayArtist}'}');
+      AnimatedToast.message(r.path != null
+          ? (Platform.isAndroid ? 'Saved to Pictures/Auvy' : 'Saved to Files → Auvy')
+          : r.error ?? "Couldn't save the image");
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  Future<void> _copy() async {
+    HapticService.light();
+    final song = widget.song;
+    final link = _universalLink(song, widget.kind);
+    final text = _lyrics
+        ? '${widget.lyricLines.join('\n')}\n\n${song.title} — ${song.displayArtist}${link.isEmpty ? '' : '\n$link'}'
+        : link.isNotEmpty
+            ? link
+            : '${song.title} — ${song.displayArtist}';
+    await Clipboard.setData(ClipboardData(text: text));
+    AnimatedToast.message(_lyrics ? 'Lyrics copied' : (link.isNotEmpty ? 'Link copied' : 'Copied'));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final tones = AccentTones.of(widget.themeColor);
+    final scheme = tones.scheme;
+    final screen = MediaQuery.sizeOf(context);
+    return FlowDraggableSheet(
+      initial: 0.92,
+      color: scheme.surfaceContainerLow,
       child: Column(
-        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          SharePostcard(
-            song: song,
-            themeColor: themeColor,
-            repaintKey: repaintKey,
-            kind: resolved,
-            lyricLines: lyricLines,
-            lyricLanguage: lyricLanguage,
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 22),
+            child: Center(
+              child: Container(
+                width: 32,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: scheme.onSurfaceVariant.withValues(alpha: 0.4),
+                  borderRadius: BorderRadius.circular(2),
+                ),
+              ),
+            ),
           ),
-          const SizedBox(height: 22),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              // "Cancel" rather than a bare close icon. Same 52px pill, same weight and
-              // size as the Share label beside it, so the two read as a matched
-              // pair of choices instead of an icon and a button.
-              GestureDetector(
-                onTap: () => Navigator.pop(ctx),
-                child: Container(
-                  height: 52,
-                  padding: const EdgeInsets.symmetric(horizontal: 26),
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(
-                    color: Colors.white.withOpacity(0.10),
-                    // Pill, not a circle — a circle cannot hold a word without
-                    // either clipping it or ballooning.
-                    borderRadius: BorderRadius.circular(26),
-                    border: Border.all(color: Colors.white.withOpacity(0.12)),
+          // Header: what is being shared, and a close button.
+          Padding(
+            padding: const EdgeInsets.fromLTRB(24, 0, 12, 8),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(_lyrics ? 'Share lyrics' : 'Share',
+                          style: TextStyle(color: scheme.onSurface, fontSize: 22, fontWeight: FontWeight.w500)),
+                      Text(widget.song.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 14)),
+                    ],
                   ),
-                  child: const Text(
-                    'Cancel',
-                    style: TextStyle(
-                      // Matches the Share label exactly, except the colour: this
-                      // is the secondary choice and should not compete with it.
-                      fontWeight: FontWeight.w800,
-                      fontSize: 15,
-                      color: Colors.white,
-                      letterSpacing: 0.2,
+                ),
+                IconButton(
+                  tooltip: 'Close',
+                  icon: Icon(Icons.close_rounded, color: scheme.onSurfaceVariant),
+                  onPressed: () => Navigator.of(context).pop(),
+                ),
+              ],
+            ),
+          ),
+          // The card as it will be shared, scaled to fit.
+          Padding(
+            padding: const EdgeInsets.all(16),
+            child: ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: screen.height * 0.52),
+              child: FittedBox(
+                fit: BoxFit.contain,
+                child: _FlowShareCard(
+                  repaintKey: _key,
+                  song: widget.song,
+                  kind: widget.kind,
+                  scheme: scheme,
+                  style: _style,
+                  size: _size,
+                  layout: _layout,
+                  align: _align,
+                  lyricLines: widget.lyricLines,
+                  lyricLanguage: widget.lyricLanguage,
+                ),
+              ),
+            ),
+          ),
+          // Its colours.
+          SizedBox(
+            height: 48,
+            child: ListView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              children: [
+                for (final st in _CardStyle.values) ...[
+                  _Swatch(
+                    color: _cardColors(st, scheme).$1,
+                    image: st == _CardStyle.cover ? widget.song.image : null,
+                    selected: st == _style,
+                    ring: scheme.primary,
+                    onTap: () => setState(() => _style = st),
+                  ),
+                  const SizedBox(width: 12),
+                ],
+              ],
+            ),
+          ),
+          if (_lyrics && _size == _CardSize.fit)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+              child: FlowConnectedButtons<_CardLayout>(
+                options: const [(_CardLayout.classic, 'Classic'), (_CardLayout.poster, 'Poster')],
+                selected: _layout,
+                onSelected: (v) => setState(() => _layout = v),
+                tones: tones,
+              ),
+            ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+            child: FlowConnectedButtons<_CardSize>(
+              options: const [(_CardSize.fit, 'Fit'), (_CardSize.square, 'Square'), (_CardSize.story, 'Story')],
+              selected: _size,
+              onSelected: (v) => setState(() => _size = v),
+              tones: tones,
+            ),
+          ),
+          if (_lyrics)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+              child: FlowConnectedButtons<TextAlign>(
+                options: const [(TextAlign.left, 'Left'), (TextAlign.center, 'Centre'), (TextAlign.right, 'Right')],
+                selected: _align,
+                onSelected: (v) => setState(() => _align = v),
+                tones: tones,
+              ),
+            ),
+          // Share, Save image, Copy: Flow's connected action row.
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 16, 16, 12),
+            child: SizedBox(
+              height: 56,
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Expanded(
+                    child: _PairButton(
+                      icon: Icons.share_outlined,
+                      label: 'Share',
+                      color: scheme.primary,
+                      ink: scheme.onPrimary,
+                      radius: const BorderRadius.horizontal(left: Radius.circular(28), right: Radius.circular(8)),
+                      onTap: _share,
                     ),
                   ),
-                ),
-              ),
-              const SizedBox(width: 14),
-              GestureDetector(
-                onTap: () {
-                  HapticService.medium();
-                  _handlePostcardShare(ctx, repaintKey, song, kind);
-                },
-                child: Container(
-                  height: 52,
-                  padding: const EdgeInsets.symmetric(horizontal: 34),
-                  decoration: BoxDecoration(
-                    color: themeColor,
-                    borderRadius: BorderRadius.circular(26),
-                    boxShadow: [
-                      BoxShadow(
-                          color: themeColor.withOpacity(0.35),
-                          blurRadius: 18,
-                          offset: const Offset(0, 6)),
-                    ],
+                  const SizedBox(width: 2),
+                  Expanded(
+                    child: _PairButton(
+                      icon: Icons.save_alt_rounded,
+                      label: 'Save image',
+                      color: scheme.secondaryContainer,
+                      ink: scheme.onSecondaryContainer,
+                      radius: BorderRadius.circular(8),
+                      onTap: _save,
+                    ),
                   ),
-                  child: const Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(Icons.ios_share_rounded, size: 19, color: Colors.black),
-                      SizedBox(width: 9),
-                      Text(
-                        'Share',
-                        style: TextStyle(
-                          fontWeight: FontWeight.w800,
-                          fontSize: 15,
-                          color: Colors.black,
-                          letterSpacing: 0.2,
-                        ),
-                      ),
-                    ],
+                  const SizedBox(width: 2),
+                  SizedBox(
+                    width: 64,
+                    child: _PairButton(
+                      icon: Icons.content_copy_rounded,
+                      label: null,
+                      tooltip: 'Copy',
+                      color: scheme.secondaryContainer,
+                      ink: scheme.onSecondaryContainer,
+                      radius: const BorderRadius.horizontal(left: Radius.circular(8), right: Radius.circular(28)),
+                      onTap: _copy,
+                    ),
                   ),
-                ),
+                ],
               ),
-            ],
+            ),
           ),
         ],
       ),
-    ),
-  );
+    );
+  }
+}
+
+/// One of the connected action buttons: a filled tone, an icon and a label
+/// (or the icon alone, named by [tooltip]).
+class _PairButton extends StatelessWidget {
+  const _PairButton({
+    required this.icon,
+    required this.label,
+    required this.color,
+    required this.ink,
+    required this.radius,
+    required this.onTap,
+    this.tooltip,
+  });
+  final IconData icon;
+  final String? label;
+  final String? tooltip;
+  final Color color;
+  final Color ink;
+  final BorderRadius radius;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final button = Material(
+      color: color,
+      borderRadius: radius,
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: onTap,
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(icon, size: 22, color: ink),
+            if (label != null) ...[
+              const SizedBox(width: 8),
+              Flexible(
+                child: Text(label!,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(color: ink, fontSize: 16, fontWeight: FontWeight.w500)),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+    return tooltip == null ? button : Tooltip(message: tooltip!, child: button);
+  }
+}
+
+/// A colour to pick: a 48 circle (the cover itself for the cover style), a
+/// ring around the chosen one.
+class _Swatch extends StatelessWidget {
+  const _Swatch({required this.color, required this.selected, required this.ring, required this.onTap, this.image});
+  final Color color;
+  final String? image;
+  final bool selected;
+  final Color ring;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Semantics(
+      button: true,
+      selected: selected,
+      child: GestureDetector(
+        onTap: () {
+          HapticService.selection();
+          onTap();
+        },
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 180),
+          width: 48,
+          height: 48,
+          padding: EdgeInsets.all(selected ? 4 : 0),
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            border: Border.all(color: selected ? ring : Colors.transparent, width: 2),
+          ),
+          child: ClipOval(
+            child: image != null && image!.isNotEmpty && !image!.startsWith('assets/')
+                ? AuvyImage(path: image!, width: 48, height: 48, fit: BoxFit.cover)
+                : ColoredBox(color: color),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// The card that is shared, in Flow's layouts: 340 wide (exported at 3x),
+/// as tall as its content (fit), square, or 9:16 (story).
+class _FlowShareCard extends StatelessWidget {
+  const _FlowShareCard({
+    required this.repaintKey,
+    required this.song,
+    required this.kind,
+    required this.scheme,
+    required this.style,
+    required this.size,
+    required this.layout,
+    required this.align,
+    required this.lyricLines,
+    required this.lyricLanguage,
+  });
+  final GlobalKey repaintKey;
+  final Song song;
+  final PostcardKind kind;
+  final ColorScheme scheme;
+  final _CardStyle style;
+  final _CardSize size;
+  final _CardLayout layout;
+  final TextAlign align;
+  final List<String> lyricLines;
+  final String lyricLanguage;
+
+  static const double _w = 340;
+
+  double? get _height => switch (size) {
+        _CardSize.fit => null,
+        _CardSize.square => _w,
+        _CardSize.story => _w * 16 / 9,
+      };
+
+  bool get _fill => _height != null;
+
+  String get _translated {
+    final code = lyricLanguage.trim().toLowerCase();
+    if (code.isEmpty || code == 'original') return '';
+    final name = LyricsTranslationService.supportedLanguages[code] ?? lyricLanguage.toUpperCase();
+    return 'Translated · $name';
+  }
+
+  Widget _art(double side, {double radius = 12}) {
+    final round = kind.isRound && radius > 0;
+    final img = song.image.isEmpty
+        ? Container(
+            width: side,
+            height: side,
+            color: scheme.surfaceContainerHighest,
+            child: Icon(Icons.music_note_rounded, color: scheme.onSurfaceVariant, size: side * 0.4))
+        : song.image.startsWith('assets/')
+            ? Image.asset(song.image, width: side, height: side, fit: BoxFit.cover)
+            : AuvyImage(path: song.image, width: side, height: side, fit: BoxFit.cover, decodeWidth: 900);
+    return ClipRRect(borderRadius: BorderRadius.circular(round ? side / 2 : radius), child: img);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final (ground, ink) = _cardColors(style, scheme);
+    final bleed = size == _CardSize.square && kind != PostcardKind.lyrics;
+    final body = bleed
+        ? _coverSquare(ground, ink)
+        : Padding(padding: const EdgeInsets.all(24), child: _content(ink));
+    return RepaintBoundary(
+      key: repaintKey,
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(28),
+        child: SizedBox(
+          width: _w,
+          height: _height,
+          child: Stack(
+            children: [
+              Positioned.fill(child: ColoredBox(color: ground)),
+              // The cover style: the artwork, blurred, darkened for white ink.
+              if (style == _CardStyle.cover && song.image.isNotEmpty && !song.image.startsWith('assets/'))
+                Positioned.fill(
+                  child: ImageFiltered(
+                    imageFilter: ui.ImageFilter.blur(sigmaX: 40, sigmaY: 40, tileMode: TileMode.clamp),
+                    child: AuvyImage(path: song.image, width: _w, height: _w, fit: BoxFit.cover, decodeWidth: 200),
+                  ),
+                ),
+              if (style == _CardStyle.cover)
+                Positioned.fill(child: ColoredBox(color: Colors.black.withValues(alpha: 0.45))),
+              if (_fill) Positioned.fill(child: body) else body,
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// The song's names, title over who it's by.
+  Widget _names(Color ink, {double title = 16, TextAlign textAlign = TextAlign.left}) {
+    final by = kind == PostcardKind.artist ? kind.label.toLowerCase().capitalised : song.displayArtist;
+    final cross = switch (textAlign) {
+      TextAlign.center => CrossAxisAlignment.center,
+      TextAlign.right => CrossAxisAlignment.end,
+      _ => CrossAxisAlignment.start,
+    };
+    return Column(
+      crossAxisAlignment: cross,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(song.title,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            textAlign: textAlign,
+            style: TextStyle(color: ink, fontSize: title, fontWeight: FontWeight.w600, height: 1.2)),
+        if (by.isNotEmpty)
+          Text(by,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              textAlign: textAlign,
+              style: TextStyle(color: ink.withValues(alpha: 0.75), fontSize: title * 0.82)),
+      ],
+    );
+  }
+
+  /// The Auvy mark: the icon and the name, and what is shared.
+  Widget _mark(Color ink) {
+    return Row(
+      children: [
+        ClipRRect(
+          borderRadius: BorderRadius.circular(6),
+          child: Image.asset('assets/icons/app_icon.webp',
+              width: 20,
+              height: 20,
+              fit: BoxFit.cover,
+              errorBuilder: (_, _, _) => SizedBox.square(dimension: 20, child: ColoredBox(color: ink))),
+        ),
+        const SizedBox(width: 8),
+        Text('Auvy', style: TextStyle(color: ink, fontSize: 14, fontWeight: FontWeight.w600)),
+        const Spacer(),
+        Text(_translated.isNotEmpty ? _translated : kind.label.toLowerCase().capitalised,
+            style: TextStyle(color: ink.withValues(alpha: 0.7), fontSize: 12, fontWeight: FontWeight.w500)),
+      ],
+    );
+  }
+
+  Widget _lines(Color ink, double fontSize) {
+    final chars = lyricLines.fold<int>(0, (a, l) => a + l.length);
+    final scale = chars > 220 ? 0.72 : chars > 140 ? 0.82 : chars > 70 ? 0.92 : 1.0;
+    final cross = switch (align) {
+      TextAlign.center => CrossAxisAlignment.center,
+      TextAlign.right => CrossAxisAlignment.end,
+      _ => CrossAxisAlignment.start,
+    };
+    return Column(
+      crossAxisAlignment: cross,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (final l in lyricLines)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 6),
+            child: Text(l,
+                textAlign: align,
+                style: TextStyle(
+                    color: ink, fontSize: fontSize * scale, fontWeight: FontWeight.w700, height: 1.25)),
+          ),
+      ],
+    );
+  }
+
+  /// Each size is its own design, not one layout stretched:
+  /// fit is a compact strip, square a cover (or, for lyrics, a quote),
+  /// story a tall poster with the cover at the top.
+  Widget _content(Color ink) {
+    final lyrics = kind == PostcardKind.lyrics;
+    return switch (size) {
+      _CardSize.fit => lyrics ? _lyricsFit(ink) : _songStrip(ink),
+      _CardSize.square => _lyricsQuote(ink),
+      _CardSize.story => lyrics ? _lyricsStory(ink) : _songStory(ink),
+    };
+  }
+
+  /// Fit, a song: the cover beside its names, the mark under them.
+  Widget _songStrip(Color ink) {
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Row(children: [
+          _art(104, radius: 12),
+          const SizedBox(width: 16),
+          Expanded(child: _names(ink, title: 20)),
+        ]),
+        const SizedBox(height: 18),
+        _mark(ink),
+      ],
+    );
+  }
+
+  /// Square, a song: the cover fills the card; the names and the mark sit on
+  /// it, over a fade into the card's colour.
+  Widget _coverSquare(Color ground, Color ink) {
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        _art(_w, radius: 0),
+        DecoratedBox(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              stops: const [0.35, 0.92],
+              colors: [ground.withValues(alpha: 0), ground],
+            ),
+          ),
+        ),
+        Positioned(
+          left: 24,
+          right: 24,
+          bottom: 20,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              _names(ink, title: 24),
+              const SizedBox(height: 14),
+              _mark(ink),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// Story, a song: a tall poster, the cover large at the top, the names big
+  /// under it, the mark at the foot.
+  Widget _songStory(Color ink) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const SizedBox(height: 24),
+        Center(child: _art(292, radius: kind.isRound ? 146 : 20)),
+        const SizedBox(height: 28),
+        _names(ink, title: 28),
+        const Spacer(),
+        _mark(ink),
+      ],
+    );
+  }
+
+  /// Fit, lyrics: Classic (the song, a rule, the lines) or Poster (a quote
+  /// mark, the lines, the song) at the height they need.
+  Widget _lyricsFit(Color ink) {
+    final cross = switch (align) {
+      TextAlign.center => CrossAxisAlignment.center,
+      TextAlign.right => CrossAxisAlignment.end,
+      _ => CrossAxisAlignment.stretch,
+    };
+    if (layout == _CardLayout.poster) {
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: cross,
+        children: [
+          Icon(Icons.format_quote_rounded, size: 56, color: ink.withValues(alpha: 0.5)),
+          const SizedBox(height: 8),
+          _lines(ink, 28),
+          const SizedBox(height: 14),
+          Row(children: [
+            _art(40, radius: 8),
+            const SizedBox(width: 12),
+            Expanded(child: _names(ink, title: 14)),
+          ]),
+          const SizedBox(height: 14),
+          _mark(ink),
+        ],
+      );
+    }
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: cross,
+      children: [
+        Row(children: [
+          _art(56, radius: 8),
+          const SizedBox(width: 12),
+          Expanded(child: _names(ink)),
+        ]),
+        const SizedBox(height: 14),
+        Divider(height: 1, thickness: 1, color: ink.withValues(alpha: 0.2)),
+        const SizedBox(height: 14),
+        _lines(ink, 24),
+        const SizedBox(height: 14),
+        _mark(ink),
+      ],
+    );
+  }
+
+  /// Square: a quote. The lines large in the middle, a quote mark over them,
+  /// the song and the mark along the foot. A song's square is its cover
+  /// (see [_coverSquare]); this is the lyrics one.
+  Widget _lyricsQuote(Color ink) {
+    final cross = switch (align) {
+      TextAlign.center => CrossAxisAlignment.center,
+      TextAlign.right => CrossAxisAlignment.end,
+      _ => CrossAxisAlignment.start,
+    };
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Align(
+          alignment: switch (align) {
+            TextAlign.center => Alignment.center,
+            TextAlign.right => Alignment.centerRight,
+            _ => Alignment.centerLeft,
+          },
+          child: Icon(Icons.format_quote_rounded, size: 40, color: ink.withValues(alpha: 0.45)),
+        ),
+        Expanded(
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            crossAxisAlignment: cross,
+            children: [
+              FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.center,
+                child: SizedBox(width: _w - 48, child: _lines(ink, 26)),
+              ),
+            ],
+          ),
+        ),
+        Row(children: [
+          _art(36, radius: 8),
+          const SizedBox(width: 10),
+          Expanded(child: _names(ink, title: 13)),
+          const SizedBox(width: 10),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(6),
+            child: Image.asset('assets/icons/app_icon.webp',
+                width: 20,
+                height: 20,
+                fit: BoxFit.cover,
+                errorBuilder: (_, _, _) => SizedBox.square(dimension: 20, child: ColoredBox(color: ink))),
+          ),
+        ]),
+      ],
+    );
+  }
+
+  /// Story, lyrics: the cover large at the top, the song under it, then the
+  /// lines filling the rest, the mark at the foot.
+  Widget _lyricsStory(Color ink) {
+    final cross = switch (align) {
+      TextAlign.center => CrossAxisAlignment.center,
+      TextAlign.right => CrossAxisAlignment.end,
+      _ => CrossAxisAlignment.stretch,
+    };
+    return Column(
+      crossAxisAlignment: cross,
+      children: [
+        Center(child: _art(220, radius: 20)),
+        const SizedBox(height: 16),
+        Center(child: _names(ink, title: 18, textAlign: TextAlign.center)),
+        const SizedBox(height: 20),
+        Divider(height: 1, thickness: 1, color: ink.withValues(alpha: 0.2)),
+        Expanded(
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            crossAxisAlignment: cross,
+            children: [
+              FittedBox(
+                fit: BoxFit.scaleDown,
+                child: SizedBox(width: _w - 48, child: _lines(ink, 28)),
+              ),
+            ],
+          ),
+        ),
+        _mark(ink),
+      ],
+    );
+  }
+}
+
+extension on String {
+  String get capitalised => isEmpty ? this : this[0].toUpperCase() + substring(1);
 }

@@ -8,6 +8,7 @@ import 'package:auvy/core/app_colors.dart';
 import 'package:auvy/presentation/widgets/animated_toast.dart';
 import 'package:auvy/providers/theme_provider.dart';
 import 'package:auvy/services/app_commands.dart';
+import 'package:auvy/presentation/desktop/desktop_popup.dart';
 
 /// The shared "Open in Auvy" shortcut (an iCloud link to the
 /// Shortcuts app). Empty, so the sheet shows the steps to build it instead of
@@ -31,7 +32,7 @@ const String kOpenInAuvyShortcutUrl = '';
 /// Android: "Share → Auvy" works everywhere, and music links can open in Auvy
 /// once allowed under "Open by default".
 void showLinksFromOtherAppsSheet(BuildContext context) {
-  showModalBottomSheet<void>(
+  showAdaptiveSheet<void>(
     context: context,
     useRootNavigator: true,
     backgroundColor: Colors.transparent,
@@ -62,6 +63,7 @@ class _LinksSheet extends ConsumerWidget {
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                // A dialog on a computer: nothing to drag.
                 Center(
                   child: Container(
                     width: 38,
@@ -72,7 +74,7 @@ class _LinksSheet extends ConsumerWidget {
                 ),
                 const SizedBox(height: 18),
                 const Text('Open links from other apps',
-                    style: TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.bold)),
+                    style: TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.w600)),
                 const SizedBox(height: 4),
                 Text('Songs, albums and playlists from Spotify, Apple Music, YouTube and YouTube Music.',
                     style: TextStyle(color: Colors.white.withValues(alpha: 0.6), fontSize: 12.5, height: 1.35)),
@@ -175,7 +177,7 @@ class _LinksSheet extends ConsumerWidget {
             border: Border.all(color: accent.withValues(alpha: 0.55)),
           ),
           child: Center(
-            child: Text(label, style: TextStyle(color: accent, fontSize: 14.5, fontWeight: FontWeight.w700)),
+            child: Text(label, style: TextStyle(color: accent, fontSize: 14.5, fontWeight: FontWeight.w600)),
           ),
         ),
       ),

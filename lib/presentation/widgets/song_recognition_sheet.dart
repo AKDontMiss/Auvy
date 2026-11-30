@@ -4,11 +4,12 @@
 // through the mic, fingerprints the audio and either shows the matched track
 // (with a one-tap "Play on Auvy") or a friendly no-match/error state with retry.
 
-import 'dart:math' as math;
 import 'dart:typed_data';
 
 import 'package:cached_network_image/cached_network_image.dart';
 import 'package:flutter/material.dart';
+import 'package:auvy/presentation/desktop/desktop_popup.dart';
+import 'package:auvy/presentation/theme/accent_tones.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:auvy/providers/player_provider.dart';
@@ -24,6 +25,7 @@ import 'package:auvy/presentation/pages/album_page.dart';
 import 'package:auvy/presentation/pages/artist_page.dart';
 import 'package:auvy/presentation/widgets/content_menus.dart';
 import 'package:auvy/core/app_colors.dart';
+import 'package:auvy/presentation/theme/auvy_tokens.dart';
 
 /// How the audio to identify is obtained.
 enum ListenSource {
@@ -45,14 +47,14 @@ Future<void> showSongRecognitionSheet(
   ListenSource source = ListenSource.mic,
 }) {
   HapticService.medium();
-  return showModalBottomSheet(
+  return showAdaptiveSheet(
     context: context,
     isScrollControlled: true,
     // Render on the ROOT navigator so the sheet sits above MainLayout's
     // mini-player overlay (which otherwise clips the bottom of the sheet).
     useRootNavigator: true,
     backgroundColor: Colors.transparent,
-    barrierColor: Colors.black.withOpacity(0.6),
+    barrierColor: Colors.black.withValues(alpha: 0.6),
     builder: (_) => _SongRecognitionSheet(source: source),
   );
 }
@@ -62,12 +64,12 @@ Future<void> showSongRecognitionSheet(
 /// Opens straight into the identifying state — the audio is in hand, so there is
 /// nothing to prime, consent for, or listen to.
 Future<void> showPendingCaptureResult(BuildContext context, Uint8List pcm) {
-  return showModalBottomSheet(
+  return showAdaptiveSheet(
     context: context,
     isScrollControlled: true,
     useRootNavigator: true,
     backgroundColor: Colors.transparent,
-    barrierColor: Colors.black.withOpacity(0.6),
+    barrierColor: Colors.black.withValues(alpha: 0.6),
     builder: (_) => _SongRecognitionSheet(
       source: ListenSource.device,
       pendingPcm: pcm,
@@ -121,10 +123,12 @@ class _SongRecognitionSheetState extends ConsumerState<_SongRecognitionSheet>
   @override
   void initState() {
     super.initState();
+    // Runs only while the busy view is up (see _start), so the result and
+    // error views draw no frames for it.
     _pulse = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 1400),
-    )..repeat();
+    );
     if (widget.pendingPcm != null) {
       // A tile capture is already in hand — identify it straight away. Nothing to
       // prime, consent for, or listen to.
@@ -143,6 +147,7 @@ class _SongRecognitionSheetState extends ConsumerState<_SongRecognitionSheet>
       _awaitingCaptureStart = false;
       _phase = RecognitionPhase.requestingPermission;
     });
+    _pulse.repeat();
 
     final outcome = widget.source == ListenSource.device
         ? await _captureAndRecognise()
@@ -187,6 +192,7 @@ class _SongRecognitionSheetState extends ConsumerState<_SongRecognitionSheet>
     // Everything past here touches the widget, so now the check matters.
     if (!mounted) return;
     if (outcome.isSuccess) HapticService.medium();
+    _pulse.stop();
     setState(() => _outcome = outcome);
   }
 
@@ -358,22 +364,82 @@ class _SongRecognitionSheetState extends ConsumerState<_SongRecognitionSheet>
             width: 40,
             height: 4,
             decoration: BoxDecoration(
-              color: Colors.white.withOpacity(0.18),
+              color: Colors.white.withValues(alpha: 0.18),
               borderRadius: BorderRadius.circular(2),
             ),
           ),
-          AnimatedSwitcher(
+          const SizedBox(height: 16),
+          // The sheet grows and shrinks smoothly between its views (listening is
+          // shorter than a result), and the cross-fade is anchored at the top,
+          // so the height never snaps when the fade ends.
+          AnimatedSize(
             duration: const Duration(milliseconds: 260),
-            child: _awaitingCaptureStart
-                ? _buildCapturePrimer(accent)
-                : _busy
-                    ? _buildBusy(accent)
-                    : _buildOutcome(accent, _outcome!),
+            curve: AuvyTokens.ease,
+            alignment: Alignment.topCenter,
+            child: AnimatedSwitcher(
+              duration: AuvyTokens.menu,
+              switchInCurve: AuvyTokens.ease,
+              switchOutCurve: AuvyTokens.ease,
+              layoutBuilder: (current, previous) => Stack(
+                alignment: Alignment.topCenter,
+                children: [...previous, ?current],
+              ),
+              child: _awaitingCaptureStart
+                  ? _buildCapturePrimer(accent)
+                  : _busy
+                      ? _buildBusy(accent)
+                      : _buildOutcome(accent, _outcome!),
+            ),
           ),
         ],
       ),
     );
   }
+
+  // ── Shared pieces ─────────────────────────────────────────────────────
+
+  /// The one filled action of a view (Listen, Play on Auvy, Try again).
+  Widget _primaryButton(Color accent,
+      {required String label, required Widget icon, VoidCallback? onPressed}) {
+    // Flow's action button: full width, 56 tall, fully round, in the
+    // accent's primary tone.
+    final tones = AccentTones.of(accent);
+    return SizedBox(
+      width: double.infinity,
+      height: 56,
+      child: FilledButton.icon(
+        style: FilledButton.styleFrom(
+          backgroundColor: tones.primary,
+          foregroundColor: tones.onPrimary,
+          disabledBackgroundColor: tones.primary.withValues(alpha: 0.45),
+          disabledForegroundColor: tones.onPrimary.withValues(alpha: 0.8),
+          shape: const StadiumBorder(),
+          textStyle: const TextStyle(
+              fontSize: AuvyTokens.fontLg, fontWeight: FontWeight.w600),
+        ),
+        onPressed: onPressed,
+        icon: icon,
+        label: Text(label),
+      ),
+    );
+  }
+
+  /// The quiet way out under it (Cancel, Close, Identify again).
+  Widget _quietButton(String label, VoidCallback? onPressed) {
+    return SizedBox(
+      height: 44,
+      child: TextButton(
+        onPressed: onPressed,
+        child: Text(label,
+            style: AuvyTokens.textAction.copyWith(
+                color: AccentTones.of(ref.read(themeProvider)).primary)),
+      ),
+    );
+  }
+
+  /// A paragraph under a view's title: secondary, centred.
+  static const TextStyle _body = TextStyle(
+      color: AuvyTokens.textSecondary, fontSize: AuvyTokens.fontSm, height: 1.45);
 
   /// Shown before capture mode starts, so Android's screen-capture warning is
   /// expected. That dialog's generic MediaProjection wording says Auvy will
@@ -385,83 +451,66 @@ class _SongRecognitionSheetState extends ConsumerState<_SongRecognitionSheet>
       mainAxisSize: MainAxisSize.min,
       children: [
         Container(
-          width: 76,
-          height: 76,
+          width: 80,
+          height: 80,
           decoration: BoxDecoration(
             shape: BoxShape.circle,
-            color: accent.withOpacity(0.13),
-            border: Border.all(color: accent.withOpacity(0.35), width: 1.5),
+            color: accent.withValues(alpha: 0.14),
           ),
           child: Icon(Icons.speaker_phone_rounded, size: 32, color: accent),
         ),
-        const SizedBox(height: 18),
+        const SizedBox(height: 20),
         const Text('Identify this device’s audio',
-            textAlign: TextAlign.center,
-            style: TextStyle(
-                color: Colors.white, fontSize: 18, fontWeight: FontWeight.w800)),
+            textAlign: TextAlign.center, style: AuvyTokens.sheetTitle),
         const SizedBox(height: 8),
-        Text(
+        const Text(
           'Start whatever is playing in the other app, then tap Listen. Auvy reads '
-          'the audio directly — no microphone, so background noise doesn’t matter.',
+          'the audio directly, not through the microphone, so background noise '
+          'doesn’t matter.',
           textAlign: TextAlign.center,
-          style: TextStyle(
-              color: Colors.white.withOpacity(0.72), fontSize: 13, height: 1.5),
+          style: _body,
         ),
-        const SizedBox(height: 14),
+        const SizedBox(height: 16),
         Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-          decoration: BoxDecoration(
-            color: Colors.white.withOpacity(0.04),
-            borderRadius: BorderRadius.circular(12),
-          ),
-          child: Row(
+          padding: const EdgeInsets.all(12),
+          decoration: AuvyTokens.card(radius: 12),
+          child: const Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Icon(Icons.info_outline_rounded,
-                  size: 15, color: Colors.white.withOpacity(0.4)),
-              const SizedBox(width: 9),
+                  size: 16, color: AuvyTokens.textMuted),
+              SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  'Your device will ask to “record or cast your screen”. That is its '
-                  'standard wording — Auvy only reads audio, never your screen, and '
-                  'nothing is saved. It has to ask every time.',
+                  'Your phone will ask to “record or cast your screen”. That is its '
+                  'standard wording: Auvy only reads the audio, never your screen, '
+                  'and nothing is saved. It asks every time.',
                   style: TextStyle(
-                      color: Colors.white.withOpacity(0.66),
-                      fontSize: 11.5,
+                      color: AuvyTokens.textMuted,
+                      fontSize: AuvyTokens.fontXs,
                       height: 1.45),
                 ),
               ),
             ],
           ),
         ),
-        const SizedBox(height: 20),
-        SizedBox(
-          width: double.infinity,
-          child: FilledButton.icon(
-            style: FilledButton.styleFrom(
-              backgroundColor: accent,
-              foregroundColor: Colors.white,
-              padding: const EdgeInsets.symmetric(vertical: 14),
-              shape:
-                  RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-            ),
-            onPressed: _start,
+        const SizedBox(height: 24),
+        _primaryButton(accent,
+            label: 'Listen',
             icon: const Icon(Icons.graphic_eq_rounded, size: 20),
-            label: const Text('Listen',
-                style: TextStyle(fontWeight: FontWeight.w800)),
-          ),
-        ),
-        const SizedBox(height: 4),
-        TextButton(
-          onPressed: () => Navigator.of(context).maybePop(),
-          child: Text('Cancel',
-              style: TextStyle(color: Colors.white.withOpacity(0.78))),
-        ),
+            onPressed: _start),
+        const SizedBox(height: 8),
+        _quietButton('Cancel', () => Navigator.of(context).maybePop()),
       ],
     );
   }
 
-  // Listening / processing
+  // Listening / processing.
+  //
+  // Every slot here has a fixed size, so nothing below the stage moves while
+  // the sheet listens or when it moves on to identifying. A row sized by its
+  // content (level bars, say) would follow the tallest bar every frame and
+  // move the label, hint and button with it.
   Widget _buildBusy(Color accent) {
     // First-run indexing takes visibly longer than anything else here, so it gets
     // its own label with a count — otherwise it reads as the app having hung.
@@ -479,108 +528,99 @@ class _SongRecognitionSheetState extends ConsumerState<_SongRecognitionSheet>
           };
     final listening = _phase == RecognitionPhase.listening ||
         _phase == RecognitionPhase.requestingPermission;
+    // The hint matches the phase ("keep your phone near the music" is wrong once
+    // the mic has closed). It also says when the mic fallback is in use (apps that
+    // block playback capture), so "turn the volume up" is the obvious next step.
+    final hint = _indexProgress != null
+        ? 'One-time setup so Auvy can match offline'
+        : listening
+            ? (_viaMicFallback
+                ? 'That app blocks recording, so Auvy is listening on the '
+                    'microphone. Play it out loud.'
+                : 'Keep your phone near the music')
+            : 'Working out what that was';
+    // Two lines of hint at the user's text size, reserved even for one.
+    final hintHeight =
+        MediaQuery.textScalerOf(context).scale(AuvyTokens.fontSm) * 1.45 * 2 + 2;
 
     return Column(
       key: const ValueKey('busy'),
       mainAxisSize: MainAxisSize.min,
       children: [
-        SizedBox(
-          height: 180,
-          width: 180,
+        // Flow's recognition button: a large circle in the accent's primary
+        // tone, the rings pulsing out of it while listening.
+        SizedBox.square(
+          dimension: 230,
           child: AnimatedBuilder(
             animation: _pulse,
-            builder: (context, child) {
-              return Stack(
-                alignment: Alignment.center,
-                children: [
-                  if (listening) ...[
-                    _ring(accent, 0.0),
-                    _ring(accent, 0.5),
-                  ],
-                  Container(
-                    height: 96,
-                    width: 96,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      gradient: LinearGradient(
-                        begin: Alignment.topLeft,
-                        end: Alignment.bottomRight,
-                        colors: [accent, accent.withOpacity(0.65)],
-                      ),
-                      boxShadow: [
-                        BoxShadow(
-                          color: accent.withOpacity(0.45),
-                          blurRadius: 24,
-                          spreadRadius: 2,
-                        ),
-                      ],
-                    ),
+            builder: (context, _) => Stack(
+              alignment: Alignment.center,
+              children: [
+                if (listening) ...[_ring(accent, 0.0), _ring(accent, 0.5)],
+                Container(
+                  width: 150,
+                  height: 150,
+                  decoration: BoxDecoration(
+                      shape: BoxShape.circle, color: AccentTones.of(accent).primary),
+                  alignment: Alignment.center,
+                  child: AnimatedSwitcher(
+                    duration: AuvyTokens.quick,
                     child: listening
-                        ? Padding(
-                            padding: const EdgeInsets.all(24),
-                            // Neutral glyph, not the Shazam mark. See the note in
-                            // search_page.dart.
-                            child: const Icon(Icons.graphic_eq_rounded,
-                                size: 56, color: Colors.white),
-                          )
-                        : const Padding(
-                            padding: EdgeInsets.all(28),
+                        // Neutral glyph, not the Shazam mark. See the note in
+                        // search_page.dart.
+                        ? Icon(Icons.mic_rounded,
+                            key: const ValueKey('ear'),
+                            size: 64,
+                            color: AccentTones.of(accent).onPrimary)
+                        : SizedBox.square(
+                            key: const ValueKey('spin'),
+                            dimension: 40,
                             child: CircularProgressIndicator(
-                              strokeWidth: 3,
-                              valueColor:
-                                  AlwaysStoppedAnimation<Color>(Colors.white),
-                            ),
+                                strokeWidth: 3.5, color: AccentTones.of(accent).onPrimary),
                           ),
                   ),
-                ],
-              );
-            },
+                ),
+              ],
+            ),
           ),
         ),
-        // Level meter only while the mic is actually open. Showing it during
-        // indexing or the Shazam round-trip would imply Auvy is still listening
-        // when it isn't.
-        if (listening) ...[
-          const SizedBox(height: 4),
-          _ListeningBars(pulse: _pulse, accent: accent),
-        ],
-        const SizedBox(height: 20),
-        Text(
-          label,
-          style: const TextStyle(
-            color: Colors.white,
-            fontSize: 18,
-            fontWeight: FontWeight.w600,
+        // The real microphone level, only while it is open and reporting (the
+        // device-capture path has none). The slot keeps its size either way.
+        SizedBox(
+          height: 32,
+          child: ValueListenableBuilder<double?>(
+            valueListenable: _service.level,
+            builder: (context, level, _) => AnimatedOpacity(
+              opacity: listening && level != null ? 1 : 0,
+              duration: AuvyTokens.quick,
+              child: _LevelMeter(level: level ?? 0, accent: accent),
+            ),
           ),
         ),
-        const SizedBox(height: 6),
-        Text(
-          // The hint matches the phase ("keep your phone near the music" is wrong once the
-          // mic has closed). It also says when the mic fallback is in use (apps that block
-          // playback capture), so "turn the volume up" is the obvious next step.
-          _indexProgress != null
-              ? 'One-time setup so Auvy can match offline'
-              : listening
-                  ? (_viaMicFallback
-                      ? 'That app blocks recording — listening on the microphone. Play it out loud.'
-                      : 'Keep your phone near the music')
-                  : 'Working out what that was…',
-          textAlign: TextAlign.center,
-          style: TextStyle(color: Colors.white.withOpacity(0.66), fontSize: 13),
+        const SizedBox(height: 12),
+        Text(label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            textAlign: TextAlign.center,
+            style: AuvyTokens.sheetTitle.copyWith(color: AccentTones.of(accent).primary)),
+        const SizedBox(height: 8),
+        SizedBox(
+          height: hintHeight,
+          child: Text(hint,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              textAlign: TextAlign.center,
+              style: _body),
         ),
-        const SizedBox(height: 20),
-        TextButton(
-          onPressed: () => Navigator.of(context).maybePop(),
-          child: Text('Cancel',
-              style: TextStyle(color: Colors.white.withOpacity(0.78))),
-        ),
+        const SizedBox(height: 16),
+        _quietButton('Cancel', () => Navigator.of(context).maybePop()),
       ],
     );
   }
 
   Widget _ring(Color accent, double phaseOffset) {
     final t = (_pulse.value + phaseOffset) % 1.0;
-    final size = 96 + t * 84;
+    final size = 150 + t * 80;
     return Opacity(
       opacity: (1.0 - t) * 0.5,
       child: Container(
@@ -588,7 +628,7 @@ class _SongRecognitionSheetState extends ConsumerState<_SongRecognitionSheet>
         width: size,
         decoration: BoxDecoration(
           shape: BoxShape.circle,
-          border: Border.all(color: accent.withOpacity(0.6), width: 2),
+          color: AccentTones.of(accent).primary.withValues(alpha: 0.18),
         ),
       ),
     );
@@ -613,21 +653,19 @@ class _SongRecognitionSheetState extends ConsumerState<_SongRecognitionSheet>
       children: [
         ClipRRect(
           borderRadius: BorderRadius.circular(16),
-          child: SizedBox(
-            height: 150,
-            width: 150,
+          child: SizedBox.square(
+            dimension: 160,
             child: cover != null
                 ? CachedNetworkImage(
                     imageUrl: cover,
                     fit: BoxFit.cover,
-                    placeholder: (_, __) => Container(
-                        color: Colors.white.withOpacity(0.06)),
-                    errorWidget: (_, __, ___) => _coverFallback(accent),
+                    placeholder: (_, _) => Container(color: AuvyTokens.raised),
+                    errorWidget: (_, _, _) => _coverFallback(accent),
                   )
                 : _coverFallback(accent),
           ),
         ),
-        const SizedBox(height: 18),
+        const SizedBox(height: 20),
         // Title and artist are TAPPABLE — the title opens the album, the artist
         // opens the artist page. Recognising a song and then having to retype its
         // name into search to explore it was the obvious dead end here. Each needs
@@ -641,21 +679,21 @@ class _SongRecognitionSheetState extends ConsumerState<_SongRecognitionSheet>
           // action holds the resolver.
           enabled: _busyAction == null,
           accent: accent,
-          fontSize: 20,
-          weight: FontWeight.w700,
-          color: Colors.white,
+          fontSize: AuvyTokens.font2xl,
+          weight: FontWeight.w600,
+          color: AuvyTokens.textPrimary,
           onTap: _openAlbum,
         ),
-        const SizedBox(height: 6),
+        const SizedBox(height: 4),
         _TappableLine(
           text: r.artist,
           icon: Icons.person_rounded,
           busy: _busyAction == 'artist',
           enabled: _busyAction == null && r.artist.isNotEmpty,
           accent: accent,
-          fontSize: 15,
+          fontSize: AuvyTokens.fontLg,
           weight: FontWeight.w500,
-          color: Colors.white.withOpacity(0.72),
+          color: AuvyTokens.textSecondary,
           onTap: _openArtist,
         ),
         if ((r.album ?? '').isNotEmpty) ...[
@@ -665,54 +703,38 @@ class _SongRecognitionSheetState extends ConsumerState<_SongRecognitionSheet>
             textAlign: TextAlign.center,
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
-            style:
-                TextStyle(color: Colors.white.withOpacity(0.66), fontSize: 13),
+            style: const TextStyle(
+                color: AuvyTokens.textMuted, fontSize: AuvyTokens.fontSm),
           ),
         ],
-        const SizedBox(height: 22),
-        SizedBox(
-          width: double.infinity,
-          child: FilledButton.icon(
-            style: FilledButton.styleFrom(
-              backgroundColor: accent,
-              foregroundColor: Colors.white,
-              padding: const EdgeInsets.symmetric(vertical: 14),
-              shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(14)),
-            ),
-            onPressed: _busyAction != null ? null : _playResult,
+        const SizedBox(height: 24),
+        _primaryButton(accent,
+            label: _busyAction == 'play' ? 'Finding on Auvy…' : 'Play on Auvy',
             icon: _busyAction == 'play'
-                ? const SizedBox(
-                    height: 18,
-                    width: 18,
+                ? const SizedBox.square(
+                    dimension: 18,
                     child: CircularProgressIndicator(
-                      strokeWidth: 2,
-                      valueColor: AlwaysStoppedAnimation<Color>(Colors.white),
-                    ),
+                        strokeWidth: 2, color: Colors.white),
                   )
                 : const Icon(Icons.play_arrow_rounded),
-            label: Text(_busyAction == 'play' ? 'Finding on Auvy…' : 'Play on Auvy'),
-          ),
-        ),
+            onPressed: _busyAction != null ? null : _playResult),
         if (_inlineNote != null) ...[
-          const SizedBox(height: 10),
+          const SizedBox(height: 8),
           Text(_inlineNote!,
-              style: TextStyle(color: Colors.orange.shade300, fontSize: 13)),
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                  color: Colors.orange.shade300, fontSize: AuvyTokens.fontSm)),
         ],
-        const SizedBox(height: 6),
-        TextButton(
-          onPressed: _busyAction != null ? null : _start,
-          child: Text('Identify again',
-              style: TextStyle(color: Colors.white.withOpacity(0.78))),
-        ),
+        const SizedBox(height: 8),
+        _quietButton('Identify again', _busyAction != null ? null : _start),
       ],
     );
   }
 
   Widget _coverFallback(Color accent) => Container(
-        color: accent.withOpacity(0.15),
+        color: accent.withValues(alpha: 0.15),
         child: Icon(Icons.music_note_rounded,
-            color: accent.withOpacity(0.7), size: 48),
+            color: accent.withValues(alpha: 0.7), size: 48),
       );
 
   Widget _buildMiss(Color accent, RecognitionOutcome outcome) {
@@ -722,60 +744,38 @@ class _SongRecognitionSheetState extends ConsumerState<_SongRecognitionSheet>
       mainAxisSize: MainAxisSize.min,
       children: [
         Container(
-          height: 96,
-          width: 96,
-          decoration: BoxDecoration(
+          height: 88,
+          width: 88,
+          decoration: const BoxDecoration(
             shape: BoxShape.circle,
-            color: Colors.white.withOpacity(0.06),
+            color: AuvyTokens.raised,
           ),
           child: Icon(
             isError ? Icons.error_outline_rounded : Icons.search_off_rounded,
-            color: Colors.white.withOpacity(0.55),
-            size: 44,
+            color: AuvyTokens.textMuted,
+            size: 40,
           ),
         ),
         const SizedBox(height: 20),
-        Text(
-          isError ? 'Something went wrong' : 'No match found',
-          style: const TextStyle(
-            color: Colors.white,
-            fontSize: 18,
-            fontWeight: FontWeight.w600,
-          ),
-        ),
-        const SizedBox(height: 6),
+        Text(isError ? 'Something went wrong' : 'No match found',
+            textAlign: TextAlign.center, style: AuvyTokens.sheetTitle),
+        const SizedBox(height: 8),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 12),
           child: Text(
             outcome.message ??
-                'Try again in a quieter spot, closer to the speaker.',
+                'Try again closer to the music, or where it is quieter around you.',
             textAlign: TextAlign.center,
-            style:
-                TextStyle(color: Colors.white.withOpacity(0.66), fontSize: 13),
+            style: _body,
           ),
         ),
-        const SizedBox(height: 22),
-        SizedBox(
-          width: double.infinity,
-          child: FilledButton.icon(
-            style: FilledButton.styleFrom(
-              backgroundColor: accent,
-              foregroundColor: Colors.white,
-              padding: const EdgeInsets.symmetric(vertical: 14),
-              shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(14)),
-            ),
-            onPressed: _start,
+        const SizedBox(height: 24),
+        _primaryButton(accent,
+            label: 'Try again',
             icon: const Icon(Icons.refresh_rounded),
-            label: const Text('Try again'),
-          ),
-        ),
-        const SizedBox(height: 6),
-        TextButton(
-          onPressed: () => Navigator.of(context).maybePop(),
-          child: Text('Close',
-              style: TextStyle(color: Colors.white.withOpacity(0.78))),
-        ),
+            onPressed: _start),
+        const SizedBox(height: 8),
+        _quietButton('Close', () => Navigator.of(context).maybePop()),
       ],
     );
   }
@@ -817,7 +817,7 @@ class _TappableLine extends StatelessWidget {
             height: fontSize * 0.8,
             child: CircularProgressIndicator(strokeWidth: 1.8, color: accent),
           )
-        : Icon(icon, size: fontSize * 0.85, color: accent.withOpacity(0.75));
+        : Icon(icon, size: fontSize * 0.85, color: accent.withValues(alpha: 0.75));
 
     return InkWell(
       onTap: enabled ? onTap : null,
@@ -850,49 +850,41 @@ class _TappableLine extends StatelessWidget {
 }
 
 
-/// Live level meter shown while the mic is open.
+/// The microphone's real level while recognition listens.
 ///
-/// Not driven by real audio — the PCM lives on a background isolate and piping
-/// amplitude to the UI would cost more than the effect is worth. It's a phase-
-/// offset sine per bar, which reads as "listening" without pretending to be a
-/// visualisation of the actual signal.
-class _ListeningBars extends StatelessWidget {
-  final Animation<double> pulse;
+/// Driven by [SongRecognitionService.level] (RMS of the samples it receives),
+/// eased so the bars glide instead of stepping at each chunk. The bars stand
+/// in a fixed-height box, centred, so nothing around them moves.
+class _LevelMeter extends StatelessWidget {
+  final double level;
   final Color accent;
-  const _ListeningBars({required this.pulse, required this.accent});
+  const _LevelMeter({required this.level, required this.accent});
 
-  static const int _bars = 7;
+  /// The meter's shape: taller in the middle.
+  static const List<double> _profile = [0.45, 0.7, 0.9, 1.0, 0.9, 0.7, 0.45];
 
   @override
   Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: pulse,
-      builder: (context, _) {
-        return Row(
-          mainAxisAlignment: MainAxisAlignment.center,
-          crossAxisAlignment: CrossAxisAlignment.end,
-          children: [
-            for (var i = 0; i < _bars; i++) ...[
-              _bar(i),
-              if (i != _bars - 1) const SizedBox(width: 4),
-            ],
+    return TweenAnimationBuilder<double>(
+      tween: Tween(end: level),
+      duration: const Duration(milliseconds: 120),
+      curve: Curves.easeOut,
+      builder: (context, v, _) => Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          for (var i = 0; i < _profile.length; i++) ...[
+            Container(
+              width: 4,
+              height: 4 + 24 * v * _profile[i],
+              decoration: BoxDecoration(
+                color: accent.withValues(alpha: 0.5 + 0.5 * v),
+                borderRadius: BorderRadius.circular(2),
+              ),
+            ),
+            if (i != _profile.length - 1) const SizedBox(width: 4),
           ],
-        );
-      },
-    );
-  }
-
-  Widget _bar(int i) {
-    // Offset each bar around the cycle so the group ripples instead of pumping
-    // in unison. 0.5 + 0.5*sin keeps the height positive without a clamp.
-    final phase = (pulse.value + i / _bars) * 2 * 3.14159;
-    final level = 0.5 + 0.5 * math.sin(phase);
-    return Container(
-      width: 3.5,
-      height: 6 + level * 20,
-      decoration: BoxDecoration(
-        color: accent.withOpacity(0.45 + level * 0.45),
-        borderRadius: BorderRadius.circular(2),
+        ],
       ),
     );
   }

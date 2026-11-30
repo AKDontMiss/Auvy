@@ -72,7 +72,7 @@ class ExplicitBadge extends StatelessWidget {
         style: TextStyle(
           color: Colors.white,
           fontSize: size * 0.7,
-          fontWeight: FontWeight.bold,
+          fontWeight: FontWeight.w600,
           height: 1,
         ),
       ),

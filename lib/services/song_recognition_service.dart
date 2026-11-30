@@ -124,6 +124,41 @@ class SongRecognitionService {
   final Random _random = Random();
   bool _cancelled = false;
 
+  /// How loud the microphone is right now, 0..1 (-55 to -15 dBFS), for
+  /// the sheet's meter. Computed from the samples this service already
+  /// receives, so the meter shows the real signal; null until the first chunk
+  /// arrives, and again once the mic closes.
+  final ValueNotifier<double?> level = ValueNotifier<double?>(null);
+  bool _disposed = false;
+
+  /// The mic can still deliver (or close) after the sheet disposed this
+  /// service; a disposed notifier throws on write.
+  void _setLevel(double? v) {
+    if (!_disposed) level.value = v;
+  }
+
+  /// [level] of one chunk of 16-bit mono PCM: RMS of every 4th sample, as dBFS
+  /// mapped linearly from -55 (quiet, 0) to -15 (loud, 1). Music reaching a
+  /// phone across a room sits around -40 to -25 dBFS, which this puts in the
+  /// meter's middle; on a 0 dBFS top it barely lifted the bars.
+  @visibleForTesting
+  static double levelOf(Uint8List chunk) {
+    final samples = chunk.lengthInBytes ~/ 2;
+    if (samples == 0) return 0;
+    final view = ByteData.sublistView(chunk);
+    var sum = 0.0;
+    var n = 0;
+    for (var i = 0; i < samples; i += 4) {
+      final s = view.getInt16(i * 2, Endian.little) / 32768.0;
+      sum += s * s;
+      n++;
+    }
+    final rms = sqrt(sum / n);
+    if (rms <= 0) return 0;
+    final db = 20 * log(rms) / ln10;
+    return ((db + 55) / 40).clamp(0.0, 1.0);
+  }
+
   /// Whether microphone permission is (already) granted. `AudioRecorder`
   /// requests it if needed when [recognize] starts.
   Future<bool> hasPermission() => _recorder.hasPermission();
@@ -171,6 +206,8 @@ class SongRecognitionService {
   }
 
   Future<void> dispose() async {
+    _disposed = true;
+    level.dispose();
     try {
       await _recorder.dispose();
     } catch (_) {}
@@ -202,6 +239,19 @@ class SongRecognitionService {
         autoGain: false,
         echoCancel: false,
         noiseSuppress: false,
+        // Always the phone's own microphone. With Bluetooth headphones on, the
+        // default opened their call link and recorded through the headset mic:
+        // narrowband call audio from a mic meant for a voice, and the
+        // headphones dropped into call mode. Music output stays on them (A2DP).
+        androidConfig: AndroidRecordConfig(manageBluetooth: false),
+        // Never take audio focus. record 7's default (`pause`) requests full
+        // focus on Android, which PAUSES whatever is playing: the song to be
+        // identified would go silent and the attempt hear nothing.
+        audioInterruption: AudioInterruptionMode.none,
+        iosConfig: IosRecordConfig(categoryOptions: [
+          IosAudioCategoryOption.defaultToSpeaker,
+          IosAudioCategoryOption.allowBluetoothA2DP,
+        ]),
       ));
 
       final builder = BytesBuilder(copy: true);
@@ -217,6 +267,7 @@ class SongRecognitionService {
       sub = stream.listen(
         (chunk) {
           builder.add(chunk);
+          _setLevel(levelOf(chunk));
           if (builder.length >= waitTargetBytes) wake();
         },
         onError: (Object e) {
@@ -307,6 +358,9 @@ class SongRecognitionService {
       return RecognitionOutcome.error('Recognition failed. Please try again.');
     } finally {
       await sub?.cancel();
+      // The mic is closing: no reading, so the meter goes away rather than
+      // freezing on the last level.
+      _setLevel(null);
       try {
         if (await _recorder.isRecording()) await _recorder.stop();
       } catch (_) {}

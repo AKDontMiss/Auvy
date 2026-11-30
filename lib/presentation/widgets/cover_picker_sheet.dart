@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:auvy/presentation/widgets/flow_sheet_route.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:http/http.dart' as http;
 
@@ -10,6 +11,7 @@ import 'package:auvy/providers/theme_provider.dart';
 import 'package:auvy/services/haptic_service.dart';
 import 'package:auvy/services/updater_service.dart';
 import 'package:auvy/core/app_colors.dart';
+import 'package:auvy/presentation/desktop/desktop_popup.dart';
 
 /// One ready-made cover.
 class CoverArt {
@@ -45,7 +47,7 @@ final coverLibraryProvider = FutureProvider<List<CoverArt>>((ref) async {
 /// usable from anywhere (playlist creation, the playlist menu, elsewhere later)
 /// without knowing how that screen persists artwork.
 Future<String?> showCoverPickerSheet(BuildContext context) {
-  return showModalBottomSheet<String>(
+  return showAdaptiveSheet<String>(
     context: context,
     isScrollControlled: true,
     backgroundColor: Colors.transparent,
@@ -93,6 +95,8 @@ class _CoverPickerSheetState extends ConsumerState<_CoverPickerSheet> {
         .where((t) => t.isNotEmpty)
         .toList();
 
+    // It resizes itself: the route neither caps nor holds it.
+    FlowSheetRoute.sheetOwnsDrag(context);
     return DraggableScrollableSheet(
       initialChildSize: 0.85,
       minChildSize: 0.5,
@@ -106,6 +110,7 @@ class _CoverPickerSheetState extends ConsumerState<_CoverPickerSheet> {
         child: Column(
           children: [
             const SizedBox(height: 10),
+            // A dialog on a computer: nothing to drag.
             Container(
               width: 38,
               height: 4,
@@ -124,7 +129,7 @@ class _CoverPickerSheetState extends ConsumerState<_CoverPickerSheet> {
                       style: TextStyle(
                         color: Colors.white,
                         fontSize: 19,
-                        fontWeight: FontWeight.w800,
+                        fontWeight: FontWeight.w600,
                         letterSpacing: -0.2,
                       ),
                     ),
@@ -239,7 +244,7 @@ class _CoverPickerSheetState extends ConsumerState<_CoverPickerSheet> {
                       _selected == null ? 'Select a cover' : 'Use this cover',
                       style: TextStyle(
                         color: _selected == null ? Colors.white38 : Colors.white,
-                        fontWeight: FontWeight.w800,
+                        fontWeight: FontWeight.w600,
                         fontSize: 15,
                       ),
                     ),
@@ -266,7 +271,7 @@ class _CoverPickerSheetState extends ConsumerState<_CoverPickerSheet> {
                   style: const TextStyle(
                       color: Colors.white,
                       fontSize: 15,
-                      fontWeight: FontWeight.w700)),
+                      fontWeight: FontWeight.w600)),
               const SizedBox(height: 6),
               Text(subtitle,
                   textAlign: TextAlign.center,

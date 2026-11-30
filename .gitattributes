@@ -1,0 +1,4 @@
+# Text files are checked out with LF line endings on every system, as they
+# are stored. Several tests read source files and match line breaks
+# literally, and fail on a Windows checkout that converts them to CRLF.
+* text=auto eol=lf

@@ -8,10 +8,9 @@
      background in the SAME colour makes those edges invisible. A generic dark
      grey here would ring every glyph with a faint halo.
 
-     Regenerate with tool/gen_adaptive_icons.ps1. Previously this file held a
-     single #121212 left over from flutter_launcher_icons, which is why the
-     generator must write HERE rather than to its own file — two files defining
-     ic_launcher_background is a "Duplicate resources" build failure. -->
+     Regenerate with tool/gen_adaptive_icons.ps1. The generator writes HERE
+     rather than to its own file: two files defining ic_launcher_background is
+     a "Duplicate resources" build failure. -->
 <resources>
     <color name="ic_launcher_background">#29282D</color>
     <color name="ic_launcher_green_background">#2A282D</color>

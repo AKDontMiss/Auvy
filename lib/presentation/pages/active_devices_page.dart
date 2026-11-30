@@ -1,4 +1,7 @@
 import 'package:flutter/material.dart';
+import 'package:auvy/presentation/widgets/settings_kit.dart';
+import 'package:auvy/presentation/widgets/dynamic_background.dart';
+import 'package:auvy/presentation/theme/accent_tones.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:auvy/providers/account_provider.dart';
@@ -102,187 +105,121 @@ class _ActiveDevicesPageState extends ConsumerState<ActiveDevicesPage> {
   @override
   Widget build(BuildContext context) {
     final themeColor = ref.watch(themeProvider);
+    return _flowPage(themeColor);
 
-    return Scaffold(
-      backgroundColor: const Color(0xFF0A0A0C),
-      appBar: AppBar(
+  }
+
+  /// A phone: Flow's settings page. The page title, a line on what signing
+  /// out does, and the devices as one segmented group.
+  Widget _flowPage(Color themeColor) {
+    final scheme = AccentTones.of(themeColor).scheme;
+    return DynamicBackground(
+      force: true,
+      child: Scaffold(
         backgroundColor: Colors.transparent,
-        elevation: 0,
-        title: const Text('Active devices',
-            style: TextStyle(fontSize: 18, fontWeight: FontWeight.w700)),
-      ),
-      body: FutureBuilder<List<AuvyDevice>>(
-        future: _future,
-        builder: (context, snap) {
-          if (snap.connectionState != ConnectionState.done) {
-            return Center(
-                child: CircularProgressIndicator(color: themeColor));
-          }
-          final devices = snap.data ?? const <AuvyDevice>[];
-          if (devices.isEmpty) {
-            // Distinguishes "none" from "could not ask" — a list that silently
-            // reads empty when the network failed is the kind of screen that
-            // gets believed.
-            return Padding(
-              padding: const EdgeInsets.all(32),
-              child: Center(
-                child: Text(
-                  'No devices to show.\n\nThis needs a connection and a '
-                  'signed-in account — if both look fine, try again in a moment.',
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
-                      color: Colors.white.withOpacity(0.55), fontSize: 14),
-                ),
-              ),
-            );
-          }
-          return RefreshIndicator(
-            color: themeColor,
-            onRefresh: () async {
-              final f = ref.read(accountProvider.notifier).fetchDevices();
-              setState(() => _future = f);
-              await f;
-            },
-            child: ListView(
-              physics: const AlwaysScrollableScrollPhysics(),
-              padding: const EdgeInsets.symmetric(vertical: 8),
-              children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(20, 8, 20, 16),
-                  child: Text(
-                    'Auvy works on several devices at once. Signing out here '
-                    'takes effect the next time that device checks in.',
-                    style: TextStyle(
-                        color: Colors.white.withOpacity(0.55),
-                        fontSize: 13,
-                        height: 1.4),
-                  ),
-                ),
-                for (final d in devices)
-                  _DeviceRow(
-                    device: d,
-                    themeColor: themeColor,
-                    busy: _revoking == d.id,
-                    // Never offered for the device you are holding: it would
-                    // work, but "sign this phone out from this phone" is a
-                    // confusing thing to hand someone, and the sign-out button in
-                    // the account section already does it properly.
-                    onSignOut: d.isThisDevice ? null : () => _revoke(d),
-                  ),
-              ],
-            ),
-          );
-        },
-      ),
-    );
-  }
-}
-
-class _DeviceRow extends StatelessWidget {
-  final AuvyDevice device;
-  final Color themeColor;
-  final bool busy;
-  final VoidCallback? onSignOut;
-
-  const _DeviceRow({
-    required this.device,
-    required this.themeColor,
-    required this.busy,
-    required this.onSignOut,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    final isNow = device.lastSeenLabel == 'Active now';
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 5),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-        decoration: BoxDecoration(
-          color: Colors.white.withOpacity(0.04),
-          borderRadius: BorderRadius.circular(14),
-          border: device.isThisDevice
-              ? Border.all(color: themeColor.withOpacity(0.45), width: 1)
-              : null,
-        ),
-        child: Row(
-          children: [
-            Icon(Icons.smartphone_rounded,
-                size: 22,
-                color: device.isThisDevice
-                    ? themeColor
-                    : Colors.white.withOpacity(0.6)),
-            const SizedBox(width: 14),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    children: [
-                      Flexible(
-                        child: Text(device.model,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                                color: Colors.white,
-                                fontSize: 15,
-                                fontWeight: FontWeight.w600)),
+        body: SafeArea(
+          bottom: false,
+          child: FutureBuilder<List<AuvyDevice>>(
+            future: _future,
+            builder: (context, snap) {
+              final loading = snap.connectionState != ConnectionState.done;
+              final devices = snap.data ?? const <AuvyDevice>[];
+              return RefreshIndicator(
+                color: scheme.primary,
+                onRefresh: () async {
+                  final f = ref.read(accountProvider.notifier).fetchDevices();
+                  setState(() => _future = f);
+                  await f;
+                },
+                child: ListView(
+                  physics: const AlwaysScrollableScrollPhysics(),
+                  padding: const EdgeInsets.fromLTRB(14, 0, 14, 120),
+                  children: [
+                    const Padding(
+                      padding: EdgeInsets.only(bottom: 6),
+                      child: AuvyPageHeader(title: 'Active devices'),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.fromLTRB(8, 0, 8, 16),
+                      child: Text(
+                        'Auvy works on several devices at once. Signing a device out '
+                        'takes effect the next time it checks in.',
+                        style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 14, height: 1.4),
                       ),
-                      if (device.isThisDevice) ...[
-                        const SizedBox(width: 8),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 7, vertical: 2),
-                          decoration: BoxDecoration(
-                            color: themeColor.withOpacity(0.18),
-                            borderRadius: BorderRadius.circular(6),
-                          ),
-                          child: Text('This device',
-                              style: TextStyle(
-                                  color: themeColor,
-                                  fontSize: 10,
-                                  fontWeight: FontWeight.w800)),
+                    ),
+                    if (loading)
+                      Padding(
+                        padding: const EdgeInsets.all(32),
+                        child: Center(child: CircularProgressIndicator(color: scheme.primary)),
+                      )
+                    else if (devices.isEmpty)
+                      Padding(
+                        padding: const EdgeInsets.all(24),
+                        child: Text(
+                          'No devices to show. This needs a connection and a signed-in '
+                          'account; if both look fine, pull to try again.',
+                          textAlign: TextAlign.center,
+                          style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 14),
                         ),
-                      ],
-                    ],
-                  ),
-                  const SizedBox(height: 3),
-                  Text(
-                    [
-                      if (device.os.isNotEmpty) device.os,
-                      device.lastSeenLabel,
-                    ].join(' · '),
-                    style: TextStyle(
-                        color: isNow
-                            ? themeColor.withOpacity(0.85)
-                            : Colors.white.withOpacity(0.45),
-                        fontSize: 12),
-                  ),
-                ],
-              ),
-            ),
-            if (busy)
-              SizedBox(
-                width: 18,
-                height: 18,
-                child:
-                    CircularProgressIndicator(strokeWidth: 2, color: themeColor),
-              )
-            else if (onSignOut != null)
-              TextButton(
-                onPressed: onSignOut,
-                style: TextButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(horizontal: 10),
-                    minimumSize: Size.zero),
-                child: const Text('Sign out',
-                    style: TextStyle(
-                        color: Color(0xFFEF9A9A),
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600)),
-              ),
-          ],
+                      )
+                    else
+                      SettingsCard(
+                        child: Column(children: [
+                          for (final (i, d) in devices.indexed) ...[
+                            if (i > 0) const SettingsDivider(),
+                            _flowDevice(d, scheme),
+                          ],
+                        ]),
+                      ),
+                  ],
+                ),
+              );
+            },
+          ),
         ),
       ),
     );
   }
+
+  Widget _flowDevice(AuvyDevice d, ColorScheme scheme) {
+    final isNow = d.lastSeenLabel == 'Active now';
+    final busy = _revoking == d.id;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
+      child: Row(children: [
+        Icon(Icons.smartphone_rounded,
+            size: 24, color: d.isThisDevice ? scheme.primary : scheme.onSurfaceVariant),
+        const SizedBox(width: 16),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(d.model,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(color: scheme.onSurface, fontSize: 16)),
+              Text(
+                [
+                  if (d.isThisDevice) 'This device',
+                  if (d.os.isNotEmpty) d.os,
+                  d.lastSeenLabel,
+                ].join(' · '),
+                style: TextStyle(color: isNow ? scheme.primary : scheme.onSurfaceVariant, fontSize: 14),
+              ),
+            ],
+          ),
+        ),
+        if (busy)
+          SizedBox(
+              width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2, color: scheme.primary))
+        else if (!d.isThisDevice)
+          TextButton(
+            onPressed: () => _revoke(d),
+            child: Text('Sign out', style: TextStyle(color: scheme.error, fontWeight: FontWeight.w600)),
+          ),
+      ]),
+    );
+  }
+
 }
+

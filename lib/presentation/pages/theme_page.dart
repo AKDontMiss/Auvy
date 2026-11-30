@@ -1,4 +1,6 @@
+import 'package:auvy/core/desktop/desktop_platform.dart';
 import 'package:flutter/material.dart';
+import 'package:auvy/presentation/desktop/desktop_shell.dart';
 import 'package:auvy/presentation/widgets/auvy_pill.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -49,10 +51,9 @@ class ThemePage extends ConsumerWidget {
     final accent = ref.watch(themeProvider);
     final pureBlack = ref.watch(pureBlackProvider);
 
-    return SettingsSubPage(
-      title: 'Appearance',
-      header: ThemeMockup(accent: accent, pureBlack: pureBlack),
-      children: [
+    // A computer: the settings that only mean something on a phone are left out.
+    final computer = DesktopShell.computer(context);
+    final children = <Widget>[
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 16, 16, 18),
           child: Column(
@@ -71,7 +72,14 @@ class ThemePage extends ConsumerWidget {
                               fontWeight: FontWeight.w600,
                               fontSize: 14.5)),
                       const SizedBox(height: 2),
-                      Text('${accentName(accent)} · the launcher icon follows it',
+                      // Only the phones have a launcher icon that changes with
+                      // it. A colour from the artwork is shown, not chosen: it
+                      // has no name and the icon keeps the chosen one.
+                      Text(ref.watch(dynamicAccentProvider)
+                              ? 'From the artwork of what is playing'
+                              : DesktopPlatform.isComputer
+                                  ? accentName(accent)
+                                  : '${accentName(accent)} · the launcher icon follows it',
                           style: TextStyle(
                               color: Colors.white.withOpacity(0.66), fontSize: 11.5)),
                     ],
@@ -130,8 +138,9 @@ class ThemePage extends ConsumerWidget {
               onChanged: (v) => ref.read(dynamicAccentProvider.notifier).set(v),
             );
           }),
-          const SettingsDivider(),
-          Consumer(builder: (_, ref, __) {
+          // A computer has nothing to vibrate.
+          if (!computer) const SettingsDivider(),
+          if (!computer) Consumer(builder: (_, ref, __) {
             final hapticsOn = ref.watch(hapticsProvider);
             return SettingsToggleRow(
               icon: Icons.vibration_rounded,
@@ -149,11 +158,14 @@ class ThemePage extends ConsumerWidget {
         ]),
         // The player's own look first, then what reaches every list and cover.
         const _PlayerControlsColorBlock(),
-        const SliderStyleBlock(),
+        // The slider styles are the phones' player's; the computer's player
+        // and bar draw Flow's own seek bar.
+        if (!computer) const SliderStyleBlock(),
         const _ArtworkShapeBlock(),
         const _ArtworkGlowBlock(),
         const _PlayerBackgroundStyleBlock(),
-        const _MiniPlayerStyleBlock(),
+        // A computer has the player bar, not the mini player.
+        if (!computer) const _MiniPlayerStyleBlock(),
         const _ArtworkRoundnessBlock(),
         const _DensityBlock(),
 
@@ -167,7 +179,12 @@ class ThemePage extends ConsumerWidget {
           SettingsDivider(),
           LyricShareLinesRow(),
         ]),
-      ],
+    ];
+
+    return SettingsSubPage(
+      title: 'Appearance',
+      header: ThemeMockup(accent: accent, pureBlack: pureBlack),
+      children: children,
     );
   }
 }
@@ -258,7 +275,7 @@ class _DensityBlock extends ConsumerWidget {
                               style: TextStyle(
                                   color: Colors.white.withOpacity(0.75),
                                   fontSize: 9.5,
-                                  fontWeight: FontWeight.w700)),
+                                  fontWeight: FontWeight.w600)),
                         ],
                       ),
                     ),
@@ -346,7 +363,7 @@ class _MiniPlayerStyleBlock extends ConsumerWidget {
                               style: TextStyle(
                                   color: Colors.white.withOpacity(0.75),
                                   fontSize: 9.5,
-                                  fontWeight: FontWeight.w700)),
+                                  fontWeight: FontWeight.w600)),
                         ],
                       ),
                     ),
@@ -637,7 +654,7 @@ class _ArtworkShapeBlockState extends ConsumerState<_ArtworkShapeBlock> {
                               style: TextStyle(
                                   color: Colors.white.withOpacity(0.75),
                                   fontSize: 10.5,
-                                  fontWeight: FontWeight.w700)),
+                                  fontWeight: FontWeight.w600)),
                         ],
                       ),
                     ),
@@ -748,7 +765,7 @@ class _ColorGrid extends StatelessWidget {
                 style: TextStyle(
                     color: selected ? Colors.white : Colors.white.withOpacity(0.66),
                     fontSize: 10.5,
-                    fontWeight: selected ? FontWeight.w800 : FontWeight.w600)),
+                    fontWeight: selected ? FontWeight.w600 : FontWeight.w600)),
           ],
         ),
       ),
@@ -1088,12 +1105,11 @@ class _PlayerControlsColorBlock extends ConsumerWidget {
           const SizedBox(height: 14),
 
           Text(
-            'OR PICK YOUR OWN COLOUR',
+            'Or pick your own colour',
             style: TextStyle(
               color: Colors.white.withValues(alpha: 0.5),
               fontSize: 10,
-              fontWeight: FontWeight.w700,
-              letterSpacing: 1.2,
+              fontWeight: FontWeight.w600,
             ),
           ),
           const SizedBox(height: 10),

@@ -10,8 +10,7 @@ import kotlin.math.sqrt
 
 /**
  * How loud the music is right now, for the player cover's glow ("With the music"
- * and "Bright" in Appearance). The glow used to read a value nothing ever set,
- * so it never moved.
+ * and "Bright" in Appearance).
  *
  * Sits in the player's own audio chain (see NativePlayerManager's renderers
  * factory) and passes every buffer through untouched. The system Visualizer
@@ -46,18 +45,26 @@ class LevelMeterAudioProcessor : BaseAudioProcessor() {
 
     private fun measure(buffer: ByteBuffer) {
         val format = inputAudioFormat
-        val view = buffer.duplicate().order(ByteOrder.nativeOrder())
-        val start = view.position()
-        val end = view.limit()
+        // Read directly via absolute indexed getters (which never move buffer.position())
+        // to avoid allocating a duplicate ByteBuffer on every audio frame.
+        val nativeOrder = ByteOrder.nativeOrder()
+        val prevOrder = buffer.order()
+        if (prevOrder != nativeOrder) buffer.order(nativeOrder)
+        val start = buffer.position()
+        val end = buffer.limit()
         val channels = max(1, format.channelCount)
         var sum = 0.0
         var count = 0
         if (format.encoding == C.ENCODING_PCM_16BIT) {
-            // First channel, every second frame: plenty for a light at 20 fps.
+            // Stereo average (L+R when available), every second frame: plenty for 20 fps.
             val step = 2 * channels * 2
             var i = start
-            while (i + 1 < end) {
-                val s = view.getShort(i) / 32768.0
+            while (i + (channels * 2) - 1 < end) {
+                val s = if (channels >= 2) {
+                    (buffer.getShort(i) + buffer.getShort(i + 2)) / (2.0 * 32768.0)
+                } else {
+                    buffer.getShort(i) / 32768.0
+                }
                 sum += s * s
                 count++
                 i += step
@@ -65,13 +72,18 @@ class LevelMeterAudioProcessor : BaseAudioProcessor() {
         } else {
             val step = 4 * channels * 2
             var i = start
-            while (i + 3 < end) {
-                val s = view.getFloat(i).toDouble()
+            while (i + (channels * 4) - 1 < end) {
+                val s = if (channels >= 2) {
+                    (buffer.getFloat(i) + buffer.getFloat(i + 4)) * 0.5
+                } else {
+                    buffer.getFloat(i).toDouble()
+                }
                 sum += s * s
                 count++
                 i += step
             }
         }
+        if (prevOrder != nativeOrder) buffer.order(prevOrder)
         if (count > 0) level = sqrt(sum / count).toFloat()
     }
 

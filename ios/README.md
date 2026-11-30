@@ -39,8 +39,8 @@ or reduced on iPhone:
   hide it. iOS rings it itself, over the lock screen and through silent mode,
   with the first 30 seconds of the song rather than the whole track, and there
   is no snooze yet (it would need a Live Activity widget).
-- **Pitch and skip-silence** aren't supported by AVPlayer; the app reports
-  them as unavailable. The equaliser and loudness normalisation work (through an
+- **Key shift and skip silence** aren't supported by AVPlayer, so the iPhone
+  leaves them out (the speed control stays). The equaliser and loudness normalisation work (through an
   audio tap, AuvyAudioTap.swift).
 - **Choosing the audio output** goes through the system AirPlay / Bluetooth
   picker.

@@ -2,7 +2,6 @@ package com.auvy.app
 
 import android.content.Context
 import android.net.Uri
-import android.media.audiofx.Equalizer
 import android.media.audiofx.LoudnessEnhancer
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -122,6 +121,21 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
         @Volatile private var awaitingVideo: String? = null
         @Volatile private var awaitingPlay = false
         @Volatile private var heldStartMs = 0L
+
+        /**
+         * The song the player is reading while it is still fetched (see
+         * fetchThenPlay and GrowingFileDataSource). Its fetch stays wanted while
+         * this names it, paused or not: a stopped fetch would leave the player
+         * waiting on half a file. Cleared when another song or source starts.
+         */
+        @Volatile private var streamingVideo: String? = null
+
+        /**
+         * Set while Auvy itself pauses the previous song for a song change (see
+         * silencePreviousSong): that pause isn't the listener's, so Dart isn't
+         * told the music stopped, and the new song's screen stays as it is.
+         */
+        @Volatile private var quietPause = false
 
         /**
          * The next song Dart named (setUpcoming or prewarmNext), whether it is queued
@@ -337,6 +351,14 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
         // actually streamed, never a speculative download.
         @Volatile private var playerCache: SimpleCache? = null
         private const val PLAYER_CACHE_BYTES = 512L * 1024 * 1024  // 512 MB LRU
+        /** Single-thread I/O executor for SimpleCache init and format reconciliation off Main Thread. */
+        private val cacheExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(r, "auvy-cache-io").apply { isDaemon = true }
+        }
+        /** Process-level detach watcher so recreating NativePlayerManager never leaks callbacks. */
+        @Volatile private var outputDetachWatcher: android.media.AudioDeviceCallback? = null
+        /** Whether audio focus currently requests ducking (so setVolume/normalization stay ducked). */
+        @Volatile private var isDucked = false
 
         private fun getPlayerCache(context: Context): SimpleCache {
             playerCache?.let { return it }
@@ -371,21 +393,21 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
             }
         }
 
-        // DSP effect state (shared, survives NativePlayerManager recreation)
-        // The system Equalizer attaches to the ExoPlayer AUDIO SESSION; it's
-        // rebuilt whenever the session changes (onAudioSessionIdChanged) and on
-        // every toggle, re-applying the saved state. Pitch/speed go straight into
-        // PlaybackParameters (kept in sync so setting one preserves the other).
-        @Volatile private var equalizer: Equalizer? = null
+        // DSP state (shared, survives NativePlayerManager recreation). The
+        // equalizer and the level meter live in the shared player's audio chain
+        // (see the renderers factory where the player is built). Pitch/speed go
+        // straight into PlaybackParameters (kept in sync so setting one preserves
+        // the other).
 
-        /// How loud the music is, for the player cover's glow. Lives in the shared
-        /// player's audio chain (see the renderers factory where the player is
-        /// built); measures only while Dart has metering on.
+        /// The equalizer, computed in the player itself rather than the system's
+        /// session effect (see EqualizerAudioProcessor for why).
+        val equalizerProcessor = EqualizerAudioProcessor()
+
+        /// How loud the music is, for the player cover's glow. Measures only while
+        /// Dart has metering on.
         val levelMeter = LevelMeterAudioProcessor()
         @Volatile private var eqEnabled = false
-        private val eqBandsDb = FloatArray(5)  // dB per UI band
-        // UI band centres in milliHz: 60 / 230 / 910 / 3600 / 14000 Hz.
-        private val uiFreqsMilliHz = intArrayOf(60_000, 230_000, 910_000, 3_600_000, 14_000_000)
+        private val eqBandsDb = FloatArray(5)  // dB per UI band: 60/230/910/3600/14000 Hz
         @Volatile private var currentPitch = 1.0f
         @Volatile private var currentSpeed = 1.0f
 
@@ -397,25 +419,42 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
         const val MIN_GAIN_MB = -2000
         const val MAX_GAIN_MB = 2000
         @Volatile private var loudnessEnhancer: LoudnessEnhancer? = null
+        @Volatile private var loudnessSessionId: Int = C.AUDIO_SESSION_ID_UNSET
         @Volatile private var normalizationEnabled = false
         @Volatile private var normalizationGainMb = 0
 
         /// (Re)attach the LoudnessEnhancer to [sessionId] and push the saved gain.
-        /// Called on session change and whenever Dart sends a new gain. LoudnessEnhancer
-        /// only supports POSITIVE targetGain, so attenuation (a loud master) is applied
-        /// as a player-volume trim instead — together they cover both directions.
+        /// Reuses the existing instance in place when the audio session has not changed,
+        /// avoiding DSP teardown/recreation clicks on every track switch.
         private fun applyNormalization(sessionId: Int) {
+            if (sessionId == C.AUDIO_SESSION_ID_UNSET || sessionId == 0 ||
+                !normalizationEnabled || normalizationGainMb <= 0) {
+                try { loudnessEnhancer?.release() } catch (_: Exception) {}
+                loudnessEnhancer = null
+                loudnessSessionId = C.AUDIO_SESSION_ID_UNSET
+                return
+            }
+            val existing = loudnessEnhancer
+            if (existing != null && loudnessSessionId == sessionId) {
+                try {
+                    existing.setTargetGain(normalizationGainMb)
+                    existing.enabled = true
+                    android.util.Log.i("AuvyPlayer",
+                        "normalization gain=${normalizationGainMb}mB (reused session=$sessionId)")
+                    return
+                } catch (_: Exception) {
+                    // Fall through to recreate if the native effect was invalidated.
+                }
+            }
             try { loudnessEnhancer?.release() } catch (_: Exception) {}
             loudnessEnhancer = null
-            if (sessionId == C.AUDIO_SESSION_ID_UNSET || sessionId == 0) return
-            if (!normalizationEnabled || normalizationGainMb == 0) return
+            loudnessSessionId = C.AUDIO_SESSION_ID_UNSET
             try {
-                if (normalizationGainMb > 0) {
-                    val le = LoudnessEnhancer(sessionId)
-                    le.setTargetGain(normalizationGainMb)
-                    le.enabled = true
-                    loudnessEnhancer = le
-                }
+                val le = LoudnessEnhancer(sessionId)
+                le.setTargetGain(normalizationGainMb)
+                le.enabled = true
+                loudnessEnhancer = le
+                loudnessSessionId = sessionId
                 android.util.Log.i("AuvyPlayer",
                     "normalization gain=${normalizationGainMb}mB (session=$sessionId)")
             } catch (e: Exception) {
@@ -435,46 +474,10 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
             return Math.pow(10.0, normalizationGainMb / 2000.0).toFloat().coerceIn(0.1f, 1.0f)
         }
 
-        /// (Re)attach the Equalizer to [sessionId] and push the saved bands/enabled
-        /// state. Called on session change + on toggle. No-op for an unset session.
-        private fun rebuildEqualizer(sessionId: Int) {
-            try { equalizer?.release() } catch (_: Exception) {}
-            equalizer = null
-            if (sessionId == C.AUDIO_SESSION_ID_UNSET || sessionId == 0) return
-            try {
-                val eq = Equalizer(0, sessionId)
-                applyBandsTo(eq)
-                eq.enabled = eqEnabled
-                equalizer = eq
-            } catch (e: Exception) {
-                android.util.Log.e("AuvyPlayer", "Equalizer init failed: ${e.message}")
-                // Same shape as above: the EQ screen keeps its sliders and
-                // changes nothing, with no trace in an export to say why.
-                noteToDart("equalizer unavailable on this device (${e.message})")
-            }
-        }
-
-        /// Map the 5 UI bands (dB) onto the hardware EQ's bands by nearest centre
-        /// frequency, clamped to the device's supported level range.
-        private fun applyBandsTo(eq: Equalizer) {
-            try {
-                val n = eq.numberOfBands.toInt()
-                if (n <= 0) return
-                val range = eq.bandLevelRange          // millibels [min, max]
-                val minL = range[0].toInt(); val maxL = range[1].toInt()
-                for (i in uiFreqsMilliHz.indices) {
-                    val targetMb = (eqBandsDb[i] * 100f).toInt().coerceIn(minL, maxL)
-                    var best = 0; var bestDiff = Long.MAX_VALUE
-                    for (b in 0 until n) {
-                        val center = eq.getCenterFreq(b.toShort()).toLong()
-                        val diff = kotlin.math.abs(center - uiFreqsMilliHz[i].toLong())
-                        if (diff < bestDiff) { bestDiff = diff; best = b }
-                    }
-                    eq.setBandLevel(best.toShort(), targetMb.toShort())
-                }
-            } catch (e: Exception) {
-                android.util.Log.e("AuvyPlayer", "Equalizer apply failed: ${e.message}")
-            }
+        /// Pushes the saved switch and bands to the equalizer in the audio chain.
+        /// It takes effect on the next buffer, whatever the audio session.
+        private fun applyEqualizer() {
+            equalizerProcessor.set(eqEnabled, eqBandsDb)
         }
     }
 
@@ -488,8 +491,6 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
     private var preferredOutputId: Int
         get() = sharedPreferredOutputId
         set(value) { sharedPreferredOutputId = value }
-
-    private var outputDetachWatcher: android.media.AudioDeviceCallback? = null
 
     /// Drops the pin the moment the pinned device detaches, so audio falls back
     /// to the system route instead of being aimed at something that is gone.
@@ -529,6 +530,11 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
     init {
         latest = this
         TrackFetcher.setUp(appContext)
+        // Warm SimpleCache off the Main Thread so first stream resolution never
+        // blocks UI frames on SQLite/filesystem initialization.
+        cacheExecutor.execute {
+            try { getPlayerCache(appContext) } catch (_: Exception) {}
+        }
         // Latest channel always wins (callbacks below route to it).
         activeChannel = channel
         installVolumeWatcher(appContext)
@@ -569,9 +575,11 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                 .Builder(appContext)
                 .build()
             bandwidthMeter = meter
-            // The default renderers with one addition to the audio chain: the level
-            // meter for the cover's glow, which passes the audio through untouched.
-            // Silence skipping and speed stay where they were, after it.
+            // The default renderers with two additions to the audio chain: the
+            // equalizer, then the level meter for the cover's glow (after it, so the
+            // glow follows what's heard; the meter passes audio through untouched).
+            // Silence skipping and speed stay where they were, after both. Audio
+            // offload would bypass this chain; it isn't enabled.
             val renderers = object : androidx.media3.exoplayer.DefaultRenderersFactory(appContext) {
                 override fun buildAudioSink(
                     context: Context,
@@ -582,7 +590,10 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                         .setEnableFloatOutput(enableFloatOutput)
                         .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
                         .setAudioProcessorChain(
-                            androidx.media3.exoplayer.audio.DefaultAudioSink.DefaultAudioProcessorChain(levelMeter))
+                            androidx.media3.exoplayer.audio.DefaultAudioSink.DefaultAudioProcessorChain(
+                                arrayOf<androidx.media3.common.audio.AudioProcessor>(equalizerProcessor, levelMeter),
+                                silenceSkipper(),
+                                androidx.media3.common.audio.SonicAudioProcessor()))
                         .build()
             }
             val p = ExoPlayer.Builder(appContext, renderers)
@@ -602,6 +613,9 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
         // (Re)bind the latest channel's method handler to the shared player.
         bindMethodHandler()
     }
+
+    /** "Skip silence" that skips only silence; see [SilenceSkip]. */
+    private fun silenceSkipper() = SilenceSkip.processor()
 
     // Listener + position reporter — installed once on the single player; both
     // report to [activeChannel] so they follow the live engine after recreation.
@@ -784,6 +798,11 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 android.util.Log.i("AuvyPlayer", "isPlaying=$isPlaying playWhenReady=${p.playWhenReady} state=${p.playbackState}")
                 if (!isPlaying) lastStoppedAtMs = android.os.SystemClock.elapsedRealtime()
+                if (!isPlaying && quietPause) {
+                    // The previous song, stopped for the song change: not a pause.
+                    quietPause = false
+                    return
+                }
                 // Belt and braces: play/pause can arrive without a state change
                 // (e.g. resuming an already-READY item).
                 if (isPlaying) startPositionTicks()
@@ -850,6 +869,13 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                         reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK) &&
                     mediaItem != null) {
                     val vid = mediaItem.mediaId
+                    val prevStreaming = streamingVideo
+                    if (prevStreaming != null && prevStreaming != vid) {
+                        streamingVideo = null
+                        TrackFetcher.abortIfUnwanted(prevStreaming)
+                    }
+                    if (upcomingWanted == vid) upcomingWanted = null
+                    if (upcomingToFetch == vid) upcomingToFetch = null
                     android.util.Log.i("AuvyPlayer", "gapless auto-advance → $vid")
                     activeChannel?.invokeMethod("onNativeAutoAdvance", mapOf("videoId" to vid))
                     // DON'T trim the just-finished item here — mutating the
@@ -859,12 +885,11 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                 }
             }
 
-            // The audio pipeline (and its session id) is (re)created here — rebuild
-            // the Equalizer against the new session so EQ keeps working across
-            // tracks. Pitch/speed live in PlaybackParameters and persist already.
+            // The audio pipeline (and its session id) is (re)created here. The
+            // equalizer lives in the audio chain and needs nothing; pitch/speed live
+            // in PlaybackParameters and persist already.
             override fun onAudioSessionIdChanged(audioSessionId: Int) {
-                rebuildEqualizer(audioSessionId)
-                // The LoudnessEnhancer binds to the same session — re-attach it or
+                // The LoudnessEnhancer binds to the session — re-attach it or
                 // normalization silently stops after any session change.
                 applyNormalization(audioSessionId)
             }
@@ -1017,24 +1042,20 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
             mainHandler.post {
                 val p = sharedPlayer ?: return@post
                 when (change) {
-                    // Permanent loss (another media app took full focus). Pause; the user
-                    // resumes manually. Ignored during a call.
+                    // Permanent loss (another media app or call took full focus). Always pause;
+                    // the user resumes manually.
                     android.media.AudioManager.AUDIOFOCUS_LOSS -> {
-                        // Clear the flag first: after a permanent loss the system has dropped Auvy's
-                        // focus request, and a stale `true` would stop requestAudioFocusIfNeeded()
-                        // from asking again on the next play. Cleared even when playback continues
-                        // through a call.
                         hasAudioFocus = false
-                        if (isPhoneCallActive()) return@post
+                        isDucked = false
                         resumeOnFocusGain = false
                         if (p.playWhenReady) p.pause()
                         android.util.Log.i("AuvyPlayer", "audiofocus LOSS → pause (focus released)")
                         noteToDart("audio focus lost to another app — paused")
                     }
                     // Transient loss (nav prompt, short clip, phone call). Pause and remember
-                    // to auto-resume.
+                    // to auto-resume; preserve an existing true flag across back-to-back transient losses.
                     android.media.AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                        resumeOnFocusGain = p.playWhenReady
+                        resumeOnFocusGain = resumeOnFocusGain || p.playWhenReady
                         // Stamped so the GAIN branch can tell a momentary
                         // interruption from the user having moved on, and so a
                         // call, which legitimately runs long — is exempt.
@@ -1047,28 +1068,20 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                             " — paused, will resume=$resumeOnFocusGain")
                     }
                     // Duckable loss (notification sound): lower the volume and keep playing.
-                    // Ignored during a call.
+                    // Never duck UP if the user's current effective volume is already below 0.2.
                     android.media.AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
                         if (isPhoneCallActive()) return@post
-                        p.volume = 0.2f
+                        isDucked = true
+                        p.volume = minOf(0.2f, appVolume * normalizationVolumeScale())
                     }
                     // Focus back: un-duck to the app's real volume, and resume
                     // if it was paused for a transient loss.
                     android.media.AudioManager.AUDIOFOCUS_GAIN -> {
-                        // Focus is genuinely Auvy's again — record that, so a later
-                        // play doesn't waste a redundant request, and so the flag
-                        // can never drift from reality in the other direction.
                         hasAudioFocus = true
-                        // Un-duck through normalizationVolumeScale(), not bare appVolume, so a loud
-                        // track's attenuation is kept after the duck ends.
+                        isDucked = false
                         p.volume = appVolume * normalizationVolumeScale()
                         if (resumeOnFocusGain) {
                             resumeOnFocusGain = false
-                            // Only resume if both hold:
-                            //  • The loss was short (TRANSIENT_RESUME_WINDOW_MS); a call is exempt,
-                            //    since people expect music back after a call.
-                            //  • Nothing else is audible. Auvy is paused, so isMusicActive() can only mean
-                            //    another app is playing, and starting over it would be wrong.
                             if (shouldResumeOnFocusGain()) {
                                 p.play()
                                 android.util.Log.i("AuvyPlayer", "audiofocus GAIN → resume")
@@ -1076,16 +1089,9 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                             }
                         }
                     }
-                    // Any other code: Android can also send GAIN_TRANSIENT and
-                    // GAIN_TRANSIENT_EXCLUSIVE, and future codes land here too. A negative code is
-                    // always a loss, so treat it as transient (pause, remember to resume); a
-                    // positive one is a gain, so restore volume and resume if it was paused.
                     else -> {
                         if (change < 0) {
-                            resumeOnFocusGain = p.playWhenReady
-                            // Stamped here too — an unrecognised loss is still a
-                            // loss, and without this its resume would be judged
-                            // against whatever the last stamp happened to be.
+                            resumeOnFocusGain = resumeOnFocusGain || p.playWhenReady
                             transientLossAtMs = android.os.SystemClock.elapsedRealtime()
                             lostToCall = isPhoneCallActive()
                             if (p.playWhenReady) p.pause()
@@ -1094,6 +1100,7 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                                     " → pause (resume=" + resumeOnFocusGain + ")")
                         } else {
                             hasAudioFocus = true
+                            isDucked = false
                             p.volume = appVolume * normalizationVolumeScale()
                             if (resumeOnFocusGain) {
                                 resumeOnFocusGain = false
@@ -1130,12 +1137,20 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
     /// catch-all for unrecognised positive codes, which resumed blind. See the
     /// GAIN branch for why either condition alone is not enough.
     private fun shouldResumeOnFocusGain(): Boolean {
-        val elapsed = android.os.SystemClock.elapsedRealtime() - transientLossAtMs
+        val now = android.os.SystemClock.elapsedRealtime()
+        val elapsed = now - transientLossAtMs
         val stillFresh = lostToCall || elapsed <= TRANSIENT_RESUME_WINDOW_MS
-        val someoneElsePlaying = try {
-            audioManager?.isMusicActive == true
-        } catch (_: Exception) {
+        val quietFor = now - lastStoppedAtMs
+        // Ignore AudioManager.isMusicActive within OWN_AUDIO_SETTLE_MS of Auvy's
+        // own pause so our draining audio buffer isn't misread as another app.
+        val someoneElsePlaying = if (quietFor <= OWN_AUDIO_SETTLE_MS) {
             false
+        } else {
+            try {
+                audioManager?.isMusicActive == true
+            } catch (_: Exception) {
+                false
+            }
         }
         if (!stillFresh || someoneElsePlaying) {
             android.util.Log.i("AuvyPlayer",
@@ -1190,6 +1205,7 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                             android.util.Log.i("AuvyPlayer", "playing LOCAL cached file ($videoId)")
                             playGeneration++
                             awaitingVideo = null
+                            streamingVideo = null
                             upcomingWanted = null
                             upcomingToFetch = null
                             // Carry the id: once a local track can be the gapless
@@ -1220,6 +1236,7 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                             // nothing to resolve. Play it directly.
                             playGeneration++
                             awaitingVideo = null
+                            streamingVideo = null
                             upcomingWanted = null
                             upcomingToFetch = null
                             player.setMediaSource(buildSource(url, userAgent, contentLength))
@@ -1318,6 +1335,15 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                                 "advanceToUpcoming declined: armed='$armed' wanted='$want'")
                             result.success(false)
                         } else {
+                            playGeneration++
+                            val prevAwaiting = awaitingVideo
+                            val prevStreaming = streamingVideo
+                            awaitingVideo = null
+                            if (prevStreaming != want) streamingVideo = null
+                            upcomingWanted = null
+                            upcomingToFetch = null
+                            if (prevAwaiting != null && prevAwaiting != want) TrackFetcher.abortIfUnwanted(prevAwaiting)
+                            if (prevStreaming != null && prevStreaming != want) TrackFetcher.abortIfUnwanted(prevStreaming)
                             player.seekToNextMediaItem()
                             player.play()
                             android.util.Log.i("AuvyPlayer", "advanceToUpcoming → $want (no re-prepare)")
@@ -1330,8 +1356,10 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                         val nextIdx = player.currentMediaItemIndex + 1
                         while (player.mediaItemCount > nextIdx)
                             player.removeMediaItem(player.mediaItemCount - 1)
+                        val prevUpcoming = upcomingWanted
                         upcomingWanted = null
                         upcomingToFetch = null
+                        TrackFetcher.abortIfUnwanted(prevUpcoming)
                         result.success(null)
                     }
                     // Hands Dart the network bytes counted by AudioTrafficCounter since the last
@@ -1363,28 +1391,38 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                         if (vid.isEmpty() || targetPath.isEmpty() || vid.startsWith("http")) {
                             result.success(mapOf("promoted" to false, "reason" to "invalid"))
                         } else if (fetched != null) {
-                            // The song was fetched whole to play (TrackFetcher): copy that file,
-                            // as iOS does.
+                            // The song was fetched whole to play (TrackFetcher): copy that file
+                            // atomically via a .part sibling so a killed process never leaves
+                            // a partial file at targetPath.
                             Thread {
+                                val target = File(targetPath)
+                                val part = File("$targetPath.part")
                                 try {
-                                    val target = File(targetPath)
-                                    fetched.copyTo(target, overwrite = true)
-                                    if (declaredLen > 0 && target.length() != declaredLen) {
-                                        target.delete()
+                                    fetched.copyTo(part, overwrite = true)
+                                    val len = part.length()
+                                    if (declaredLen > 0 && len != declaredLen) {
+                                        part.delete()
                                         android.util.Log.w("AuvyPlayer",
-                                            "promote $vid: fetched file is ${target.length()} of $declaredLen bytes; discarded")
+                                            "promote $vid: fetched file is $len of $declaredLen bytes; discarded")
                                         mainH.post { result.success(mapOf("promoted" to false, "reason" to "short-write")) }
                                     } else {
+                                        if (target.exists()) target.delete()
+                                        if (!part.renameTo(target)) {
+                                            part.copyTo(target, overwrite = true)
+                                            part.delete()
+                                        }
                                         android.util.Log.i("AuvyPlayer", "promote $vid from its fetched file → ${target.length()} bytes (0 network)")
                                         mainH.post { result.success(mapOf("promoted" to true, "bytes" to target.length())) }
                                     }
                                 } catch (e: Exception) {
-                                    try { File(targetPath).delete() } catch (_: Exception) {}
+                                    try { part.delete() } catch (_: Exception) {}
                                     mainH.post { result.success(mapOf("promoted" to false, "reason" to (e.message ?: "error"))) }
                                 }
                             }.apply { isDaemon = true }.start()
                         } else {
                             Thread {
+                                val target = File(targetPath)
+                                val part = File("$targetPath.part")
                                 try {
                                     val cache = getPlayerCache(appContext)
                                     val meta = cache.getContentMetadata(vid)
@@ -1404,32 +1442,42 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                                     val spec = DataSpec.Builder()
                                         .setUri(Uri.parse("cache:///$vid"))
                                         .setKey(vid).setPosition(0).setLength(total).build()
-                                    source.open(spec)
-                                    val out = java.io.FileOutputStream(java.io.File(targetPath))
-                                    val buf = ByteArray(128 * 1024)
                                     var written = 0L
-                                    while (true) {
-                                        val n = source.read(buf, 0, buf.size)
-                                        if (n == androidx.media3.common.C.RESULT_END_OF_INPUT) break
-                                        out.write(buf, 0, n); written += n
+                                    try {
+                                        source.open(spec)
+                                        java.io.FileOutputStream(part).use { out ->
+                                            val buf = ByteArray(128 * 1024)
+                                            while (true) {
+                                                val n = source.read(buf, 0, buf.size)
+                                                if (n == androidx.media3.common.C.RESULT_END_OF_INPUT) break
+                                                out.write(buf, 0, n); written += n
+                                            }
+                                            out.flush()
+                                        }
+                                    } finally {
+                                        try { source.close() } catch (_: Exception) {}
                                     }
-                                    out.flush(); out.close(); source.close()
 
                                     // A short copy is not a promotion: a partial file would be registered as a
                                     // complete cached track and every later play would stop early. The expected
                                     // length is known, so check it exactly and delete a short file.
                                     if (written != total) {
-                                        try { java.io.File(targetPath).delete() } catch (_: Exception) {}
+                                        try { part.delete() } catch (_: Exception) {}
                                         android.util.Log.w("AuvyPlayer",
                                             "promoteFromPlayCache $vid SHORT: $written of $total bytes — discarded")
                                         mainH.post { result.success(mapOf("promoted" to false, "reason" to "short-write")) }
                                         return@Thread
                                     }
+                                    if (target.exists()) target.delete()
+                                    if (!part.renameTo(target)) {
+                                        part.copyTo(target, overwrite = true)
+                                        part.delete()
+                                    }
                                     android.util.Log.i("AuvyPlayer", "promoteFromPlayCache $vid → $written bytes (0 network)")
                                     mainH.post { result.success(mapOf("promoted" to true, "bytes" to written)) }
                                 } catch (e: Exception) {
                                     android.util.Log.w("AuvyPlayer", "promoteFromPlayCache failed for $vid: ${e.message}")
-                                    try { java.io.File(targetPath).delete() } catch (_: Exception) {}
+                                    try { part.delete() } catch (_: Exception) {}
                                     mainH.post { result.success(mapOf("promoted" to false, "reason" to (e.message ?: "error"))) }
                                 }
                             }.apply { isDaemon = true }.start()
@@ -1460,9 +1508,17 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                         if (awaitingVideo != null) {
                             activeChannel?.invokeMethod("onBuffering", mapOf("buffering" to false, "midTrack" to false))
                         }
+                        val prevA = awaitingVideo
+                        val prevS = streamingVideo
+                        val prevU = upcomingWanted
                         awaitingVideo = null
+                        streamingVideo = null
                         upcomingWanted = null
                         upcomingToFetch = null
+                        TrackFetcher.abortIfUnwanted(prevA)
+                        TrackFetcher.abortIfUnwanted(prevS)
+                        TrackFetcher.abortIfUnwanted(prevU)
+                        isDucked = false
                         player.stop(); releaseTransitionLocks(); abandonAudioFocusInternal(); result.success(null)
                     }
                     "seek" -> {
@@ -1481,9 +1537,10 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                         // Remember Dart's intended volume so audio-focus un-duck
                         // restores to it (not a hardcoded 1.0).
                         appVolume = vol
-                        // Fold in normalization ATTENUATION (loud masters); the
-                        // boost direction is handled by the LoudnessEnhancer.
-                        player.volume = vol * normalizationVolumeScale()
+                        // Fold in normalization ATTENUATION (loud masters) and keep
+                        // ducked volume capped if audio focus is currently ducking us.
+                        val eff = vol * normalizationVolumeScale()
+                        player.volume = if (isDucked) minOf(0.2f, eff) else eff
                         result.success(null)
                     }
                     // Attached outputs, most-preferred first, one row per physical
@@ -1641,6 +1698,22 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                         player.playbackParameters = PlaybackParameters(currentSpeed, currentPitch)
                         result.success(null)
                     }
+                    "positionNow" -> {
+                        // The playhead read on demand, with the monotonic clock
+                        // and the song it belongs to. Listen Together reads it 10
+                        // times a second (lib/logic/playhead_estimator.dart): the
+                        // regular feed is twice a second, and media3 refreshes the
+                        // position only when it wakes to refill the audio buffer.
+                        result.success(
+                            mapOf(
+                                "positionMs" to player.currentPosition,
+                                "atMs" to android.os.SystemClock.elapsedRealtimeNanos() / 1_000_000.0,
+                                "speed" to player.playbackParameters.speed.toDouble(),
+                                "isPlaying" to player.isPlaying,
+                                "videoId" to (player.currentMediaItem?.mediaId ?: ""),
+                            )
+                        )
+                    }
                     "setPitch" -> {
                         // Real pitch shift via PlaybackParameters (independent of speed).
                         currentPitch = (call.argument<Double>("pitch")?.toFloat() ?: 1.0f)
@@ -1684,8 +1757,9 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                         // Re-apply the volume trim here too: a negative gain is applied as a volume
                         // trim, and Dart calls setVolume before this, so recomputing only in
                         // setVolume would apply the previous track's gain. This keeps gain and trim
-                        // in step whatever the call order.
-                        player.volume = appVolume * normalizationVolumeScale()
+                        // in step whatever the call order, while respecting active ducking.
+                        val eff = appVolume * normalizationVolumeScale()
+                        player.volume = if (isDucked) minOf(0.2f, eff) else eff
                         result.success(null)
                     }
                     "setMetering" -> {
@@ -1744,13 +1818,7 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                         if (bands != null) {
                             for (i in 0 until minOf(5, bands.size)) eqBandsDb[i] = bands[i].toFloat()
                         }
-                        val eq = equalizer
-                        if (eq == null) {
-                            rebuildEqualizer(player.audioSessionId)
-                        } else {
-                            applyBandsTo(eq)
-                            eq.enabled = eqEnabled
-                        }
+                        applyEqualizer()
                         result.success(null)
                     }
                     // Is any app currently playing music on this device?
@@ -1909,12 +1977,20 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
     /// matters because the wrong-format bytes usually come from an earlier session.
     private fun reconcileCacheFormat(videoId: String, contentLength: Long) {
         if (contentLength <= 0L) return
+        // Read the in-session pin before seedUrl overwrites it, then offload
+        // SimpleCache disk/SQLite I/O off the Main Thread to avoid UI jank.
+        val pinned = inUseContentLength[videoId] ?: 0L
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            cacheExecutor.execute { reconcileCacheFormatSync(videoId, contentLength, pinned) }
+            return
+        }
+        reconcileCacheFormatSync(videoId, contentLength, pinned)
+    }
+
+    private fun reconcileCacheFormatSync(videoId: String, contentLength: Long, pinned: Long) {
         try {
             val cache = getPlayerCache(appContext)
             val onDisk = cache.getContentMetadata(videoId).get(META_FORMAT_CLEN, 0L)
-            // The in-session pin is a second witness for a cache whose metadata
-            // write did not land. Read BEFORE seedUrl overwrites it.
-            val pinned = inUseContentLength[videoId] ?: 0L
             val mismatch = (onDisk > 0L && onDisk != contentLength) ||
                 (pinned > 0L && pinned != contentLength)
             if (mismatch && cache.getCachedBytes(videoId, 0, Long.MAX_VALUE) > 0L) {
@@ -1922,8 +1998,6 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                     "AuvyPlayer",
                     "format changed for $videoId (onDisk=$onDisk pinned=$pinned " +
                         "now=$contentLength) — dropping mixed play-cache")
-                // Takes the metadata with it, which is why the record below happens
-                // after, not before.
                 cache.removeResource(videoId)
             }
             cache.applyContentMetadataMutations(
@@ -1931,9 +2005,6 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                 ContentMetadataMutations().set(META_FORMAT_CLEN, contentLength),
             )
         } catch (e: Exception) {
-            // Correctness maintenance, not a precondition: if the spans are locked by
-            // an in-flight read, behave as before rather than tear a resource out
-            // from under the loader.
             android.util.Log.w(
                 "AuvyPlayer",
                 "cache format reconcile skipped for $videoId: " +
@@ -2215,20 +2286,33 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
     }
 
     /**
-     * Fetches the song whole (TrackFetcher), then plays the file, as the iOS player
-     * does (fetchThenPlay there). Until the file is in, the player keeps the
-     * previous song (see awaitingVideo). A song that can't be fetched, or is too
-     * long to fetch first (TrackFetcher), streams the way songs used to.
+     * Plays a YouTube song from its whole file (TrackFetcher), starting as soon as
+     * the first bytes are written: the player reads the file while it is fetched
+     * (GrowingFileDataSource), so a tap costs the link and the first second of
+     * audio rather than the whole download, and there is still one download.
+     *
+     * A song already on disk starts from it. One that can't be fetched, or turns
+     * out to be too long to fetch (TrackFetcher), streams instead, from where the
+     * player had got to. If the fetch can't be read while it runs, the song
+     * waits for its whole file as before: the player keeps the previous song
+     * (see awaitingVideo) until it is in.
      */
     private fun fetchThenPlay(videoId: String, autoPlay: Boolean) {
         val generation = ++playGeneration
         awaitingPlay = autoPlay
         heldStartMs = 0L
+        val prevAwaiting = awaitingVideo
+        val prevStreaming = streamingVideo
+        val prevUpcoming = upcomingWanted
         val ready = TrackFetcher.take(videoId)
         if (ready != null || TrackFetcher.isLong(videoId)) {
             awaitingVideo = null
+            streamingVideo = null
             upcomingWanted = null
             upcomingToFetch = null
+            if (prevAwaiting != null && prevAwaiting != videoId) TrackFetcher.abortIfUnwanted(prevAwaiting)
+            if (prevStreaming != null && prevStreaming != videoId) TrackFetcher.abortIfUnwanted(prevStreaming)
+            if (prevUpcoming != null && prevUpcoming != videoId) TrackFetcher.abortIfUnwanted(prevUpcoming)
             if (ready != null) {
                 android.util.Log.i("AuvyPlayer", "playVideo $videoId: fetched already, starting from disk")
                 startSong(localFileSource(ready, videoId), autoPlay, 0L)
@@ -2242,16 +2326,34 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
         // Named before the upcoming is forgotten: a fetch ahead of this very song
         // is wanted all along, so it isn't stopped and started again.
         awaitingVideo = videoId
+        streamingVideo = null
         upcomingWanted = null
         upcomingToFetch = null
-        android.util.Log.i("AuvyPlayer", "playVideo $videoId: fetching the whole song, then playing the file")
-        activeChannel?.invokeMethod("onBuffering", mapOf("buffering" to true, "midTrack" to false))
+        if (prevAwaiting != null && prevAwaiting != videoId) TrackFetcher.abortIfUnwanted(prevAwaiting)
+        if (prevStreaming != null && prevStreaming != videoId) TrackFetcher.abortIfUnwanted(prevStreaming)
+        if (prevUpcoming != null && prevUpcoming != videoId) TrackFetcher.abortIfUnwanted(prevUpcoming)
         // A paused player holds no wake lock, and the screen may be off (a skip from
         // the notification or the car): kept awake until the song is READY.
         holdTransitionLocks(appContext)
         TrackFetcher.fetch(videoId, ::createFetchDataSource, { fetchLength(videoId) },
-            { songUrlCache.remove(videoId) }, mainHandler, { awaitingVideo == videoId }) { file ->
+            { songUrlCache.remove(videoId) }, mainHandler,
+            { awaitingVideo == videoId || streamingVideo == videoId }) { file ->
             if (generation != playGeneration) return@fetch
+            if (streamingVideo == videoId) {
+                // The player is already reading it.
+                if (file != null) {
+                    android.util.Log.i("AuvyPlayer", "playVideo $videoId: whole on disk")
+                    activeChannel?.invokeMethod("onFetched", mapOf("videoId" to videoId))
+                    return@fetch
+                }
+                streamingVideo = null
+                val at = if (player.currentMediaItem?.mediaId == videoId) player.currentPosition else 0L
+                android.util.Log.w("AuvyPlayer", "playVideo $videoId: " +
+                    (if (TrackFetcher.isLong(videoId)) "too long to fetch" else "fetch failed") +
+                    " while playing; streaming it from ${at}ms")
+                startSong(buildResolvingSource(videoId), player.playWhenReady, at)
+                return@fetch
+            }
             awaitingVideo = null
             val held = heldStartMs
             heldStartMs = 0L
@@ -2264,9 +2366,62 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                 startSong(buildResolvingSource(videoId), awaitingPlay, held)
             }
         }
+        if (generation != playGeneration || awaitingVideo != videoId) return
+        val progress = TrackFetcher.progressOf(videoId)
+        if (progress != null) {
+            // Plays as it arrives: the player takes the song now and reads the file
+            // while it is written.
+            awaitingVideo = null
+            streamingVideo = videoId
+            android.util.Log.i("AuvyPlayer", "playVideo $videoId: playing while it is fetched")
+            startSong(growingFileSource(progress, videoId), autoPlay, 0L)
+            return
+        }
+        // No fetch to read along (none could start): wait for the whole file.
+        android.util.Log.i("AuvyPlayer", "playVideo $videoId: fetching the whole song, then playing the file")
+        activeChannel?.invokeMethod("onBuffering", mapOf("buffering" to true, "midTrack" to false))
+        silencePreviousSong()
+    }
+
+    /**
+     * A song read from its file while it is fetched. Its URI is Auvy's own
+     * scheme, never `file://`: the code that treats a file URI as a whole
+     * fetched song (the waveform, a gapless queued file, discarding an
+     * unreadable file) must not take a half-written one for it.
+     */
+    private fun growingFileSource(progress: TrackFetcher.Progress, mediaId: String): MediaSource {
+        val item = MediaItem.Builder()
+            .setUri(Uri.parse("auvy-fetching://${Uri.encode(mediaId)}"))
+            .setMediaId(mediaId)
+            .build()
+        return ProgressiveMediaSource.Factory { GrowingFileDataSource(progress) }
+            // A stopped fetch is reported at once rather than waited on again
+            // three more times (a minute of silence before Dart could act).
+            .setLoadErrorHandlingPolicy(object : DefaultLoadErrorHandlingPolicy() {
+                override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long =
+                    if (loadErrorInfo.exception is FetchStoppedException) C.TIME_UNSET
+                    else super.getRetryDelayMsFor(loadErrorInfo)
+            })
+            .createMediaSource(item)
+    }
+
+    /**
+     * The previous song stops the moment another is chosen, rather than playing
+     * on under the new song's title until that one's file is in. Only when it is
+     * playing; marked as Auvy's own pause ([quietPause]), so nothing tells Dart
+     * the music stopped. The new song starts with the play intent as it is then.
+     */
+    private fun silencePreviousSong() {
+        if (!player.isPlaying) return
+        quietPause = true
+        player.pause()
+        android.util.Log.i("AuvyPlayer", "previous song stopped for the song change")
     }
 
     private fun startSong(source: MediaSource, autoPlay: Boolean, startMs: Long) {
+        // A quiet pause whose event never came (it wasn't playing after all)
+        // must not swallow a real one later.
+        quietPause = false
         player.setMediaSource(source)
         if (startMs > 0) player.seekTo(startMs)
         player.playWhenReady = autoPlay
@@ -2281,7 +2436,8 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
      */
     fun prefetchIfDue(positionMs: Long, durationMs: Long, playing: Boolean) {
         val next = upcomingToFetch ?: return
-        if (!playing || durationMs <= 0 || durationMs - positionMs > PREFETCH_LEAD_MS) return
+        val leadMs = (PREFETCH_LEAD_MS * maxOf(1.0f, player.playbackParameters.speed)).toLong()
+        if (!playing || durationMs <= 0 || durationMs - positionMs > leadMs) return
         upcomingToFetch = null
         android.util.Log.i("AuvyPlayer", "prefetch: fetching $next whole before its turn")
         TrackFetcher.fetch(next, ::createFetchDataSource, { fetchLength(next) },

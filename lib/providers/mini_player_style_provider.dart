@@ -4,8 +4,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 /// Styles the mini-player can take. A provider rather than a `ListeningPolicy`
 /// static (where other appearance settings live) because the mini-player is on
 /// screen while this is changed and must rebuild immediately. Saved by name, like
-/// [SliderStyle], so a retired style's stored name falls back to [card].
-enum MiniPlayerStyle { card, cover, capsule, fill }
+/// [SliderStyle], so a retired style's stored name falls back to [flow].
+enum MiniPlayerStyle { flow, card, cover, fill }
 
 /// Where a style draws playback progress.
 enum MiniProgress {
@@ -18,6 +18,9 @@ enum MiniProgress {
 
   /// The whole surface fills from the left as the song plays.
   fill,
+
+  /// A ring around the round cover (Flow's mini player).
+  artRing,
 }
 
 /// What the surface is made of.
@@ -30,6 +33,10 @@ enum MiniSurface {
 
   /// Matte black with a grey edge and a plain shadow.
   plain,
+
+  /// One surface step above the page in the accent's tone, with a soft
+  /// shadow (Flow's mini player).
+  tonal,
 }
 
 /// What each style is: its proportions, surface, controls and where progress
@@ -70,7 +77,21 @@ class MiniPlayerMetrics {
   });
 
   static MiniPlayerMetrics of(MiniPlayerStyle s) => switch (s) {
-        // CARD, the default: a floating panel lit by the accent.
+        // FLOW, the default (Flow's mini player): a round bar in the accent's
+        // tone, the cover round inside a progress ring, a filled play button
+        // and next.
+        MiniPlayerStyle.flow => const MiniPlayerMetrics(
+            height: 64,
+            horizontalMargin: 12,
+            radius: 32,
+            artwork: 52,
+            artworkRadius: 26,
+            pill: true,
+            surface: MiniSurface.tonal,
+            progress: MiniProgress.artRing,
+            showLike: false,
+            showNext: true),
+        // CARD: a floating panel lit by the accent.
         MiniPlayerStyle.card => const MiniPlayerMetrics(
             height: 64,
             horizontalMargin: 12,
@@ -89,19 +110,6 @@ class MiniPlayerMetrics {
             artworkRadius: 10,
             surface: MiniSurface.cover,
             progress: MiniProgress.bottomLine),
-        // CAPSULE: slimmer and rounder, with a round cover and next beside play,
-        // and progress as a ring around play.
-        MiniPlayerStyle.capsule => const MiniPlayerMetrics(
-            height: 58,
-            horizontalMargin: 16,
-            radius: 29,
-            artwork: 42,
-            artworkRadius: 21,
-            pill: true,
-            surface: MiniSurface.plain,
-            progress: MiniProgress.ring,
-            showLike: false,
-            showNext: true),
         // PROGRESS FILL: the card's shape, with the accent filling the whole
         // bar as the song plays instead of a hairline.
         MiniPlayerStyle.fill => const MiniPlayerMetrics(
@@ -117,26 +125,27 @@ class MiniPlayerMetrics {
 
 extension MiniPlayerStyleLabel on MiniPlayerStyle {
   String get label => switch (this) {
+        MiniPlayerStyle.flow => 'Flow',
         MiniPlayerStyle.card => 'Card',
         MiniPlayerStyle.cover => 'Cover colour',
-        MiniPlayerStyle.capsule => 'Capsule',
         MiniPlayerStyle.fill => 'Fill',
       };
 
   String get blurb => switch (this) {
+        MiniPlayerStyle.flow => 'Round, with the progress around the cover',
         MiniPlayerStyle.card => 'A floating panel with a glow in your accent',
         MiniPlayerStyle.cover => "Takes the colour of each song's cover",
-        MiniPlayerStyle.capsule => 'Slim and round, with play and next',
         MiniPlayerStyle.fill => 'The whole bar fills up as the song plays',
       };
 }
 
 class MiniPlayerStyleNotifier extends StateNotifier<MiniPlayerStyle> {
-  MiniPlayerStyleNotifier() : super(MiniPlayerStyle.card) {
+  MiniPlayerStyleNotifier() : super(MiniPlayerStyle.flow) {
     _load();
   }
 
   static const String _kName = 'mini_player_style_name';
+  static const String _kFlowDefault = 'mini_player_flow_default_applied';
 
   Future<void> _load() async {
     final prefs = await SharedPreferences.getInstance();
@@ -148,13 +157,29 @@ class MiniPlayerStyleNotifier extends StateNotifier<MiniPlayerStyle> {
     // "Tried to use X after `dispose` was called" out of an async gap,
     // where nothing is there to catch it.
     if (!mounted) return;
+    // "capsule" was replaced by Flow's bar, which is what it had become.
+    if (name == 'capsule') {
+      state = MiniPlayerStyle.flow;
+      return;
+    }
+    // Flow's bar replaced Card as the standard: a Card saved before that
+    // moves to it once. Picking Card again afterwards sticks.
+    if (name == 'card' && prefs.getBool(_kFlowDefault) != true) {
+      await prefs.setBool(_kFlowDefault, true);
+      if (!mounted) return;
+      state = MiniPlayerStyle.flow;
+      await prefs.setString(_kName, MiniPlayerStyle.flow.name);
+      return;
+    }
     state = MiniPlayerStyle.values
-        .firstWhere((s) => s.name == name, orElse: () => MiniPlayerStyle.card);
+        .firstWhere((s) => s.name == name, orElse: () => MiniPlayerStyle.flow);
   }
 
   Future<void> setStyle(MiniPlayerStyle s) async {
     state = s;
     final prefs = await SharedPreferences.getInstance();
+    // A choice made after the switch to Flow's bar is the listener's own.
+    await prefs.setBool(_kFlowDefault, true);
     await prefs.setString(_kName, s.name);
   }
 }

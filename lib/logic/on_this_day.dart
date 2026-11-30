@@ -78,19 +78,27 @@ List<Anniversary> anniversariesFor({
 
 /// [original]'s month and day in [year], or null if that date doesn't exist
 /// (29 February in a non-leap year).
+///
+/// A UTC date: only the calendar date matters here, and a UTC DateTime needs no
+/// time-zone lookup. A local one asks the system for the zone each time, which
+/// on Windows is a system call, and this runs several times for every song in
+/// the listening history.
 DateTime? _sameDayThisYear(DateTime original, int year) {
   if (original.month == 2 && original.day == 29 && !_isLeapYear(year)) {
     return null;
   }
-  return DateTime(year, original.month, original.day);
+  return DateTime.utc(year, original.month, original.day);
 }
 
 bool _isLeapYear(int y) => (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
 
-/// Whole days between two dates, ignoring the time of day, so daylight-saving
-/// changes don't shift the result.
+/// Whole days between two dates, ignoring the time of day.
+///
+/// Compared as UTC midnights, which are always exactly 24 hours apart. Two local
+/// midnights are 23 hours apart across a daylight-saving change, which inDays
+/// rounds down to one day too few.
 int _dayDifference(DateTime a, DateTime b) {
-  final da = DateTime(a.year, a.month, a.day);
-  final db = DateTime(b.year, b.month, b.day);
+  final da = DateTime.utc(a.year, a.month, a.day);
+  final db = DateTime.utc(b.year, b.month, b.day);
   return db.difference(da).inDays;
 }

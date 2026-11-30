@@ -17,22 +17,31 @@ if (keystorePropertiesFile.exists()) {
     keystoreProperties.load(FileInputStream(keystorePropertiesFile))
 }
 
+// Kotlin compiles for the same JVM as Java (compileOptions below).
+kotlin {
+    compilerOptions {
+        jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+    }
+}
+
 android {
     namespace = "com.auvy.app"
-    compileSdk = 36
+    // The APIs the build can see (androidx.core 1.19 and permission_handler 13
+    // need 37). Behaviour on phones follows targetSdk below, a separate choice:
+    // raising that opts into the new Android version's behaviour changes.
+    compileSdk = 37
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
 
-    kotlinOptions {
-        jvmTarget = "17"
-    }
-
     defaultConfig {
         applicationId = "com.auvy.app"
         minSdk = 26
+        // 37 drops the manifest's opt-out that keeps tablets in portrait
+        // (PROPERTY_COMPAT_ALLOW_RESTRICTED_RESIZABILITY): raise it only with
+        // a layout that works in landscape.
         targetSdk = 36
         // versionCode must only ever increase: Android refuses to install a lower
         // versionCode over a higher one (the only way round is an uninstall, which
@@ -42,8 +51,8 @@ android {
         // not read the pubspec value), and tag the release `v<name>+<code>`, e.g.
         // v1.2.9+2090. A bare `v1.2.9` parses as build 0 and the in-app updater will
         // never offer it.
-        versionCode = 2211
-        versionName = "1.4.2"
+        versionCode = 2213
+        versionName = "1.5.0"
 
         // Only the ARM ABIs are shipped: arm64-v8a for modern phones and
         // armeabi-v7a for 32-bit ones. x86_64 (emulators, some Chromebooks) is
@@ -113,10 +122,21 @@ android {
             // runtime in reflection-based code, never in debug builds.
             isMinifyEnabled = true
             isShrinkResources = true
+            // proguard-rules.pro turns R8's optimizer off (-dontoptimize);
+            // see the note at its top.
             proguardFiles(
-                getDefaultProguardFile("proguard-android.txt"),
+                getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+        }
+        // Flutter's plugin makes `profile` a copy of `debug`, so a profile APK
+        // was signed with the debug key and could not install over the phone's
+        // release copy without an uninstall (which wipes the library). Signed
+        // like release, it installs in place: `./tool/build_android.sh profile`.
+        findByName("profile")?.apply {
+            if (keystorePropertiesFile.exists()) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 
@@ -137,24 +157,35 @@ flutter {
 }
 
 dependencies {
-    implementation("androidx.core:core-ktx:1.12.0")
-    implementation("androidx.appcompat:appcompat:1.6.1")
+    implementation("androidx.core:core-ktx:1.19.1")
+    implementation("androidx.appcompat:appcompat:1.8.0")
     // MediaSessionCompat, for LiteralMediaKeys (a subclass of audio_service's
     // session callback). The same version audio_service uses, which it keeps to
     // itself (implementation, not api).
-    implementation("androidx.media:media:1.7.0")
-    implementation("com.google.android.material:material:1.11.0")
-    
-    // Explicit Media3 components required by native audio interception loops
-    implementation("androidx.media3:media3-exoplayer:1.2.1")
-    implementation("androidx.media3:media3-exoplayer-hls:1.2.1") // HLS (.m3u8) live radio
-    implementation("androidx.media3:media3-common:1.2.1")
-    implementation("androidx.media3:media3-datasource:1.2.1") // same version as every media3 module (it resolved to 1.2.1 anyway)
+    implementation("androidx.media:media:1.8.0")
+    implementation("com.google.android.material:material:1.14.0")
+
+    // The audio engine. Every media3 module on ONE version: they are released
+    // together and mixing them fails at run time, not at build time.
+    val media3 = "1.11.1"
+    implementation("androidx.media3:media3-exoplayer:$media3")
+    implementation("androidx.media3:media3-exoplayer-hls:$media3") // HLS (.m3u8) live radio
+    implementation("androidx.media3:media3-common:$media3")
+    implementation("androidx.media3:media3-datasource:$media3")
     // media3 SimpleCache/CacheDataSource live in media3-datasource; the SimpleCache
     // index needs a DatabaseProvider from media3-database (the streaming play-cache
     // for the lazy ResolvingDataSource — see NativePlayerManager).
-    implementation("androidx.media3:media3-database:1.2.1")
-    
+    implementation("androidx.media3:media3-database:$media3")
+
+    constraints {
+        // Firestore's gRPC brings Guava 33.6.0, whose collections can be made to
+        // allocate gigabytes by a tiny Java-serialized stream (GHSA-xxph-c9ww-hj94,
+        // fixed in 33.7.2). A floor, so a newer one from a dependency still wins.
+        implementation("com.google.guava:guava:33.7.2-android") {
+            because("GHSA-xxph-c9ww-hj94")
+        }
+    }
+
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test.ext:junit:1.1.5")
     androidTestImplementation("androidx.test.espresso:espresso-core:3.5.1")

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:auvy/services/haptic_service.dart';
+import 'package:auvy/presentation/desktop/desktop_popup.dart';
 
 /// Two-wheel time picker, shared by the alarm (a clock TIME) and the sleep timer
 /// (a DURATION).
@@ -25,7 +26,7 @@ Future<({int hour, int minute})?> showWheelTimePicker(
   List<({IconData icon, String label, VoidCallback onTap})> extraActions =
       const [],
 }) {
-  return showModalBottomSheet<({int hour, int minute})>(
+  return showAdaptiveSheet<({int hour, int minute})>(
     context: context,
     useRootNavigator: true,
     backgroundColor: Colors.transparent,
@@ -130,7 +131,7 @@ class _WheelTimePickerSheetState extends State<_WheelTimePickerSheet> {
                 style: TextStyle(
                   color: isSel ? Colors.white : Colors.white.withOpacity(0.66),
                   fontSize: isSel ? 38 : 30,
-                  fontWeight: isSel ? FontWeight.w800 : FontWeight.w500,
+                  fontWeight: isSel ? FontWeight.w600 : FontWeight.w500,
                   height: 1.0,
                 ),
               ),
@@ -156,6 +157,7 @@ class _WheelTimePickerSheetState extends State<_WheelTimePickerSheet> {
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
+            // A dialog on a computer: nothing to drag.
             Container(
               width: 38,
               height: 4,
@@ -169,8 +171,7 @@ class _WheelTimePickerSheetState extends State<_WheelTimePickerSheet> {
                 style: TextStyle(
                     color: Colors.white.withOpacity(0.72),
                     fontSize: 12.5,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: 1.0)),
+                    fontWeight: FontWeight.w600)),
             const SizedBox(height: 6),
             Stack(
               alignment: Alignment.center,
@@ -203,7 +204,7 @@ class _WheelTimePickerSheetState extends State<_WheelTimePickerSheet> {
                           style: TextStyle(
                               color: Colors.white.withOpacity(0.72),
                               fontSize: 32,
-                              fontWeight: FontWeight.w800)),
+                              fontWeight: FontWeight.w600)),
                     ),
                     _wheel(
                       controller: _minuteCtrl,
@@ -232,7 +233,7 @@ class _WheelTimePickerSheetState extends State<_WheelTimePickerSheet> {
                     child: const Text('Cancel',
                         style: TextStyle(
                             color: Colors.white54,
-                            fontWeight: FontWeight.w800)),
+                            fontWeight: FontWeight.w600)),
                   ),
                 ),
               ),
@@ -256,7 +257,7 @@ class _WheelTimePickerSheetState extends State<_WheelTimePickerSheet> {
                     ),
                     child: Text('Set ${_label()}',
                         style: const TextStyle(
-                            fontWeight: FontWeight.w900, fontSize: 15)),
+                            fontWeight: FontWeight.w600, fontSize: 15)),
                   ),
                 ),
               ),

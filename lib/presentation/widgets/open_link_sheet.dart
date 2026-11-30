@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:auvy/core/app_colors.dart';
+import 'package:auvy/core/app_navigation.dart';
+import 'package:auvy/presentation/pages/playlist_page.dart';
 import 'package:auvy/logic/music_link.dart';
 import 'package:auvy/presentation/widgets/animated_toast.dart';
 import 'package:auvy/presentation/widgets/auvy_image.dart';
@@ -11,12 +13,13 @@ import 'package:auvy/providers/theme_provider.dart';
 import 'package:auvy/services/haptic_service.dart';
 import 'package:auvy/services/music_link_resolver.dart';
 import 'package:auvy/services/search_service.dart';
+import 'package:auvy/presentation/desktop/desktop_popup.dart';
 
 /// Opens a Spotify, Apple Music or YouTube link: shows what it is, then plays
 /// it, queues it or saves it. Reached from a share into Auvy, a pasted link in
 /// Search, or an `auvy://open` link. Laid out like the app's other sheets.
 void showOpenLinkSheet(BuildContext context, MusicLink link) {
-  showModalBottomSheet<void>(
+  showAdaptiveSheet<void>(
     context: context,
     useRootNavigator: true,
     backgroundColor: Colors.transparent,
@@ -116,6 +119,43 @@ class _OpenLinkSheetState extends ConsumerState<OpenLinkSheet> {
     Navigator.of(context).maybePop();
   }
 
+  /// Opens the album or playlist in Auvy to look through and play, without
+  /// saving it. YouTube lists arrive with their songs; Spotify and Apple Music
+  /// lists are matched to YouTube Music first, as Play and Save do.
+  Future<void> _open() async {
+    final r = _resolved;
+    if (r == null || _working) return;
+    HapticService.medium();
+    var songs = r.songs;
+    if (r.queries.isNotEmpty) {
+      setState(() => _working = true);
+      final matched = await ref.read(libraryProvider.notifier).resolveQueriesToSongs(
+          r.queries, SearchService(), onProgress: (done, total) {
+        if (mounted) {
+          setState(() {
+            _done = done;
+            _total = total;
+          });
+        }
+      });
+      if (!mounted) return;
+      setState(() => _working = false);
+      songs = matched.songs;
+    }
+    if (songs.isEmpty) {
+      AnimatedToast.message("Couldn't find those songs on YouTube Music");
+      return;
+    }
+    Navigator.of(context).maybePop();
+    // Read-only: shows and plays exactly these songs; nothing is saved.
+    AppNavigation.pushOnActiveTab(PlaylistPage(
+      localTracks: songs,
+      externalTitle: r.title,
+      externalImage: r.image,
+      externalSubtitle: r.subtitle,
+    ));
+  }
+
   /// Spotify and YouTube lists go through the existing import (it reads the
   /// whole Spotify list and shows its progress on the Library). Apple Music
   /// lists are matched here and saved the same way.
@@ -177,6 +217,7 @@ class _OpenLinkSheetState extends ConsumerState<OpenLinkSheet> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
+              // A dialog on a computer: nothing to drag.
               Center(
                 child: Container(
                   width: 38,
@@ -237,16 +278,16 @@ class _OpenLinkSheetState extends ConsumerState<OpenLinkSheet> {
             mainAxisSize: MainAxisSize.min,
             children: [
               Text(
-                '$kindLabel from ${widget.link.sourceName}'.toUpperCase(),
+                '$kindLabel from ${widget.link.sourceName}',
                 style: TextStyle(
-                    color: accent, fontSize: 10.5, fontWeight: FontWeight.w700, letterSpacing: 0.8),
+                    color: accent, fontSize: 10.5, fontWeight: FontWeight.w600),
               ),
               const SizedBox(height: 3),
               Text(
                 r?.title ?? 'Opening link',
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
-                style: const TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.bold, height: 1.2),
+                style: const TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.w600, height: 1.2),
               ),
               if (r != null && r.subtitle.isNotEmpty) ...[
                 const SizedBox(height: 2),
@@ -319,8 +360,11 @@ class _OpenLinkSheetState extends ConsumerState<OpenLinkSheet> {
         _row(Icons.queue_music_rounded, 'Play next', 'After the song that is playing now', _playNext),
         _row(Icons.favorite_border_rounded, 'Add to Liked Songs', 'Keep it in your Library', _like),
       ],
-      if (canSave)
+      if (canSave) ...[
+        _row(Icons.queue_music_rounded, 'Open',
+            'See its ${r.trackCount} songs in Auvy without saving', _open),
         _row(Icons.library_add_rounded, 'Save to Library', '${r.trackCount} songs as an Auvy playlist', _save),
+      ],
     ];
   }
 
@@ -350,7 +394,7 @@ class _OpenLinkSheetState extends ConsumerState<OpenLinkSheet> {
                 ],
                 Text(label,
                     style: TextStyle(
-                        color: filled ? accent : Colors.white, fontSize: 15, fontWeight: FontWeight.w700)),
+                        color: filled ? accent : Colors.white, fontSize: 15, fontWeight: FontWeight.w600)),
               ],
             ),
           ),

@@ -158,19 +158,16 @@ class RadioService {
     final results = <RadioStation>[];
     final seen = <String>{};
 
-    final nameBody = await _get('/stations/search$byName');
-    if (nameBody != null) {
-      for (final s in await compute(_parseAndDeduplicateStatic, nameBody)) {
+    final bodies = q.isNotEmpty
+        ? await Future.wait<String?>([
+            _get('/stations/search$byName'),
+            _get('/stations/search$base&tag=${Uri.encodeComponent(q)}'),
+          ])
+        : [await _get('/stations/search$byName')];
+    for (final body in bodies) {
+      if (body == null) continue;
+      for (final s in await compute(_parseAndDeduplicateStatic, body)) {
         if (seen.add(s.urlResolved)) results.add(s);
-      }
-    }
-    if (q.isNotEmpty) {
-      final tagBody =
-          await _get('/stations/search$base&tag=${Uri.encodeComponent(q)}');
-      if (tagBody != null) {
-        for (final s in await compute(_parseAndDeduplicateStatic, tagBody)) {
-          if (seen.add(s.urlResolved)) results.add(s);
-        }
       }
     }
     return results;
@@ -179,17 +176,26 @@ class RadioService {
 
 //  Moved OUTSIDE the class so compute() can access it on a separate thread
 List<RadioStation> _parseAndDeduplicateStatic(String jsonString) {
-  final List data = jsonDecode(jsonString);
+  final Object? decoded;
+  try {
+    decoded = jsonDecode(jsonString);
+  } catch (_) {
+    return const [];
+  }
+  if (decoded is! List) return const [];
   final Set<String> uniqueStreamUrls = {};
   final List<RadioStation> finalStations = [];
 
-  for (var item in data) {
-    final station = RadioStation.fromJson(item);
-
-    if (!uniqueStreamUrls.contains(station.urlResolved) && station.urlResolved.isNotEmpty) {
-      uniqueStreamUrls.add(station.urlResolved);
-      finalStations.add(station);
-    }
+  for (var item in decoded) {
+    if (item is! Map<String, dynamic>) continue;
+    try {
+      final station = RadioStation.fromJson(item);
+      if (!uniqueStreamUrls.contains(station.urlResolved) &&
+          station.urlResolved.isNotEmpty) {
+        uniqueStreamUrls.add(station.urlResolved);
+        finalStations.add(station);
+      }
+    } catch (_) {}
   }
   return finalStations;
 }

@@ -35,7 +35,7 @@ class _PrivacyPageState extends ConsumerState<PrivacyPage> {
         // Surface/shape/typography come from ThemeData.dialogTheme. See main.dart.
         title: Text(title,
             style: const TextStyle(
-                color: Colors.white, fontWeight: FontWeight.w800, fontSize: 17)),
+                color: Colors.white, fontWeight: FontWeight.w600, fontSize: 17)),
         content: Text(body,
             style: const TextStyle(color: Colors.white60, fontSize: 13.5, height: 1.4)),
         actions: [
@@ -46,7 +46,7 @@ class _PrivacyPageState extends ConsumerState<PrivacyPage> {
           TextButton(
             onPressed: () => Navigator.pop(ctx, true),
             child: Text(action,
-                style: TextStyle(color: themeColor, fontWeight: FontWeight.w800)),
+                style: TextStyle(color: themeColor, fontWeight: FontWeight.w600)),
           ),
         ],
       ),

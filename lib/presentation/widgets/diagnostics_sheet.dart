@@ -8,6 +8,7 @@ import 'package:auvy/providers/theme_provider.dart';
 import 'package:auvy/services/diagnostics_service.dart';
 import 'package:auvy/services/haptic_service.dart';
 import 'package:auvy/core/app_colors.dart';
+import 'package:auvy/presentation/desktop/desktop_popup.dart';
 
 /// Shows the diagnostics report, then offers to copy or share it.
 ///
@@ -16,7 +17,7 @@ import 'package:auvy/core/app_colors.dart';
 /// before either button exists — an export the user can't read first is just an
 /// upload.
 Future<void> showDiagnosticsSheet(BuildContext context) {
-  return showModalBottomSheet<void>(
+  return showAdaptiveSheet<void>(
     context: context,
     backgroundColor: AppColors.modalPanel,
     isScrollControlled: true,
@@ -74,7 +75,7 @@ class _DiagnosticsSheetState extends ConsumerState<_DiagnosticsSheet> {
                   style: TextStyle(
                       color: Colors.white,
                       fontSize: 17,
-                      fontWeight: FontWeight.w800)),
+                      fontWeight: FontWeight.w600)),
             ),
             const Padding(
               padding: EdgeInsets.fromLTRB(20, 0, 20, 14),
@@ -206,7 +207,7 @@ class _Btn extends StatelessWidget {
                   style: TextStyle(
                       color: filled ? Colors.black : Colors.white,
                       fontSize: 13.5,
-                      fontWeight: FontWeight.w800)),
+                      fontWeight: FontWeight.w600)),
             ],
           ),
         ),

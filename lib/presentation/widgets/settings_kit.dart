@@ -1,8 +1,19 @@
 import 'package:flutter/material.dart';
+import 'package:auvy/presentation/desktop/desktop_hover.dart';
+import 'package:auvy/presentation/desktop/desktop_shell.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:auvy/providers/theme_provider.dart';
 import 'package:auvy/services/haptic_service.dart';
+import 'package:auvy/presentation/desktop/desktop_tokens.dart';
 import 'package:auvy/presentation/widgets/dynamic_background.dart';
+import 'package:auvy/presentation/theme/accent_tones.dart';
+
+/// The accent's colour scheme, for Flow's settings look on a phone.
+ColorScheme _scheme(WidgetRef ref) => AccentTones.of(ref.watch(themeProvider)).scheme;
+
+/// The page's own colour (what shows between a group's rows).
+Color _pageColor(WidgetRef ref) =>
+    ref.watch(pureBlackProvider) ? Colors.black : AccentTones.of(ref.watch(themeProvider)).page;
 
 // Shared Settings row widgets, so sub-pages (Privacy, Theme, Stream sources) can
 // live in their own files. `settings_page.dart` keeps its `_ToggleRow` /
@@ -10,30 +21,83 @@ import 'package:auvy/presentation/widgets/dynamic_background.dart';
 
 /// Hairline between rows inside a card. Indented past the icon chip so the rule
 /// starts at the text, the way iOS Settings does it.
-class SettingsDivider extends StatelessWidget {
+class SettingsDivider extends ConsumerWidget {
   const SettingsDivider();
   @override
-  Widget build(BuildContext context) =>
-      Divider(color: Colors.white.withOpacity(0.06), height: 1, indent: 62);
+  Widget build(BuildContext context, WidgetRef ref) => SizedBox(
+          height: 2,
+          width: double.infinity,
+          child: CustomPaint(painter: _SegmentGap(_pageColor(ref))),
+        );
+}
+
+/// The 2 gap between two segments, and the 4 rounding of the corners on
+/// either side of it, painted in the page's colour over the card.
+class _SegmentGap extends CustomPainter {
+  _SegmentGap(this.color);
+  final Color color;
+  static const double r = 4;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final paint = Paint()..color = color;
+    canvas.drawRect(Offset.zero & size, paint);
+    final w = size.width, h = size.height;
+    // Each corner: the square's corner minus the quarter circle inside it.
+    void corner(double x, double y, double cx, double cy) {
+      final square = Path()..addRect(Rect.fromLTWH(x, y, r, r));
+      final round = Path()..addOval(Rect.fromCircle(center: Offset(cx, cy), radius: r));
+      canvas.drawPath(Path.combine(PathOperation.difference, square, round), paint);
+    }
+    corner(0, -r, r, -r); // above, left
+    corner(w - r, -r, w - r, -r); // above, right
+    corner(0, h, r, h + r); // below, left
+    corner(w - r, h, w - r, h + r); // below, right
+  }
+
+  @override
+  bool shouldRepaint(_SegmentGap old) => old.color != color;
+}
+
+/// The card that holds a group of settings rows: a rounded block on the
+/// computer; on a phone one step above the page, its rows split by thin gaps.
+class SettingsCard extends ConsumerWidget {
+  final Widget child;
+  final EdgeInsetsGeometry? margin;
+  const SettingsCard({super.key, required this.child, this.margin});
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    // Flow's segmented group: surfaceContainerHigh, 16 at the outer corners.
+    return Container(
+      margin: margin,
+      width: double.infinity,
+      decoration: BoxDecoration(
+        color: _scheme(ref).surfaceContainerHigh,
+        borderRadius: BorderRadius.circular(16),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: child,
+    );
+  }
 }
 
 /// The tinted rounded-square icon that leads every settings row.
-class SettingsIconChip extends StatelessWidget {
+class SettingsIconChip extends ConsumerWidget {
   final IconData icon;
   final Color tint;
   const SettingsIconChip({super.key, required this.icon, required this.tint});
 
   @override
-  Widget build(BuildContext context) {
-    return Container(
-      width: 34,
-      height: 34,
-      decoration: BoxDecoration(
-        color: tint.withOpacity(0.14),
-        borderRadius: BorderRadius.circular(10),
-      ),
-      child: Icon(icon, color: tint, size: 18),
-    );
+  Widget build(BuildContext context, WidgetRef ref) {
+    {
+      // A bare glyph on a phone, as Flow's settings rows lead with.
+      return SizedBox(
+        width: 34,
+        height: 34,
+        child: Icon(icon, color: _scheme(ref).onSurfaceVariant, size: 24),
+      );
+    }
   }
 }
 
@@ -45,6 +109,11 @@ class SettingsToggleRow extends ConsumerWidget {
   final bool value;
   final ValueChanged<bool> onChanged;
 
+  /// Set when this device cannot do what the setting does: the row is dimmed,
+  /// says why in place of its subtitle, and its switch stays off and cannot be
+  /// turned on, so it never claims an effect that is not happening.
+  final String? unavailableReason;
+
   const SettingsToggleRow({
     super.key,
     required this.icon,
@@ -53,49 +122,58 @@ class SettingsToggleRow extends ConsumerWidget {
     required this.subtitle,
     required this.value,
     required this.onChanged,
+    this.unavailableReason,
   });
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final themeColor = ref.watch(themeProvider);
-    return InkWell(
-      onTap: () => onChanged(!value),
+    final available = unavailableReason == null;
+    final row = InkWell(
+      onTap: available ? () => onChanged(!value) : null,
+      hoverColor: DesktopShell.computer(context) ? Colors.transparent : null,
+      highlightColor: DesktopShell.computer(context) ? Colors.transparent : null,
       borderRadius: BorderRadius.circular(20),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+      child: Opacity(
+        opacity: available ? 1 : 0.5,
+        child: Padding(
+        padding: EdgeInsets.symmetric(
+            horizontal: 18,
+            vertical: 14),
         child: Row(
           children: [
             SettingsIconChip(icon: icon, tint: tint),
-            const SizedBox(width: 12),
+            const SizedBox(width: 14),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(title,
-                      style: const TextStyle(
-                          color: Colors.white, fontWeight: FontWeight.w600, fontSize: 14.5)),
+                  Text(title, style: settingsTitleStyle(context)),
                   const SizedBox(height: 2),
-                  Text(subtitle,
-                      style: TextStyle(
-                          color: Colors.white.withOpacity(0.66), fontSize: 11.5)),
+                  Text(unavailableReason ?? subtitle, style: settingsSubtitleStyle(context)),
                 ],
               ),
             ),
-            Transform.scale(
-              scale: 0.85,
-              child: Switch(
-                value: value,
-                onChanged: onChanged,
-                activeColor: Colors.black,
-                activeTrackColor: themeColor,
-                inactiveThumbColor: Colors.white70,
-                inactiveTrackColor: Colors.white.withOpacity(0.12),
-              ),
-            ),
+            Builder(builder: (context) {
+                final scheme = _scheme(ref);
+                return Switch(
+                  value: available && value,
+                  onChanged: available ? onChanged : null,
+                  activeThumbColor: scheme.onPrimary,
+                  activeTrackColor: scheme.primary,
+                  inactiveThumbColor: scheme.outline,
+                  inactiveTrackColor: scheme.surfaceContainerHighest,
+                  trackOutlineColor: WidgetStateProperty.resolveWith(
+                      (st) => st.contains(WidgetState.selected) ? Colors.transparent : scheme.outline),
+                );
+              }),
           ],
+        ),
         ),
       ),
     );
+    return available
+        ? StreamexRowHover(borderRadius: BorderRadius.circular(14), child: row)
+        : row;
   }
 }
 
@@ -106,6 +184,10 @@ class SettingsNavRow extends StatelessWidget {
   final String subtitle;
   final VoidCallback onTap;
 
+  /// Set when this device cannot open or do what the row leads to: the row is
+  /// dimmed, says why in place of its subtitle, and does nothing when tapped.
+  final String? unavailableReason;
+
   const SettingsNavRow({
     super.key,
     required this.icon,
@@ -113,41 +195,52 @@ class SettingsNavRow extends StatelessWidget {
     required this.title,
     required this.subtitle,
     required this.onTap,
+    this.unavailableReason,
   });
 
   @override
   Widget build(BuildContext context) {
-    return InkWell(
-      onTap: () {
-        HapticService.selection();
-        onTap();
-      },
+    final available = unavailableReason == null;
+    final row = InkWell(
+      onTap: available
+          ? () {
+              HapticService.selection();
+              onTap();
+            }
+          : null,
+      hoverColor: DesktopShell.computer(context) ? Colors.transparent : null,
+      highlightColor: DesktopShell.computer(context) ? Colors.transparent : null,
       borderRadius: BorderRadius.circular(20),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
+      child: Opacity(
+        opacity: available ? 1 : 0.5,
+        child: Padding(
+        padding: EdgeInsets.symmetric(
+            horizontal: 18,
+            vertical: 16),
         child: Row(
           children: [
             SettingsIconChip(icon: icon, tint: tint),
-            const SizedBox(width: 12),
+            const SizedBox(width: 14),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(title,
-                      style: const TextStyle(
-                          color: Colors.white, fontWeight: FontWeight.w600, fontSize: 14.5)),
+                  Text(title, style: settingsTitleStyle(context)),
                   const SizedBox(height: 2),
-                  Text(subtitle,
-                      style: TextStyle(
-                          color: Colors.white.withOpacity(0.66), fontSize: 11.5)),
+                  Text(unavailableReason ?? subtitle, style: settingsSubtitleStyle(context)),
                 ],
               ),
             ),
-            Icon(Icons.chevron_right_rounded, color: Colors.white.withOpacity(0.25)),
+            if (available)
+              Icon(Icons.chevron_right_rounded, color: Colors.white.withOpacity(0.25)),
           ],
+        ),
         ),
       ),
     );
+    return available
+        ? StreamexRowHover(borderRadius: BorderRadius.circular(14), child: row)
+        : row;
   }
 }
 
@@ -177,35 +270,38 @@ class SettingsActionRow extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return InkWell(
-      onTap: () {
-        HapticService.selection();
-        onTap();
-      },
-      borderRadius: BorderRadius.circular(20),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 13),
-        child: Row(
-          children: [
-            SettingsIconChip(icon: icon, tint: tint),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(title,
-                      style: TextStyle(
-                          color: destructive ? tint : Colors.white,
-                          fontWeight: FontWeight.w600,
-                          fontSize: 14.5)),
-                  const SizedBox(height: 2),
-                  Text(subtitle,
-                      style: TextStyle(
-                          color: Colors.white.withOpacity(0.66), fontSize: 11.5)),
-                ],
+    return StreamexRowHover(
+      borderRadius: BorderRadius.circular(14),
+      child: InkWell(
+        onTap: () {
+          HapticService.selection();
+          onTap();
+        },
+        hoverColor: DesktopShell.computer(context) ? Colors.transparent : null,
+        highlightColor: DesktopShell.computer(context) ? Colors.transparent : null,
+        borderRadius: BorderRadius.circular(20),
+        child: Padding(
+          padding: EdgeInsets.symmetric(
+              horizontal: 18,
+              vertical: 16),
+          child: Row(
+            children: [
+              SettingsIconChip(icon: icon, tint: tint),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(title,
+                        style: settingsTitleStyle(context)
+                            .copyWith(color: destructive ? tint : Colors.white)),
+                    const SizedBox(height: 2),
+                    Text(subtitle, style: settingsSubtitleStyle(context)),
+                  ],
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -239,13 +335,39 @@ class AuvyPageHeader extends StatelessWidget {
             child: Text(title,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontSize: 26, fontWeight: FontWeight.w800, color: Colors.white)),
+                // Size, not weight, carries a page title, on the phones and
+                // the computer alike.
+                style: AuvyTokens.pageTitle),
           ),
           ...actions,
         ],
       ),
     );
   }
+}
+
+/// Settings groups as a sliver: one column on a phone; on a computer's
+/// window wide enough, two side by side (the groups dealt out in turn), so
+/// the page shows more at once instead of one long column of wide rows.
+Widget settingsColumns(BuildContext context, List<Widget> groups) {
+  final shown = [for (final g in groups) if (g is! SizedBox) g];
+  if (!DesktopShell.computer(context)) {
+    return SliverList(delegate: SliverChildListDelegate(shown));
+  }
+  return SliverToBoxAdapter(
+    child: LayoutBuilder(builder: (context, box) {
+      if (box.maxWidth < 1000) return Column(children: shown);
+      final left = [for (var i = 0; i < shown.length; i += 2) shown[i]];
+      final right = [for (var i = 1; i < shown.length; i += 2) shown[i]];
+      return Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Expanded(child: Column(children: left)),
+          Expanded(child: Column(children: right)),
+        ],
+      );
+    }),
+  );
 }
 
 class SettingsSubPage extends StatelessWidget {
@@ -263,6 +385,27 @@ class SettingsSubPage extends StatelessWidget {
     this.header,
   });
 
+  /// The children as groups: a label and the card under it go together.
+  List<Widget> _groups() {
+    final out = <Widget>[];
+    SettingsGroupLabel? label;
+    for (final child in children) {
+      if (child is SettingsGroupLabel) {
+        label = child;
+        continue;
+      }
+      final card = SettingsCard(margin: const EdgeInsets.only(bottom: 14), child: child);
+      out.add(Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 7),
+        child: label == null
+            ? card
+            : Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [label, card]),
+      ));
+      label = null;
+    }
+    return out;
+  }
+
   @override
   Widget build(BuildContext context) {
     // The same backdrop and title row as Settings itself and the app's other
@@ -273,26 +416,26 @@ class SettingsSubPage extends StatelessWidget {
         backgroundColor: Colors.transparent,
         body: SafeArea(
           bottom: false,
-          child: ListView(
-            padding: const EdgeInsets.fromLTRB(14, 0, 14, 120),
+          child: CustomScrollView(
             physics: const BouncingScrollPhysics(),
-            children: [
-              Padding(
-                padding: const EdgeInsets.only(bottom: 6),
-                child: AuvyPageHeader(title: title),
-              ),
-              if (header != null)
-                Padding(padding: const EdgeInsets.only(bottom: 14), child: header),
-              for (final child in children)
-                Container(
-                  margin: const EdgeInsets.only(bottom: 14),
-                  decoration: BoxDecoration(
-                    color: Colors.white.withOpacity(0.045),
-                    borderRadius: BorderRadius.circular(20),
-                    border: Border.all(color: Colors.white.withOpacity(0.055)),
-                  ),
-                  child: child,
+            slivers: [
+              SliverPadding(
+                padding: const EdgeInsets.symmetric(horizontal: 14),
+                sliver: SliverList(
+                  delegate: SliverChildListDelegate([
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 6),
+                      child: AuvyPageHeader(title: title),
+                    ),
+                    if (header != null)
+                      Padding(padding: const EdgeInsets.only(bottom: 14), child: header),
+                  ]),
                 ),
+              ),
+              SliverPadding(
+                padding: const EdgeInsets.fromLTRB(7, 0, 7, 120),
+                sliver: settingsColumns(context, _groups()),
+              ),
             ],
           ),
         ),
@@ -301,22 +444,22 @@ class SettingsSubPage extends StatelessWidget {
   }
 }
 
-/// Small uppercase caption above a card, matching the main Settings sections.
-class SettingsGroupLabel extends StatelessWidget {
+/// A settings row's title and subtitle. A phone uses Flow's sizes (a regular
+/// weight title); the computer keeps its own.
+TextStyle settingsTitleStyle(BuildContext context) => const TextStyle(color: Colors.white, fontWeight: FontWeight.w500, fontSize: AuvyTokens.fontLg);
+
+TextStyle settingsSubtitleStyle(BuildContext context) => const TextStyle(color: AuvyTokens.textSecondary, fontSize: AuvyTokens.fontSm, height: 1.3);
+
+/// Small caption above a card, matching the main Settings sections: sentence
+/// case, on the phones and the computer alike.
+class SettingsGroupLabel extends ConsumerWidget {
   final String label;
   const SettingsGroupLabel(this.label, {super.key});
 
   @override
-  Widget build(BuildContext context) => Padding(
+  Widget build(BuildContext context, WidgetRef ref) => Padding(
         padding: const EdgeInsets.fromLTRB(8, 2, 8, 8),
-        child: Text(
-          label.toUpperCase(),
-          style: TextStyle(
-            color: Colors.white.withOpacity(0.66),
-            fontSize: 11,
-            fontWeight: FontWeight.w800,
-            letterSpacing: 1.4,
-          ),
-        ),
+        child: Text(label,
+            style: TextStyle(color: _scheme(ref).primary, fontSize: 14, fontWeight: FontWeight.w600)),
       );
 }

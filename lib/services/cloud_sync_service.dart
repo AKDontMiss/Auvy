@@ -5,6 +5,7 @@ import 'dart:io' show gzip;
 import 'dart:math';
 import 'dart:typed_data';
 import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:auvy/core/desktop/desktop_platform.dart';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:auvy/services/set_log.dart';
@@ -993,8 +994,8 @@ class CloudSyncService {
   static const String shardIdKey = 'cloud_shard_id';
 
   /// The shards as read once for the current merge, shared by the history, set
-  /// and play-count merges (each used to read the whole collection itself:
-  /// three reads of every shard per launch). Set and cleared by
+  /// and play-count merges, so the collection is read once per launch
+  /// rather than once for each. Set and cleared by
   /// [_mergeShardsIntoLocal] only.
   QuerySnapshot<Map<String, dynamic>>? _shardSnap;
 
@@ -1014,15 +1015,27 @@ class CloudSyncService {
     if (raw == null) return const {};
     final sealed = raw['sealed'];
     if (sealed == null) return raw;
+    // One merge reads each shard several times (history, set log, play tally,
+    // plays), and opening one is an AES-GCM decrypt plus a JSON decode of the
+    // whole shard on the main isolate. The same sealed text always opens to the
+    // same payload, so it is opened once. Callers only read the result.
+    final memo = _openedShards[shardId];
+    if (memo != null && memo.$1 == sealed) return memo.$2;
     final opened = openSmall(shardSlot(shardId), sealed);
     if (opened == null) return const {};
     try {
       final d = jsonDecode(opened);
-      return d is Map ? Map<String, dynamic>.from(d) : const {};
+      final payload = d is Map ? Map<String, dynamic>.from(d) : const <String, dynamic>{};
+      if (sealed is String) _openedShards[shardId] = (sealed, payload);
+      return payload;
     } catch (_) {
       return const {};
     }
   }
+
+  /// [_shardPayload]'s opened shards, by shard id, with the sealed text each was
+  /// opened from. A shard holds one entry per device, so this stays small.
+  final Map<String, (String, Map<String, dynamic>)> _openedShards = {};
 
   /// Per (account, device): the newest `atMs` seen on another device's shard at
   /// the last full merge, and when that merge ran. Lets a launch with nothing
@@ -1159,8 +1172,8 @@ class CloudSyncService {
         'plays': plays,
       };
       // Sealed with the account's key, like the backup: this is listening
-      // history, likes and play counts, and used to be stored readable. Without a
-      // key it goes as before, by the backup's own rule.
+      // history, likes and play counts, so it is never stored readable. Without
+      // a key it follows the backup's own rule.
       // Only `atMs` stays outside, for the cheap "anything new?" query.
       final sealed = sealSmall(shardSlot(id), jsonEncode(content));
       await shards.doc(id).set({
@@ -1610,12 +1623,33 @@ class CloudSyncService {
       _stringListKeys.contains(k) ||
       _boolKeys.contains(k);
 
+  /// The push's manifest check and write, on Windows: read the manifest, refuse
+  /// if another device pushed since ([_knownCloudMs]), carry what a newer Auvy
+  /// wrote, write. The phones do this in a transaction; FlutterFire's Windows
+  /// plugin runs a transaction's read synchronously on the window's own thread
+  /// (the app freezes for the round trip), and the process died of an uncaught
+  /// C++ exception as each push's transaction ran. Not atomic: a push from
+  /// another device landing between the read and the write would be
+  /// overwritten.
+  Future<bool> _writeManifestWithoutTransaction(Map<String, dynamic> manifest,
+      void Function(List<String> carried) onCarried) async {
+    final doc = _doc!;
+    final snap = await doc.get(const GetOptions(source: Source.server));
+    final cloud = snap.data();
+    final cloudMs = (cloud?['backup_ms'] is int) ? cloud!['backup_ms'] as int : 0;
+    if (cloudMs > _knownCloudMs) return false;
+    final kept = carryUnknown(manifest, cloud);
+    onCarried(kept.carried);
+    await doc.set(kept.manifest);
+    return true;
+  }
+
   /// Keeps what a NEWER Auvy put in the backup that this build has no name for.
   ///
-  /// A push writes the whole manifest, so a build used to drop every key it
-  /// didn't know: an older build left out settings a newer one syncs, and the
-  /// newer build uploaded them again after every push from the older one. That
-  /// happens between any two versions on one account.
+  /// A push writes the whole manifest, so without this a build would drop
+  /// every key it doesn't know: an older build would leave out settings a newer
+  /// one syncs, and the newer build would upload them again after every push
+  /// from the older one. Any two versions on one account would do this.
   ///
   /// Only keys this build has no name for are carried. Its own keys go up or
   /// drop out exactly as before, so a deleted playlist's part (a known prefix)
@@ -1859,7 +1893,7 @@ class CloudSyncService {
       // overwrite them. So the two are MERGED: the cloud copy fills in everything
       // this device did not change since its last push (judged against what that
       // push uploaded, see _pushedSig), the local edits are kept, and then they go
-      // up. Skipping the restore instead used to leave this device on its own old
+      // up. Skipping the restore instead would leave this device on its own old
       // settings and then push them over the other device's newer ones.
       //
       // Except during an account reset: after a wipe there is nothing local worth
@@ -2920,7 +2954,16 @@ class CloudSyncService {
       // which restore already ignores — the manifest index defines what counts.
       Object? writeError;
       var carriedUnknown = const <String>[];
-      final wrote = await FirebaseFirestore.instance
+      // Windows makes the same check without a transaction (see
+      // _writeManifestWithoutTransaction).
+      final wrote = DesktopPlatform.isWindows
+          ? await _writeManifestWithoutTransaction(manifest, (c) => carriedUnknown = c)
+              .catchError((Object e) {
+              writeError = e;
+              print('ERROR: backup: manifest write failed ($e)');
+              return false;
+            })
+          : await FirebaseFirestore.instance
           .runTransaction<bool>((tx) async {
         final snap = await tx.get(_doc!);
         final cloudMs =

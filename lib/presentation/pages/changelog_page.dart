@@ -5,6 +5,10 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:http/http.dart' as http;
 import 'package:package_info_plus/package_info_plus.dart';
 
+import 'package:auvy/presentation/theme/accent_tones.dart';
+import 'package:auvy/presentation/widgets/browse_hub_scaffold.dart';
+import 'package:auvy/presentation/widgets/dynamic_background.dart';
+import 'package:auvy/presentation/widgets/settings_kit.dart';
 import 'package:auvy/providers/theme_provider.dart';
 import 'package:auvy/services/http_pool.dart';
 import 'package:auvy/services/updater_service.dart';
@@ -85,64 +89,69 @@ class _ChangelogPageState extends ConsumerState<ChangelogPage> {
     }
   }
 
+  /// Flow's release notes (UpdateNotes): each release's facts as small tonal
+  /// badges, then its notes as segmented groups under their section headers.
   @override
   Widget build(BuildContext context) {
-    final theme = ref.watch(themeProvider);
-    return Scaffold(
-      backgroundColor: const Color(0xFF0E0E12),
-      appBar: AppBar(
-        backgroundColor: Colors.transparent,
-        elevation: 0,
-        title: const Text("What's new",
-            style: TextStyle(
-                color: Colors.white, fontWeight: FontWeight.w800, fontSize: 18)),
-        iconTheme: const IconThemeData(color: Colors.white),
-        actions: [
-          IconButton(
-            tooltip: 'Reload',
-            icon: const Icon(Icons.refresh_rounded),
-            onPressed: _load,
-          ),
-        ],
-      ),
-      body: _buildBody(theme),
-    );
-  }
-
-  Widget _buildBody(Color theme) {
-    if (_error != null) {
-      return _CenteredNote(
-        icon: Icons.cloud_off_rounded,
-        text: _error!,
-        actionLabel: 'Retry',
-        onAction: _load,
-        theme: theme,
-      );
-    }
+    final tones = AccentTones.of(ref.watch(themeProvider));
     final releases = _releases;
-    if (releases == null) {
-      return Center(
-        child: SizedBox(
-          width: 26,
-          height: 26,
-          child: CircularProgressIndicator(strokeWidth: 2.4, color: theme),
+    return DynamicBackground(
+      force: true,
+      child: Scaffold(
+        backgroundColor: Colors.transparent,
+        body: SafeArea(
+          bottom: false,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              AuvyPageHeader(title: "What's new", actions: [
+                IconButton(
+                  tooltip: 'Reload',
+                  icon: const Icon(Icons.refresh_rounded, color: Colors.white),
+                  onPressed: _load,
+                ),
+              ]),
+              Expanded(
+                child: _error != null
+                    ? Center(
+                        child: BrowseHubStatus(
+                          icon: Icons.cloud_off_rounded,
+                          title: _error!,
+                          actionLabel: 'Retry',
+                          onAction: _load,
+                        ),
+                      )
+                    : releases == null
+                        ? Center(
+                            child: SizedBox(
+                              width: 26,
+                              height: 26,
+                              child: CircularProgressIndicator(
+                                  strokeWidth: 2.4, color: tones.primary),
+                            ),
+                          )
+                        : releases.isEmpty
+                            ? const Center(
+                                child: BrowseHubStatus(
+                                    icon: Icons.inbox_rounded,
+                                    title: 'No releases published yet.'),
+                              )
+                            : ListView.builder(
+                                padding: const EdgeInsets.fromLTRB(16, 4, 16, 120),
+                                itemCount: releases.length,
+                                itemBuilder: (_, i) => Padding(
+                                  padding: const EdgeInsets.only(bottom: 28),
+                                  child: _ReleaseNotes(
+                                      release: releases[i],
+                                      current: _currentVersion,
+                                      tones: tones),
+                                ),
+                              ),
+              ),
+            ],
+          ),
         ),
-      );
-    }
-    if (releases.isEmpty) {
-      return _CenteredNote(
-        icon: Icons.inbox_rounded,
-        text: 'No releases published yet.',
-        theme: theme,
-      );
-    }
-
-    return ListView.separated(
-      padding: const EdgeInsets.fromLTRB(18, 8, 18, 32),
-      itemCount: releases.length,
-      separatorBuilder: (_, __) => const SizedBox(height: 18),
-      itemBuilder: (ctx, i) =>
-          _ReleaseCard(release: releases[i], current: _currentVersion, theme: theme),
+      ),
     );
   }
 }
@@ -162,12 +171,14 @@ class _Release {
   });
 }
 
-class _ReleaseCard extends StatelessWidget {
+/// One release: its facts (version, installed, preview, date) as badges, its
+/// name, then its notes, one segment per line, grouped under the release's
+/// own section headers.
+class _ReleaseNotes extends StatelessWidget {
   final _Release release;
   final String current;
-  final Color theme;
-  const _ReleaseCard(
-      {required this.release, required this.current, required this.theme});
+  final AccentTones tones;
+  const _ReleaseNotes({required this.release, required this.current, required this.tones});
 
   String _date() {
     final d = release.publishedAt;
@@ -181,157 +192,108 @@ class _ReleaseCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final isCurrent = release.tag == current;
     final lines = UpdaterService.parseReleaseNotes(release.body);
+    // Sections: a header starts one; lines before any header form an untitled one.
+    final sections = <(String?, List<String>)>[];
+    for (final line in lines) {
+      if (line.isHeader) {
+        sections.add((line.text, <String>[]));
+      } else {
+        if (sections.isEmpty) sections.add((null, <String>[]));
+        sections.last.$2.add(line.text);
+      }
+    }
+    final date = _date();
 
-    return Container(
-      decoration: BoxDecoration(
-        color: Colors.white.withOpacity(0.045),
-        borderRadius: BorderRadius.circular(18),
-        border: Border.all(
-            color: isCurrent ? theme.withOpacity(0.55) : Colors.white.withOpacity(0.06),
-            width: isCurrent ? 1.4 : 1),
-      ),
-      padding: const EdgeInsets.fromLTRB(16, 14, 16, 16),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Text('v${release.tag}',
-                  style: TextStyle(
-                      color: isCurrent ? theme : Colors.white,
-                      fontSize: 17,
-                      fontWeight: FontWeight.w900)),
-              const SizedBox(width: 8),
-              if (isCurrent) _Pill(text: 'INSTALLED', color: theme),
-              if (release.prerelease) ...[
-                const SizedBox(width: 6),
-                const _Pill(text: 'BETA', color: Color(0xFFFFB300)),
-              ],
-              const Spacer(),
-              Text(_date(),
-                  style: TextStyle(
-                      color: Colors.white.withOpacity(0.66),
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w600)),
-            ],
-          ),
-          if (release.name.isNotEmpty && release.name != release.tag) ...[
-            const SizedBox(height: 4),
-            Text(release.name,
-                style: TextStyle(
-                    color: Colors.white.withOpacity(0.78),
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w600)),
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          children: [
+            _Fact(icon: Icons.sell_outlined, text: 'v${release.tag}', tones: tones),
+            if (release.tag == current)
+              _Fact(icon: Icons.check_circle_outline_rounded, text: 'Installed', tones: tones),
+            if (release.prerelease)
+              _Fact(icon: Icons.science_outlined, text: 'Preview', tones: tones),
+            if (date.isNotEmpty)
+              _Fact(icon: Icons.event_outlined, text: date, tones: tones),
           ],
-          const SizedBox(height: 12),
-          if (lines.isEmpty)
-            Text('No notes for this release.',
-                style: TextStyle(
-                    color: Colors.white.withOpacity(0.66), fontSize: 13))
-          else
-            for (final line in lines)
-              Padding(
-                padding: EdgeInsets.only(
-                    bottom: 5, top: line.isHeader ? 8 : 0, left: line.isBullet ? 2 : 0),
-                child: line.isHeader
-                    ? Text(line.text.toUpperCase(),
-                        style: TextStyle(
-                            color: theme.withOpacity(0.85),
-                            fontSize: 11,
-                            fontWeight: FontWeight.w900,
-                            letterSpacing: 1.1))
-                    : Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          if (line.isBullet)
-                            Padding(
-                              padding: const EdgeInsets.only(top: 6, right: 8),
-                              child: Container(
-                                width: 4,
-                                height: 4,
-                                decoration: BoxDecoration(
-                                    color: theme.withOpacity(0.7),
-                                    shape: BoxShape.circle),
-                              ),
-                            ),
-                          Expanded(
-                            child: Text(line.text,
-                                style: TextStyle(
-                                    color: Colors.white.withOpacity(0.78),
-                                    fontSize: 13,
-                                    height: 1.42)),
-                          ),
-                        ],
+        ),
+        if (release.name.isNotEmpty && release.name != release.tag)
+          Padding(
+            padding: const EdgeInsets.only(top: 10),
+            child: Text(release.name,
+                style: const TextStyle(
+                    color: Colors.white, fontSize: 18, fontWeight: FontWeight.w500)),
+          ),
+        const SizedBox(height: 8),
+        if (sections.every((s) => s.$2.isEmpty))
+          Text('No notes for this release.',
+              style: TextStyle(color: Colors.white.withValues(alpha: 0.66), fontSize: 13))
+        else
+          for (final (title, items) in sections)
+            if (items.isNotEmpty) ...[
+              if (title != null) SettingsGroupLabel(title),
+              for (var i = 0; i < items.length; i++)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 2),
+                  child: DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: tones.scheme.surfaceContainerHigh,
+                      // Flow's segment shape: 16 at the group's outer corners, 4 inside.
+                      borderRadius: BorderRadius.vertical(
+                        top: Radius.circular(i == 0 ? 16 : 4),
+                        bottom: Radius.circular(i == items.length - 1 ? 16 : 4),
                       ),
-              ),
-        ],
-      ),
+                    ),
+                    child: SizedBox(
+                      width: double.infinity,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                        child: Text(items[i],
+                            style: const TextStyle(
+                                color: Colors.white, fontSize: 14, height: 1.4)),
+                      ),
+                    ),
+                  ),
+                ),
+              const SizedBox(height: 12),
+            ],
+      ],
     );
   }
 }
 
-class _Pill extends StatelessWidget {
-  final String text;
-  final Color color;
-  const _Pill({required this.text, required this.color});
-
-  @override
-  Widget build(BuildContext context) => Container(
-        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
-        decoration: BoxDecoration(
-          color: color.withOpacity(0.16),
-          borderRadius: BorderRadius.circular(6),
-          border: Border.all(color: color.withOpacity(0.5)),
-        ),
-        child: Text(text,
-            style: TextStyle(
-                color: color,
-                fontSize: 8.5,
-                fontWeight: FontWeight.w900,
-                letterSpacing: 0.8)),
-      );
-}
-
-class _CenteredNote extends StatelessWidget {
+/// A small fact about a release (Flow's ReleaseFact): icon and label on the
+/// secondary container tone.
+class _Fact extends StatelessWidget {
+  const _Fact({required this.icon, required this.text, required this.tones});
   final IconData icon;
   final String text;
-  final String? actionLabel;
-  final VoidCallback? onAction;
-  final Color theme;
-  const _CenteredNote({
-    required this.icon,
-    required this.text,
-    this.actionLabel,
-    this.onAction,
-    required this.theme,
-  });
+  final AccentTones tones;
 
   @override
-  Widget build(BuildContext context) => Center(
-        child: Padding(
-          padding: const EdgeInsets.all(32),
-          child: Column(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(icon, size: 42, color: Colors.white.withOpacity(0.22)),
-              const SizedBox(height: 14),
-              Text(text,
-                  textAlign: TextAlign.center,
-                  style: TextStyle(
-                      color: Colors.white.withOpacity(0.72), fontSize: 13.5)),
-              if (actionLabel != null) ...[
-                const SizedBox(height: 16),
-                TextButton(
-                  onPressed: onAction,
-                  child: Text(actionLabel!,
-                      style: TextStyle(
-                          color: theme, fontWeight: FontWeight.w800)),
-                ),
-              ],
-            ],
-          ),
+  Widget build(BuildContext context) {
+    final fg = tones.scheme.onSecondaryContainer;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: tones.scheme.secondaryContainer,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 16, color: fg),
+            const SizedBox(width: 6),
+            Text(text,
+                style: TextStyle(color: fg, fontSize: 14, fontWeight: FontWeight.w500)),
+          ],
         ),
-      );
+      ),
+    );
+  }
 }

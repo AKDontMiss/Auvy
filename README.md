@@ -4,11 +4,12 @@
 
 # Auvy
 
-### Music, podcasts and radio for Android and iPhone
+### Music, podcasts, radio and audiobooks for Android, iPhone, Windows and Mac
 
-**~115k lines of Dart** across 221 files &middot; **19 Kotlin** files on media3/ExoPlayer
-&middot; **13 Swift** files on AVFoundation &middot; a **4k-line Cloudflare Worker** in front
-of the third-party APIs &middot; **1,430+ tests** in 141 files
+**~137k lines of Dart** across 267 files &middot; **28 Kotlin** files on media3/ExoPlayer
+&middot; **14 Swift** files on AVFoundation, **7** more for the Mac &middot; **19 C++** files in the Windows runner
+&middot; a **4.4k-line Cloudflare Worker** in front of the third-party APIs
+&middot; **1,770 tests** in 185 files
 
 <br/>
 
@@ -37,11 +38,11 @@ of the third-party APIs &middot; **1,430+ tests** in 141 files
 ---
 
 Auvy plays music from YouTube Music's catalogue, plus podcasts, live radio and
-public-domain audiobooks. Your library stays on your phone. Cloud backup is
+public-domain audiobooks. Your library stays on your device. Cloud backup is
 optional, and encrypted on the device before it is uploaded, so the store holds
 ciphertext and never the key.
 
-Android and iPhone. No ads, no tracking.
+Android, iPhone, Windows and Mac. No ads, no tracking.
 
 ---
 
@@ -68,7 +69,7 @@ Three problems drove almost every hard decision here, and they are the three I
 expect to meet again closer to the metal.
 
 **A boundary between two languages, which is where the interesting bugs live.**
-Dart drives 19 Kotlin files (and 13 Swift files on iPhone) over platform
+Dart drives 23 Kotlin files (and 13 Swift files on iPhone) over platform
 channels, including a data-source layer written against media3/ExoPlayer that
 re-resolves a track's stream URL mid-playback without the player noticing. Every bug that took days
 sat on that seam. The subtlest: shared preferences are cached in memory per
@@ -96,10 +97,10 @@ softer contract than firmware gets but the same instinct: measure, don't guess.
 
 ```mermaid
 flowchart LR
-    subgraph phone["On the phone"]
+    subgraph phone["On the device"]
         ui["Flutter UI<br/>Riverpod state"]
         logic["Player logic<br/>queue · adaptive bitrate<br/>failure recovery"]
-        native["Kotlin · media3/ExoPlayer<br/>Swift · AVFoundation"]
+        native["Kotlin · media3/ExoPlayer<br/>Swift · AVFoundation<br/>Windows & Mac · libmpv"]
         bg["App closed<br/>recognition · What's New"]
         disk[("Local storage<br/>prefs · song cache · downloads")]
     end
@@ -108,7 +109,7 @@ flowchart LR
     worker["Cloudflare Worker<br/>holds every API key"]
     meta["Metadata APIs<br/>lyrics · radio · podcast feeds<br/>audiobooks · Last.fm"]
     fire[("Firestore<br/>encrypted backup")]
-    other["Your other phone"]
+    other["Your other devices"]
     direct["Called directly<br/>iTunes · Shazam · ListenBrainz"]
 
     ui --> logic
@@ -135,10 +136,10 @@ flowchart LR
     style phone fill:none,stroke:#8b949e,stroke-dasharray:5 4
 ```
 
-Blue is Dart, purple is native (Kotlin on Android, Swift on iPhone), green is
-storage, grey is outside the phone. The closed-app box is native too where it
-has to be: iOS and Android each run the What's New check from their own
-background scheduler.
+Blue is Dart, purple is native (Kotlin on Android, Swift on iPhone, libmpv on
+Windows and the Mac), green is storage, grey is outside the device. The closed-app box is
+native too where it has to be: iOS and Android each run the What's New check
+from their own background scheduler.
 
 Following one song through it, from the tap to the speaker:
 
@@ -148,10 +149,11 @@ Following one song through it, from the tap to the speaker:
 2. If the track is already cached, downloaded, or was fetched a moment ago,
    it plays from disk and nothing goes over the network.
 3. Otherwise the native player fetches the whole track from YouTube's CDN to a
-   file, in bounded byte ranges, and then plays the file. Both platforms work
+   file, in bounded byte ranges, and then plays the file. Every platform works
    this way: on iPhone because AVFoundation misreads YouTube's audio when it
-   arrives as a stream, and on Android so the song's real waveform can be drawn
-   from the file. If the URL expires partway through, the native side asks Dart for
+   arrives as a stream, on Android so the song's real waveform can be drawn
+   from the file, and on the computers because it is the same pipeline, ported
+   to Dart. If the URL expires partway through, the native side asks Dart for
    a fresh one and carries on from the same byte. The next track is fetched
    the same way in the current one's last 25 seconds, so the change starts
    from disk.
@@ -234,6 +236,28 @@ it back, because the rules are now explicit: a phone with none of the library
 never backs up before it has restored, a phone that has the library refuses a
 backup with none of it, and a wipe takes the sync records with it.
 
+**Computers without a third native layer.** The phones answer the app's
+platform channels in Kotlin and Swift. Computers have no such layer, so on
+Windows and the Mac a custom binding catches those same channels before they
+reach the engine and answers them in Dart, with the same method names and
+arguments: the player on libmpv, the range fetcher, storage, the window. The
+rest of the app talks to them exactly as it talks to the phones, with no
+computer branches to do it. What did need native code is what only that system
+can do: on Windows, the sign-in window on WebView2 and Windows' own media panel
+and media keys, in C++; on the Mac, a handful of small Swift files for the
+sign-in window and notifications. The computer layout is a separate shell
+(sidebar, queue panel, track tables, right-click menus) over the same pages and
+state, so a fix to a page reaches every platform at once. The Mac came last and
+took days rather than weeks, which is the best argument for that design I have.
+
+**The look is Flow's.** The interface on the phones and the computer follows
+[Flow](https://github.com/Flow-Tube/Flow) by A-EDev: its pages, menus and
+sheets, the player with its pull-up queue, the floating mini player and the
+motion between screens. Flow is Kotlin and Compose and Auvy is Flutter, so no
+code came across; its timings, springs and sizes were read from its source and
+rebuilt here. Matching that motion on Flutter's renderer meant measuring every
+transition frame by frame and drawing moving pages from cached pictures.
+
 **Some signal processing.** Song recognition builds an audio fingerprint the way
 Shazam's does: FFT the microphone input, pick spectral peaks, hash them into
 time-invariant pairs. That part is a derived work of SongRec by way of Metrolist,
@@ -262,7 +286,7 @@ setting that had silently stopped syncing for weeks, a stream format refused
 because two code paths asked for it differently. None of them produced a crash
 or anything a user could have described.
 
-**Testing what a type cannot express.** There are over 1,400 tests. Some assert on the
+**Testing what a type cannot express.** There are about 1,770 tests. Some assert on the
 source text itself, because several rules here are conventions the compiler
 cannot check. A preference filed under the wrong type is silently skipped at
 backup time, so a test derives the correct grouping instead of trusting me to
@@ -293,7 +317,7 @@ instruction was wrong.
 | | |
 |---|---|
 | Music | YouTube Music's catalogue: songs, albums, artists, playlists |
-| Podcasts | Your shows and their new episodes, continue listening, charts and categories, resume positions, show notes |
+| Podcasts | Your shows and their new episodes, continue listening, charts and categories, resume positions, show notes. The player has back 10 s, forward 30 s and speed |
 | Radio | Thousands of live internet stations: popular in your country, trending, by genre or country, or by name |
 | Audiobooks | The whole LibriVox catalogue (about 21,600 free books): sort, language and genre, saved books, continue listening, chapter progress |
 
@@ -303,9 +327,9 @@ instruction was wrong.
 |---|---|
 | Gapless | The next song is on the phone before it's needed, so it starts with no gap |
 | Fade in and out | Songs fade in as they start and out when you stop |
-| Skip silence | Trims dead air |
+| Skip silence | Trims dead air (Android) |
 | Normalise loudness | Evens out a mixed queue |
-| Equaliser | Five bands on both phones, plus pitch and tempo (Android) |
+| Equaliser | Five bands on every platform, plus key shift (Android and Windows) |
 | Sleep timer | At a set time, or end of track |
 | Background | Keeps playing through Doze and screen-off |
 | Resume | Same track and position after a restart, or where your other phone left off |
@@ -328,7 +352,8 @@ instruction was wrong.
 
 | | |
 |---|---|
-| Home feed | Built from what you actually play |
+| Home feed | Built from what you actually play, starting from the artists you pick when you sign up |
+| Autoplay | When the queue ends, a station from the song you chose: songs close to it, about a third from artists new to you, never one artist twice in a row. It keeps returning to your song instead of drifting off with its own picks |
 | Weekly Discovery | A new playlist every Monday of songs you haven't saved, sized to how much and how widely you listen |
 | What's New | New releases from artists you follow and new episodes of your podcasts, with optional notifications |
 | Moods and genres | Picks for this time of day and the genres you play, then browse by feel |
@@ -351,7 +376,7 @@ instruction was wrong.
 | | |
 |---|---|
 | Song recognition | Identify what's playing around you, or in another app (Android) |
-| Listen Together | Listen in sync with friends in a shared room |
+| Listen Together | Listen in sync with friends in a shared room, until the host ends it |
 | Alarm | Wake to a song, not a ringtone (Android; iPhone on iOS 26 or newer) |
 | Scrobbling | Last.fm, ListenBrainz |
 | SideStore refresh | iPhone: SideStore refreshes Auvy by itself through a Shortcuts automation that Auvy walks you through, with a reminder if a renewal is missed |
@@ -363,6 +388,15 @@ instruction was wrong.
 | Your year in music | Wrapped-style summary, made on device |
 | Data usage | What the app spent, broken down |
 | Diagnostic log | Record what the app did and export it as a redacted text file. Off by default |
+
+### On a computer
+
+| | |
+|---|---|
+| Windows and Mac | Flow's wide layout: a sidebar with your pinned playlists, pages that rearrange to the window's width, an Up next pane beside the page, a player with the cover beside its controls and Up next or Lyrics beside it, track tables with album and artist links, and right-click menus |
+| Media keys | Auvy shows in Windows' media panel and the Mac's Now Playing, with the cover and controls, and the keyboard's media keys work. Shortcuts for play, skip, seek, volume and like; Esc closes what is open, as Back does on a phone |
+| Keeps playing | Closing the window doesn't stop the music: on Windows Auvy stays in the notification area, on the Mac the Dock icon brings it back |
+| Same account | Sign in as on the phone; the library, history and settings follow through the encrypted backup |
 
 ### Looks
 
@@ -406,15 +440,49 @@ https://github.com/AKDontMiss/Auvy/releases/latest/download/source.json
 Step-by-step instructions, including the one-time SideStore setup, are in
 [INSTALL.md](docs/INSTALL.md). Needs iOS 15 or newer.
 
+### Windows
+
+Download `Auvy-Setup-<version>.exe` from [Releases](../../releases) and run it.
+It installs for your user account only, with no administrator prompt.
+
+- Needs 64-bit Windows 10 or 11.
+- The installer isn't code-signed yet, so Windows SmartScreen may show
+  **"Windows protected your PC"**. Click **More info → Run anyway**. Like Play
+  Protect's prompt, that is about novelty, not a detection.
+- Signing in uses Microsoft Edge WebView2, which Windows 11 includes. On a
+  Windows 10 PC without it, the installer offers Microsoft's download page.
+- To update, run the newer setup over the installed copy; your library stays.
+  Details, and where Auvy keeps its data, are in
+  [INSTALL.md](docs/INSTALL.md#windows).
+
+### Mac
+
+Download `Auvy-<version>-mac.dmg` from [Releases](../../releases), open it and
+drag Auvy into Applications.
+
+- Needs macOS 12 or newer, on Apple silicon or Intel.
+- Auvy isn't notarized by Apple (that takes a paid developer account), so the
+  first time macOS says it can't check it. Go to **System Settings → Privacy &
+  Security** and click **Open Anyway**. You do this once per version.
+- Auvy tells you when there's a new version and opens the download; drag the
+  new one over the old. Your library and sign-in stay. Details are in
+  [INSTALL.md](docs/INSTALL.md#mac).
+
 ---
 
 ## Known limits
 
-- Built for phones; there's no tablet layout.
+- Phones, Windows PCs and Macs. There's no tablet layout and no Linux app.
 - On iPhone a few Android features aren't available (pitch, skip silence,
   recognising another app's audio), and the wake-up alarm needs iOS 26. Siri,
   Shortcuts and the widgets need iOS 17 (the SideStore refresh action, iOS 16).
   See [ios/README.md](ios/README.md).
+- On a computer, song recognition, the wake-up alarm, widgets and skip silence
+  aren't available, and the Mac has no key shift (pitch). The equaliser works
+  on both.
+- Windows doesn't check for updates yet: install the newer setup from Releases.
+  The Mac tells you about a new version and opens its download, but you drag it
+  into Applications yourself.
 - You need a signed-in Google account for the catalogue to work properly.
 - Two phones on one account share their library, history and settings through
   the encrypted backup, so changes reach the other phone when it next syncs
@@ -426,8 +494,8 @@ Step-by-step instructions, including the one-time SideStore setup, are in
 
 ## Privacy
 
-Your library lives on your phone. Cloud backup is off unless you turn it on, and
-it's encrypted on the phone before upload, so the store holds only ciphertext.
+Your library lives on your device. Cloud backup is off unless you turn it on, and
+it's encrypted on the device before upload, so the store holds only ciphertext.
 It isn't end-to-end: Auvy's own service issues the key. Listen Together shares
 your name and what's playing with the people in the session while it lasts.
 Everything that leaves the phone, and how to have your data erased, is listed in
@@ -443,8 +511,10 @@ strips anything token-shaped, and never leaves the device unless you export it.
 
 ```sh
 flutter pub get
-./tool/build_release.ps1          # Android APK
+./tool/build_android.sh           # Android APK
 ./tool/build_ios.sh release       # iPhone (see ios/README.md)
+./tool/build_windows.ps1          # Windows (see docs/DEVELOPING.md)
+./tool/build_macos.sh release     # Mac (see docs/DEVELOPING.md)
 ```
 
 This is the app's source release: everything needed to build, run and change
@@ -467,6 +537,7 @@ Auvy leans on a lot of other people's work.
 
 | | |
 |---|---|
+| [Flow](https://github.com/Flow-Tube/Flow) by A-EDev | The layout and look of the whole app, phone and computer: pages, menus and sheets, the player and its queue, the mini player, and the motion between them (timings and springs read from Flow's source). Autoplay's station follows Flow's radio planner too |
 | [Metrolist](https://github.com/MetrolistGroup/Metrolist) | The biggest influence by far. Approaches all through the YouTube Music client, the Shazam signature port, and the backup format Auvy can import |
 | [InnerTube](https://github.com/zerodytrash/YouTube-Internal-Clients) | YouTube's internal API. How the catalogue and streams are fetched |
 | [SongRec](https://github.com/marin-m/SongRec) | The fingerprinting behind song recognition. Auvy's version is a derived work |
@@ -477,6 +548,9 @@ Auvy leans on a lot of other people's work.
 | [LRCLIB](https://lrclib.net) and others | Synced lyrics |
 | Last.fm, Deezer | Artist tags, metadata, portraits |
 | iTunes Search API | Release dates for What's New, podcast search |
+| [mpv](https://mpv.io), [FFmpeg](https://ffmpeg.org) and [media_kit](https://github.com/media-kit/media-kit) | The audio engine on Windows and the Mac |
+| [audio_service](https://github.com/ryanheise/audio_service) by Ryan Heise | Background playback, the lock screen and media controls on every platform (vendored with a small patch) |
+| [metadata_god](https://github.com/KRTirtho/metadata_god) | Writing tags and covers into downloaded files |
 
 [NOTICE.md](docs/NOTICE.md) has the file-by-file detail of what's derived from where.
 That's also why Auvy is GPL-3.0.

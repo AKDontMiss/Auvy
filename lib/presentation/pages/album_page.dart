@@ -1,6 +1,14 @@
 import 'package:auvy/services/listening_policy.dart';
+import 'package:auvy/presentation/widgets/flow_menu.dart';
+import 'package:auvy/presentation/widgets/collection_menu_rows.dart';
+import 'package:auvy/presentation/desktop/desktop_wide.dart';
+import 'package:auvy/presentation/widgets/flow_motion.dart';
 import 'package:auvy/providers/view_count_provider.dart';
 import 'package:flutter/material.dart';
+import 'package:auvy/logic/song_details_completion.dart';
+import 'package:auvy/presentation/theme/accent_tones.dart';
+import 'package:auvy/presentation/widgets/flow_row_surface.dart';
+import 'package:auvy/presentation/widgets/header_metrics.dart';
 import 'package:auvy/services/search_service.dart';
 import 'package:auvy/presentation/widgets/add_to_playlist_sheet.dart';
 import 'package:auvy/presentation/widgets/dynamic_background.dart';
@@ -36,6 +44,9 @@ import 'package:auvy/providers/download_provider.dart';
 import 'package:auvy/presentation/widgets/fullscreen_artwork.dart';
 import 'package:auvy/presentation/widgets/page_skeletons.dart';
 import 'package:auvy/providers/density_provider.dart';
+import 'package:auvy/presentation/desktop/desktop_hover.dart';
+import 'package:auvy/presentation/desktop/desktop_shell.dart';
+import 'package:auvy/presentation/desktop/desktop_tokens.dart';
 
 /// Identifies which album to load. Carries the title and artist so the album
 /// can be resolved by name when the id isn't a real browse id, and an
@@ -190,7 +201,7 @@ final albumOtherVersionsProvider =
   }
 });
 
-class AlbumPage extends ConsumerStatefulWidget {
+class AlbumPage extends ConsumerStatefulWidget with DesktopWidePage {
   final Album album;
   final String artistName;
   // When this "album" is actually a single (no real album browse id, so the
@@ -344,27 +355,105 @@ class _AlbumPageState extends ConsumerState<AlbumPage> {
   /// Quiet circular secondary action — the page's counterpart to the Play pill.
   /// When [disabled] the tap is suppressed and the chip dims, so an already-
   /// completed action (e.g. an album that's fully downloaded) reads as inert.
+  /// One action under the header. The computer draws it in a circle; a phone
+  /// draws a plain glyph, or with [label] a wide pill (Shuffle, beside Play),
+  /// after Flow's album page.
   Widget _circleAction({
     required IconData icon,
     Color? color,
     required VoidCallback onTap,
     bool disabled = false,
+    String? label,
   }) {
+    final tint = color ?? Colors.white.withOpacity(0.85);
+    final Widget face;
+    if (label != null) {
+      face = Container(
+        height: 52,
+        decoration: const BoxDecoration(
+          color: AuvyTokens.raised,
+          borderRadius:
+              BorderRadius.horizontal(left: Radius.circular(8), right: Radius.circular(26)),
+        ),
+        child: Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Icon(icon, color: tint, size: 22),
+            const SizedBox(width: 8),
+            Text(label,
+                style: TextStyle(
+                    color: tint, fontWeight: FontWeight.w600, fontSize: AuvyTokens.fontMd)),
+          ],
+        ),
+      );
+    } else {
+      // Flow's tonal button in the accent's tones, filled with the primary
+      // tone while on (liked, downloaded).
+      final tones = AccentTones.of(ref.read(themeProvider));
+      final on = color != null && color.toARGB32() != Colors.white.withOpacity(0.85).toARGB32();
+      face = Container(
+        width: 52,
+        height: 52,
+        decoration: BoxDecoration(
+          color: on ? tones.primary : tones.secondaryContainer,
+          shape: BoxShape.circle,
+        ),
+        child: Icon(icon, color: on ? tones.onPrimary : tones.onSecondaryContainer, size: 24),
+      );
+    }
+    final gesture = GestureDetector(
+      onTap: disabled ? null : onTap,
+      behavior: HitTestBehavior.opaque,
+      child: face,
+    );
     return Opacity(
       opacity: disabled ? 0.45 : 1.0,
-      child: GestureDetector(
-        onTap: disabled ? null : onTap,
-        child: Container(
-          width: 46,
-          height: 46,
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            color: Colors.white.withOpacity(0.07),
-            border: Border.all(color: Colors.white.withOpacity(0.08)),
+      child: disabled
+          ? gesture
+          : StreamexTiltCard(
+              borderRadius: label != null
+                  ? const BorderRadius.horizontal(
+                      left: Radius.circular(8), right: Radius.circular(26))
+                  : BorderRadius.circular(26),
+              maxTiltDeg: label != null ? 5 : 6,
+              hoverScale: label != null ? 1.025 : 1.06,
+              restBorderAlpha: 0.0,
+              hoverBorderAlpha: 0.24,
+              showRestShadow: false,
+              child: gesture,
+            ),
+    );
+  }
+
+  /// Lays out the action row's [items] (Play, a gap, Shuffle, then the
+  /// rest): Play and Shuffle as a joined pair, the other actions on a row
+  /// beneath, centred under the pair on a computer (see
+  /// [DesktopShell.capActions]).
+  Widget _layoutActions(List<Widget> items) =>
+      DesktopShell.capActions(context, _layoutActionsRow(items));
+
+  Widget _layoutActionsRow(List<Widget> items) {
+    final rest = [
+      for (final w in items.skip(3))
+        if (w is! SizedBox) w,
+    ];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(children: [items[0], const SizedBox(width: 4), Expanded(child: items[2])]),
+        if (rest.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          Row(
+            mainAxisAlignment: DesktopShell.computer(context)
+                ? MainAxisAlignment.center
+                : MainAxisAlignment.start,
+            children: [
+              for (final (i, w) in rest.indexed)
+                Padding(padding: EdgeInsets.only(left: i == 0 ? 0 : 8), child: w),
+            ],
           ),
-          child: Icon(icon, color: color ?? Colors.white.withOpacity(0.85), size: 20),
-        ),
-      ),
+        ],
+      ],
     );
   }
 
@@ -486,30 +575,125 @@ class _AlbumPageState extends ConsumerState<AlbumPage> {
     // updates the moment the last track finishes.
     final _dlTracks = _effective(resolvedTracks ?? []);
 
+    // A larger cover and title in the computer layout, as Sonara's and Cider's
+    // album pages have.
+    // On a phone the cover is centred above the words, after Flow's album
+    // page; the computer keeps the cover beside them.
+    final double coverSize = 224;
+    // A phone's header is sized to its words (type, title, artist, facts),
+    // measured, so a short title leaves no empty band above the cover.
+    final double textWidth = MediaQuery.sizeOf(context).width - 40;
+    // Under the status bar (the bar adds that itself): the toolbar row,
+    // the cover, the words, the bottom padding.
+    final double phoneHeader = 56 + // the toolbar row the SafeArea padding sits under
+        coverSize +
+        16 +
+        measuredTextHeight(context, 'Album', AuvyTokens.sectionLabel, width: textWidth) +
+        6 +
+        measuredTextHeight(
+            context,
+            resolvedTitle,
+            const TextStyle(fontSize: AuvyTokens.font3xl, fontWeight: FontWeight.w600, height: 1.15),
+            width: textWidth,
+            maxLines: 2) +
+        8 +
+        measuredTextHeight(context, widget.artistName,
+            const TextStyle(fontSize: AuvyTokens.fontMd, fontWeight: FontWeight.w600),
+            width: textWidth) +
+        4 +
+        // As _AlbumMetaLine draws it (up to 2 lines once exact date resolves).
+        measuredTextHeight(context, '17 September 2019 · 14 songs · 50 min',
+            const TextStyle(fontSize: AuvyTokens.fontXs, height: 1.35),
+            width: textWidth, maxLines: 2) +
+        8 +
+        // Slack for font metrics, as the playlist header has: measured lines
+        // and drawn ones differ by a few pixels with the platform's font (the
+        // Mac's came out 5 short), and the last line was clipped.
+        16;
+
     return DynamicBackground(child: Scaffold(
       backgroundColor: Colors.transparent, 
       body: Stack(
         children: [
-            CustomScrollView(
-              slivers: [
+            // The header and Play row, then the tracks, scrolled as one.
+            Builder(builder: (context) {
+              final headerSlivers = <Widget>[
                 // Header: artwork on the left beside the metadata column, with a small-caps
                 // type label (ALBUM / SINGLE / PODCAST).
                 SliverAppBar(
-                  backgroundColor: Colors.transparent,
+                  // The page's own colour: the rows scrolling under the pinned bar
+                  // never show through it.
+                  backgroundColor: FlowMotion.background(ref),
+                  surfaceTintColor: Colors.transparent,
+                  scrolledUnderElevation: 0,
                   pinned: true,
-                  expandedHeight: 316,
+                  // In the computer layout, tall enough for the larger cover, the
+                  // toolbar above it and the header's padding, and no taller.
+                  expandedHeight: phoneHeader,
+                  title: LayoutBuilder(
+                    builder: (context, _) {
+                      final settings = context.dependOnInheritedWidgetOfExactType<FlexibleSpaceBarSettings>();
+                      final collapsed = settings != null &&
+                          settings.currentExtent <= settings.minExtent + 24;
+                      return AnimatedOpacity(
+                        duration: const Duration(milliseconds: 180),
+                        opacity: collapsed ? 1.0 : 0.0,
+                        child: Text(
+                          resolvedTitle,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 18,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      );
+                    },
+                  ),
                   leading: IconButton(
                     tooltip: 'Back',
                     icon: const Icon(Icons.arrow_back_ios_new_rounded, color: Colors.white, size: 20),
                     onPressed: () => Navigator.of(context).pop(),
                   ),
                   actions: [
-                    // (Removed the album "details" info button — it duplicated
-                    // what the page already shows and wasn't useful.)
                     IconButton(
                       tooltip: 'Share album',
-                      icon: const Icon(Icons.ios_share_rounded, color: Colors.white, size: 21),
+                      icon: const Icon(Icons.ios_share_rounded, color: Colors.white, size: 20),
                       onPressed: () => _shareAlbum(context, resolvedTitle),
+                    ),
+                    // The album's menu: a radio from it, all its songs to a
+                    // playlist, its link.
+                    IconButton(
+                      tooltip: 'More',
+                      icon: const Icon(Icons.more_vert_rounded, color: Colors.white, size: 22),
+                      onPressed: () {
+                        final tracks = _effective(tracksAsync.value ?? []);
+                        showFlowMenu<void>(context, builder: (sheet) => Column(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                FlowMenuHeader(
+                                  title: resolvedTitle,
+                                  subtitle: widget.artistName,
+                                  artwork: AuvyImage(
+                                      path: widget.album.image, width: 56, height: 56, fit: BoxFit.cover),
+                                ),
+                                collectionPlayGroup(context, ref,
+                                    songs: tracks,
+                                    source: 'Album',
+                                    name: resolvedTitle,
+                                    close: () => Navigator.pop(sheet),
+                                    artistName: widget.artistName,
+                                    link: () {
+                                      final id = widget.album.id.replaceFirst('album_', '');
+                                      return RegExp(r'^(OLAK5uy|MPREb)[A-Za-z0-9_-]+$').hasMatch(id)
+                                          ? 'https://music.youtube.com/browse/$id'
+                                          : null;
+                                    }()),
+                              ],
+                            ));
+                      },
                     ),
                   ],
                 flexibleSpace: FlexibleSpaceBar(
@@ -518,21 +702,24 @@ class _AlbumPageState extends ConsumerState<AlbumPage> {
                       gradient: LinearGradient(
                         begin: Alignment.topCenter,
                         end: Alignment.bottomCenter,
-                        colors: [themeColor.withOpacity(0.28), Colors.transparent],
+                        colors: [themeColor.withValues(alpha: AuvyTokens.headerWash), Colors.transparent],
                       ),
                     ),
                     child: SafeArea(
+                      bottom: false,
                       child: Padding(
-                        padding: const EdgeInsets.fromLTRB(20, 56, 20, 18),
+                        padding: EdgeInsets.fromLTRB(20, 56, 20, 8),
                         child: Column(
                           mainAxisAlignment: MainAxisAlignment.end,
                           children: [
-                            Row(
-                              crossAxisAlignment: CrossAxisAlignment.end,
+                            Flex(
+                              direction: Axis.vertical,
+                              crossAxisAlignment:
+                                  CrossAxisAlignment.center,
                               children: [
                                 Container(
-                                  width: 148,
-                                  height: 148,
+                                  width: coverSize,
+                                  height: coverSize,
                                   decoration: BoxDecoration(
                                     borderRadius: BorderRadius.circular(20),
                                     border: Border.all(color: Colors.white.withOpacity(0.08)),
@@ -560,46 +747,45 @@ class _AlbumPageState extends ConsumerState<AlbumPage> {
                                           ListeningPolicy.roundArtwork(20)),
                                       child: AuvyImage(
                                           path: widget.album.image,
-                                          width: 148,
-                                          height: 148,
+                                          width: coverSize,
+                                          height: coverSize,
                                           fit: BoxFit.cover),
                                     ),
                                   ),
                                 ),
-                                const SizedBox(width: 18),
-                                Expanded(
+                                SizedBox(width: 0, height: 16),
+                                // A plain child, not a Flexible: the header's column gives
+                                // this Flex no height bound, where a flex child asserts
+                                // in a debug build (a release build lays it out as this).
+                                SizedBox(
                                   child: MaybeShimmer(
                                     active: titleIsGuess || tracksAsync.isLoading,
                                     child: Column(
-                                    crossAxisAlignment: CrossAxisAlignment.start,
+                                    crossAxisAlignment: CrossAxisAlignment.center,
                                     mainAxisSize: MainAxisSize.min,
                                     children: [
                                       // While the title is unconfirmed, show shimmer bars instead of a guessed
                                       // title and type (see [resolvedTitle]).
                                       if (titleIsGuess) ...const [
                                         ShimmerBox(width: 58, height: 9, radius: 4),
-                                        SizedBox(height: 9),
+                                        SizedBox(height: 8),
                                         ShimmerBox(width: 210, height: 19, radius: 6),
-                                        SizedBox(height: 7),
+                                        SizedBox(height: 8),
                                         ShimmerBox(width: 130, height: 19, radius: 6),
                                       ] else ...[
-                                      Text(
-                                        widget.album.recordType.toUpperCase(),
-                                        style: TextStyle(
-                                            color: Colors.white.withOpacity(0.66),
-                                            fontSize: 10,
-                                            fontWeight: FontWeight.w800,
-                                            letterSpacing: 2.4),
-                                      ),
+                                      Text(widget.album.typeLabel,
+                                          style: AuvyTokens.sectionLabel
+                                              .copyWith(color: AuvyTokens.textSecondary)),
                                       const SizedBox(height: 6),
                                       Text(
                                         resolvedTitle,
                                         style: const TextStyle(
-                                            color: Colors.white,
-                                            fontSize: 21,
-                                            fontWeight: FontWeight.w800,
-                                            height: 1.15),
-                                        maxLines: 3,
+                                                color: Colors.white,
+                                                fontSize: AuvyTokens.font3xl,
+                                                fontWeight: FontWeight.w600,
+                                                height: 1.15),
+                                        textAlign: TextAlign.center,
+                                        maxLines: 2,
                                         overflow: TextOverflow.ellipsis,
                                       ),
                                       ],
@@ -612,7 +798,7 @@ class _AlbumPageState extends ConsumerState<AlbumPage> {
                                             Flexible(
                                               child: Text(
                                                 widget.artistName,
-                                                style: TextStyle(color: themeColor, fontSize: 13.5, fontWeight: FontWeight.w700),
+                                                style: TextStyle(color: themeColor, fontSize: AuvyTokens.fontMd, fontWeight: FontWeight.w600),
                                                 maxLines: 1,
                                                 overflow: TextOverflow.ellipsis,
                                               ),
@@ -621,7 +807,7 @@ class _AlbumPageState extends ConsumerState<AlbumPage> {
                                           ],
                                         ),
                                       ),
-                                      const SizedBox(height: 5),
+                                      const SizedBox(height: 4),
                                       tracksAsync.when(
                                         data: (tracks) {
                                           final eff = _effective(tracks);
@@ -643,7 +829,7 @@ class _AlbumPageState extends ConsumerState<AlbumPage> {
                                           );
                                         },
                                         error: (err, stack) => Text("Couldn't load tracks",
-                                            style: TextStyle(color: Colors.white.withOpacity(0.66), fontSize: 11.5)),
+                                            style: TextStyle(color: Colors.white.withOpacity(0.66), fontSize: AuvyTokens.fontXs)),
                                         loading: () => const ShimmerBox(
                                             width: 132, height: 11, radius: 4),
                                       ),
@@ -665,45 +851,57 @@ class _AlbumPageState extends ConsumerState<AlbumPage> {
               SliverToBoxAdapter(
                 child: Padding(
                   padding: const EdgeInsets.fromLTRB(20, 14, 20, 4),
-                  child: Row(
-                    children: [
+                  child: _layoutActions(
+                    [
                       Expanded(
-                        child: GestureDetector(
-                          onTap: () {
-                            final tracks = _effective(tracksAsync.value ?? []);
-                            if (tracks.isNotEmpty) {
-                              HapticService.medium();
-                              _recordPlayFromAlbum(tracks.first);
-                              // Play the whole album as the queue, with the album as the playback context,
-                              // so it plays straight through and only adds recommendations after it ends.
-                              // This button is the only thing on the page that replaces the queue; tapping
-                              // a row plays just that track.
-                              ref.read(playerProvider.notifier).playSong(
-                                tracks.first,
-                                newQueue: tracks,
-                                source: "Album",
-                                locationName: resolvedTitle,
-                                contextId: widget.album.id.isNotEmpty
-                                    ? widget.album.id
-                                    : resolvedTitle,
-                                contextType: 'album',
-                                contextTitle: resolvedTitle,
-                              );
-                            }
-                          },
-                          child: Container(
-                            height: 46,
-                            alignment: Alignment.center,
-                            decoration: BoxDecoration(color: themeColor, borderRadius: BorderRadius.circular(23)),
-                            child: const Row(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                Icon(Icons.play_arrow_rounded, color: AppColors.matteBlack, size: 22),
-                                SizedBox(width: 6),
-                                Text("Play",
-                                    style: TextStyle(
-                                        color: AppColors.matteBlack, fontWeight: FontWeight.w800, fontSize: 14)),
-                              ],
+                        child: StreamexTiltCard(
+                          borderRadius: const BorderRadius.horizontal(
+                              left: Radius.circular(26), right: Radius.circular(8)),
+                          maxTiltDeg: 5,
+                          hoverScale: 1.025,
+                          restBorderAlpha: 0.0,
+                          hoverBorderAlpha: 0.24,
+                          showRestShadow: false,
+                          child: GestureDetector(
+                            onTap: () {
+                              final tracks = _effective(tracksAsync.value ?? []);
+                              if (tracks.isNotEmpty) {
+                                HapticService.medium();
+                                _recordPlayFromAlbum(tracks.first);
+                                // Play the whole album as the queue, with the album as the playback context,
+                                // so it plays straight through and only adds recommendations after it ends.
+                                // This button is the only thing on the page that replaces the queue; tapping
+                                // a row plays just that track.
+                                ref.read(playerProvider.notifier).playSong(
+                                  tracks.first,
+                                  newQueue: tracks,
+                                  source: "Album",
+                                  locationName: resolvedTitle,
+                                  contextId: widget.album.id.isNotEmpty
+                                      ? widget.album.id
+                                      : resolvedTitle,
+                                  contextType: 'album',
+                                  contextTitle: resolvedTitle,
+                                );
+                              }
+                            },
+                            child: Container(
+                              height: 52,
+                              alignment: Alignment.center,
+                              decoration: BoxDecoration(
+                                  color: themeColor,
+                                  borderRadius: const BorderRadius.horizontal(
+                                          left: Radius.circular(26), right: Radius.circular(8))),
+                              child: const Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(Icons.play_arrow_rounded, color: AppColors.matteBlack, size: 22),
+                                  SizedBox(width: 6),
+                                  Text("Play",
+                                      style: TextStyle(
+                                          color: AppColors.matteBlack, fontWeight: FontWeight.w600, fontSize: AuvyTokens.fontMd)),
+                                ],
+                              ),
                             ),
                           ),
                         ),
@@ -711,6 +909,7 @@ class _AlbumPageState extends ConsumerState<AlbumPage> {
                       const SizedBox(width: 10),
                       _circleAction(
                         icon: Icons.shuffle_rounded,
+                        label: 'Shuffle',
                         onTap: () {
                           final tracks = _effective(tracksAsync.value ?? []);
                           if (tracks.isNotEmpty) {
@@ -795,6 +994,7 @@ class _AlbumPageState extends ConsumerState<AlbumPage> {
                           // playSong of the first track was a copy-paste from
                           // the Play button).
                           final tracks = _effective(tracksAsync.value ?? []);
+                          if (tracks.isEmpty) return;
                           final widgetRef = ref;
                           if (!mounted) return;
 
@@ -853,6 +1053,10 @@ class _AlbumPageState extends ConsumerState<AlbumPage> {
                 ),
               ),
 
+              ];
+              final bodySlivers = <Widget>[
+              // The column titles over the table rows (computer layout only).
+
               tracksAsync.when(
                 data: (rawTracks) {
                   final tracks = _effective(rawTracks);
@@ -879,6 +1083,8 @@ class _AlbumPageState extends ConsumerState<AlbumPage> {
                       albumId: song.albumId.isNotEmpty ? song.albumId : widget.album.id,
                       isExplicit: song.isExplicit,
                       viewCount: song.viewCount,
+                      duration: song.duration,
+                      releaseDate: song.releaseDate,
                     );
                   }).toList();
                   return SliverList(
@@ -894,6 +1100,7 @@ class _AlbumPageState extends ConsumerState<AlbumPage> {
                       return _SwipeableAlbumTrackTile(
                           index: index,
                           song: fullSong,
+                          duration: tracks[index].duration,
                           // Tapping a row plays only that track; the queue then fills the normal way.
                           // The Play button is what queues the whole album.
                           //
@@ -936,7 +1143,7 @@ class _AlbumPageState extends ConsumerState<AlbumPage> {
                         const Icon(Icons.cloud_off_rounded, color: Colors.white24, size: 42),
                         const SizedBox(height: 14),
                         const Text("Couldn't load this album",
-                            style: TextStyle(color: Colors.white70, fontSize: 15, fontWeight: FontWeight.w700)),
+                            style: TextStyle(color: Colors.white70, fontSize: AuvyTokens.fontLg, fontWeight: FontWeight.w600)),
                         const SizedBox(height: 16),
                         OutlinedButton(
                           onPressed: () => ref.invalidate(albumTracksProvider(query)),
@@ -945,7 +1152,7 @@ class _AlbumPageState extends ConsumerState<AlbumPage> {
                             side: BorderSide(color: Colors.white.withOpacity(0.25)),
                             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
                           ),
-                          child: const Text("Retry", style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700)),
+                          child: const Text("Retry", style: TextStyle(fontSize: AuvyTokens.fontSm, fontWeight: FontWeight.w600)),
                         ),
                       ],
                     ),
@@ -955,9 +1162,11 @@ class _AlbumPageState extends ConsumerState<AlbumPage> {
              // Other editions of THIS album (deluxe ↔ standard). Absent for most
              // albums, so it renders nothing rather than an empty heading.
              _buildOtherVersions(context, themeColor),
-             const SliverToBoxAdapter(child: SizedBox(height: 120)),
-          ],
-        ),
+             SliverToBoxAdapter(
+                 child: SizedBox(height: DesktopShell.computer(context) ? 40 : 160)),
+              ];
+              return CustomScrollView(slivers: [...headerSlivers, ...bodySlivers]);
+            }),
       ],
     ),
     ),
@@ -981,15 +1190,7 @@ class _AlbumPageState extends ConsumerState<AlbumPage> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text(
-              'OTHER VERSIONS',
-              style: TextStyle(
-                color: Colors.white.withOpacity(0.66),
-                fontSize: 10.5,
-                fontWeight: FontWeight.w900,
-                letterSpacing: 1.8,
-              ),
-            ),
+            const Text('Other versions', style: AuvyTokens.sectionLabel),
             const SizedBox(height: 12),
             for (final v in versions)
               Padding(
@@ -1032,8 +1233,8 @@ class _AlbumPageState extends ConsumerState<AlbumPage> {
                                   overflow: TextOverflow.ellipsis,
                                   style: const TextStyle(
                                     color: Colors.white,
-                                    fontSize: 14,
-                                    fontWeight: FontWeight.w700,
+                                    fontSize: AuvyTokens.fontMd,
+                                    fontWeight: FontWeight.w600,
                                   ),
                                 ),
                                 if (v.releaseDate.isNotEmpty) ...[
@@ -1042,7 +1243,7 @@ class _AlbumPageState extends ConsumerState<AlbumPage> {
                                     v.releaseDate,
                                     style: TextStyle(
                                       color: Colors.white.withOpacity(0.66),
-                                      fontSize: 12,
+                                      fontSize: AuvyTokens.fontXs,
                                       fontWeight: FontWeight.w600,
                                     ),
                                   ),
@@ -1079,7 +1280,10 @@ class _SwipeableAlbumTrackTile extends ConsumerWidget {
   final Function(Offset) onQueue;
   final Function(Offset) onPlaylist;
 
-  const _SwipeableAlbumTrackTile({required this.index, required this.song, required this.onTap, required this.onQueue, required this.onPlaylist});
+  /// The track's length, for the computer layout's row.
+  final String duration;
+
+  const _SwipeableAlbumTrackTile({required this.index, required this.song, required this.onTap, required this.onQueue, required this.onPlaylist, this.duration = ''});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -1088,8 +1292,25 @@ class _SwipeableAlbumTrackTile extends ConsumerWidget {
     // Show the audio track's square cover + clean title once resolved; playback
     // still targets the original row (onTap) so queue logic is unchanged.
     final display = conformedForDisplay(ref, song);
+    // On a phone each row is a rounded card, one step above the page, with a
+    // hairline gap to the next (after Flow's track lists).
 
-    return SwipeActionTile(
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(14, 1, 14, 1),
+      // Flow's press: the corners round out and the row sinks while held.
+      child: FlowRowSurface(
+      enabled: true,
+      child: Material(
+      // The current song's row is lit, the same as everywhere.
+      color: watchIsCurrentRow(ref,
+              rowId: song.id,
+              altId: display.id,
+              title: display.title,
+              artist: song.displayArtist,
+              duration: song.duration)
+          ? nowPlayingRowFill(ref)
+          : AuvyTokens.raised,
+      child: SwipeActionTile(
       swipeId: song.id,
       onTap: onTap,
       // Press-and-hold opens the song options menu (same ContentMenu as search
@@ -1105,14 +1326,14 @@ class _SwipeableAlbumTrackTile extends ConsumerWidget {
       // the same swipe.
       leftAction: SwipeAction(
         icon: Icons.queue_music_rounded,
-        label: "QUEUE",
+        label: "Queue",
         color: const Color(0xFFFFD740),
         flyToMiniPlayer: true,
         onTap: (pos) => onQueue(pos),
       ),
       rightAction: SwipeAction(
         icon: Icons.playlist_add_rounded,
-        label: "PLAYLIST",
+        label: "Playlist",
         color: themeColor,
         onTap: (pos) => onPlaylist(pos),
       ),
@@ -1125,26 +1346,29 @@ class _SwipeableAlbumTrackTile extends ConsumerWidget {
             children: [
               SizedBox(
                 width: 24,
-                child: Text(
-                  "${index + 1}",
-                  style: TextStyle(
-                    color: Colors.white.withOpacity(0.72),
-                    fontSize: 13,
-                    fontWeight: FontWeight.w400,
-                  ),
+                // A computer: the number under the mouse becomes a play
+                // button (a click on the row plays it).
+                child: Builder(
+                  builder: (context) => RowHover.of(context)
+                      ? const Icon(Icons.play_arrow_rounded, size: 20, color: Colors.white)
+                      : Text(
+                          "${index + 1}",
+                          style: TextStyle(
+                            color: Colors.white.withOpacity(0.72),
+                            fontSize: AuvyTokens.fontSm,
+                            fontWeight: FontWeight.w400,
+                          ),
+                        ),
                 ),
               ),
               const SizedBox(width: 4),
               Stack(
                 children: [
-                  Hero(
-                    tag: 'list_artwork_${song.id}',
-                    child: AuvyImage(
-                        path: display.image,
-                        width: densityNow.artwork(48),
-                        height: densityNow.artwork(48),
-                        borderRadius: 8),
-                  ),
+                  AuvyImage(
+                      path: display.image,
+                      width: densityNow.artwork(48),
+                      height: densityNow.artwork(48),
+                      borderRadius: 8),
                   // Both ids, because an album row is a video entry until its
                   // conform lands while playback swaps to audio at once — see
                   // [NowPlayingArtOverlay].
@@ -1187,23 +1411,36 @@ class _SwipeableAlbumTrackTile extends ConsumerWidget {
             fallback: ExplicitArtistLine(
               isExplicit: song.isExplicit == true,
               text: song.displayArtist,
-              style: const TextStyle(color: Colors.grey, fontSize: 12),
+              style: const TextStyle(color: Colors.grey, fontSize: AuvyTokens.fontXs),
               badgeSize: 12,
             ),
           ),
           // Play count, the same field on every page. See [watchTrackViews].
-          trailing: () {
+          trailing: withSwipeHover(() {
             final v = watchTrackViews(ref, song.id, song.viewCount);
-            return v == null
+            final views = v == null
                 ? null
                 : Text(v,
                     style: TextStyle(
-                        color: Colors.white.withOpacity(0.72), fontSize: 11));
-          }(),
+                        color: Colors.white.withOpacity(0.72), fontSize: AuvyTokens.fontXs));
+            // A computer's wide window: the length in a column of its own.
+            final wide = DesktopShell.computer(context) && MediaQuery.sizeOf(context).width >= 820;
+            if (!wide) return views;
+            final style = TextStyle(color: Colors.white.withValues(alpha: 0.6), fontSize: AuvyTokens.fontSm);
+            return Row(mainAxisSize: MainAxisSize.min, children: [
+              ?views,
+              const SizedBox(width: 16),
+              SizedBox(
+                  width: 48,
+                  child: Text(hasKnownLength(song.duration) ? song.duration : '',
+                      textAlign: TextAlign.right, style: style)),
+            ]);
+          }()),
         ),
       ),
-    );
+    ))));
   }
+
 }
 
 const List<String> _monthNames = [
@@ -1304,7 +1541,7 @@ class _AlbumMetaLineState extends ConsumerState<_AlbumMetaLine> {
       softWrap: true,
       overflow: TextOverflow.ellipsis,
       style: TextStyle(
-          color: Colors.white.withOpacity(0.66), fontSize: 11.5, height: 1.35),
+          color: Colors.white.withOpacity(0.66), fontSize: AuvyTokens.fontXs, height: 1.35),
     );
   }
 }

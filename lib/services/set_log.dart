@@ -145,9 +145,11 @@ class SetLog {
 
   /// Newest decision per item, per collection.
   ///
-  /// Ties keep the first seen rather than flipping, so a merge is stable when
-  /// two devices record the same millisecond — arbitrary but consistent beats
-  /// alternating between runs.
+  /// A tie (two devices deciding in the same millisecond) goes to "member", on
+  /// every device. Keeping whichever log came first was stable on one device
+  /// but not between them: each merges the logs in its own order, so one could
+  /// settle on liked and the other on unliked, and never converge. A tie keeps
+  /// the item rather than losing it.
   static Map<String, Map<String, ({bool member, int atMs})>> merge(
       Iterable<Map<String, Map<String, ({bool member, int atMs})>>> logs) {
     final out = <String, Map<String, ({bool member, int atMs})>>{};
@@ -156,7 +158,11 @@ class SetLog {
         final target = out[c.key] ??= {};
         for (final e in c.value.entries) {
           final known = target[e.key];
-          if (known == null || e.value.atMs > known.atMs) target[e.key] = e.value;
+          if (known == null ||
+              e.value.atMs > known.atMs ||
+              (e.value.atMs == known.atMs && e.value.member && !known.member)) {
+            target[e.key] = e.value;
+          }
         }
       }
     }

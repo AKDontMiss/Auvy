@@ -1,0 +1,32 @@
+libmpv-2.dll and vulkan-1.dll (Windows only)
+
+Auvy for Windows plays audio through libmpv-2.dll, loaded as a separate
+library that can be replaced. It is an LGPL build of:
+
+  mpv      https://mpv.io      v0.41.0 (git fba63421a)   built with -Dgpl=false:
+                                                          GNU LGPL version 2.1 or later
+  FFmpeg   https://ffmpeg.org  N-128405-g2546b6f06       built with --enable-version3,
+                                                          without --enable-gpl and
+                                                          --enable-nonfree:
+                                                          GNU LGPL version 3 or later
+
+together with the smaller libraries that build links into it, each under its
+own licence (OpenSSL among them, under the Apache License 2.0, which is why
+FFmpeg is built as version 3). Taken together they are covered by the GNU
+Lesser General Public License version 3 (LGPL-3.0.txt, in this folder), which
+supplements the GNU General Public License version 3 (GPL-3.0.txt, in this
+folder).
+
+The DLL is the prebuilt "mpv-dev-lgpl-x86_64-20261104-git-fba63421a8" release
+of the mpv-winbuild project. Its complete corresponding source, the build
+scripts and every configuration option used are published at:
+
+  https://github.com/zhongfly/mpv-winbuild
+  https://github.com/shinchiro/mpv-winbuild-cmake (the build system it uses)
+
+Auvy uses the library unmodified, through the media_kit package
+(https://github.com/media-kit/media-kit, MIT licence).
+
+vulkan-1.dll is the Khronos Vulkan loader from the LunarG Vulkan Runtime
+1.4.328.1, unmodified (MIT and Apache 2.0, see "Vulkan loader.txt" in this
+folder). libmpv imports it; Auvy plays audio only and never uses Vulkan.

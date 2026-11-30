@@ -36,10 +36,10 @@ object WaveformDecoder {
     private const val TIMEOUT_US = 10_000L
 
     /** Stretches decoded at once. */
-    private const val PARTS = 4
+    private const val PARTS = 8
 
     /** A song shorter than this per stretch is decoded in fewer of them. */
-    private const val MIN_PART_US = 20L * 1_000_000
+    private const val MIN_PART_US = 12L * 1_000_000
 
     /**
      * Threads for the stretches after the first (which runs on the caller's),

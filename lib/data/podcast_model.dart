@@ -33,7 +33,7 @@ class PodcastShow {
     return PodcastShow(
       collectionName: json['collectionName'] ?? 'Unknown Podcast',
       artistName: json['artistName'] ?? 'Unknown Artist',
-      artworkUrl: baseImage, //  FIX: Now strictly high-res!
+      artworkUrl: baseImage, // the high-resolution artwork
       feedUrl: json['feedUrl'] ?? '',
       trackId: (json['collectionId'] ?? json['trackId'] ?? '').toString(),
       genre: (json['primaryGenreName'] ?? '').toString(),

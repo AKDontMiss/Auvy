@@ -20,11 +20,11 @@ import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
 /**
- * Fetches a YouTube song whole to a file before it plays, as the iOS player does
- * (AuvyStreamLoader.downloadToFile): the player then plays the file, its waveform
- * is read from it, and a song heard for a while is kept by copying it
- * (promoteFromPlayCache). The next song is fetched the same way in the current
- * one's last seconds, so it starts from disk.
+ * Fetches a YouTube song whole to a file: the player plays that file, starting
+ * as soon as its first bytes are written (GrowingFileDataSource reads it while
+ * it is fetched), its waveform is read from it once whole, and a song heard for
+ * a while is kept by copying it (promoteFromPlayCache). The next song is fetched
+ * the same way in the current one's last seconds, so it starts from disk.
  *
  * The bytes come through the player's own resolving source without the
  * play-cache: bounded 512 KB requests (googlevideo refuses large ones), the URL
@@ -57,17 +57,50 @@ object TrackFetcher {
     /** About 20 minutes at the highest audio bitrate offered (~160 kbps). */
     private const val LONG_BYTES = 24L * 1024 * 1024
 
+    /** An id safe to use as a file name as it is (see [stem]). */
+    private val PLAIN_ID = Regex("^[A-Za-z0-9_-]{1,64}$")
+
     /** Songs found to be over [LONG_BYTES], so they aren't opened again to learn it. */
     private val long = ConcurrentHashMap.newKeySet<String>()
 
     /**
-     * The current song and the next can be fetched at the same time. The threads
-     * end after a minute unused.
+     * Allow up to 4 concurrent fetches so rapid skips and prefetching do not
+     * stall behind a cancelling socket. The threads end after a minute unused.
      */
-    private val executor = ThreadPoolExecutor(2, 2, 60L, TimeUnit.SECONDS, LinkedBlockingQueue())
+    private val executor = ThreadPoolExecutor(4, 4, 60L, TimeUnit.SECONDS, LinkedBlockingQueue())
         .apply { allowCoreThreadTimeOut(true) }
 
+    /** Active upstream DataSources keyed by videoId so unwanted fetches can abort immediately. */
+    private val activeSources = ConcurrentHashMap<String, DataSource>()
+
     private class Waiter(val wanted: () -> Boolean, val done: (File?) -> Unit)
+
+    /**
+     * A fetch under way, as a reader of its file sees it (GrowingFileDataSource):
+     * the file as it is named now (`.part`, then `.audio` once whole), how many
+     * bytes are in it, the length of the format being written (0 until known),
+     * a count that changes whenever the file starts over, whether it is whole,
+     * and whether it terminated unsuccessfully.
+     */
+    class Progress(initial: File) {
+        val lock = Object()
+        @Volatile var file: File = initial
+        @Volatile var written = 0L
+        @Volatile var length = 0L
+        @Volatile var generation = 0
+        @Volatile var whole = false
+        @Volatile var failed = false
+
+        fun notifyWaiters() {
+            synchronized(lock) { lock.notifyAll() }
+        }
+    }
+
+    /** The fetches under way, for a player that starts on a song before it is whole. */
+    private val live = ConcurrentHashMap<String, Progress>()
+
+    /** The fetch of [videoId] under way, or null. */
+    fun progressOf(videoId: String): Progress? = live[videoId]
 
     /** Songs being fetched and who is waiting for each. Main thread only. */
     private val inFlight = HashMap<String, MutableList<Waiter>>()
@@ -88,9 +121,24 @@ object TrackFetcher {
         }
     }
 
+    /**
+     * The file-name stem for [videoId]. Ids also arrive from outside (a Listen
+     * Together guest's track, an imported backup), and one like `../../x` would
+     * put a file, or delete one, outside this folder. A plain id (letters,
+     * digits, `_`, `-`, as every YouTube id is) is used as it is, so fetched
+     * files keep their names; anything else becomes `h_` and the first 32 hex
+     * digits of its SHA-256 (the same rule as safe_file_stem.dart).
+     */
+    private fun stem(videoId: String): String {
+        if (PLAIN_ID.matches(videoId)) return videoId
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(videoId.toByteArray(Charsets.UTF_8))
+        return "h_" + digest.joinToString("") { "%02x".format(it) }.substring(0, 32)
+    }
+
     /** The whole fetched file for [videoId], or null. */
     fun fileFor(videoId: String): File? =
-        dir?.let { File(it, "$videoId.audio") }?.takeIf { it.isFile && it.length() > 0 }
+        dir?.let { File(it, "${stem(videoId)}.audio") }?.takeIf { it.isFile && it.length() > 0 }
 
     /** [videoId]'s fetched file, marked as just used so it is kept, or null. */
     fun take(videoId: String): File? =
@@ -112,6 +160,21 @@ object TrackFetcher {
 
     /** Whether [videoId] is being fetched now. Main thread only. */
     fun isFetching(videoId: String) = inFlight.containsKey(videoId)
+
+    /**
+     * Immediately closes the active upstream socket for [videoId] if no waiter
+     * still wants it, preventing zombie fetches from burning bandwidth/pool slots
+     * after a track skip.
+     */
+    fun abortIfUnwanted(videoId: String?) {
+        if (videoId.isNullOrEmpty()) return
+        if (wishes[videoId]?.any { it() } == true) return
+        activeSources.remove(videoId)?.let { ds ->
+            executor.execute {
+                try { ds.close() } catch (_: Exception) {}
+            }
+        }
+    }
 
     /**
      * Calls [done] on the main thread with the whole file, or null if it could not
@@ -152,13 +215,33 @@ object TrackFetcher {
     }
 
     private fun start(videoId: String, source: () -> DataSource, expected: () -> Long, dropUrl: () -> Unit, main: Handler) {
+        // Published here, on the main thread, so a player starting on this song
+        // right after fetch() finds it.
+        val d = dir
+        val progress = d?.let { Progress(File(it, "${stem(videoId)}.part")) }
+        if (progress != null) live[videoId] = progress
         executor.execute {
-            val outcome = download(videoId, source, expected, dropUrl)
+            val outcome = try {
+                download(videoId, source, expected, dropUrl, progress)
+            } finally {
+                if (progress != null) {
+                    if (!progress.whole) progress.failed = true
+                    progress.notifyWaiters()
+                    live.remove(videoId, progress)
+                }
+            }
             main.post {
                 val waiters = inFlight.remove(videoId) ?: return@post
                 if (outcome.dropped) {
                     // Wanted again after the fetch decided to stop: fetched afresh for
-                    // those who want it now.
+                    // those who want it now. Mark the old Progress with a bumped generation
+                    // so any GrowingFileDataSource attached to it fails over immediately
+                    // instead of stalling for STALL_MS (20s).
+                    progress?.let {
+                        it.generation = it.generation + 1
+                        it.failed = true
+                        it.notifyWaiters()
+                    }
                     val still = waiters.filter { it.wanted() }
                     if (still.isNotEmpty()) {
                         inFlight[videoId] = still.toMutableList()
@@ -176,10 +259,16 @@ object TrackFetcher {
 
     private class Outcome(val file: File?, val dropped: Boolean = false)
 
-    private fun download(videoId: String, source: () -> DataSource, expected: () -> Long, dropUrl: () -> Unit): Outcome {
+    private fun download(
+        videoId: String,
+        source: () -> DataSource,
+        expected: () -> Long,
+        dropUrl: () -> Unit,
+        progress: Progress?,
+    ): Outcome {
         val d = dir ?: return Outcome(null)
-        val part = File(d, "$videoId.part")
-        val whole = File(d, "$videoId.audio")
+        val part = File(d, "${stem(videoId)}.part")
+        val whole = File(d, "${stem(videoId)}.audio")
         part.delete()
         var unwantedSince = 0L
         fun stillWanted(): Boolean {
@@ -201,6 +290,7 @@ object TrackFetcher {
         for (attempt in 1..ATTEMPTS) {
             if (!stillWanted()) { dropped = true; break }
             val ds = source()
+            activeSources[videoId] = ds
             try {
                 ds.open(spec(written))
                 // The open resolved the URL, so this is the format now being read.
@@ -210,6 +300,13 @@ object TrackFetcher {
                     ds.close()
                     part.delete()
                     written = 0L
+                    // Bump generation BEFORE resetting written so a concurrent reader
+                    // never sees written=0 under the old generation.
+                    progress?.let {
+                        it.generation++
+                        it.written = 0L
+                        it.notifyWaiters()
+                    }
                     ds.open(spec(0L))
                 }
                 if (total > LONG_BYTES) {
@@ -220,14 +317,19 @@ object TrackFetcher {
                     return Outcome(null)
                 }
                 if (total > 0) length = total
+                progress?.length = length
                 FileOutputStream(part, true).use { out ->
                     val buffer = ByteArray(64 * 1024)
                     while (true) {
                         if (!stillWanted()) { dropped = true; break }
+                        if (length > 0 && written >= length) break
                         val n = ds.read(buffer, 0, buffer.size)
                         if (n == C.RESULT_END_OF_INPUT) break
                         out.write(buffer, 0, n)
                         written += n
+                        // After the write: a reader never reads past what is in the file.
+                        progress?.written = written
+                        progress?.notifyWaiters()
                     }
                 }
                 if (dropped) break
@@ -237,6 +339,11 @@ object TrackFetcher {
                     continue
                 }
                 if (written <= 0 || !part.renameTo(whole)) break
+                progress?.let {
+                    it.file = whole
+                    it.whole = true
+                    it.notifyWaiters()
+                }
                 prune(d, keep = videoId)
                 Log.i(TAG, "$videoId fetched whole (${written / 1024} KB)")
                 return Outcome(whole)
@@ -244,13 +351,21 @@ object TrackFetcher {
                 if (e.responseCode == 403 || e.responseCode == 410) dropUrl()
                 Log.w(TAG, "$videoId refused (${e.responseCode}) at $written bytes (try $attempt)")
             } catch (e: IOException) {
+                if (!stillWanted()) { dropped = true; break }
                 Log.w(TAG, "$videoId interrupted at $written bytes (try $attempt): ${e.message}")
                 try { Thread.sleep(1000L * attempt) } catch (_: InterruptedException) { break }
             } finally {
+                activeSources.remove(videoId, ds)
                 try { ds.close() } catch (_: Exception) {}
             }
         }
         part.delete()
+        progress?.let {
+            if (!it.whole) {
+                it.failed = true
+                it.notifyWaiters()
+            }
+        }
         if (dropped) {
             Log.i(TAG, "$videoId no longer wanted; stopped at ${written / 1024} KB")
             return Outcome(null, dropped = true)
@@ -259,11 +374,13 @@ object TrackFetcher {
         return Outcome(null)
     }
 
-    /** Keeps the newest few fetched songs, and always [keep]. */
+    /** Keeps the newest few fetched songs, always [keep], and never any live fetch. */
     private fun prune(d: File, keep: String) {
+        val keepName = "${stem(keep)}.audio"
+        val liveNames = live.keys.map { "${stem(it)}.audio" }.toSet()
         val files = d.listFiles { f -> f.name.endsWith(".audio") }?.sortedByDescending { it.lastModified() } ?: return
         for (f in files.drop(KEEP)) {
-            if (f.name != "$keep.audio") f.delete()
+            if (f.name != keepName && f.name !in liveNames) f.delete()
         }
     }
 }

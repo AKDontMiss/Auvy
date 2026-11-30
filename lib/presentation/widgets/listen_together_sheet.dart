@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:auvy/presentation/theme/accent_tones.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:share_plus/share_plus.dart';
@@ -9,6 +10,7 @@ import 'package:auvy/providers/listen_together_provider.dart';
 import 'package:auvy/providers/theme_provider.dart';
 import 'package:auvy/services/haptic_service.dart';
 import 'package:auvy/core/app_colors.dart';
+import 'package:auvy/presentation/desktop/desktop_popup.dart';
 
 /// Listen Together sheet: start a session, join with a code, and while live see the
 /// code, invite people, and see who's listening.
@@ -23,7 +25,7 @@ import 'package:auvy/core/app_colors.dart';
 /// Joining expands in place, so the other choice stays on screen and no back button
 /// is needed. Tapping the code copies it; there's no separate Copy button.
 void showListenTogetherSheet(BuildContext context) {
-  showModalBottomSheet(
+  showAdaptiveSheet(
     context: context,
     useRootNavigator: true,
     backgroundColor: Colors.transparent,
@@ -140,31 +142,44 @@ class _ListenTogetherSheetState extends ConsumerState<ListenTogetherSheet>
       }
     });
 
+    final inDesktopPopup = DesktopPopupScope.of(context);
     return SafeArea(
+      top: !inDesktopPopup,
+      bottom: !inDesktopPopup,
       // Scrollable so the card can never overflow when the join keyboard eats
       // half the height — it overflowed on a tall screen without this, and
       // worse on small ones.
       child: SingleChildScrollView(
+        // A phone: Flow's sheet, attached to the bottom edge with large top
+        // corners. The computer keeps its clean floating dialog without a grabber.
         padding: EdgeInsets.only(
-          left: 16,
-          right: 16,
-          top: 24,
-          bottom: 24 + MediaQuery.of(context).viewInsets.bottom,
+          top: inDesktopPopup ? 0 : 24,
+          bottom: MediaQuery.of(context).viewInsets.bottom,
         ),
         child: Container(
           width: double.infinity,
           decoration: BoxDecoration(
             color: _card,
-            borderRadius: BorderRadius.circular(24),
-            border: Border.all(color: Colors.white.withValues(alpha: 0.10)),
+            borderRadius: inDesktopPopup
+                ? BorderRadius.circular(18)
+                : const BorderRadius.vertical(top: Radius.circular(28)),
+            border: null,
           ),
-          padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
+          padding: EdgeInsets.fromLTRB(
+            20,
+            inDesktopPopup ? 18 : 12,
+            20,
+            inDesktopPopup ? 18 : 20 + (MediaQuery.of(context).padding.bottom),
+          ),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Center(child: _grabber()),
-              const SizedBox(height: 18),
+              // A dialog on a computer: nothing to drag.
+              if (!inDesktopPopup) ...[
+                Center(child: _grabber()),
+                const SizedBox(height: 18),
+              ],
               _header(lt, themeColor),
               const SizedBox(height: 16),
               if (lt.active)
@@ -219,19 +234,19 @@ class _ListenTogetherSheetState extends ConsumerState<ListenTogetherSheet>
 
     return Row(
       children: [
+        // Flow's badge: the accent's container colour, a round shape.
         Container(
-          width: 42,
-          height: 42,
+          width: 48,
+          height: 48,
           alignment: Alignment.center,
           decoration: BoxDecoration(
-            color: themeColor.withValues(alpha: active ? 0.16 : 0.10),
-            borderRadius: BorderRadius.circular(13),
-            border: Border.all(
-                color: themeColor.withValues(alpha: active ? 0.34 : 0.18)),
+            color: AccentTones.of(themeColor).primaryContainer,
+            shape: BoxShape.circle,
           ),
           child: active
-              ? _liveDot(themeColor)
-              : Icon(Icons.groups_rounded, color: themeColor, size: 22),
+              ? _liveDot(AccentTones.of(themeColor).primary)
+              : Icon(Icons.groups_rounded,
+                  color: AccentTones.of(themeColor).onPrimaryContainer, size: 24),
         ),
         const SizedBox(width: 12),
         Expanded(
@@ -242,17 +257,18 @@ class _ListenTogetherSheetState extends ConsumerState<ListenTogetherSheet>
               const Text('Listen Together',
                   style: TextStyle(
                       color: Colors.white,
-                      fontSize: 18,
-                      fontWeight: FontWeight.bold)),
+                      fontSize: 22,
+                      fontWeight: FontWeight.w400)),
               const SizedBox(height: 2),
               Text(
                 subtitle,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
-                  color:
-                      active ? themeColor : Colors.white.withValues(alpha: 0.60),
-                  fontSize: 12.5,
+                  color: active
+                      ? AccentTones.of(themeColor).primary
+                      : Colors.white.withValues(alpha: 0.60),
+                  fontSize: 13,
                   fontWeight: active ? FontWeight.w600 : FontWeight.w500,
                 ),
               ),
@@ -341,7 +357,7 @@ class _ListenTogetherSheetState extends ConsumerState<ListenTogetherSheet>
       style: const TextStyle(
           color: Colors.white,
           fontSize: 24,
-          fontWeight: FontWeight.w800,
+          fontWeight: FontWeight.w600,
           letterSpacing: 8),
       inputFormatters: [
         FilteringTextInputFormatter.allow(RegExp(r'[a-zA-Z0-9]')),
@@ -390,21 +406,18 @@ class _ListenTogetherSheetState extends ConsumerState<ListenTogetherSheet>
         color: Colors.transparent,
         child: InkWell(
           onTap: ready ? _join : null,
-          borderRadius: BorderRadius.circular(14),
+          borderRadius: BorderRadius.circular(28),
+          // Flow's action button: full width, 56 tall, fully round, filled in
+          // the accent's primary tone once the code is complete.
           child: AnimatedContainer(
             duration: const Duration(milliseconds: 160),
-            height: 46,
+            height: 56,
             width: double.infinity,
             decoration: BoxDecoration(
               color: ready
-                  ? themeColor.withValues(alpha: 0.18)
-                  : Colors.white.withValues(alpha: 0.04),
-              borderRadius: BorderRadius.circular(14),
-              border: Border.all(
-                color: ready
-                    ? themeColor.withValues(alpha: 0.55)
-                    : Colors.white.withValues(alpha: 0.07),
-              ),
+                  ? AccentTones.of(themeColor).primary
+                  : Colors.white.withValues(alpha: 0.08),
+              borderRadius: BorderRadius.circular(28),
             ),
             child: Center(
               child: lt.busy
@@ -412,17 +425,17 @@ class _ListenTogetherSheetState extends ConsumerState<ListenTogetherSheet>
                       width: 18,
                       height: 18,
                       child: CircularProgressIndicator(
-                          strokeWidth: 2.2, color: themeColor))
+                          strokeWidth: 2.2, color: AccentTones.of(themeColor).onPrimary))
                   : Text(
                       ready
                           ? 'Join session'
                           : 'Enter all $_codeLength characters',
                       style: TextStyle(
                         color: ready
-                            ? themeColor
+                            ? AccentTones.of(themeColor).onPrimary
                             : Colors.white.withValues(alpha: 0.38),
-                        fontSize: 14,
-                        fontWeight: FontWeight.w700,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w600,
                       ),
                     ),
             ),
@@ -461,10 +474,10 @@ class _ListenTogetherSheetState extends ConsumerState<ListenTogetherSheet>
           onTap: () {
             HapticService.light();
             // The rect is what makes this work on iPad at all — see shareOriginOf.
-            Share.share(
-                'Listen with me on Auvy. Open Listen Together, enter code '
-                '${lt.code}, and we will hear the same moment together.',
-                sharePositionOrigin: shareOriginOf(context));
+            SharePlus.instance.share(ShareParams(
+                text: 'Listen with me on Auvy. Open Listen Together, enter code '
+                    '${lt.code}, and we will hear the same moment together.',
+                sharePositionOrigin: shareOriginOf(context)));
           },
         ),
       if (!isHost)
@@ -477,12 +490,11 @@ class _ListenTogetherSheetState extends ConsumerState<ListenTogetherSheet>
         ),
       Divider(color: Colors.white.withValues(alpha: 0.07), height: 1),
       const SizedBox(height: 12),
-      Text('IN THE SESSION (${lt.members.length})',
+      Text('In the session (${lt.members.length})',
           style: TextStyle(
               color: Colors.white.withValues(alpha: 0.50),
               fontSize: 10.5,
-              letterSpacing: 1.5,
-              fontWeight: FontWeight.w700)),
+              fontWeight: FontWeight.w600)),
       const SizedBox(height: 8),
       ...lt.members.map((m) => _memberRow(m, themeColor)),
       if (lt.members.length <= 1)
@@ -526,9 +538,8 @@ class _ListenTogetherSheetState extends ConsumerState<ListenTogetherSheet>
           width: double.infinity,
           padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 12),
           decoration: BoxDecoration(
-            color: themeColor.withValues(alpha: 0.08),
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(color: themeColor.withValues(alpha: 0.22)),
+            color: AccentTones.of(themeColor).secondaryContainer,
+            borderRadius: BorderRadius.circular(20),
           ),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -543,7 +554,7 @@ class _ListenTogetherSheetState extends ConsumerState<ListenTogetherSheet>
                     style: const TextStyle(
                         color: Colors.white,
                         fontSize: 36,
-                        fontWeight: FontWeight.w800,
+                        fontWeight: FontWeight.w600,
                         letterSpacing: 12)),
               ),
               const SizedBox(height: 4),
@@ -579,19 +590,12 @@ class _ListenTogetherSheetState extends ConsumerState<ListenTogetherSheet>
             alignment: Alignment.center,
             decoration: BoxDecoration(
               shape: BoxShape.circle,
-              gradient: LinearGradient(
-                begin: Alignment.topLeft,
-                end: Alignment.bottomRight,
-                colors: [
-                  themeColor.withValues(alpha: 0.85),
-                  themeColor.withValues(alpha: 0.45)
-                ],
-              ),
+              color: themeColor.withValues(alpha: 0.7),
             ),
             child: Text(initial,
                 style: const TextStyle(
                     color: Colors.white,
-                    fontWeight: FontWeight.w800,
+                    fontWeight: FontWeight.w600,
                     fontSize: 14)),
           ),
           const SizedBox(width: 11),
@@ -612,12 +616,11 @@ class _ListenTogetherSheetState extends ConsumerState<ListenTogetherSheet>
                 borderRadius: BorderRadius.circular(20),
                 border: Border.all(color: themeColor.withValues(alpha: 0.4)),
               ),
-              child: Text('HOST',
+              child: Text('Host',
                   style: TextStyle(
                       color: themeColor,
                       fontSize: 9.5,
-                      letterSpacing: 1,
-                      fontWeight: FontWeight.w800)),
+                      fontWeight: FontWeight.w600)),
             ),
         ],
       ),
@@ -676,7 +679,7 @@ class _ListenTogetherSheetState extends ConsumerState<ListenTogetherSheet>
                               color: tint,
                               fontSize: 14,
                               fontWeight: selected
-                                  ? FontWeight.w700
+                                  ? FontWeight.w600
                                   : FontWeight.w600)),
                       const SizedBox(height: 1),
                       Text(subtitle,

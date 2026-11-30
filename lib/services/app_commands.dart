@@ -25,6 +25,50 @@ class AppCommands {
   /// Commands that open something on screen. Every other command is playback.
   static const _screenCommands = {'openLink', 'openSearch', 'openNowPlaying'};
 
+  /// Playback commands that can't start anything.
+  static const _harmless = {'pause'};
+
+  /// Where an outside command asks first. Native marks what Auvy itself sent
+  /// as `trusted` (Android: its shortcuts, pinned
+  /// playlists, tile and widget, which carry a per-install secret; iPhone:
+  /// quick actions and Siri's App Intents); anything else (an `auvy://` link,
+  /// another app's intent, a share, voice search) may open a screen but not
+  /// start playback until the listener taps Play. Unmarked counts as untrusted.
+  static bool _isTrusted(Map<String, dynamic> args) => args['trusted'] == true;
+
+  /// What an outside command would do, for the question asked before it runs.
+  static String describe(String name, Map<String, dynamic> args) {
+    String quoted(Object? v) {
+      final s = (v ?? '').toString().trim();
+      return '“${s.length > 80 ? '${s.substring(0, 80)}…' : s}”';
+    }
+
+    switch (name) {
+      case 'play':
+      case 'togglePlay':
+        return 'start playing';
+      case 'next':
+        return 'skip to the next song';
+      case 'previous':
+        return 'go back a song';
+      case 'searchPlay':
+        return 'play ${quoted(args['query'])}';
+      case 'playPlaylist':
+        return 'play your playlist ${quoted(args['name'])}';
+      case 'playCollection':
+        switch (args['id']) {
+          case 'liked':
+            return 'play your Liked Songs';
+          case 'weekly':
+            return 'play your Weekly Discovery';
+          case 'top50':
+            return 'play your Top 50';
+        }
+        return 'play one of your collections';
+    }
+    return 'play something';
+  }
+
   static Future<String?> Function(String name, Map<String, dynamic> args)? _playback;
   static Future<String?> Function(String name, Map<String, dynamic> args)? _screen;
   static final List<(String, Map<String, dynamic>)> _waitingForScreen = [];
@@ -68,10 +112,10 @@ class AppCommands {
     if (identical(_screen, handler)) _screen = null;
   }
 
-  /// Runs a command from inside the app (a pasted link in Search, say), through
-  /// the same path as one from outside.
+  /// Runs a command from inside the app (a pasted link in Search, say, or one
+  /// the listener confirmed), through the same path as one from outside.
   static Future<String?> run(String name, [Map<String, dynamic> args = const {}]) =>
-      _dispatch(name, args);
+      _dispatch(name, {...args, 'trusted': true});
 
   /// The user's playlist names, for Siri's playlist picker and the long-press
   /// menu. Native keeps the last list, so Siri can offer them with Auvy closed.
@@ -129,20 +173,25 @@ class AppCommands {
 
   static Future<String?> _dispatch(String name, Map<String, dynamic> args) async {
     if (name.isEmpty) return null;
+    final trusted = _isTrusted(args);
     // Where it came from and what, never the arguments themselves: a link or a
     // search is listening history.
     print('command: $name from ${args['from'] ?? 'unknown'}'
-        '${args['held'] == true ? ' (held until start-up)' : ''}');
+        '${args['held'] == true ? ' (held until start-up)' : ''}'
+        '${trusted ? '' : ' (from outside)'}');
     try {
+      if (!trusted) {
+        if (name == 'openLink') {
+          // Only Siri's own links play in the background.
+          args = {...args}..remove('background');
+        } else if (!_screenCommands.contains(name) && !_harmless.contains(name)) {
+          return await _toScreen('confirmCommand', {'name': name, 'args': args});
+        }
+      }
       // A link from Siri plays in the background; one shared into the app opens
       // the sheet.
       if (_screenCommands.contains(name) && args['background'] != true) {
-        final screen = _screen;
-        if (screen == null) {
-          _waitingForScreen.add((name, args));
-          return null;
-        }
-        return await screen(name, args);
+        return await _toScreen(name, args);
       }
       final playback = _playback;
       if (playback == null) {
@@ -154,5 +203,15 @@ class AppCommands {
       print('ERROR: command $name failed: $e');
       return "Auvy couldn't do that right now.";
     }
+  }
+
+  /// Hands a command to the screen, or holds it until there is one.
+  static Future<String?> _toScreen(String name, Map<String, dynamic> args) async {
+    final screen = _screen;
+    if (screen == null) {
+      _waitingForScreen.add((name, args));
+      return null;
+    }
+    return await screen(name, args);
   }
 }

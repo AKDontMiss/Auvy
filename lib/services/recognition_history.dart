@@ -53,7 +53,12 @@ class RecognitionHistory {
 
   static Future<List<RecognitionEntry>> load() async {
     try {
-      final raw = (await SharedPreferences.getInstance()).getString(_key);
+      final prefs = await SharedPreferences.getInstance();
+      // Read from disk, not the cache: a song identified from the Quick
+      // Settings tile is written by the background recognition engine, and
+      // this engine's cached copy would not show it until the app restarted.
+      await prefs.reload();
+      final raw = prefs.getString(_key);
       if (raw == null || raw.isEmpty) return const [];
       final list = jsonDecode(raw);
       if (list is! List) return const [];

@@ -1,5 +1,14 @@
 import 'dart:convert';
+import 'package:auvy/core/utils/html_entities.dart';
+import 'package:auvy/presentation/desktop/desktop_wide.dart';
+import 'package:auvy/presentation/widgets/flow_motion.dart';
 import 'package:flutter/material.dart';
+import 'package:auvy/presentation/desktop/desktop_hover.dart';
+import 'package:auvy/presentation/desktop/desktop_shell.dart';
+import 'package:auvy/presentation/theme/auvy_tokens.dart';
+import 'package:auvy/core/app_colors.dart';
+import 'package:auvy/services/listening_policy.dart';
+import 'package:auvy/presentation/theme/accent_tones.dart';
 import 'package:auvy/presentation/widgets/now_playing_row.dart';
 import 'package:auvy/presentation/widgets/browse_hub_scaffold.dart';
 import 'package:auvy/services/podcast_service.dart';
@@ -21,7 +30,6 @@ import 'package:auvy/presentation/widgets/skeleton_loader.dart';
 import 'package:auvy/presentation/widgets/interactive_pressable.dart';
 import 'package:auvy/services/haptic_service.dart';
 import 'package:auvy/core/app_navigation.dart';
-import 'package:auvy/providers/density_provider.dart';
 import 'package:auvy/presentation/widgets/hub_kit.dart';
 import 'package:auvy/data/dummy_data.dart';
 import 'package:auvy/logic/whats_new_logic.dart';
@@ -99,12 +107,7 @@ String _cleanPodcastTitle(String rawTitle) {
       decoded = decoded.replaceAll('+', ' ');
     }
 
-    return decoded
-        .replaceAll('&amp;', '&')
-        .replaceAll('&quot;', '"')
-        .replaceAll('&#39;', "'")
-        .replaceAll('&lt;', '<')
-        .replaceAll('&gt;', '>');
+    return decodeHtmlEntities(decoded);
   } catch (_) {
     return rawTitle;
   }
@@ -140,14 +143,7 @@ int _episodeDurationMs(String raw) {
 
 /// Show-notes HTML → a plain-text snippet for the episode row.
 String _stripHtml(String html) {
-  return html
-      .replaceAll(RegExp(r'<[^>]*>'), ' ')
-      .replaceAll('&amp;', '&')
-      .replaceAll('&quot;', '"')
-      .replaceAll('&#39;', "'")
-      .replaceAll('&nbsp;', ' ')
-      .replaceAll('&lt;', '<')
-      .replaceAll('&gt;', '>')
+  return decodeHtmlEntities(html.replaceAll(RegExp(r'<[^>]*>'), ' '))
       .replaceAll(RegExp(r'\s+'), ' ')
       .trim();
 }
@@ -178,7 +174,7 @@ String _formatEpisodeDuration(String raw) {
 /// Podcasts: the listener's own listening first (episodes in progress, followed
 /// shows, their new episodes), then the charts and categories to find more, and
 /// search. A show opens on its own page.
-class PodcastPage extends ConsumerStatefulWidget {
+class PodcastPage extends ConsumerStatefulWidget with DesktopWidePage {
   const PodcastPage({Key? key}) : super(key: key);
 
   @override
@@ -254,7 +250,12 @@ class _PodcastPageState extends ConsumerState<PodcastPage> {
   /// Recent podcast searches, shown only while the search field is focused, as on the
   /// music search page.
   Widget _buildRecentPodcastSearches(Color themeColor) {
-    if (!_searchFocusNode.hasFocus) return const SizedBox.shrink();
+    // A computer: while the field is empty, not while it has focus (a mouse
+    // press takes the focus before its click lands, which took the row away).
+    final shown = DesktopShell.computer(context)
+        ? _searchController.text.trim().isEmpty
+        : _searchFocusNode.hasFocus;
+    if (!shown) return const SizedBox.shrink();
     final recent =
         ref.watch(scopedSearchHistoryProvider(_historyScope)).asData?.value ??
             const <String>[];
@@ -269,8 +270,7 @@ class _PodcastPageState extends ConsumerState<PodcastPage> {
               style: TextStyle(
                   color: Colors.white.withOpacity(0.66),
                   fontSize: 11.5,
-                  fontWeight: FontWeight.w800,
-                  letterSpacing: 1.1)),
+                  fontWeight: FontWeight.w600)),
         ),
         for (final q in recent.take(6))
           InkWell(
@@ -402,7 +402,8 @@ class _SearchResults extends ConsumerWidget {
             subtitle: 'Try a different search.',
           );
         }
-        return ListView.builder(
+        return DesktopShell.rows(
+          context,
           physics: const BouncingScrollPhysics(),
           padding: const EdgeInsets.only(top: 6, bottom: 180),
           itemCount: shows.length,
@@ -462,7 +463,8 @@ class _PodcastHome extends ConsumerWidget {
           ),
         if (newEpisodes.isNotEmpty) ...[
           const SliverToBoxAdapter(child: HubTitle('New from your shows')),
-          SliverList.builder(
+          DesktopShell.rowsSliver(
+            context,
             itemCount: newEpisodes.length.clamp(0, 8),
             itemBuilder: (_, i) {
               final item = newEpisodes[i];
@@ -534,45 +536,54 @@ class _ContinueRail extends ConsumerWidget {
     }
     items.sort((a, b) => b.$2.updatedAtMs.compareTo(a.$2.updatedAtMs));
     if (items.isEmpty) return const SizedBox.shrink();
+    final computer = DesktopShell.computer(context);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         const HubTitle('Continue listening'),
-        SizedBox(
-          height: 112,
-          child: ListView.separated(
+        DesktopHorizontalRail(
+          height: computer ? 128 : 112,
+          arrowVerticalAlignment: 0.0,
+          builder: (context, ctrl) => ListView.separated(
+            controller: ctrl,
             scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.symmetric(horizontal: 16),
+            clipBehavior: computer ? Clip.none : Clip.hardEdge,
+            padding: EdgeInsets.fromLTRB(16, computer ? 8 : 0, 16, computer ? 8 : 0),
             itemCount: items.length.clamp(0, 10),
-            separatorBuilder: (_, __) => const SizedBox(width: 10),
+            separatorBuilder: (_, _) => const SizedBox(width: 10),
             itemBuilder: (_, i) {
               final (song, p) = items[i];
               final feedMs = _episodeDurationMs(song.duration);
               final total = p.durationMs > 0 ? p.durationMs : feedMs;
               final frac = total > 0 ? (p.positionMs / total).clamp(0.0, 1.0) : 0.0;
               final left = p.remainingMs(feedMs);
-              return InteractivePressable(
-                scaleDown: 0.96,
-                borderRadius: BorderRadius.circular(16),
-                onTap: () {
-                  HapticService.medium();
-                  ref.read(playerProvider.notifier).playSong(song,
-                      newQueue: [], index: 0, source: 'Podcast',
-                      contextType: 'podcast', contextTitle: song.artist);
-                },
-                child: Container(
-                  width: 270,
-                  padding: const EdgeInsets.all(10),
-                  decoration: BoxDecoration(
-                    color: Colors.white.withValues(alpha: 0.06),
-                    borderRadius: BorderRadius.circular(16),
-                    border: Border.all(color: themeColor.withValues(alpha: 0.25)),
-                  ),
-                  child: Row(
-                    children: [
-                      AuvyImage(path: song.image, width: 72, height: 72, borderRadius: 10, decodeWidth: 160),
-                      const SizedBox(width: 10),
-                      Expanded(
+              return StreamexTiltCard(
+                borderRadius: BorderRadius.circular(20),
+                maxTiltDeg: 6.0,
+                hoverScale: 1.02,
+                restBorderAlpha: 0.0,
+                showRestShadow: false,
+                child: InteractivePressable(
+                  scaleDown: 0.96,
+                  borderRadius: BorderRadius.circular(16),
+                  onTap: () {
+                    HapticService.medium();
+                    ref.read(playerProvider.notifier).playSong(song,
+                        newQueue: [], index: 0, source: 'Podcast',
+                        contextType: 'podcast', contextTitle: song.artist);
+                  },
+                  child: Container(
+                    width: 270,
+                    padding: const EdgeInsets.all(10),
+                    decoration: BoxDecoration(
+                            color: AccentTones.of(themeColor).surfaceHigh,
+                            borderRadius: BorderRadius.circular(20),
+                          ),
+                    child: Row(
+                      children: [
+                        AuvyImage(path: song.image, width: 72, height: 72, borderRadius: 10, decodeWidth: 160),
+                        const SizedBox(width: 10),
+                        Expanded(
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
                           mainAxisAlignment: MainAxisAlignment.center,
@@ -581,7 +592,7 @@ class _ContinueRail extends ConsumerWidget {
                                 maxLines: 2,
                                 overflow: TextOverflow.ellipsis,
                                 style: const TextStyle(
-                                    color: Colors.white, fontSize: 13, fontWeight: FontWeight.w700)),
+                                        color: Colors.white, fontSize: 15, fontWeight: FontWeight.w500)),
                             const SizedBox(height: 3),
                             Text(song.artist,
                                 maxLines: 1,
@@ -594,19 +605,23 @@ class _ContinueRail extends ConsumerWidget {
                                 value: frac,
                                 minHeight: 3,
                                 backgroundColor: Colors.white.withValues(alpha: 0.1),
-                                valueColor: AlwaysStoppedAnimation(themeColor),
+                                valueColor: AlwaysStoppedAnimation(AccentTones.of(themeColor).primary),
                               ),
                             ),
                             if (left != null) ...[
                               const SizedBox(height: 4),
                               Text('${_exactSpan(left)} left',
-                                  style: TextStyle(color: themeColor, fontSize: 11, fontWeight: FontWeight.w600)),
+                                  style: TextStyle(
+                                      color: AccentTones.of(themeColor).primary,
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w600)),
                             ],
                           ],
                         ),
                       ),
                     ],
                   ),
+                ),
                 ),
               );
             },
@@ -640,10 +655,11 @@ class _NewEpisodeRow extends StatelessWidget {
     return InkWell(
       onTap: () {
         HapticService.light();
-        openPodcastShow(context, show, themeColor);
+        // Opens the show on this episode, not at the top of its list.
+        openPodcastShow(context, show, themeColor, focusEpisode: title);
       },
       child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 7),
+        padding: EdgeInsets.symmetric(horizontal: 12, vertical: 8),
         child: Row(
           children: [
             SizedBox(
@@ -655,8 +671,13 @@ class _NewEpisodeRow extends StatelessWidget {
                   : null,
             ),
             const SizedBox(width: 4),
-            AuvyImage(path: image, width: 52, height: 52, borderRadius: 8, decodeWidth: 120),
-            const SizedBox(width: 12),
+            AuvyImage(
+                path: image,
+                width: 56,
+                height: 56,
+                borderRadius: 8,
+                decodeWidth: 120),
+            SizedBox(width: 16),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -664,12 +685,12 @@ class _NewEpisodeRow extends StatelessWidget {
                   Text(_cleanPodcastTitle(title),
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(color: Colors.white, fontSize: 13.5, fontWeight: FontWeight.w600)),
-                  const SizedBox(height: 2),
-                  Text('${show.collectionName} · $when',
+                      style: const TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w500)),
+                  SizedBox(height: 4),
+                  Text('${show.collectionName} • $when',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(color: Colors.white54, fontSize: 12)),
+                      style: TextStyle(color: Colors.white.withValues(alpha: 0.6), fontSize: 12)),
                 ],
               ),
             ),
@@ -717,7 +738,7 @@ class _TopChartRail extends ConsumerWidget {
 }
 
 /// The top shows of one category (Apple's chart for it).
-class PodcastCategoryPage extends ConsumerWidget {
+class PodcastCategoryPage extends ConsumerWidget with DesktopWidePage {
   final String genre;
   const PodcastCategoryPage({super.key, required this.genre});
 
@@ -739,7 +760,8 @@ class PodcastCategoryPage extends ConsumerWidget {
           ),
           data: (list) => list.isEmpty
               ? const BrowseHubStatus(icon: Icons.podcasts_rounded, title: 'Nothing here yet')
-              : ListView.builder(
+              : DesktopShell.rows(
+                  context,
                   padding: const EdgeInsets.only(top: 4, bottom: 180),
                   itemCount: list.length,
                   itemBuilder: (_, i) => _PodcastRow(show: list[i], themeColor: themeColor, rank: i + 1),
@@ -751,7 +773,7 @@ class PodcastCategoryPage extends ConsumerWidget {
 }
 
 /// All 110 of Apple's podcast categories, A to Z.
-class PodcastCategoriesPage extends ConsumerWidget {
+class PodcastCategoriesPage extends ConsumerWidget with DesktopWidePage {
   const PodcastCategoriesPage({super.key});
 
   @override
@@ -763,9 +785,10 @@ class PodcastCategoriesPage extends ConsumerWidget {
         appBar: AppBar(
           backgroundColor: Colors.transparent,
           elevation: 0,
-          title: const Text('All categories', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+          title: const Text('All categories', style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600)),
         ),
-        body: ListView.builder(
+        body: DesktopShell.rows(
+          context,
           padding: const EdgeInsets.only(bottom: 180),
           itemCount: genres.length,
           itemBuilder: (_, i) => ListTile(
@@ -804,8 +827,8 @@ String _exactSpan(int ms) {
 /// which must push onto the active tab so the page lands in the right back stack
 /// (see AppNavigation.pushOnActiveTab).
 void openPodcastShow(BuildContext context, PodcastShow show, Color themeColor,
-    {bool fromRootRoute = false}) {
-  final page = PodcastShowPage(show: show, themeColor: themeColor);
+    {bool fromRootRoute = false, String? focusEpisode}) {
+  final page = PodcastShowPage(show: show, themeColor: themeColor, focusEpisode: focusEpisode);
   final name = 'podcast-show:${show.collectionName}';
   if (fromRootRoute) {
     AppNavigation.pushOnActiveTab(page, name: name);
@@ -816,11 +839,15 @@ void openPodcastShow(BuildContext context, PodcastShow show, Color themeColor,
 
 /// A podcast show: artwork hero, follow/play actions, and the episode list where
 /// each episode can be read before it is played.
-class PodcastShowPage extends ConsumerStatefulWidget {
+class PodcastShowPage extends ConsumerStatefulWidget with DesktopWidePage {
   final PodcastShow show;
   final Color themeColor;
   const PodcastShowPage(
-      {super.key, required this.show, required this.themeColor});
+      {super.key, required this.show, required this.themeColor, this.focusEpisode});
+
+  /// The title of an episode to open on: its overview is opened and it is
+  /// scrolled into view (an episode tapped in "New from your shows").
+  final String? focusEpisode;
 
   @override
   ConsumerState<PodcastShowPage> createState() => _PodcastShowPageState();
@@ -835,6 +862,75 @@ class _PodcastShowPageState extends ConsumerState<PodcastShowPage> {
   /// Show notes as plain text, made once per episode: searching re-filters on
   /// every keystroke, and stripping hundreds of notes each time made typing lag.
   final Map<String, String> _plainNotes = {};
+
+  /// The episode opened on (see [PodcastShowPage.focusEpisode]), once found.
+  String? _focusUrl;
+  bool _focusDone = false;
+  final GlobalKey _focusKey = GlobalKey();
+
+  /// True from finding the episode until it is on screen: the list builds
+  /// further ahead meanwhile, so the card usually exists to scroll to.
+  bool _focusPending = false;
+  int _focusTries = 0;
+  final ScrollController _scroll = ScrollController();
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  /// Brings the focused episode's card into view. Rows are built only near
+  /// the screen, so while the card does not exist yet the list moves a screen
+  /// down and looks again.
+  void _scrollToFocus() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_focusPending) return;
+      final ctx = _focusKey.currentContext;
+      if (ctx != null) {
+        setState(() => _focusPending = false);
+        // Low enough that the card's date clears the pinned bar.
+        Scrollable.ensureVisible(ctx,
+            alignment: 0.22,
+            duration: const Duration(milliseconds: 420),
+            curve: Curves.easeOutCubic);
+        return;
+      }
+      // First, a build with the list reaching further ahead (the episode is
+      // found during a build, after the list was given its reach).
+      if (_focusTries++ == 0) {
+        setState(() {});
+        _scrollToFocus();
+        return;
+      }
+      if (!_scroll.hasClients || _focusTries >= 40) {
+        setState(() => _focusPending = false);
+        return;
+      }
+      final pos = _scroll.position;
+      if (pos.pixels < pos.maxScrollExtent) {
+        _scroll.jumpTo((pos.pixels + pos.viewportDimension).clamp(0.0, pos.maxScrollExtent));
+      }
+      _scrollToFocus();
+    });
+  }
+
+  void _focusOnce(List<PodcastEpisode> episodes) {
+    final want = widget.focusEpisode?.trim().toLowerCase();
+    if (_focusDone || want == null || want.isEmpty) return;
+    _focusDone = true;
+    final ep = episodes
+        .where((e) =>
+            e.title.trim().toLowerCase() == want ||
+            _cleanPodcastTitle(e.title).trim().toLowerCase() == want)
+        .firstOrNull;
+    if (ep == null) return;
+    _focusUrl = ep.streamUrl;
+    _openNotes.add(ep.streamUrl);
+    _focusPending = true;
+    _scrollToFocus();
+  }
+
   String _notesOf(PodcastEpisode ep) =>
       _plainNotes.putIfAbsent(ep.streamUrl, () => _stripHtml(ep.description));
 
@@ -868,30 +964,19 @@ class _PodcastShowPageState extends ConsumerState<PodcastShowPage> {
       child: Scaffold(
       backgroundColor: Colors.transparent,
       body: CustomScrollView(
+        controller: _scroll,
         physics: const BouncingScrollPhysics(),
+        // Further ahead while an episode is being brought into view.
+        cacheExtent: _focusPending ? 6000 : null,
         slivers: [
           SliverAppBar(
             pinned: true,
-            backgroundColor: Colors.transparent,
+            // The page's own colour, as on every page: the episodes scrolling
+            // under the pinned bar never show through it.
+            backgroundColor: FlowMotion.background(ref),
+            surfaceTintColor: Colors.transparent,
             elevation: 0,
             scrolledUnderElevation: 0,
-            // A scrim behind the pinned bar, not a solid colour: it fades from near-black at
-            // the top to transparent at the bottom, so the title stays readable over the
-            // scrolling episodes while the shared DynamicBackground still shows.
-            flexibleSpace: DecoratedBox(
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topCenter,
-                  end: Alignment.bottomCenter,
-                  colors: [
-                    Colors.black.withOpacity(0.92),
-                    Colors.black.withOpacity(0.80),
-                    Colors.black.withOpacity(0.0),
-                  ],
-                  stops: const [0.0, 0.62, 1.0],
-                ),
-              ),
-            ),
             leading: IconButton(
               tooltip: 'Back',
               icon: const Icon(Icons.arrow_back_rounded, color: Colors.white),
@@ -904,7 +989,7 @@ class _PodcastShowPageState extends ConsumerState<PodcastShowPage> {
               style: const TextStyle(
                   color: Colors.white,
                   fontSize: 15.5,
-                  fontWeight: FontWeight.w700),
+                  fontWeight: FontWeight.w600),
             ),
           ),
           SliverToBoxAdapter(
@@ -988,6 +1073,7 @@ class _PodcastShowPageState extends ConsumerState<PodcastShowPage> {
                   title: "No episodes found",
                 );
               }
+              _focusOnce(episodes);
               final q = _query.trim().toLowerCase();
               // Search the show-notes too, not just titles: an episode is far
               // more often remembered by who was on it than by its title.
@@ -1004,12 +1090,15 @@ class _PodcastShowPageState extends ConsumerState<PodcastShowPage> {
                   title: "No matching episodes",
                 );
               }
-              return SliverList(
-                delegate: SliverChildBuilderDelegate(
-                  (context, index) {
+              // One column on a phone; on a computer as many as the page holds.
+              return DesktopShell.rowsSliver(
+                  context,
+                  itemCount: filtered.length,
+                  itemBuilder: (context, index) {
                     final ep = filtered[index];
                     return _EpisodeCard(
-                      date: _cleanPodcastDate(ep.pubDate).toUpperCase(),
+                      key: ep.streamUrl == _focusUrl ? _focusKey : null,
+                      date: _cleanPodcastDate(ep.pubDate),
                       title: _cleanPodcastTitle(ep.title),
                       rowId: ep.streamUrl,
                       showName: show.collectionName,
@@ -1028,8 +1117,6 @@ class _PodcastShowPageState extends ConsumerState<PodcastShowPage> {
                       onPlay: () => _play(ep),
                     );
                   },
-                  childCount: filtered.length,
-                ),
               );
             },
           ),
@@ -1073,7 +1160,7 @@ class _StatusSliver extends StatelessWidget {
               const SizedBox(height: 14),
               Text(title,
                   textAlign: TextAlign.center,
-                  style: const TextStyle(color: Colors.white70, fontSize: 16, fontWeight: FontWeight.w700)),
+                  style: const TextStyle(color: Colors.white70, fontSize: 16, fontWeight: FontWeight.w600)),
               if (subtitle != null) ...[
                 const SizedBox(height: 6),
                 Text(subtitle!,
@@ -1094,7 +1181,7 @@ class _StatusSliver extends StatelessWidget {
                     padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 10),
                   ),
                   child: Text(actionLabel!,
-                      style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700)),
+                      style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600)),
                 ),
               ],
             ],
@@ -1133,124 +1220,87 @@ class _ShowHero extends StatelessWidget {
       orElse: () => "Loading episodes…",
     );
 
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 6, 20, 18),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Container(
-                decoration: BoxDecoration(
-                  borderRadius: BorderRadius.circular(22),
-                  boxShadow: [
-                    BoxShadow(
-                      color: Colors.black.withOpacity(0.5),
-                      blurRadius: 22,
-                      offset: const Offset(0, 10),
-                    ),
-                  ],
-                ),
-                child: AuvyImage(
-                    path: show.artworkUrl,
-                    width: 116,
-                    height: 116,
-                    borderRadius: 22),
-              ),
-              const SizedBox(width: 16),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      show.collectionName,
-                      maxLines: 3,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 19,
-                          fontWeight: FontWeight.w800,
-                          height: 1.22),
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      show.artistName,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
+    {
+      // A phone: the album page's header (after Flow's): the cover centred
+      // above the words, then Play latest and Follow as a joined pair.
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(20, 6, 20, 18),
+        child: Column(
+          children: [
+            ClipRRect(
+              borderRadius: BorderRadius.circular(ListeningPolicy.roundArtwork(20)),
+              child: AuvyImage(path: show.artworkUrl, width: 224, height: 224, fit: BoxFit.cover),
+            ),
+            const SizedBox(height: 16),
+            Text('Podcast',
+                style: AuvyTokens.sectionLabel.copyWith(color: AuvyTokens.textSecondary)),
+            const SizedBox(height: 6),
+            Text(show.collectionName,
+                textAlign: TextAlign.center,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                    color: Colors.white,
+                    fontSize: AuvyTokens.font3xl,
+                    fontWeight: FontWeight.w600,
+                    height: 1.15)),
+            const SizedBox(height: 8),
+            Text(show.artistName,
+                textAlign: TextAlign.center,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                    color: themeColor, fontSize: AuvyTokens.fontMd, fontWeight: FontWeight.w600)),
+            const SizedBox(height: 4),
+            Text(countLabel,
+                style: const TextStyle(color: AuvyTokens.textSecondary, fontSize: AuvyTokens.fontXs)),
+            const SizedBox(height: 18),
+            // A button's size under the centred header, however wide the window.
+            Center(
+              child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 520),
+              child: Row(
+              children: [
+                Expanded(
+                  child: Opacity(
+                    opacity: latest == null ? 0.45 : 1,
+                    child: GestureDetector(
+                      onTap: latest == null ? null : () => onPlayLatest(latest),
+                      child: Container(
+                        height: 52,
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
                           color: themeColor,
-                          fontSize: 13,
-                          fontWeight: FontWeight.w700),
-                    ),
-                    const SizedBox(height: 7),
-                    Row(
-                      children: [
-                        Icon(Icons.podcasts_rounded,
-                            size: 12, color: Colors.white.withOpacity(0.30)),
-                        const SizedBox(width: 5),
-                        Text(countLabel,
-                            style: TextStyle(
-                                color: Colors.white.withOpacity(0.66),
-                                fontSize: 12)),
-                      ],
-                    ),
-                  ],
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 18),
-          Row(
-            children: [
-              // Disabled until the feed has loaded — a play button that silently
-              // does nothing reads as a broken page.
-              Expanded(
-                child: InteractivePressable(
-                  scaleDown: 0.95,
-                  borderRadius: BorderRadius.circular(22),
-                  onTap: latest == null ? null : () => onPlayLatest(latest),
-                  child: Container(
-                    height: 44,
-                    alignment: Alignment.center,
-                    decoration: BoxDecoration(
-                      color: latest == null
-                          ? Colors.white.withOpacity(0.08)
-                          : Colors.white,
-                      borderRadius: BorderRadius.circular(22),
-                    ),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Icon(Icons.play_arrow_rounded,
-                            size: 20,
-                            color: latest == null
-                                ? Colors.white.withOpacity(0.35)
-                                : Colors.black),
-                        const SizedBox(width: 5),
-                        Text(
-                          'Play latest',
-                          style: TextStyle(
-                            color: latest == null
-                                ? Colors.white.withOpacity(0.66)
-                                : Colors.black,
-                            fontWeight: FontWeight.w800,
-                            fontSize: 13.5,
-                            letterSpacing: 0.3,
-                          ),
+                          borderRadius: const BorderRadius.horizontal(
+                              left: Radius.circular(26), right: Radius.circular(8)),
                         ),
-                      ],
+                        child: const Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(Icons.play_arrow_rounded, color: AppColors.matteBlack, size: 22),
+                            SizedBox(width: 6),
+                            Text('Play latest',
+                                style: TextStyle(
+                                    color: AppColors.matteBlack,
+                                    fontWeight: FontWeight.w600,
+                                    fontSize: AuvyTokens.fontMd)),
+                          ],
+                        ),
+                      ),
                     ),
                   ),
                 ),
+                const SizedBox(width: 4),
+                Expanded(child: _FollowButton(show: show, themeColor: themeColor)),
+              ],
+            ),
               ),
-              const SizedBox(width: 8),
-              Expanded(child: _FollowButton(show: show, themeColor: themeColor)),
-            ],
-          ),
-        ],
-      ),
-    );
+            ),
+          ],
+        ),
+      );
+    }
+
   }
 }
 
@@ -1298,39 +1348,35 @@ class _FollowButton extends ConsumerWidget {
         }
       },
       child: AnimatedContainer(
-        duration: const Duration(milliseconds: 220),
-        height: 44,
-        width: double.infinity,
-        alignment: Alignment.center,
-        decoration: BoxDecoration(
-          color: isFollowing ? Colors.transparent : themeColor,
-          borderRadius: BorderRadius.circular(22),
-          border: Border.all(
-            color: isFollowing ? Colors.white.withOpacity(0.25) : Colors.transparent,
-            width: 1.2,
-          ),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              isFollowing ? Icons.check_rounded : Icons.add_rounded,
-              size: 17,
-              color: isFollowing ? Colors.white : Colors.black,
-            ),
-            const SizedBox(width: 7),
-            Text(
-              isFollowing ? "Following" : "Follow",
-              style: TextStyle(
-                color: isFollowing ? Colors.white : Colors.black,
-                fontWeight: FontWeight.w800,
-                fontSize: 13.5,
-                letterSpacing: 0.3,
+              duration: const Duration(milliseconds: 220),
+              height: 52,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: isFollowing
+                    ? AccentTones.of(themeColor).secondaryContainer
+                    : AuvyTokens.raised,
+                borderRadius: const BorderRadius.horizontal(
+                    left: Radius.circular(8), right: Radius.circular(26)),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(isFollowing ? Icons.check_rounded : Icons.add_rounded,
+                      size: 22,
+                      color: isFollowing
+                          ? AccentTones.of(themeColor).onSecondaryContainer
+                          : Colors.white.withOpacity(0.85)),
+                  const SizedBox(width: 8),
+                  Text(isFollowing ? 'Following' : 'Follow',
+                      style: TextStyle(
+                          color: isFollowing
+                              ? AccentTones.of(themeColor).onSecondaryContainer
+                              : Colors.white.withOpacity(0.85),
+                          fontWeight: FontWeight.w600,
+                          fontSize: AuvyTokens.fontMd)),
+                ],
               ),
             ),
-          ],
-        ),
-      ),
     );
   }
 }
@@ -1357,30 +1403,28 @@ class _ContinueCard extends StatelessWidget {
     final int? left = progress.remainingMs(feedMs);
     final double frac =
         total > 0 ? (progress.positionMs / total).clamp(0.0, 1.0) : 0.0;
+    final tones = AccentTones.of(themeColor);
+    // A phone: Flow's tonal card, its accents in the primary tone.
+    final accent = tones.primary;
 
     return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 0, 20, 18),
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
       child: Container(
-        padding: const EdgeInsets.all(15),
-        decoration: BoxDecoration(
-          color: const Color(0xFF17171C),
-          borderRadius: BorderRadius.circular(20),
-          border: Border.all(color: themeColor.withOpacity(0.32), width: 1),
-        ),
+        padding: const EdgeInsets.fromLTRB(18, 16, 16, 16),
+        decoration: BoxDecoration(color: tones.surfaceHigh, borderRadius: BorderRadius.circular(24)),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Row(
               children: [
-                Icon(Icons.headphones_rounded, size: 13, color: themeColor),
+                Icon(Icons.headphones_rounded, size: 16, color: accent),
                 const SizedBox(width: 6),
                 Text(
-                  'CONTINUE LISTENING',
+                  'Continue listening',
                   style: TextStyle(
-                      color: themeColor,
-                      fontSize: 9.5,
-                      fontWeight: FontWeight.w800,
-                      letterSpacing: 1.1),
+                      color: accent,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w500),
                 ),
               ],
             ),
@@ -1389,10 +1433,10 @@ class _ContinueCard extends StatelessWidget {
               _cleanPodcastTitle(episode.title),
               maxLines: 2,
               overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
+              style: TextStyle(
                   color: Colors.white,
-                  fontSize: 15,
-                  fontWeight: FontWeight.w700,
+                  fontSize: 16,
+                  fontWeight: FontWeight.w500,
                   height: 1.3),
             ),
             const SizedBox(height: 13),
@@ -1402,8 +1446,8 @@ class _ContinueCard extends StatelessWidget {
                 height: 5,
                 child: LinearProgressIndicator(
                   value: frac,
-                  backgroundColor: Colors.white.withOpacity(0.10),
-                  valueColor: AlwaysStoppedAnimation(themeColor),
+                  backgroundColor: tones.secondaryContainer,
+                  valueColor: AlwaysStoppedAnimation(accent),
                 ),
               ),
             ),
@@ -1427,22 +1471,21 @@ class _ContinueCard extends StatelessWidget {
                 GestureDetector(
                   onTap: onResume,
                   child: Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 15, vertical: 9),
+                    padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 11),
                     decoration: BoxDecoration(
-                        color: themeColor,
-                        borderRadius: BorderRadius.circular(20)),
-                    child: const Row(
+                        color: accent,
+                        borderRadius: BorderRadius.circular(24)),
+                    child: Row(
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         Icon(Icons.play_arrow_rounded,
-                            color: Colors.black, size: 18),
-                        SizedBox(width: 3),
+                            color: tones.onPrimary, size: 18),
+                        const SizedBox(width: 3),
                         Text('Resume',
                             style: TextStyle(
-                                color: Colors.black,
-                                fontWeight: FontWeight.w800,
-                                fontSize: 12.5)),
+                                color: tones.onPrimary,
+                                fontWeight: FontWeight.w600,
+                                fontSize: 14)),
                       ],
                     ),
                   ),
@@ -1457,7 +1500,7 @@ class _ContinueCard extends StatelessWidget {
 }
 
 /// One episode: what it is, how far in you are, and its notes on demand.
-class _EpisodeCard extends StatelessWidget {
+class _EpisodeCard extends ConsumerWidget {
   final String date;
   final String title;
   /// The episode's player id — `streamUrl`, which is what `toSong()` uses — so
@@ -1480,6 +1523,7 @@ class _EpisodeCard extends StatelessWidget {
   final VoidCallback onPlay;
 
   const _EpisodeCard({
+    super.key,
     required this.date,
     required this.title,
     required this.rowId,
@@ -1496,7 +1540,14 @@ class _EpisodeCard extends StatelessWidget {
   });
 
   @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
+    // The episode in the player: its card is lit and its button pauses and
+    // resumes, from the moment it is tapped.
+    final (isCurrent, isPlaying, isLoading) = ref.watch(playerProvider.select((s) => (
+          s.currentSong?.id == rowId,
+          s.currentSong?.id == rowId && s.isPlaying,
+          s.currentSong?.id == rowId && s.isLoading,
+        )));
     final bool inProgress = progress.positionMs > 0;
     final int total =
         progress.durationMs > 0 ? progress.durationMs : feedDurationMs;
@@ -1512,26 +1563,31 @@ class _EpisodeCard extends StatelessWidget {
         : left != null
             ? '${_exactSpan(progress.positionMs)} played  ·  ${_exactSpan(left)} left'
             : '${_exactSpan(progress.positionMs)} played';
+    // A phone: Flow's tonal card (the accent's tones, no outline) and its
+    // play button, the primary tone on a rounded square.
+    final tones = AccentTones.of(themeColor);
+    final accent = tones.primary;
 
     return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
+      padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
       // Tapping the card opens the overview; it doesn't play. Playback is only the large
       // play button on the right, so a stray tap while scrolling can't replace what's
       // playing with an hour-long episode.
       child: InteractivePressable(
         scaleDown: description.isNotEmpty ? 0.985 : 1.0,
-        borderRadius: BorderRadius.circular(18),
+        borderRadius: BorderRadius.circular(24),
         onTap: description.isNotEmpty ? onToggleNotes : null,
-        child: Container(
+        child: AnimatedContainer(
+        duration: const Duration(milliseconds: 220),
+        curve: Curves.easeOutCubic,
         decoration: BoxDecoration(
-          color: const Color(0xFF141418),
-          borderRadius: BorderRadius.circular(18),
-          border: Border.all(
-              color: inProgress
-                  ? themeColor.withOpacity(0.20)
-                  : Colors.white.withOpacity(0.06)),
-        ),
-        padding: const EdgeInsets.fromLTRB(14, 13, 14, 13),
+                color: isCurrent ? tones.scheme.secondaryContainer : tones.surfaceHigh,
+                borderRadius: BorderRadius.circular(24),
+                border: Border.all(
+                    color: isCurrent ? accent.withValues(alpha: 0.55) : Colors.transparent,
+                    width: 1.2),
+              ),
+        padding: const EdgeInsets.fromLTRB(16, 14, 14, 14),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
@@ -1540,16 +1596,22 @@ class _EpisodeCard extends StatelessWidget {
                 // No "LATEST" badge: episodes are already ordered newest-first,
                 // so the top row IS the latest and the tag only repeated what
                 // position already said.
+                if (isCurrent) ...[
+                  Icon(Icons.graphic_eq_rounded, size: 14, color: accent),
+                  const SizedBox(width: 4),
+                  Text(isPlaying || isLoading ? 'Playing  ·  ' : 'Paused  ·  ',
+                      style: TextStyle(
+                          color: accent, fontSize: 12, fontWeight: FontWeight.w700)),
+                ],
                 Expanded(
                   child: Text(
                     date,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                      color: themeColor.withOpacity(0.9),
-                      fontSize: 11,
-                      fontWeight: FontWeight.w800,
-                      letterSpacing: 1.0,
+                      color: accent,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w500,
                     ),
                   ),
                 ),
@@ -1569,10 +1631,10 @@ class _EpisodeCard extends StatelessWidget {
               rowId: rowId,
               artist: showName,
               maxLines: notesOpen ? 4 : 2,
-              style: const TextStyle(
+              style: TextStyle(
                   color: Colors.white,
-                  fontWeight: FontWeight.w700,
-                  fontSize: 15.5,
+                  fontWeight: FontWeight.w500,
+                  fontSize: 16,
                   height: 1.3),
             ),
             if (inProgress) ...[
@@ -1585,7 +1647,7 @@ class _EpisodeCard extends StatelessWidget {
                     value: frac,
                     backgroundColor: Colors.white.withOpacity(0.10),
                     valueColor:
-                        AlwaysStoppedAnimation(themeColor.withOpacity(0.85)),
+                        AlwaysStoppedAnimation(accent),
                   ),
                 ),
               ),
@@ -1612,7 +1674,7 @@ class _EpisodeCard extends StatelessWidget {
                           style: TextStyle(
                               color: Colors.white.withOpacity(0.66),
                               fontSize: 12,
-                              fontWeight: FontWeight.w700),
+                              fontWeight: FontWeight.w600),
                         ),
                         Icon(
                           notesOpen
@@ -1631,8 +1693,8 @@ class _EpisodeCard extends StatelessWidget {
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                         color: inProgress
-                            ? themeColor
-                            : Colors.white.withOpacity(0.72),
+                            ? accent
+                            : Colors.white.withOpacity(0.6),
                         fontSize: 12.5,
                         fontWeight: FontWeight.w600),
                   ),
@@ -1641,26 +1703,30 @@ class _EpisodeCard extends StatelessWidget {
                 // The ONLY thing that starts an episode. 46px with an opaque hit
                 // test — comfortably past the 44px minimum touch target, and the
                 // easiest thing on the card to hit rather than the hardest.
+                // The episode in the player: pause and resume here.
                 InteractivePressable(
                   scaleDown: 0.88,
-                  borderRadius: BorderRadius.circular(23),
-                  onTap: onPlay,
+                  borderRadius: BorderRadius.circular(16),
+                  onTap: isCurrent
+                      ? () => ref.read(playerProvider.notifier).togglePlay()
+                      : onPlay,
                   child: Container(
-                    width: 46,
-                    height: 46,
+                    width: 48,
+                    height: 48,
                     decoration: BoxDecoration(
-                      color: Colors.white,
-                      shape: BoxShape.circle,
-                      boxShadow: [
-                        BoxShadow(
-                          color: Colors.black.withOpacity(0.35),
-                          blurRadius: 10,
-                          offset: const Offset(0, 3),
-                        ),
-                      ],
-                    ),
-                    child: const Icon(Icons.play_arrow_rounded,
-                        color: Colors.black, size: 26),
+                            color: tones.primary,
+                            borderRadius: BorderRadius.circular(isCurrent ? 24 : 16),
+                          ),
+                    child: isLoading
+                        ? Padding(
+                            padding: const EdgeInsets.all(14),
+                            child: CircularProgressIndicator(
+                                strokeWidth: 2.4, color: tones.onPrimary),
+                          )
+                        : Icon(
+                            isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                            color: tones.onPrimary,
+                            size: 26),
                   ),
                 ),
               ],
@@ -1731,6 +1797,7 @@ class _PodcastRow extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final following = ref.watch(libraryProvider.select((l) => l.likedAlbums.any(
         (a) => a.recordType == 'podcast' && (a.id == show.feedUrl || a.title == show.collectionName))));
+    // A phone: Flow's list row (56 cover, 16 at the sides, 16/12 text).
 
     return InteractivePressable(
       scaleDown: 0.98,
@@ -1741,30 +1808,28 @@ class _PodcastRow extends ConsumerWidget {
         openPodcastShow(context, show, themeColor);
       },
       child: Padding(
-        padding: EdgeInsets.fromLTRB(
-            rank == null ? 20 : 12, 4 + densityNow.rowVerticalPadding, 12,
-            4 + densityNow.rowVerticalPadding),
+        padding: EdgeInsets.fromLTRB(rank == null ? 16 : 8, 8, 16, 8),
         child: Row(
           children: [
             if (rank != null)
               SizedBox(
-                width: 28,
+                width: 32,
                 child: Text('$rank',
                     textAlign: TextAlign.center,
                     style: const TextStyle(
-                        color: Colors.white60, fontSize: 13, fontWeight: FontWeight.w800)),
+                        color: Colors.white60, fontSize: 13, fontWeight: FontWeight.w600)),
               ),
             if (rank != null) const SizedBox(width: 6),
             ClipRRect(
-              borderRadius: BorderRadius.circular(10),
+              borderRadius: BorderRadius.circular(8),
               child: AuvyImage(
                 path: show.artworkUrl,
-                width: densityNow.artwork(52),
-                height: densityNow.artwork(52),
+                width: 56,
+                height: 56,
                 fit: BoxFit.cover,
               ),
             ),
-            const SizedBox(width: 12),
+            SizedBox(width: 16),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -1774,20 +1839,20 @@ class _PodcastRow extends ConsumerWidget {
                     show.collectionName,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
+                    style: TextStyle(
                       color: Colors.white,
-                      fontSize: 14.5,
-                      fontWeight: FontWeight.w600,
+                      fontSize: 16,
+                      fontWeight: FontWeight.w500,
                     ),
                   ),
-                  const SizedBox(height: 2),
+                  SizedBox(height: 4),
                   Text(
                     show.artistName,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                      color: Colors.white.withValues(alpha: 0.66),
-                      fontSize: 11.5,
+                      color: Colors.white.withValues(alpha: 0.6),
+                      fontSize: 12,
                     ),
                   ),
                 ],
@@ -1798,11 +1863,6 @@ class _PodcastRow extends ConsumerWidget {
                 padding: const EdgeInsets.only(left: 8),
                 child: Icon(Icons.check_circle_rounded, color: themeColor, size: 18),
               ),
-            Padding(
-              padding: const EdgeInsets.only(left: 6),
-              child: Icon(Icons.chevron_right_rounded,
-                  color: Colors.white.withValues(alpha: 0.25), size: 22),
-            ),
           ],
         ),
       ),

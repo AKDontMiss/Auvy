@@ -1,5 +1,11 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:auvy/providers/theme_provider.dart';
 
+import 'package:auvy/presentation/desktop/desktop_hover.dart';
+import 'package:auvy/presentation/desktop/desktop_shell.dart';
+import 'package:auvy/presentation/desktop/desktop_tokens.dart';
+import 'package:auvy/presentation/theme/accent_tones.dart';
 import 'package:auvy/presentation/widgets/auvy_image.dart';
 import 'package:auvy/presentation/widgets/interactive_pressable.dart';
 import 'package:auvy/presentation/widgets/skeleton_loader.dart';
@@ -18,29 +24,41 @@ class HubTitle extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Padding(
-      padding: EdgeInsets.fromLTRB(20, 18, onSeeAll == null ? 20 : 8, 8),
-      child: Row(
-        children: [
-          Expanded(
-            child: Text(text,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.w800)),
-          ),
-          if (onSeeAll != null)
-            TextButton(
-              onPressed: () {
-                HapticService.selection();
-                onSeeAll!();
-              },
-              child: Text('See all',
-                  style: TextStyle(
-                      color: accent ?? Colors.white70, fontSize: 13, fontWeight: FontWeight.w700)),
+    // The computer layout: a calmer weight, and "See all" in the text's own
+    // colour rather than the accent.
+    {
+      // Flow's shelf header (the home page's): 22 regular, and when it opens
+      // the whole list, the header itself is the button, an arrow at its end.
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(16, 22, 12, 10),
+        child: Semantics(
+          button: onSeeAll != null,
+          label: text,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: onSeeAll == null
+                ? null
+                : () {
+                    HapticService.selection();
+                    onSeeAll!();
+                  },
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(text,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                          color: Colors.white, fontSize: 22, fontWeight: FontWeight.w500)),
+                ),
+                if (onSeeAll != null)
+                  const Icon(Icons.arrow_forward_rounded, color: Colors.white, size: 24),
+              ],
             ),
-        ],
-      ),
-    );
+          ),
+        ),
+      );
+    }
   }
 }
 
@@ -93,18 +111,26 @@ class HubRail extends StatelessWidget {
     this.size = 112,
   });
 
+  /// A phone draws the default rail at the home shelf's card size.
+  static double sizeFor(BuildContext context, double size) =>
+      size == 112 ? 136 : size;
+
   @override
   Widget build(BuildContext context) {
     if (items.isEmpty) return const SizedBox.shrink();
+    final size = sizeFor(context, this.size);
+    final computer = DesktopShell.computer(context);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         HubTitle(title, onSeeAll: onSeeAll, accent: accent),
-        SizedBox(
-          height: size + 58,
-          child: ListView.separated(
+        DesktopHorizontalRail(
+          height: size + (computer ? 78 : 62),
+          builder: (context, ctrl) => ListView.separated(
+            controller: ctrl,
             scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.symmetric(horizontal: 16),
+            clipBehavior: computer ? Clip.none : Clip.hardEdge,
+            padding: EdgeInsets.fromLTRB(16, computer ? 10 : 0, 16, computer ? 8 : 0),
             itemCount: items.length,
             separatorBuilder: (_, __) => const SizedBox(width: 12),
             itemBuilder: (_, i) => _RailTile(item: items[i], accent: accent, size: size),
@@ -123,23 +149,36 @@ class _RailTile extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return InteractivePressable(
-      scaleDown: 0.95,
-      borderRadius: BorderRadius.circular(12),
-      onTap: () {
-        HapticService.light();
-        item.onTap();
-      },
-      onLongPress: item.onLongPress,
-      child: SizedBox(
-        width: size,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Stack(
-              clipBehavior: Clip.none,
-              children: [
-                SizedBox(width: size, height: size, child: item.art),
+    return DesktopHover(
+      builder: (context, hovered) => InteractivePressable(
+        scaleDown: 0.95,
+        borderRadius: BorderRadius.circular(16),
+        onTap: () {
+          HapticService.light();
+          item.onTap();
+        },
+        onLongPress: item.onLongPress,
+        child: SizedBox(
+          width: size,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Stack(
+                clipBehavior: Clip.none,
+                children: [
+                  SizedBox(
+                    width: size,
+                    height: size,
+                    // Flow's card corners on a phone; StreameX lift, rim glow and
+                    // 700 ms inner zoom on a computer.
+                    child: StreamexArtworkHover(
+                      hovered: hovered,
+                      artwork: item.art,
+                      borderRadius: 16,
+                      width: size,
+                      height: size,
+                    ),
+                  ),
                 if (item.rank != null)
                   Positioned(
                     left: 6,
@@ -147,11 +186,13 @@ class _RailTile extends StatelessWidget {
                     child: Container(
                       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
                       decoration: BoxDecoration(
-                          color: Colors.black.withValues(alpha: 0.65),
+                          color: AccentTones.of(accent).scheme.secondaryContainer,
                           borderRadius: BorderRadius.circular(8)),
                       child: Text('${item.rank}',
-                          style: const TextStyle(
-                              color: Colors.white, fontSize: 11, fontWeight: FontWeight.w800)),
+                          style: TextStyle(
+                              color: AccentTones.of(accent).scheme.onSecondaryContainer,
+                              fontSize: AuvyTokens.fontXs,
+                              fontWeight: FontWeight.w600)),
                     ),
                   ),
                 if (item.dot)
@@ -170,17 +211,24 @@ class _RailTile extends StatelessWidget {
                   ),
               ],
             ),
-            const SizedBox(height: 7),
+            const SizedBox(height: 8),
             Text(item.title,
                 maxLines: item.subtitle.isEmpty ? 2 : 1,
                 overflow: TextOverflow.ellipsis,
-                style: const TextStyle(color: Colors.white, fontSize: 12.5, fontWeight: FontWeight.w700)),
-            if (item.subtitle.isNotEmpty)
+                style: const TextStyle(color: Colors.white, fontSize: AuvyTokens.fontLg, fontWeight: FontWeight.w400)),
+            if (item.subtitle.isNotEmpty) ...[
+              const SizedBox(height: 2),
               Text(item.subtitle,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: TextStyle(color: item.highlight ? accent : Colors.white54, fontSize: 11)),
-          ],
+                  style: TextStyle(
+                      color: item.highlight
+                          ? (AccentTones.of(accent).primary)
+                          : (AuvyTokens.textSecondary),
+                      fontSize: AuvyTokens.fontMd)),
+            ],
+            ],
+          ),
         ),
       ),
     );
@@ -195,12 +243,13 @@ class HubRailSkeleton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final size = HubRail.sizeFor(context, this.size);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         HubTitle(title),
         SizedBox(
-          height: size + 58,
+          height: size + (62),
           child: ListView.separated(
             scrollDirection: Axis.horizontal,
             physics: const NeverScrollableScrollPhysics(),
@@ -210,7 +259,8 @@ class HubRailSkeleton extends StatelessWidget {
             itemBuilder: (_, __) => Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                SkeletonLoader(width: size, height: size, borderRadius: 12),
+                SkeletonLoader(
+                    width: size, height: size, borderRadius: 16),
                 const SizedBox(height: 8),
                 SkeletonLoader(width: size * 0.8, height: 11, borderRadius: 5),
               ],
@@ -231,12 +281,25 @@ class HubRowsSkeleton extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return ListView.builder(
-      shrinkWrap: true,
-      physics: const NeverScrollableScrollPhysics(),
-      padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-      itemCount: rows,
-      itemBuilder: (_, __) => Padding(
+    // As many columns as the rows it stands in for (see DesktopShell.rows).
+    return LayoutBuilder(builder: (context, box) {
+      final columns = DesktopShell.computer(context) ? DesktopShell.rowColumns(box.maxWidth) : 1;
+      return ListView.builder(
+        shrinkWrap: true,
+        physics: const NeverScrollableScrollPhysics(),
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+        itemCount: rows,
+        itemBuilder: (_, __) => Row(children: [
+          for (var c = 0; c < columns; c++) ...[
+            if (c > 0) const SizedBox(width: 24),
+            Expanded(child: _row()),
+          ],
+        ]),
+      );
+    });
+  }
+
+  Widget _row() => Padding(
         padding: const EdgeInsets.only(bottom: 14),
         child: Row(
           children: [
@@ -247,16 +310,14 @@ class HubRowsSkeleton extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   SkeletonLoader(width: 180, height: 12, borderRadius: 6),
-                  SizedBox(height: 7),
+                  SizedBox(height: 8),
                   SkeletonLoader(width: 100, height: 10, borderRadius: 5),
                 ],
               ),
             ),
           ],
         ),
-      ),
-    );
-  }
+      );
 }
 
 /// One category tile. Its look comes from its content: [preview] loads a few
@@ -298,12 +359,80 @@ class HubCategoryGrid extends StatelessWidget {
   Widget build(BuildContext context) {
     return SliverPadding(
       padding: const EdgeInsets.symmetric(horizontal: 16),
-      sliver: SliverGrid.count(
-        crossAxisCount: 2,
-        mainAxisSpacing: 10,
-        crossAxisSpacing: 10,
-        childAspectRatio: aspectRatio,
-        children: [for (final t in tiles) HubCategoryTile(tile: t)],
+      // Two across on a phone. In the computer layout, as many as fit at a
+      // tile size made for a mouse, so a wide window adds columns rather than
+      // stretching two tiles across it.
+      sliver: SliverGrid(
+              // Flow's moods and genres: two across, 12 apart, each a 56-tall
+              // tonal button.
+              // Two across on a phone, as many as fit on a wide window.
+              gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+                maxCrossAxisExtent: 260,
+                mainAxisSpacing: 12,
+                crossAxisSpacing: 12,
+                mainAxisExtent: 56,
+              ),
+              delegate: SliverChildListDelegate([
+                for (final (i, t) in tiles.indexed) HubMoodButton(tile: t, index: i),
+              ]),
+            ),
+    );
+  }
+}
+
+/// Flow's mood button (MusicMoodButton): a fully rounded tonal button, 56
+/// tall, its label on one line. The tones take turns by place, primary,
+/// secondary, tertiary container, all from the accent, so a grid reads as one
+/// palette rather than a colour per name.
+class HubMoodButton extends ConsumerWidget {
+  const HubMoodButton({super.key, required this.tile, required this.index});
+  final HubTile tile;
+  final int index;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final scheme = AccentTones.of(ref.watch(themeProvider)).scheme;
+    final (container, content) = switch (index % 3) {
+      0 => (scheme.primaryContainer, scheme.onPrimaryContainer),
+      1 => (scheme.secondaryContainer, scheme.onSecondaryContainer),
+      _ => (scheme.tertiaryContainer, scheme.onTertiaryContainer),
+    };
+    return StreamexTiltCard(
+      borderRadius: BorderRadius.circular(28),
+      maxTiltDeg: 6.0,
+      hoverScale: 1.03,
+      restBorderAlpha: 0.0,
+      showRestShadow: false,
+      child: Material(
+        color: container,
+        shape: const StadiumBorder(),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          hoverColor: DesktopShell.computer(context) ? Colors.transparent : null,
+          highlightColor: DesktopShell.computer(context) ? Colors.transparent : null,
+          onTap: () {
+            HapticService.light();
+            tile.onTap();
+          },
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 20),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Flexible(
+                  child: Text(tile.label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(color: content, fontSize: 14, fontWeight: FontWeight.w600)),
+                ),
+                if (tile.more) ...[
+                  const SizedBox(width: 6),
+                  Icon(Icons.arrow_forward_rounded, size: 18, color: content),
+                ],
+              ],
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -340,86 +469,88 @@ class _HubCategoryTileState extends State<HubCategoryTile> {
     final tile = widget.tile;
     final plain = tile.more;
     final t = plain ? Colors.white : (tile.color ?? colorForName(tile.label));
-    return InteractivePressable(
-      scaleDown: 0.96,
-      borderRadius: BorderRadius.circular(14),
-      onTap: () {
-        HapticService.light();
-        tile.onTap();
-      },
-      child: ClipRRect(
-        borderRadius: BorderRadius.circular(14),
-        child: DecoratedBox(
-          decoration: BoxDecoration(
-            gradient: LinearGradient(
-              begin: Alignment.topLeft,
-              end: Alignment.bottomRight,
-              colors: [t.withValues(alpha: plain ? 0.10 : 0.6), t.withValues(alpha: plain ? 0.04 : 0.2)],
-            ),
-            border: Border.all(color: t.withValues(alpha: 0.25)),
-            borderRadius: BorderRadius.circular(14),
-          ),
-          child: LayoutBuilder(builder: (context, box) {
-            final art = (box.maxHeight * 0.62).clamp(32.0, 84.0);
-            return Stack(
-              children: [
-                if (_preview != null)
-                  Positioned(
-                    right: 6,
-                    bottom: 6,
-                    child: FutureBuilder<List<String>>(
-                      future: _preview,
-                      builder: (_, snap) {
-                        final images = (snap.data ?? const <String>[]).where((u) => u.isNotEmpty).take(2).toList();
-                        if (images.isEmpty) return const SizedBox.shrink();
-                        return SizedBox(
-                          width: art + (images.length - 1) * art * 0.45,
-                          height: art,
-                          child: Stack(
-                            children: [
-                              for (final (i, url) in images.reversed.indexed)
-                                Positioned(
-                                  right: i * art * 0.45,
-                                  child: Transform.rotate(
-                                    angle: i == 0 ? 0.12 : -0.08,
-                                    child: Container(
-                                      decoration: BoxDecoration(
-                                        borderRadius: BorderRadius.circular(8),
-                                        boxShadow: [
-                                          BoxShadow(color: Colors.black.withValues(alpha: 0.35), blurRadius: 6),
-                                        ],
-                                      ),
-                                      child: hubArt(url, size: art, radius: 8),
-                                    ),
+    return _flowTile(tile, t, plain);
+  }
+}
+
+extension on _HubCategoryTileState {
+  /// Flow's flat tile: one tone (the category's colour mixed into the dark
+  /// page), 16 corners, no border or shadow; the covers sit straight in the
+  /// corner, overlapping a little.
+  Widget _flowTile(HubTile tile, Color t, bool plain) {
+    final fill = plain
+        ? Colors.white.withValues(alpha: 0.08)
+        : Color.alphaBlend(t.withValues(alpha: 0.42), const Color(0xFF141414));
+    return StreamexTiltCard(
+      borderRadius: BorderRadius.circular(16),
+      maxTiltDeg: 8.0,
+      hoverScale: 1.03,
+      restBorderAlpha: 0.0,
+      showRestShadow: false,
+      child: InteractivePressable(
+        scaleDown: 0.96,
+        borderRadius: BorderRadius.circular(16),
+        onTap: () {
+          HapticService.light();
+          tile.onTap();
+        },
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(16),
+          child: ColoredBox(
+            color: fill,
+            child: LayoutBuilder(builder: (context, box) {
+              final art = (box.maxHeight * 0.6).clamp(32.0, 80.0);
+              return Stack(
+                children: [
+                  if (_preview != null)
+                    Positioned(
+                      right: 8,
+                      bottom: 8,
+                      child: FutureBuilder<List<String>>(
+                        future: _preview,
+                        builder: (_, snap) {
+                          final images = (snap.data ?? const <String>[])
+                              .where((u) => u.isNotEmpty)
+                              .take(2)
+                              .toList();
+                          if (images.isEmpty) return const SizedBox.shrink();
+                          return SizedBox(
+                            width: art + (images.length - 1) * art * 0.4,
+                            height: art,
+                            child: Stack(
+                              children: [
+                                for (final (i, url) in images.reversed.indexed)
+                                  Positioned(
+                                    right: i * art * 0.4,
+                                    child: hubArt(url, size: art, radius: 8),
                                   ),
-                                ),
-                            ],
-                          ),
-                        );
-                      },
+                              ],
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(14, 12, 12, 12),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Expanded(
+                          child: Text(tile.label,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                  color: Colors.white, fontSize: 15, fontWeight: FontWeight.w500)),
+                        ),
+                        if (plain)
+                          const Icon(Icons.arrow_forward_rounded, color: Colors.white70, size: 20),
+                      ],
                     ),
                   ),
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Expanded(
-                        child: Text(tile.label,
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(
-                                color: Colors.white, fontSize: 13.5, fontWeight: FontWeight.w800,
-                                shadows: [Shadow(color: Colors.black54, blurRadius: 6)])),
-                      ),
-                      if (plain)
-                        const Icon(Icons.chevron_right_rounded, color: Colors.white54, size: 20),
-                    ],
-                  ),
-                ),
-              ],
-            );
-          }),
+                ],
+              );
+            }),
+          ),
         ),
       ),
     );
@@ -449,12 +580,12 @@ class HubListPage extends StatelessWidget {
             Text(title,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800)),
+                style: AuvyTokens.pageTitle),
             if (subtitle != null)
               Text(subtitle!,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(fontSize: 11.5, color: Colors.white54, fontWeight: FontWeight.w500)),
+                  style: const TextStyle(fontSize: AuvyTokens.fontSm, color: AuvyTokens.textSecondary)),
           ],
         ),
       ),

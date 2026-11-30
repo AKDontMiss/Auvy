@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:auvy/data/dummy_data.dart';
+import 'package:auvy/logic/media_kind.dart';
 import 'package:auvy/logic/session_cookie_manager.dart' show appSecureStorage;
 import 'package:auvy/services/http_pool.dart';
 import 'package:auvy/services/listening_policy.dart';
@@ -88,21 +89,36 @@ class ScrobbleService {
   /// populates the user's now-playing panel and expires on its own.
   Future<void> submitPlayingNow(Song song) => _post(song, playingNow: true);
 
-  Future<void> _post(Song song, {required bool playingNow, DateTime? startedAt}) async {
-    await ensureLoaded();
-    final token = _token;
-    if (token == null || token.isEmpty) return;
-    if (ListeningPolicy.historyPaused) return;
+  /// Whether [song] carries a real artist credit rather than the UI's
+  /// 'Unknown Artist' placeholder.
+  static bool hasScrobbleableArtist(Song song) {
+    final raw = song.artist.trim();
+    final rawLower = raw.toLowerCase();
+    if (raw.isNotEmpty && rawLower != 'unknown artist' && rawLower != 'unknown') {
+      return true;
+    }
+    return song.artists.any((a) {
+      final n = a.name.trim().toLowerCase();
+      return n.isNotEmpty && n != 'unknown artist' && n != 'unknown';
+    });
+  }
 
-    // Radio streams and podcasts are not tracks in a music history, and local
-    // files often have no usable artist — a listen with an empty artist is
-    // rejected by the API anyway, so it is filtered here rather than sent.
-    final artist = song.displayArtist.trim();
+  /// Builds the ListenBrainz `track_metadata` payload for [song], or null when
+  /// [song] should not be scrobbled (radio, podcast, audiobook, placeholder, or
+  /// untagged local file).
+  static Map<String, dynamic>? buildTrackMetadata(Song song) {
+    if (song.mediaKind != MediaKind.music) return null;
+    if (song.id.startsWith('http') ||
+        song.id.startsWith('onb_') ||
+        song.id.startsWith('dummy')) {
+      return null;
+    }
     final title = song.title.trim();
-    if (title.isEmpty || artist.isEmpty) return;
-    if (song.id.startsWith('http')) return;
+    if (title.isEmpty || !hasScrobbleableArtist(song)) return null;
+    final artist = song.displayArtist.trim();
+    final isLocal = song.id.startsWith('local_');
 
-    final meta = <String, dynamic>{
+    return <String, dynamic>{
       'artist_name': artist,
       'track_name': title,
       if (song.albumTitle.trim().isNotEmpty &&
@@ -111,11 +127,25 @@ class ScrobbleService {
       'additional_info': {
         'media_player': 'Auvy',
         'submission_client': 'Auvy',
-        'music_service': 'youtube.com',
-        // The video id, so a listen can be traced back to what was played.
-        'origin_url': 'https://music.youtube.com/watch?v=${song.id}',
+        if (!isLocal) ...{
+          'music_service': 'youtube.com',
+          // The video id, so a listen can be traced back to what was played.
+          'origin_url': 'https://music.youtube.com/watch?v=${song.id}',
+        },
       },
     };
+  }
+
+  Future<void> _post(Song song, {required bool playingNow, DateTime? startedAt}) async {
+    await ensureLoaded();
+    final token = _token;
+    if (token == null || token.isEmpty) return;
+    if (ListeningPolicy.historyPaused) return;
+
+    // Radio streams, podcasts, audiobooks and untagged local files are filtered
+    // here rather than sent to ListenBrainz.
+    final meta = buildTrackMetadata(song);
+    if (meta == null) return;
 
     final payload = <String, dynamic>{'track_metadata': meta};
     if (!playingNow) {

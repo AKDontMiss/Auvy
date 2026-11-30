@@ -333,6 +333,12 @@ class HomeNotifier extends StateNotifier<HomeState> {
     return true;
   }
 
+  /// Builds the feed if it has not been yet, now that there is a session: the
+  /// launch skips it before sign-in, and a sign-in whose cloud restore brings
+  /// nothing (an account with no backup) would otherwise leave Home waiting.
+  /// Coalesced with a load already running or just done.
+  Future<void> ensureLoaded() => _initHome();
+
   Future<void> refreshHome() async {
     // Offline: a forced refresh would wipe the cache and then fail on the
     // network, leaving an empty home. Keep serving the cache instead.
@@ -1111,7 +1117,7 @@ class HomeNotifier extends StateNotifier<HomeState> {
 
      if (uniqueTracks.isNotEmpty) {
       final newSection = HomeSection(
-        title: isArtist ? "For You: $query" : "Best of $query",
+        title: isArtist ? "For You: $query" : "Best of ${_formatGenreLabel(query)}",
         songs: uniqueTracks,
         type: isArtist ? 'artist' : 'genre',
       );
@@ -1179,7 +1185,7 @@ class HomeNotifier extends StateNotifier<HomeState> {
           final fallbackSection = HomeSection(
             title: fallbackIsArtist
                 ? 'For You: $fallbackQuery'
-                : 'Best of $fallbackQuery',
+                : 'Best of ${_formatGenreLabel(fallbackQuery)}',
             songs: fallbackTracks,
             type: fallbackIsArtist ? 'artist' : 'genre',
           );
@@ -1207,6 +1213,31 @@ class HomeNotifier extends StateNotifier<HomeState> {
   } catch (e) {
     state = state.copyWith(isFetchingMore: false);
   }
+  }
+  static String _formatGenreLabel(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return trimmed;
+    const special = {
+      'rnb': 'R&B',
+      'r&b': 'R&B',
+      'edm': 'EDM',
+      'kpop': 'K-Pop',
+      'k-pop': 'K-Pop',
+      'jpop': 'J-Pop',
+      'j-pop': 'J-Pop',
+      'hip hop': 'Hip-Hop',
+      'hip-hop': 'Hip-Hop',
+      'lofi': 'Lo-Fi',
+      'lo-fi': 'Lo-Fi',
+      'dnb': 'DnB',
+    };
+    final mapped = special[trimmed.toLowerCase()];
+    if (mapped != null) return mapped;
+    return trimmed
+        .split(RegExp(r'\s+'))
+        .where((w) => w.isNotEmpty)
+        .map((w) => w[0].toUpperCase() + w.substring(1))
+        .join(' ');
   }
 }
 

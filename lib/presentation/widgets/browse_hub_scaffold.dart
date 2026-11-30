@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:auvy/presentation/theme/auvy_tokens.dart';
 
 import 'package:auvy/presentation/widgets/dynamic_background.dart';
 import 'package:auvy/services/haptic_service.dart';
@@ -77,7 +78,7 @@ class BrowseHubScaffold extends StatelessWidget {
                   canCollapse: canCollapse,
                 ),
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(20, 10, 20, 4),
+                  padding: const EdgeInsets.fromLTRB(16, 6, 16, 4),
                   child: searchField,
                 ),
                 if (chips != null) SizedBox(height: 52, child: chips),
@@ -118,19 +119,20 @@ class _Header extends StatelessWidget {
       // letting the gradient behind it reach the top of the screen.
       padding: EdgeInsets.fromLTRB(
           4, 4 + MediaQuery.paddingOf(context).top, 12, 8),
+      // No accent wash in the computer layout: the page sits in a centred
+      // column there, and a tint the column's width shows as a box.
       decoration: BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topCenter,
-          end: Alignment.bottomCenter,
-          colors: [accent.withOpacity(0.18), Colors.transparent],
-        ),
-      ),
+              gradient: LinearGradient(
+                begin: Alignment.topCenter,
+                end: Alignment.bottomCenter,
+                colors: [accent.withValues(alpha: AuvyTokens.headerWash), Colors.transparent],
+              ),
+            ),
       child: Row(
         children: [
           IconButton(
             tooltip: 'Back',
-            icon: const Icon(Icons.arrow_back_ios_new_rounded,
-                color: Colors.white, size: 20),
+            icon: const Icon(Icons.arrow_back_rounded, color: Colors.white, size: 24),
             onPressed: () => Navigator.pop(context),
           ),
           Expanded(
@@ -138,13 +140,13 @@ class _Header extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               mainAxisSize: MainAxisSize.min,
               children: [
+                // Flow's top bar title: 22, regular weight.
                 Text(
                   title,
                   style: const TextStyle(
                     color: Colors.white,
-                    fontWeight: FontWeight.w800,
-                    fontSize: 24,
-                    letterSpacing: -0.5,
+                    fontWeight: FontWeight.w400,
+                    fontSize: 22,
                   ),
                 ),
                 if (subtitle != null && subtitle!.isNotEmpty)
@@ -225,7 +227,7 @@ class _CollapseAllButton extends StatelessWidget {
                     style: TextStyle(
                       color: Colors.white,
                       fontSize: 12.5,
-                      fontWeight: FontWeight.w700,
+                      fontWeight: FontWeight.w600,
                     )),
               ],
             ),
@@ -270,7 +272,7 @@ class BrowseHubStatus extends StatelessWidget {
               style: const TextStyle(
                 color: Colors.white,
                 fontSize: 15.5,
-                fontWeight: FontWeight.w700,
+                fontWeight: FontWeight.w600,
               ),
             ),
             if (subtitle != null) ...[
@@ -294,7 +296,7 @@ class BrowseHubStatus extends StatelessWidget {
                   side: BorderSide(color: Colors.white.withValues(alpha: 0.25)),
                   shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
                 ),
-                child: Text(actionLabel!, style: const TextStyle(fontWeight: FontWeight.w700)),
+                child: Text(actionLabel!, style: const TextStyle(fontWeight: FontWeight.w600)),
               ),
             ],
           ],

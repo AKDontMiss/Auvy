@@ -376,6 +376,9 @@ class ListeningPolicy {
         kDisabledStreamSources, CatalogApiClients.disabledStreamSources.toList());
     CloudSyncService.instance.scheduleBackup();
     StreamResolver().clear();
+    // Different sources can answer differently: old refusals and back-offs no
+    // longer say anything.
+    CatalogApiClient.conditionsChanged();
   }
 
   static Future<void> setPauseOnMute(bool v) async {
