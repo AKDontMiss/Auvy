@@ -71,19 +71,24 @@ fi
 EMAIL=$(git config user.email || true)
 [[ -n "$EMAIL" ]] && LEAKS+=("$EMAIL")
 
-# ── A clean checkout in a neutral folder ─────────────────────────────────────
-WT=/tmp/auvy-mac-release
-git worktree remove --force "$WT" >/dev/null 2>&1 || true
-rm -rf "$WT"
+# ── A clean checkout in a neutral private folder ─────────────────────────────
+umask 077
+WT=$(mktemp -d /tmp/auvy-mac-release.XXXXXX)
+PUB_TMP=$(mktemp -d /tmp/auvy-mac-release-pub-cache.XXXXXX)
+chmod 700 "$WT" "$PUB_TMP"
 git worktree prune
 git worktree add --detach "$WT" HEAD >/dev/null
 cleanup() {
   git -C "$ROOT" worktree remove --force "$WT" >/dev/null 2>&1 || true
+  rm -rf "$WT" "$PUB_TMP"
   security lock-keychain "$KC" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 echo "building $(git rev-parse --short HEAD) in $WT"
-[[ -f .env ]] && cp .env "$WT/.env"
+if [[ -f .env ]]; then
+  cp .env "$WT/.env"
+  chmod 600 "$WT/.env"
+fi
 
 # ── Firebase Auth into a private file ───────────────────────────────────────
 # Firebase Auth keeps its signed-in user in the keychain through one class,
@@ -128,7 +133,7 @@ PY
   # Its own package cache in the neutral folder: Swift and Objective-C plugins
   # compile their source paths into the app (#file, __FILE__), and the usual
   # cache is under this Mac's home folder.
-  export PUB_CACHE=/tmp/auvy-mac-release-pub-cache
+  export PUB_CACHE="$PUB_TMP"
   bash ./tool/build_macos.sh release --config-only
   xcrun xcodebuild -resolvePackageDependencies -quiet \
     -workspace macos/Runner.xcworkspace -scheme Runner \

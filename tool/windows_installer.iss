@@ -177,6 +177,7 @@ begin
   RemoveDir(ExpandConstant('{userappdata}\Auvy'));
   DelTree(ExpandConstant('{localappdata}\Auvy\Auvy'), True, True, True);
   DelTree(ExpandConstant('{localappdata}\Auvy\crashes'), True, True, True);
+  DeleteFile(ExpandConstant('{localappdata}\Auvy\hangs.log'));
   RemoveDir(ExpandConstant('{localappdata}\Auvy'));
   DelTree(ExpandConstant('{%TEMP}\auvy-tracks'), True, True, True);
   DelTree(ExpandConstant('{%TEMP}\auvyImageCache'), True, True, True);

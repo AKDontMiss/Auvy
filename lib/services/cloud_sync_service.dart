@@ -563,14 +563,15 @@ class CloudSyncService {
     // never logged, only whether there is one.
     if (base64UrlKey == null || base64UrlKey.isEmpty) {
       if (_encrypter != null) {
-        logEvent('cloud: backup encryption key CLEARED — pushes from now on '
-            'are PLAINTEXT until a key is issued again');
+        logEvent('cloud: backup encryption key CLEARED — pushes are paused '
+            'until a key is issued again');
       } else {
-        logEvent('cloud: no backup encryption key issued — pushes are '
-            'PLAINTEXT (the service did not return one)');
+        logEvent('cloud: no backup encryption key issued — pushes are paused '
+            'until a key is issued');
       }
       _encrypter = null;
       _keyBytes = null;
+      _keyId = null;
       return;
     }
     try {
@@ -584,9 +585,10 @@ class CloudSyncService {
         // decode failure because the causes differ: this one means the service
         // is deriving the key differently than this app expects.
         logEvent('cloud: backup key is ${keyBytes.length} bytes, not 32 — '
-            'unusable, pushes are PLAINTEXT');
+            'unusable, refusing plaintext push');
         _encrypter = null;
         _keyBytes = null;
+        _keyId = null;
         return;
       }
       _encrypter = enc.Encrypter(enc.AES(enc.Key(keyBytes), mode: enc.AESMode.gcm));
@@ -594,8 +596,9 @@ class CloudSyncService {
       _keyBytes = keyBytes;
       _keyId = _computeKeyId(keyBytes);
     } catch (e) {
-      logEvent('cloud: backup key could not be decoded ($e) — pushes are '
-          'PLAINTEXT');
+      // Log exception type only: FormatException.toString() embeds the raw input.
+      logEvent('cloud: backup key could not be decoded (${e.runtimeType}) — '
+          'refusing plaintext push');
       _encrypter = null;
       _keyBytes = null;
       _keyId = null;
@@ -1172,12 +1175,16 @@ class CloudSyncService {
         'plays': plays,
       };
       // Sealed with the account's key, like the backup: this is listening
-      // history, likes and play counts, so it is never stored readable. Without
-      // a key it follows the backup's own rule.
+      // history, likes and play counts, so fail closed rather than downgrading
+      // to plaintext if the key is unavailable.
       // Only `atMs` stays outside, for the cheap "anything new?" query.
       final sealed = sealSmall(shardSlot(id), jsonEncode(content));
+      if (sealed == null) {
+        logEvent('cloud: shard push skipped (encryption key unavailable)');
+        return;
+      }
       await shards.doc(id).set({
-        if (sealed != null) 'sealed': sealed else ...content,
+        'sealed': sealed,
         'atMs': DateTime.now().millisecondsSinceEpoch,
       });
       await prefs.setInt(sigKey, sig);
@@ -1257,22 +1264,34 @@ class CloudSyncService {
       final baseRef = _doc!.collection('meta').doc('playBaseline');
       Map<String, int>? cloudBase;
       final baseSnap = await baseRef.get();
-      final raw = baseSnap.data()?['counts'];
-      if (raw is String && raw.isNotEmpty) {
-        cloudBase = PlayTally.decode(raw);
+      final baseData = baseSnap.data();
+      final sealedBase = baseData?['sealed'];
+      if (sealedBase is String && sealedBase.isNotEmpty) {
+        final opened = openSmall('meta:v1:playBaseline', sealedBase);
+        if (opened != null && opened.isNotEmpty) {
+          cloudBase = PlayTally.decode(opened);
+        }
+      } else {
+        // Legacy plaintext fallback for accounts migrated before baseline sealing.
+        final raw = baseData?['counts'];
+        if (raw is String && raw.isNotEmpty) {
+          cloudBase = PlayTally.decode(raw);
+        }
       }
       final base = await PlayTally.instance
           .baseline(currentTotal, cloudBaseline: cloudBase);
       if (cloudBase == null && base.isNotEmpty) {
-        // First migration for this account: publish this device's baseline so no other device
-        // derives one from an already-merged number. An empty baseline is never
-        // published (PlayTally.baseline refuses to freeze one).
-        unawaited(baseRef.set({
-          'counts': PlayTally.encode(base),
-          'atMs': DateTime.now().millisecondsSinceEpoch,
-        }).catchError((Object e) {
-          logEvent('cloud: play baseline publish failed ($e)');
-        }));
+        // First migration for this account: seal before publishing so song IDs
+        // and play counts are never stored plaintext in Firestore.
+        final sealedCounts = sealSmall('meta:v1:playBaseline', PlayTally.encode(base));
+        if (sealedCounts != null) {
+          unawaited(baseRef.set({
+            'sealed': sealedCounts,
+            'atMs': DateTime.now().millisecondsSinceEpoch,
+          }).catchError((Object e) {
+            logEvent('cloud: play baseline publish failed (${e.runtimeType})');
+          }));
+        }
       }
       return PlayTally.total(baseline: base, deviceTallies: tallies);
     } catch (e) {
@@ -2789,6 +2808,14 @@ class CloudSyncService {
         ...libraryParts.keys,
       ];
 
+      // Fail closed: never upload unencrypted user library/history blobs if the
+      // per-account AES-256 key is missing.
+      if (_keyBytes == null || _keyId == null) {
+        lastPushError = 'Backup skipped: encryption key unavailable.';
+        logEvent('STOP: backup push refused — encryption key unavailable');
+        return;
+      }
+
       var hasAnyBlob = false;
       for (final k in pushKeys) {
         final v = libraryParts[k] ?? prefs.getString(k);
@@ -3163,29 +3190,38 @@ class CloudSyncService {
       try {
         final docRef =
             FirebaseFirestore.instance.collection('user_backups').doc(uid);
-        final parts = await docRef.collection('blobs').get();
-        // Chunked: a Firestore batch is capped at 500 writes, and a large
-        // library's blob count plus the manifest can approach it.
+        // Erase every subcollection written under user_backups/{uid}, not just
+        // blobs, so shards (history/likes/tallies), playBaseline, devices, and
+        // live control documents are completely purged.
+        const subcollections = ['blobs', 'shards', 'meta', 'devices', 'live'];
         const chunk = 400;
-        for (var i = 0; i < parts.docs.length; i += chunk) {
-          final batch = FirebaseFirestore.instance.batch();
-          for (final d in parts.docs.skip(i).take(chunk)) {
-            batch.delete(d.reference);
+        var deletedTotal = 0;
+        for (final sub in subcollections) {
+          final snap = await docRef.collection(sub).get();
+          for (var i = 0; i < snap.docs.length; i += chunk) {
+            final batch = FirebaseFirestore.instance.batch();
+            for (final d in snap.docs.skip(i).take(chunk)) {
+              batch.delete(d.reference);
+            }
+            await batch.commit();
           }
-          await batch.commit();
+          deletedTotal += snap.docs.length;
         }
         await docRef.delete();
 
-        // Verified, not assumed: the user can't see or undo a failed erase, so the state
-        // is read back.
-        final leftover = await docRef.collection('blobs').limit(1).get();
+        // Verified, not assumed: read back every subcollection and the manifest.
+        var leftoverCount = 0;
+        for (final sub in subcollections) {
+          final rem = await docRef.collection(sub).limit(1).get();
+          leftoverCount += rem.docs.length;
+        }
         final stillThere = await docRef.get();
-        if (leftover.docs.isNotEmpty || stillThere.exists) {
+        if (leftoverCount > 0 || stillThere.exists) {
           allGone = false;
           print('ERROR: delete: data REMAINS under ${uid.substring(0, 12)}… '
-              '(${leftover.docs.length} blob(s), manifest=${stillThere.exists})');
+              '($leftoverCount subcollection doc(s), manifest=${stillThere.exists})');
         } else {
-          print('delete: erased ${parts.docs.length} blob(s) + manifest for '
+          print('delete: erased $deletedTotal subcollection doc(s) + manifest for '
               '${uid.substring(0, 12)}…');
         }
 
@@ -3225,6 +3261,10 @@ class CloudSyncService {
     endAccountReset();
     _debounce?.cancel();
     _userId = null;
+    _encrypter = null;
+    _keyBytes = null;
+    _keyId = null;
+    _openedShards.clear();
     _pushedSig.clear();
     _cloudPartCounts = {};
     _cloudPartGens = {};

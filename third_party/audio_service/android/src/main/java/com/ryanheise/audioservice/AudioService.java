@@ -493,6 +493,7 @@ public class AudioService extends MediaBrowserServiceCompat {
     PendingIntent buildDeletePendingIntent() {
         Intent intent = new Intent(this, MediaButtonReceiver.class);
         intent.setAction(MediaButtonReceiver.ACTION_NOTIFICATION_DELETE);
+        intent.putExtra(MediaButtonReceiver.EXTRA_DELETE_TOKEN, MediaButtonReceiver.DELETE_TOKEN);
         int flags = 0;
         if (Build.VERSION.SDK_INT >= 23) {
             flags |= PendingIntent.FLAG_IMMUTABLE;
@@ -832,7 +833,7 @@ public class AudioService extends MediaBrowserServiceCompat {
     /** Kept so a browser that still asks for it gets nothing. */
     private static final String UNTRUSTED_ROOT_ID = "__auvy_untrusted__";
 
-    /** Media hosts that are not preinstalled everywhere. */
+    /** Media hosts that are not preinstalled everywhere (must also verify system or Google signature). */
     private static final java.util.Set<String> TRUSTED_PACKAGES = new java.util.HashSet<>(Arrays.asList(
             "com.google.android.projection.gearhead", // Android Auto
             "com.google.android.wearable.app",        // Wear OS
@@ -840,7 +841,6 @@ public class AudioService extends MediaBrowserServiceCompat {
             "com.google.android.googlequicksearchbox", // Google Assistant
             "com.google.android.carassistant",         // Assistant driving mode
             "com.google.android.apps.maps",            // Maps' media controls
-            "com.waze",                                // Waze's audio player
             "com.android.car.media"                    // Android Automotive
     ));
 
@@ -853,11 +853,25 @@ public class AudioService extends MediaBrowserServiceCompat {
         // The name must belong to the calling uid, so it cannot be borrowed.
         String[] owned = pm.getPackagesForUid(uid);
         if (owned == null || !Arrays.asList(owned).contains(packageName)) return false;
-        if (TRUSTED_PACKAGES.contains(packageName)) return true;
+        boolean inAllowlist = TRUSTED_PACKAGES.contains(packageName);
         try {
             android.content.pm.ApplicationInfo ai = pm.getApplicationInfo(packageName, 0);
-            return (ai.flags & (android.content.pm.ApplicationInfo.FLAG_SYSTEM
+            boolean isSystem = (ai.flags & (android.content.pm.ApplicationInfo.FLAG_SYSTEM
                     | android.content.pm.ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0;
+            if (isSystem) return true;
+            if (inAllowlist) {
+                // Prevent package-name squatting when a Google media app is not
+                // preinstalled: require the same signing certificate as Google
+                // Play Services (which must itself be a system app).
+                android.content.pm.ApplicationInfo gms =
+                        pm.getApplicationInfo("com.google.android.gms", 0);
+                boolean gmsIsSystem = (gms.flags & (android.content.pm.ApplicationInfo.FLAG_SYSTEM
+                        | android.content.pm.ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0;
+                return gmsIsSystem
+                        && pm.checkSignatures(packageName, "com.google.android.gms")
+                                == android.content.pm.PackageManager.SIGNATURE_MATCH;
+            }
+            return false;
         } catch (android.content.pm.PackageManager.NameNotFoundException e) {
             return false;
         }
@@ -881,11 +895,11 @@ public class AudioService extends MediaBrowserServiceCompat {
         try {
             controller = mediaSession.getCurrentControllerInfo();
         } catch (RuntimeException e) {
-            return true;
+            return Build.VERSION.SDK_INT < Build.VERSION_CODES.P;
         }
-        if (controller == null) return true;
+        if (controller == null) return Build.VERSION.SDK_INT < Build.VERSION_CODES.P;
         if (androidx.media.MediaSessionManager.RemoteUserInfo.LEGACY_CONTROLLER.equals(controller.getPackageName())) {
-            return true;
+            return Build.VERSION.SDK_INT < Build.VERSION_CODES.P;
         }
         if (isTrustedCaller(controller.getPackageName(), controller.getUid())) return true;
         android.util.Log.w("AudioService", "library command refused for an untrusted controller");
@@ -1025,10 +1039,19 @@ public class AudioService extends MediaBrowserServiceCompat {
 
         @Override
         public boolean onMediaButtonEvent(Intent mediaButtonEvent) {
-            if (listener == null) return false;
-            // TODO: use typesafe version once SDK 33 is released.
-            @SuppressWarnings("deprecation")
-            final KeyEvent event = (KeyEvent)mediaButtonEvent.getExtras().getParcelable(Intent.EXTRA_KEY_EVENT);
+            if (listener == null || mediaButtonEvent == null) return false;
+            final KeyEvent event;
+            try {
+                final Bundle extras = mediaButtonEvent.getExtras();
+                if (extras == null) return false;
+                // TODO: use typesafe version once SDK 33 is released.
+                @SuppressWarnings("deprecation")
+                final KeyEvent parsed = (KeyEvent) extras.getParcelable(Intent.EXTRA_KEY_EVENT);
+                event = parsed;
+            } catch (RuntimeException e) {
+                return false;
+            }
+            if (event == null) return false;
             if (event.getAction() == KeyEvent.ACTION_DOWN) {
                 switch (event.getKeyCode()) {
                 case KEYCODE_BYPASS_PLAY:
@@ -1120,7 +1143,7 @@ public class AudioService extends MediaBrowserServiceCompat {
 
         @Override
         public void onSkipToQueueItem(long id) {
-            if (listener == null) return;
+            if (listener == null || !controllerMayUseLibrary()) return;
             listener.onSkipToQueueItem(id);
         }
 
@@ -1185,7 +1208,7 @@ public class AudioService extends MediaBrowserServiceCompat {
         //
 
         public void onPlayMediaItem(final MediaDescriptionCompat description) {
-            if (listener == null) return;
+            if (listener == null || description == null || !controllerMayUseLibrary()) return;
             listener.onPlayMediaItem(getMediaMetadata(description.getMediaId()));
         }
     }

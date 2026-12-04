@@ -70,15 +70,14 @@ class ExternalCatalogService {
   bool _configured = false;
 
   String _cleanId(String input) {
-    if (input.contains('spotify:')) {
-      return input.split(':').last;
+    var out = input.trim();
+    if (out.contains('spotify:')) {
+      out = out.split(':').last;
+    } else if (out.contains('/')) {
+      final parts = out.split('/');
+      out = parts.last.split('?').first.trim();
     }
-    if (input.contains('/')) {
-      final parts = input.split('/');
-      final lastPart = parts.last;
-      return lastPart.split('?').first.trim();
-    }
-    return input.trim();
+    return RegExp(r'^[A-Za-z0-9]{10,64}$').hasMatch(out) ? out : '';
   }
 
   // Generic search

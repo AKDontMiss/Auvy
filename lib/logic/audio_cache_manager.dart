@@ -24,6 +24,7 @@ import 'package:auvy/core/utils/container_path_resolver.dart';
 import 'package:auvy/core/desktop/computer_folders.dart';
 import 'package:auvy/core/safe_file_stem.dart';
 import 'package:auvy/core/utils/local_path.dart';
+import 'package:auvy/core/utils/safe_network.dart';
 
 /// Audio files on disk, and the index that describes them.
 ///
@@ -949,6 +950,16 @@ class AudioCacheManager {
     if (dir.existsSync()) dir.deleteSync(recursive: true);
   }
 
+  /// Canonical containment check for cache files (prevents `..` escapes and
+  /// sibling directory prefix collisions such as `audio_cache_other`).
+  bool _isInsideCacheDir(String path) {
+    final dir = _cacheDir;
+    if (dir == null || path.isEmpty) return false;
+    final root = p.normalize(dir.absolute.path);
+    final target = p.normalize(File(path).absolute.path);
+    return p.isWithin(root, target);
+  }
+
   /// Whether a finished download contains the whole track.
   ///
   /// Compares the bytes on disk with the expected length, from the response's
@@ -1454,15 +1465,18 @@ class AudioCacheManager {
             localImagePath = existingCover.absolute.path;
             return;
           }
-          if (song.image.isNotEmpty && song.image.startsWith('http')) {
+          if (isPublicHttpUrl(song.image)) {
             try {
               final client = pool.getClient();
-              final imgRes = await client.get(Uri.parse(song.image))
-                  .timeout(const Duration(seconds: 8));
-                  
-              if (imgRes.statusCode == 200) {
+              final bytes = await readHttpBytesBounded(
+                client,
+                Uri.parse(song.image),
+                maxBytes: 10 * 1024 * 1024,
+                timeout: const Duration(seconds: 8),
+              );
+              if (bytes != null && bytes.isNotEmpty) {
                 final imgFile = File('${_cacheDir!.path}/cover_${safeFileStem(song.id)}.jpg');
-                await imgFile.writeAsBytes(imgRes.bodyBytes);
+                await imgFile.writeAsBytes(bytes);
                 localImagePath = imgFile.absolute.path;
               }
             } catch (e) {
@@ -1905,7 +1919,7 @@ class AudioCacheManager {
       final coverPath = info.localImagePath;
       if (coverPath.isNotEmpty &&
           !coverPath.startsWith('http') &&
-          coverPath.startsWith(_cacheDir!.path)) {
+          _isInsideCacheDir(coverPath)) {
         final coverFile = File(coverPath);
         if (coverFile.existsSync()) coverFile.deleteSync();
       }
@@ -2360,22 +2374,24 @@ class AudioCacheManager {
     final newCover = fresh.image.isNotEmpty && fresh.image != info.imageUrl;
     if (newCover) {
       String saved = '';
-      if (fresh.image.startsWith('http')) {
+      if (isPublicHttpUrl(fresh.image)) {
         try {
-          final res = await HttpPool()
-              .getClient()
-              .get(Uri.parse(fresh.image))
-              .timeout(const Duration(seconds: 8));
-          if (res.statusCode == 200 && res.bodyBytes.isNotEmpty) {
-            final file = File('${_cacheDir!.path}/cover_${fresh.id}_r'
+          final bytes = await readHttpBytesBounded(
+            HttpPool().getClient(),
+            Uri.parse(fresh.image),
+            maxBytes: 10 * 1024 * 1024,
+            timeout: const Duration(seconds: 8),
+          );
+          if (bytes != null && bytes.isNotEmpty) {
+            final file = File('${_cacheDir!.path}/cover_${safeFileStem(fresh.id)}_r'
                 '${DateTime.now().millisecondsSinceEpoch}.jpg');
-            await file.writeAsBytes(res.bodyBytes, flush: true);
+            await file.writeAsBytes(bytes, flush: true);
             saved = file.absolute.path;
           }
         } catch (_) {}
       }
       final old = info.localImagePath;
-      if (old.isNotEmpty && !old.startsWith('http') && old.startsWith(_cacheDir!.path)) {
+      if (old.isNotEmpty && !old.startsWith('http') && _isInsideCacheDir(old)) {
         try {
           final f = File(old);
           if (f.existsSync()) f.deleteSync();

@@ -77,6 +77,7 @@ final class AuvySystemChannels: NSObject {
         notificationDelegate.previous = UNUserNotificationCenter.current().delegate
         UNUserNotificationCenter.current().delegate = notificationDelegate
         AuvySystemChannels.registerSigningCategory()
+        AuvyDocumentPicker.sweepTempFiles()
         whatsNew = AuvyWhatsNew(messenger: messenger)
     }
 
@@ -306,16 +307,22 @@ final class AuvySystemChannels: NSObject {
         switch call.method {
         case "saveToDownloads":
             let args = call.arguments as? [String: Any] ?? [:]
-            let name = args["name"] as? String ?? "auvy-export"
-            guard let data = (args["bytes"] as? FlutterStandardTypedData)?.data else {
+            let rawName = args["name"] as? String ?? "auvy-export"
+            let safeName = URL(fileURLWithPath: rawName.replacingOccurrences(of: "\\", with: "/")).lastPathComponent
+            guard !safeName.isEmpty, safeName != ".", safeName != "..",
+                  !safeName.contains("/"), !safeName.contains("\\"),
+                  let data = (args["bytes"] as? FlutterStandardTypedData)?.data else {
                 result(nil); return
             }
             // There is no shared Downloads collection on iOS. The app's Documents
             // directory is the closest real equivalent: with UIFileSharingEnabled it
             // is browsable in Files under "On My iPhone → Auvy", so the export is a
             // visible file the user can reach, which is what the Android path buys.
-            let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            let target = dir.appendingPathComponent(name)
+            let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].standardizedFileURL
+            let target = dir.appendingPathComponent(safeName).standardizedFileURL
+            guard target.path.hasPrefix(dir.path + "/") else {
+                result(nil); return
+            }
             do {
                 try data.write(to: target, options: .atomic)
                 result(target.path)
@@ -400,15 +407,31 @@ final class AuvySystemChannels: NSObject {
         guard state.hasSong, !image.isEmpty, image != widgetArtSource else { return }
         widgetArtSource = image
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let picture: UIImage? = {
-                if image.hasPrefix("http"), let url = URL(string: image) {
-                    return (try? Data(contentsOf: url)).flatMap(UIImage.init(data:))
+            let small: UIImage? = {
+                if image.hasPrefix("http://") || image.hasPrefix("https://"),
+                   let url = URL(string: image),
+                   let data = Self.fetchBoundedPublicData(from: url, maxBytes: 5 * 1024 * 1024) {
+                    return Self.downsampledWidgetArt(fromData: data, maxPixelSize: 300)
                 }
-                return UIImage(contentsOfFile: image.replacingOccurrences(of: "file://", with: ""))
+                let localPath = image.replacingOccurrences(of: "file://", with: "")
+                let localURL = URL(fileURLWithPath: localPath)
+                if let size = (try? localURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+                   size > 0 && size <= 15 * 1024 * 1024,
+                   let data = try? Data(contentsOf: localURL),
+                   data.count <= 15 * 1024 * 1024 {
+                    return Self.downsampledWidgetArt(fromData: data, maxPixelSize: 300)
+                }
+                return nil
             }()
-            guard let picture = picture, let small = Self.widgetArt(from: picture),
+            guard let small = small,
                   let jpeg = small.jpegData(compressionQuality: 0.85),
-                  let artURL = AuvyNowPlayingStore.artURL else { return }
+                  let artURL = AuvyNowPlayingStore.artURL else {
+                // Clear widgetArtSource on failure so a later update can retry.
+                DispatchQueue.main.async {
+                    if self?.widgetArtSource == image { self?.widgetArtSource = "" }
+                }
+                return
+            }
             let tint = Self.coverTint(of: small)
             DispatchQueue.main.async {
                 // Only if the song hasn't changed again while this was fetching.
@@ -421,6 +444,133 @@ final class AuvySystemChannels: NSObject {
                 self?.reloadWidgets()
             }
         }
+    }
+
+    private static func isPublicIPv4(_ bytes: [UInt8]) -> Bool {
+        guard bytes.count == 4 else { return false }
+        let a = bytes[0], b = bytes[1]
+        if a == 0 || a == 10 || a == 127 || a >= 224 { return false }
+        if a == 100 && (64...127).contains(b) { return false }
+        if a == 169 && b == 254 { return false }
+        if a == 172 && (16...31).contains(b) { return false }
+        if a == 192 && b == 168 { return false }
+        if a == 198 && (b == 18 || b == 19) { return false }
+        return true
+    }
+
+    private static func isPublicIPv6(_ bytes: [UInt8]) -> Bool {
+        guard bytes.count == 16 else { return false }
+        // Unspecified (::) and loopback (::1)
+        if bytes[0..<15].allSatisfy({ $0 == 0 }) && (bytes[15] == 0 || bytes[15] == 1) { return false }
+        // IPv4-mapped (::ffff:0:0/96)
+        if bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xff && bytes[11] == 0xff {
+            return isPublicIPv4(Array(bytes[12..<16]))
+        }
+        // ULA fc00::/7, link-local fe80::/10, site-local fec0::/10, multicast ff00::/8
+        if (bytes[0] & 0xfe) == 0xfc { return false }
+        if bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80 { return false }
+        if bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0xc0 { return false }
+        if bytes[0] == 0xff { return false }
+        return true
+    }
+
+    private static func isPublicHttpURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" else { return false }
+        if url.user != nil || url.password != nil { return false }
+        if let port = url.port, port != 80 && port != 443 { return false }
+        guard let rawHost = url.host?.lowercased(), !rawHost.isEmpty else { return false }
+        let h = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        if h.isEmpty || h == "localhost" || h.hasSuffix(".localhost") || h == "0.0.0.0" { return false }
+        for suf in [".local", ".internal", ".lan", ".home", ".intranet", ".corp", ".localdomain"] {
+            if h.hasSuffix(suf) { return false }
+        }
+        if h == "metadata" || h == "instance-data" || h.contains("metadata.google") { return false }
+        let bare = h.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+
+        // Resolve via getaddrinfo so alternate IP encodings (127.1, 2130706433,
+        // 0x7f000001, [0:0:0:0:0:0:0:1]) and DNS-rebound records are checked.
+        var hints = addrinfo()
+        hints.ai_family = AF_UNSPEC
+        hints.ai_socktype = SOCK_STREAM
+        var res: UnsafeMutablePointer<addrinfo>?
+        guard getaddrinfo(bare, nil, &hints, &res) == 0, let first = res else { return false }
+        defer { freeaddrinfo(first) }
+        var cur: UnsafeMutablePointer<addrinfo>? = first
+        var sawAny = false
+        while let p = cur {
+            if p.pointee.ai_family == AF_INET, let sa = p.pointee.ai_addr {
+                sawAny = true
+                let sin = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
+                var addr = sin.sin_addr.s_addr
+                let bytes = withUnsafeBytes(of: &addr) { Array($0) }
+                if !isPublicIPv4(bytes) { return false }
+            } else if p.pointee.ai_family == AF_INET6, let sa = p.pointee.ai_addr {
+                sawAny = true
+                let sin6 = sa.withMemoryRebound(to: sockaddr_in6.self, capacity: 1) { $0.pointee }
+                var addr6 = sin6.sin6_addr
+                let bytes = withUnsafeBytes(of: &addr6) { Array($0) }
+                if !isPublicIPv6(bytes) { return false }
+            }
+            cur = p.pointee.ai_next
+        }
+        return sawAny
+    }
+
+    /// Synchronous off-main bounded fetch with 8s timeout, manual SSRF-checked redirects,
+    /// and a hard byte cap so widget updates never hang or OOM.
+    private static func fetchBoundedPublicData(from startURL: URL, maxBytes: Int) -> Data? {
+        guard isPublicHttpURL(startURL) else { return nil }
+        final class RedirectGuard: NSObject, URLSessionTaskDelegate {
+            func urlSession(_ session: URLSession, task: URLSessionTask,
+                            willPerformHTTPRedirection response: HTTPURLResponse,
+                            newRequest request: URLRequest,
+                            completionHandler: @escaping (URLRequest?) -> Void) {
+                let prevScheme = response.url?.scheme?.lowercased()
+                let nextScheme = request.url?.scheme?.lowercased()
+                if prevScheme == "https" && nextScheme == "http" {
+                    completionHandler(nil)
+                    return
+                }
+                if let u = request.url, AuvySystemChannels.isPublicHttpURL(u) {
+                    completionHandler(request)
+                } else {
+                    completionHandler(nil)
+                }
+            }
+        }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 8
+        cfg.timeoutIntervalForResource = 12
+        let delegate = RedirectGuard()
+        let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+
+        let sem = DispatchSemaphore(value: 0)
+        var resultData: Data?
+        let task = session.dataTask(with: startURL) { data, resp, err in
+            defer { sem.signal() }
+            guard err == nil,
+                  let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  let data = data, data.count <= maxBytes else { return }
+            resultData = data
+        }
+        task.resume()
+        _ = sem.wait(timeout: .now() + 12)
+        return resultData
+    }
+
+    /// Downsample directly via ImageIO before cropping to square so huge/malicious
+    /// images never allocate full-resolution bitmaps in memory.
+    private static func downsampledWidgetArt(fromData data: Data, maxPixelSize: Int) -> UIImage? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize * 2,
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts as CFDictionary) else { return nil }
+        return widgetArt(from: UIImage(cgImage: cg))
     }
 
     private func reloadWidgets() {
@@ -884,9 +1034,22 @@ private final class PaddedLabel: UILabel {
 /// Wraps UIDocumentPicker's delegate-based flow in a single callback.
 final class AuvyDocumentPicker: NSObject, UIDocumentPickerDelegate {
     static let shared = AuvyDocumentPicker()
+    private static let maxPickBytes: Int64 = 256 * 1024 * 1024
     private var completion: ((URL?) -> Void)?
 
+    private static func pickedDir() -> URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("picked_backups", isDirectory: true)
+    }
+
+    static func sweepTempFiles() {
+        try? FileManager.default.removeItem(at: pickedDir())
+    }
+
     func pick(completion: @escaping (URL?) -> Void) {
+        if self.completion != nil {
+            completion(nil)
+            return
+        }
         guard let host = AuvySystemChannels.keyWindow()?.rootViewController else {
             completion(nil); return
         }
@@ -906,27 +1069,33 @@ final class AuvyDocumentPicker: NSObject, UIDocumentPickerDelegate {
     func documentPicker(_ controller: UIDocumentPickerViewController,
                         didPickDocumentsAt urls: [URL]) {
         guard let url = urls.first else { finish(nil); return }
-        // A picked file can still live outside the sandbox (and does, when the
-        // system declines to copy), so copy it somewhere Dart can open by plain
-        // path. Scoping is a no-op for an `asCopy` result and required otherwise.
-        let needsScope = url.startAccessingSecurityScopedResource()
-        defer { if needsScope { url.stopAccessingSecurityScopedResource() } }
-        let target = FileManager.default.temporaryDirectory
-            .appendingPathComponent(url.lastPathComponent)
-
-        // The picked file may already be the target (asCopy puts it in the app's temp
-        // directory), in which case the removeItem below would delete it.
-        if url.standardizedFileURL == target.standardizedFileURL {
-            finish(target)
-            return
-        }
-
-        try? FileManager.default.removeItem(at: target)
-        do {
-            try FileManager.default.copyItem(at: url, to: target)
-            finish(target)
-        } catch {
-            finish(nil)
+        // Copy off the main thread into a unique directory with a 256 MB cap so
+        // large files cannot block UI or collide with other temp files.
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let needsScope = url.startAccessingSecurityScopedResource()
+            defer { if needsScope { url.stopAccessingSecurityScopedResource() } }
+            let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
+            if size > Self.maxPickBytes {
+                DispatchQueue.main.async { self?.finish(nil) }
+                return
+            }
+            let dir = Self.pickedDir()
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let ext = url.pathExtension.isEmpty ? "backup" : url.pathExtension
+            let target = dir.appendingPathComponent("\(UUID().uuidString).\(ext)")
+            do {
+                try FileManager.default.copyItem(at: url, to: target)
+                let copied = (try? FileManager.default.attributesOfItem(atPath: target.path)[.size] as? NSNumber)?.int64Value ?? 0
+                if copied > Self.maxPickBytes {
+                    try? FileManager.default.removeItem(at: target)
+                    DispatchQueue.main.async { self?.finish(nil) }
+                    return
+                }
+                DispatchQueue.main.async { self?.finish(target) }
+            } catch {
+                try? FileManager.default.removeItem(at: target)
+                DispatchQueue.main.async { self?.finish(nil) }
+            }
         }
     }
 
@@ -1166,6 +1335,7 @@ enum AuvyWhatsNewBackground {
         config.allowsExpensiveNetworkAccess = !saver
         config.allowsConstrainedNetworkAccess = !saver
         let session = URLSession(configuration: config)
+        defer { session.finishTasksAndInvalidate() }
 
         var notified = Set((watch["notified"] as? [String]) ?? [])
         notified.formUnion((previous["notified"] as? [String]) ?? [])
@@ -1177,6 +1347,7 @@ enum AuvyWhatsNewBackground {
             guard let url = URL(string: "https://itunes.apple.com/" + path),
                   let (data, response) = try? await session.data(from: url),
                   (response as? HTTPURLResponse)?.statusCode == 200,
+                  data.count <= 2 * 1024 * 1024,
                   let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
             else { return [] }
             return json["results"] as? [[String: Any]] ?? []
@@ -1358,6 +1529,9 @@ enum AuvyAlarmKit {
             }
         case "cancel":
             cancelAll()
+            if (call.arguments as? [String: Any])?["clearClip"] as? Bool == true {
+                clearAllClips()
+            }
             AuvyPlayer.log("alarm: cancelled")
             result(nil)
         case "isArmed":
@@ -1433,6 +1607,19 @@ enum AuvyAlarmKit {
     private static func soundsDirectory() -> URL {
         FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Sounds", isDirectory: true)
+    }
+
+    /// Removes cached `auvy_alarm_*.caf` alert clips on account wipe/logout.
+    private static func clearAllClips() {
+        let defaults = UserDefaults.standard
+        defaults.removeObject(forKey: clipSourceKey)
+        defaults.removeObject(forKey: clipNameKey)
+        let dir = soundsDirectory()
+        if let files = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+            for f in files where f.lastPathComponent.hasPrefix("auvy_alarm_") {
+                try? FileManager.default.removeItem(at: f)
+            }
+        }
     }
 
     /// The clip for the prepared track, made once per track and setting.

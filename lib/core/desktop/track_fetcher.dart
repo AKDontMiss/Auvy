@@ -4,6 +4,8 @@ import 'dart:math' as math;
 import 'dart:typed_data' show BytesBuilder, Uint8List;
 
 import 'package:auvy/core/safe_file_stem.dart';
+import 'package:auvy/core/utils/safe_network.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 
 /// One resolved stream: where the bytes are, and what the CDN needs to serve
 /// them (googlevideo refuses a request whose User-Agent doesn't match the
@@ -135,11 +137,24 @@ class FetchProgress {
 }
 
 class TrackFetcher {
-  TrackFetcher(this.dir, this.resolve, {this.log});
+  TrackFetcher(
+    this.dir,
+    this.resolve, {
+    this.log,
+    this.protectedPath,
+    this.isVideoRefused,
+    @visibleForTesting this.allowLoopbackForTest = false,
+  });
 
   final Directory dir;
   final StreamResolve resolve;
   final void Function(String line)? log;
+  final String Function()? protectedPath;
+  /// Returns true when every InnerTube client already refused [videoId] so
+  /// [_download] stops immediately instead of spinning 4 full client sweeps
+  /// on an unavailable upload.
+  final bool Function(String videoId)? isVideoRefused;
+  final bool allowLoopbackForTest;
 
   static const int keep = 4;
   static const int _attempts = 4;
@@ -301,6 +316,13 @@ class TrackFetcher {
           src = await resolve(videoId, length);
           if (src == null) {
             log?.call('fetch: $videoId could not be resolved (try $attempt)');
+            // Each fresh resolve already sweeps every InnerTube client (and
+            // tries an alternate upload when eligible). If YouTube just refused
+            // the video with zero bytes fetched, stop instead of spinning 3
+            // more doomed sweeps.
+            if (written == 0 && (isVideoRefused?.call(videoId) ?? false)) {
+              break;
+            }
             continue;
           }
         }
@@ -409,30 +431,84 @@ class TrackFetcher {
     return const _Outcome(null);
   }
 
+  bool _isAllowedUrl(String rawUrl) {
+    if (allowLoopbackForTest) {
+      final u = Uri.tryParse(rawUrl);
+      if (u != null && (u.scheme == 'http' || u.scheme == 'https') &&
+          (u.host == '127.0.0.1' || u.host == 'localhost')) {
+        return true;
+      }
+    }
+    return isPublicHttpUrl(rawUrl);
+  }
+
+  /// Opens [startUrl] with manual SSRF-validated redirects (up to 5 hops).
+  Future<HttpClientResponse> _openAllowed(
+    String startUrl, {
+    required String range,
+    String? userAgent,
+  }) async {
+    var current = Uri.parse(startUrl);
+    for (var hop = 0; hop <= 5; hop++) {
+      if (!_isAllowedUrl(current.toString())) {
+        throw const HttpException('Blocked non-public stream URL');
+      }
+      final req = await _http.getUrl(current).timeout(_requestTimeout);
+      req.followRedirects = false;
+      req.headers.set(HttpHeaders.rangeHeader, range);
+      if (userAgent != null && userAgent.isNotEmpty) {
+        req.headers.set(HttpHeaders.userAgentHeader, userAgent);
+      }
+      final res = await req.close().timeout(_requestTimeout);
+      if (res.isRedirect) {
+        final loc = res.headers.value(HttpHeaders.locationHeader);
+        await res.drain<void>();
+        if (loc == null || loc.isEmpty) {
+          throw const HttpException('Redirect without Location');
+        }
+        current = current.resolve(loc);
+        continue;
+      }
+      return res;
+    }
+    throw const HttpException('Too many redirects');
+  }
+
   /// One bounded range. A 403/410/400/416 is a refusal: the URL has run out or
   /// the range is too large; anything else that isn't 2xx is an error.
   Future<_RangeResult> _range(StreamSource src, int from, int to) async {
     final watch = Stopwatch()..start();
-    final req = await _http.getUrl(Uri.parse(src.url)).timeout(_requestTimeout);
-    req.headers.set(HttpHeaders.rangeHeader, 'bytes=$from-$to');
-    final ua = src.userAgent;
-    if (ua != null && ua.isNotEmpty) req.headers.set(HttpHeaders.userAgentHeader, ua);
-    final res = await req.close().timeout(_requestTimeout);
+    final res = await _openAllowed(
+      src.url,
+      range: 'bytes=$from-$to',
+      userAgent: src.userAgent,
+    );
     final status = res.statusCode;
     if (status == 403 || status == 410 || status == 400 || status == 416) {
       await res.drain<void>();
       return const _RangeResult.refused();
     }
+    // If the server ignored Range and returned 200 OK when we asked for a
+    // non-zero offset, writing bytes 0..want at offset `from` would silently
+    // corrupt the file — treat as an error/refusal instead.
+    if (status == 200 && from > 0) {
+      await res.drain<void>();
+      throw const HttpException('Server ignored Range header (HTTP 200 for non-zero offset)');
+    }
     if (status < 200 || status >= 300) {
       await res.drain<void>();
       throw HttpException('HTTP $status');
     }
+    final want = to - from + 1;
+    final hardCap = want + 64 * 1024;
     final builder = BytesBuilder(copy: false);
     await for (final chunk in res.timeout(_requestTimeout)) {
       builder.add(chunk);
+      if (builder.length > hardCap) {
+        throw const HttpException('Range response exceeded requested length');
+      }
     }
     final bytes = builder.takeBytes();
-    final want = to - from + 1;
     watch.stop();
     if (bytes.isNotEmpty) {
       _audioBytes += bytes.length;
@@ -446,11 +522,11 @@ class TrackFetcher {
   /// probe (`bytes 0-1/5440259`), or 0.
   Future<int> _probeLength(StreamSource src) async {
     try {
-      final req = await _http.getUrl(Uri.parse(src.url)).timeout(_requestTimeout);
-      req.headers.set(HttpHeaders.rangeHeader, 'bytes=0-1');
-      final ua = src.userAgent;
-      if (ua != null && ua.isNotEmpty) req.headers.set(HttpHeaders.userAgentHeader, ua);
-      final res = await req.close().timeout(_requestTimeout);
+      final res = await _openAllowed(
+        src.url,
+        range: 'bytes=0-1',
+        userAgent: src.userAgent,
+      );
       await res.drain<void>();
       final range = res.headers.value(HttpHeaders.contentRangeHeader) ?? '';
       final slash = range.lastIndexOf('/');
@@ -460,7 +536,8 @@ class TrackFetcher {
     }
   }
 
-  /// Keeps the newest [keep] fetched songs, always [keepId], and never any live fetch.
+  /// Keeps the newest [keep] fetched songs, always [keepId], never any live
+  /// fetch, and never the currently playing/paused item's file.
   void _prune(String keepId) {
     try {
       final files = dir
@@ -469,10 +546,12 @@ class TrackFetcher {
           .where((f) => f.path.endsWith('.audio'))
           .toList()
         ..sort((a, b) => b.lastModifiedSync().compareTo(a.lastModifiedSync()));
+      final active = protectedPath?.call() ?? '';
       // The whole name, not its end: "xabc.audio" also ends in "abc.audio".
       final protected = <String>{
         _whole(keepId).absolute.path,
         for (final id in _live.keys) _whole(id).absolute.path,
+        if (active.isNotEmpty && !active.startsWith('http')) File(active).absolute.path,
       };
       for (final f in files.skip(keep)) {
         if (protected.contains(f.absolute.path)) continue;

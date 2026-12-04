@@ -63,7 +63,7 @@ object WaveformDecoder {
         val durationUs = try {
             durationOf(context, uri)
         } catch (e: Exception) {
-            Log.w(TAG, "no waveform for $uri: $e")
+            Log.w(TAG, "no waveform (scheme=${uri.scheme ?: "?"}): ${e.javaClass.simpleName}")
             return null
         }
         if (durationUs <= 0 || durationUs > MAX_DURATION_US) return null
@@ -197,7 +197,7 @@ object WaveformDecoder {
             }
             return totals
         } catch (e: Exception) {
-            Log.w(TAG, "no waveform for $uri ($startUs–$endUs µs): $e")
+            Log.w(TAG, "no waveform part (scheme=${uri.scheme ?: "?"}, $startUs–$endUs µs): ${e.javaClass.simpleName}")
             return null
         } finally {
             try { codec?.stop() } catch (_: Exception) {}

@@ -342,6 +342,20 @@ class DevicePresenceService {
   /// When the device list opened, for the sheet's "Checking…".
   int get watchStartedMs => _watchStartedMs;
 
+  static bool _offlineMode = false;
+
+  /// Called by ConnectivityNotifier when Offline Mode toggles: stops Firestore
+  /// listeners and timers immediately while Offline Mode is ON.
+  static void setOfflineMode(bool offline) {
+    if (_offlineMode == offline) return;
+    _offlineMode = offline;
+    if (offline) instance.stop();
+  }
+
+  /// Synchronously stops all Firestore listeners, timers, and cached presence
+  /// state (used on device revocation, account wipe, and Offline Mode).
+  void stop() => _stopAll();
+
   // ── Publishing this phone ──
 
   /// What this phone is doing now. Called with every player broadcast; costs
@@ -384,6 +398,7 @@ class DevicePresenceService {
   }
 
   Future<void> _flush() async {
+    if (_offlineMode) return;
     final col = _devices;
     final s = _latest;
     if (col == null || s == null || !_isWatched) return;
@@ -478,6 +493,10 @@ class DevicePresenceService {
   /// Listening to the control document (one per account). False while cloud
   /// sync isn't signed in; tried again shortly.
   bool _ensureControl() {
+    if (_offlineMode) {
+      if (_controlSub != null || _retryTimer != null) _stopAll();
+      return false;
+    }
     final control = _control;
     if (control == null) {
       if (_controlSub != null) _stopAll();
@@ -497,8 +516,11 @@ class DevicePresenceService {
   }
 
   Future<void> _onControl(DocumentSnapshot<Map<String, dynamic>> snap) async {
+    if (_offlineMode) return;
+    final path = _controlPath;
     if (!snap.metadata.isFromCache && !snap.metadata.hasPendingWrites) _reads++;
     final me = await _deviceId();
+    if (_offlineMode || _controlSub == null || _controlPath != path) return;
     final data = snap.data() ?? const <String, dynamic>{};
     final baseline = _controlBaseline;
     _controlBaseline = false;
@@ -566,6 +588,7 @@ class DevicePresenceService {
   /// The output sheet opened: other running phones are asked to say what they
   /// play, and the list follows them until [stopWatching].
   Future<void> startWatching() async {
+    if (_offlineMode) return;
     final devices = _devices;
     if (devices == null || !_ensureControl()) return;
     if (_watching) return;
@@ -573,6 +596,7 @@ class DevicePresenceService {
     // Known before the list is first built, so this phone's older entries are
     // recognised (see isOwnOldEntry).
     await _installId();
+    if (!_watching || _offlineMode) return;
     final now = DateTime.now().millisecondsSinceEpoch;
     _baseline = null;
     _writesAtOpen = _writes;
@@ -583,15 +607,17 @@ class DevicePresenceService {
       _watchStartedMs = now;
       _hereIds.clear();
       await _renewWatch();
-      if (!_watching) return;
+      if (!_watching || _offlineMode) return;
     }
     // Renewed a minute after the last renewal, whenever that was (a reopened
     // list carries on the last viewing's).
+    _watchRenewTimer?.cancel();
     _watchRenewTimer = Timer.periodic(const Duration(seconds: 10), (_) {
       if (DateTime.now().millisecondsSinceEpoch - _lastWatchWriteMs >= watchRenewEvery.inMilliseconds) {
         _renewWatch();
       }
     });
+    _devicesSub?.cancel();
     _devicesSub = devices.snapshots().listen((snap) async {
       // What the server sent; this phone's own unsent writes cost nothing.
       if (!snap.metadata.isFromCache && !snap.metadata.hasPendingWrites) {
@@ -599,6 +625,7 @@ class DevicePresenceService {
       }
       _lastSnap = snap;
       await _deviceId();
+      if (!_watching || _offlineMode) return;
       final base = _baseline;
       if (base == null) {
         _baseline = {for (final d in snap.docs) d.id: (d.data()['updatedMs'] as num?)?.toInt() ?? 0};
@@ -681,11 +708,22 @@ class DevicePresenceService {
     _controlSub?.cancel();
     _controlSub = null;
     _controlPath = null;
+    _retryTimer?.cancel();
+    _retryTimer = null;
+    _retries = 0;
     _watchSeen.clear();
     _watchedUntilMs = 0;
     _watchEndTimer?.cancel();
+    _watchEndTimer = null;
     _flushTimer?.cancel();
+    _flushTimer = null;
     _published = null;
+    _latest = null;
+    _handled.clear();
+    _recentCommandMs.clear();
+    _dropping.clear();
+    _hereIds.clear();
+    _lastWatchWriteMs = 0;
     // Another account has another id here.
     _myId = null;
     if (_watching) stopWatching();
@@ -697,7 +735,7 @@ class DevicePresenceService {
   /// starts it again.
   void _retryLater() {
     // No Firebase at all (a build without it, or a test): nothing to wait for.
-    if (!CloudSyncService.isAvailable || _retryTimer != null || _retries >= 20) return;
+    if (_offlineMode || !CloudSyncService.isAvailable || _retryTimer != null || _retries >= 20) return;
     _retries++;
     _retryTimer = Timer(const Duration(seconds: 15), () {
       _retryTimer = null;

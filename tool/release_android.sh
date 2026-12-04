@@ -40,27 +40,33 @@ SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Library/Android/sdk}}"
 APKSIGNER=$(ls "$SDK"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -1 || true)
 [[ -x "$APKSIGNER" ]] || die "apksigner not found under $SDK/build-tools"
 
-# ── A clean checkout in a neutral folder ─────────────────────────────────────
-WT=/tmp/auvy-android-release
-git worktree remove --force "$WT" >/dev/null 2>&1 || true
-rm -rf "$WT"
+# ── A clean checkout in a neutral private folder ─────────────────────────────
+umask 077
+WT=$(mktemp -d /tmp/auvy-android-release.XXXXXX)
+PUB_TMP=$(mktemp -d /tmp/auvy-release-pub-cache.XXXXXX)
+chmod 700 "$WT" "$PUB_TMP"
 git worktree prune
 git worktree add --detach "$WT" HEAD >/dev/null
 cleanup() {
   ( cd "$WT/android" 2>/dev/null && ./gradlew --stop >/dev/null 2>&1 ) || true
   git -C "$ROOT" worktree remove --force "$WT" >/dev/null 2>&1 || true
+  rm -rf "$WT" "$PUB_TMP"
 }
 trap cleanup EXIT
 echo "building $(git rev-parse --short HEAD) in $WT"
-[[ -f .env ]] && cp .env "$WT/.env"
+if [[ -f .env ]]; then
+  cp .env "$WT/.env"
+  chmod 600 "$WT/.env"
+fi
 # key.properties with the keystore's absolute path (relative paths are resolved
 # from android/app, which in the worktree has no keystore).
 sed -E "s#^([[:space:]]*storeFile[[:space:]]*=).*#\1$STORE#" "$KP" > "$WT/$KP"
+chmod 600 "$WT/$KP"
 
 (
   cd "$WT"
-  # Its own package cache in the neutral folder, as for the Mac release.
-  export PUB_CACHE=/tmp/auvy-release-pub-cache
+  # Its own private package cache in the neutral folder, cleaned on exit.
+  export PUB_CACHE="$PUB_TMP"
   bash ./tool/build_android.sh release
 )
 APK="$WT/build/app/outputs/flutter-apk/app-release.apk"
@@ -79,7 +85,43 @@ unset AUVY_STOREPASS
 echo "signed: the release key"
 
 # ── Nothing that identifies the builder ──────────────────────────────────────
+# Match release_macos.sh: block= patterns keep private values out of the PUBLIC
+# SOURCE (export_public_source), but the built app intentionally carries .env
+# defines (Worker host / OAuth client ID) and android/app/google-services.json.
+# A block pattern inside one of those values is expected; every other block=,
+# team=, the git email, and this machine's home folder are refused.
+SHIPPED=""
+if [[ -f .env ]]; then
+  SHIPPED+=$(sed -e 's/\r$//' -e '/^[[:space:]]*#/d' -e '/=/!d' -e 's/^[^=]*=//' .env)$'\n'
+fi
+if [[ -f android/app/google-services.json ]]; then
+  SHIPPED+=$(python3 -c '
+import json, sys
+def walk(x):
+    if isinstance(x, dict):
+        for v in x.values(): walk(v)
+    elif isinstance(x, list):
+        for v in x: walk(v)
+    elif isinstance(x, str):
+        print(x)
+walk(json.load(open(sys.argv[1])))
+' android/app/google-services.json)$'\n'
+fi
 LEAKS=("$HOME/")
+if [[ -f tool/.identity.local ]]; then
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    case "$line" in
+      team=*)
+        v="${line#*=}"; v="${v// /}"
+        [[ -n "$v" ]] && LEAKS+=("$v") ;;
+      block=*)
+        v="${line#*=}"; v="${v// /}"
+        [[ -z "$v" ]] && continue
+        if ! grep -qF -- "$v" <<<"$SHIPPED"; then LEAKS+=("$v"); fi ;;
+    esac
+  done < tool/.identity.local
+fi
 EMAIL=$(git config user.email || true)
 [[ -n "$EMAIL" ]] && LEAKS+=("$EMAIL")
 # Read inside the APK rather than unpacked: R8 gives resources short names that

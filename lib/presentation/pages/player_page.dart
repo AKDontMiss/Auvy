@@ -126,6 +126,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
   String? _swipeSongId;
   Song? _swipePrev, _swipeNext;
   bool _swiping = false;
+  bool _poppingOnEmptySong = false;
 
   void _onArtworkDragStart() {
     _swipe.stop();
@@ -716,7 +717,40 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
     final screenWidth = MediaQuery.of(context).size.width;
     final themeColor = ref.watch(playerColorProvider);
 
-    if (song == null) return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    if (song == null) {
+      // Never trap the user on an indefinite loading spinner if playback was
+      // dismissed or cleared (e.g. notification stop, account reset) while
+      // PlayerPage was open on top of the stack. Pop cleanly back to the tab.
+      if (!_poppingOnEmptySong) {
+        _poppingOnEmptySong = true;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          if (ref.read(playerProvider).currentSong != null) {
+            _poppingOnEmptySong = false;
+            return;
+          }
+          final nav = Navigator.of(context);
+          if (nav.canPop()) nav.pop();
+        });
+      }
+      return Scaffold(
+        backgroundColor: Colors.transparent,
+        appBar: AppBar(
+          backgroundColor: Colors.transparent,
+          elevation: 0,
+          leading: IconButton(
+            tooltip: 'Close player',
+            icon: const Icon(Icons.keyboard_arrow_down_rounded, color: Colors.white),
+            onPressed: () {
+              final nav = Navigator.of(context);
+              if (nav.canPop()) nav.pop();
+            },
+          ),
+        ),
+        body: const SizedBox.shrink(),
+      );
+    }
+    _poppingOnEmptySong = false;
 
 
     final isComputer = DesktopShell.computer(context);

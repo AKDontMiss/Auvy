@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:archive/archive.dart';
+import 'package:auvy/core/utils/safe_archive.dart';
 
 /// Reads a list of songs out of another service's export file.
 ///
@@ -27,9 +28,14 @@ import 'package:archive/archive.dart';
 class TrackListFileParser {
   TrackListFileParser._();
 
+  static const int _maxFileBytes = 50 * 1024 * 1024;
+  static const int _maxEntryBytes = 40 * 1024 * 1024;
+  static const int _maxTotalUncompressedBytes = 80 * 1024 * 1024;
+
   /// Parse [file]; null when it holds nothing this can use.
   static Future<ParsedTrackFile?> parse(File file) async {
     try {
+      if (await file.length() > _maxFileBytes) return null;
       final bytes = await file.readAsBytes();
       final isZip = bytes.length > 4 &&
           bytes[0] == 0x50 &&
@@ -41,6 +47,7 @@ class TrackListFileParser {
         final archive = ZipDecoder().decodeBytes(bytes);
         final groups = <ParsedGroup>[];
         var source = 'a backup';
+        var totalInflated = 0;
         // A Spotify export is many JSON files in one zip; every file that yields tracks
         // contributes, so one import covers playlists and likes.
         for (final entry in archive.files) {
@@ -52,10 +59,15 @@ class TrackListFileParser {
           if (!isJson && !isCsv && !isM3u) {
             continue;
           }
-          // A whole Spotify export is a few MB of JSON; much larger entries aren't track
-          // lists.
-          if (entry.size > 40 * 1024 * 1024) continue;
-          final text = _decodeUtf8(entry.content as List<int>);
+          // Enforce both per-entry and cumulative actual uncompressed caps so a
+          // ZIP bomb with spoofed headers cannot exhaust memory.
+          final remaining = _maxTotalUncompressedBytes - totalInflated;
+          if (remaining <= 0) break;
+          final cap = remaining < _maxEntryBytes ? remaining : _maxEntryBytes;
+          final raw = readArchiveFileBounded(entry, maxBytes: cap);
+          if (raw == null) continue;
+          totalInflated += raw.length;
+          final text = _decodeUtf8(raw);
           if (text == null) continue;
           final parsed = isM3u
               ? _parseM3u(text, name)
@@ -356,12 +368,15 @@ class TrackListFileParser {
     'album_artist', 'creator'
   ];
 
-  static String? _queryFromLooseMap(Map map) {
+  static const int _maxLooseDepth = 16;
+
+  static String? _queryFromLooseMap(Map map, {int depth = 0}) {
+    if (depth > _maxLooseDepth) return null;
     // A nested {"track": {...}} wrapper, as Spotify uses.
     for (final key in ['track', 'song', 'item']) {
       final inner = map[key];
       if (inner is Map) {
-        final q = _queryFromLooseMap(inner);
+        final q = _queryFromLooseMap(inner, depth: depth + 1);
         if (q != null) return q;
       }
     }

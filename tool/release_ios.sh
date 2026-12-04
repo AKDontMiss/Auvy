@@ -19,16 +19,19 @@ if [[ -n "$(git status --porcelain)" ]]; then
   exit 1
 fi
 
-WT=/tmp/auvy-release
-git worktree remove --force "$WT" >/dev/null 2>&1 || true
-rm -rf "$WT"
+umask 077
+WT=$(mktemp -d /tmp/auvy-ios-release.XXXXXX)
+chmod 700 "$WT"
 git worktree prune   # forgets a checkout whose folder was deleted by hand
 git worktree add --detach "$WT" HEAD >/dev/null
-trap 'git worktree remove --force "$WT" >/dev/null 2>&1 || true' EXIT
+trap 'git worktree remove --force "$WT" >/dev/null 2>&1 || true; rm -rf "$WT"' EXIT
 echo "building $(git rev-parse --short HEAD) in $WT"
 
 # What git doesn't carry: the build's keys.
-[[ -f .env ]] && cp .env "$WT/.env"
+if [[ -f .env ]]; then
+  cp .env "$WT/.env"
+  chmod 600 "$WT/.env"
+fi
 
 # Built unsigned: the packaging signs every bundle ad hoc anyway (no team, no
 # certificate), so a release needs no Apple account at all. Signing the build

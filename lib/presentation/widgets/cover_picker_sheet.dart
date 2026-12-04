@@ -5,6 +5,7 @@ import 'package:auvy/presentation/widgets/flow_sheet_route.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:http/http.dart' as http;
 
+import 'package:auvy/core/net/app_token.dart';
 import 'package:auvy/presentation/widgets/auvy_search_field.dart';
 import 'package:auvy/presentation/widgets/skeleton_loader.dart';
 import 'package:auvy/providers/theme_provider.dart';
@@ -27,7 +28,10 @@ class CoverArt {
 /// without autoDispose keeps the list for the session.
 final coverLibraryProvider = FutureProvider<List<CoverArt>>((ref) async {
   final res = await http
-      .get(Uri.parse('https://${UpdaterService.updateHost}/covers'))
+      .get(
+        Uri.parse('https://${UpdaterService.updateHost}/covers'),
+        headers: AuvyAppToken.header,
+      )
       .timeout(const Duration(seconds: 15));
   if (res.statusCode != 200) return const [];
   final body = jsonDecode(res.body) as Map<String, dynamic>;
@@ -327,6 +331,7 @@ class _CoverTile extends StatelessWidget {
                 // Worker already serves them with a long cache header.
                 Image.network(
                   cover.url,
+                  headers: AuvyAppToken.header,
                   fit: BoxFit.cover,
                   // ~370px covers a third-width tile on a 3x screen without
                   // decoding the full 1000px source for a thumbnail.

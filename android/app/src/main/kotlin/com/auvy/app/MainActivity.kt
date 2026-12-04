@@ -172,17 +172,6 @@ class MainActivity : AudioServiceActivity() {
             }
         } catch (_: Exception) {}
 
-        // 3. Legacy file:// + folder type.
-        try {
-            val intent = Intent(Intent.ACTION_VIEW)
-                .setDataAndType(
-                    android.net.Uri.parse("file://$path"), "resource/folder")
-            if (intent.resolveActivity(packageManager) != null) {
-                startActivity(intent)
-                return true
-            }
-        } catch (_: Exception) {}
-
         return false
     }
 
@@ -447,6 +436,12 @@ class MainActivity : AudioServiceActivity() {
                 // The account picked in the native chooser at last sign-in.
                 // NOT an identity — the Worker verifies that from the cookies.
                 "lastLoginEmail" -> result.success(lastPickedEmail)
+                "clearCookies" -> {
+                    lastPickedEmail = null
+                    CookieManager.getInstance().removeAllCookies(null)
+                    CookieManager.getInstance().flush()
+                    result.success(true)
+                }
                 "openLogin" -> {
                     if (pendingLoginResult != null) {
                         result.error("BUSY", "A sign-in is already in progress", null)
@@ -687,9 +682,10 @@ class MainActivity : AudioServiceActivity() {
         backupChannel.setMethodCallHandler { call, result ->
             when (call.method) {
                 "saveToDownloads" -> {
-                    val name = call.argument<String>("name")
+                    val rawName = call.argument<String>("name")
                     val bytes = call.argument<ByteArray>("bytes")
-                    if (name == null || bytes == null) {
+                    val name = rawName?.substringAfterLast('/')?.substringAfterLast('\\')?.trim()
+                    if (name.isNullOrEmpty() || name == "." || name == ".." || bytes == null) {
                         result.success(null)
                         return@setMethodCallHandler
                     }
@@ -1059,6 +1055,10 @@ class MainActivity : AudioServiceActivity() {
                         val path = call.argument<String>("path")
                         result.success(if (path == null) "no file was given" else apkProblem(path))
                     }
+                    "installApk" -> {
+                        val path = call.argument<String>("path")
+                        result.success(if (path == null) "no file was given" else installVerifiedApk(path))
+                    }
                     else -> result.notImplemented()
                 }
             }
@@ -1123,14 +1123,14 @@ class MainActivity : AudioServiceActivity() {
                     result.success(null)
                     return@setMethodCallHandler
                 }
-                Thread {
+                imageEncodeExecutor.execute {
                     val out = try {
-                        encodeWebp(bytes, maxDim, quality)
-                    } catch (_: Exception) {
+                        encodeWebp(bytes, maxDim.coerceIn(1, 2048), quality.coerceIn(1, 100))
+                    } catch (_: Throwable) {
                         null
                     }
                     runOnUiThread { result.success(out) }
-                }.start()
+                }
             }
 
         val alarmChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.auvy.app/alarm")
@@ -1273,26 +1273,67 @@ class MainActivity : AudioServiceActivity() {
         ).invokeMethod("activityAttached", null)
     }
 
-    /** A picture as WebP, its longest side at most [maxDim]. */
-    private fun encodeWebp(bytes: ByteArray, maxDim: Int, quality: Int): ByteArray? {
-        val src = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
-        val longest = maxOf(src.width, src.height)
-        val bitmap = if (longest > maxDim) {
-            val scale = maxDim.toFloat() / longest
-            android.graphics.Bitmap.createScaledBitmap(
-                src, (src.width * scale).toInt().coerceAtLeast(1),
-                (src.height * scale).toInt().coerceAtLeast(1), true)
-        } else src
-        val format = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
-            android.graphics.Bitmap.CompressFormat.WEBP_LOSSY
-        } else {
-            @Suppress("DEPRECATION") android.graphics.Bitmap.CompressFormat.WEBP
+    private val imageEncodeExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
+
+    /**
+     * Installs a verified Auvy update APK from `cacheDir/updates/` using Auvy's
+     * own scoped FileProvider (`${applicationId}.updater`), replacing `open_filex`.
+     * Returns null on success or an error message.
+     */
+    private fun installVerifiedApk(path: String): String? {
+        return try {
+            val updatesRoot = java.io.File(cacheDir, "updates").canonicalFile
+            val target = java.io.File(path).canonicalFile
+            val rootPrefix = updatesRoot.path + java.io.File.separator
+            if (!target.path.startsWith(rootPrefix) || !target.isFile) {
+                return "update file is outside the app update cache"
+            }
+            val problem = apkProblem(target.path)
+            if (problem != null) return problem
+            val uri = androidx.core.content.FileProvider.getUriForFile(
+                this,
+                "$packageName.updater",
+                target,
+            )
+            val intent = Intent(Intent.ACTION_VIEW)
+                .setDataAndType(uri, "application/vnd.android.package-archive")
+                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+            startActivity(intent)
+            null
+        } catch (e: Exception) {
+            e.message ?: e.javaClass.simpleName
         }
-        val out = java.io.ByteArrayOutputStream()
-        if (!bitmap.compress(format, quality, out)) return null
-        if (bitmap !== src) bitmap.recycle()
-        src.recycle()
-        return out.toByteArray()
+    }
+
+    /** A picture as WebP, its longest side at most [maxDim]. Uses two-pass downsampling so image bombs cannot OOM. */
+    private fun encodeWebp(bytes: ByteArray, maxDim: Int, quality: Int): ByteArray? {
+        val safeMax = maxDim.coerceIn(1, 2048)
+        val safeQuality = quality.coerceIn(1, 100)
+        val src = SafeNativeNet.decodeSampledBitmap(bytes, safeMax) ?: return null
+        var bitmap: android.graphics.Bitmap? = null
+        try {
+            val longest = maxOf(src.width, src.height)
+            bitmap = if (longest > safeMax) {
+                val scale = safeMax.toFloat() / longest
+                android.graphics.Bitmap.createScaledBitmap(
+                    src,
+                    (src.width * scale).toInt().coerceAtLeast(1),
+                    (src.height * scale).toInt().coerceAtLeast(1),
+                    true,
+                )
+            } else src
+            val format = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                android.graphics.Bitmap.CompressFormat.WEBP_LOSSY
+            } else {
+                @Suppress("DEPRECATION") android.graphics.Bitmap.CompressFormat.WEBP
+            }
+            val out = java.io.ByteArrayOutputStream()
+            if (!bitmap.compress(format, safeQuality, out)) return null
+            return out.toByteArray()
+        } finally {
+            if (bitmap != null && bitmap !== src) bitmap.recycle()
+            src.recycle()
+        }
     }
 
     /** Set when the activity was started by [AlarmReceiver]; consumed by Dart. */
@@ -1435,9 +1476,16 @@ class MainActivity : AudioServiceActivity() {
         // Arrived by tapping a "song found" notification → Dart opens that album and
         // plays the song, so only from Auvy's own notification (AuvyCommands.isOwn).
         foundTapFrom(intent)?.let { pendingFoundTap = it }
-        if (intent?.getBooleanExtra(WhatsNewJobService.EXTRA_OPEN, false) == true) {
+        if (intent?.getBooleanExtra(WhatsNewJobService.EXTRA_OPEN, false) == true &&
+            AuvyCommands.isOwn(this, intent)) {
             pendingWhatsNewTap = true
         }
+        // Sweep any orphaned picked_backup_* files from a prior interrupted import.
+        try {
+            cacheDir.listFiles()?.forEach { f ->
+                if (f.isFile && f.name.startsWith("picked_backup_")) f.delete()
+            }
+        } catch (_: Exception) {}
         // A shortcut, a shared or opened link, or a voice search. Held natively
         // until Dart is ready (see AuvyCommands).
         AuvyCommands.handleIntent(this, intent)
@@ -1511,7 +1559,8 @@ class MainActivity : AudioServiceActivity() {
         // HERE rather than in onCreate — the trap that made the second alarm
         // silently do nothing.
         foundTapFrom(intent)?.let { pendingFoundTap = it }
-        if (intent.getBooleanExtra(WhatsNewJobService.EXTRA_OPEN, false)) {
+        if (intent.getBooleanExtra(WhatsNewJobService.EXTRA_OPEN, false) &&
+            AuvyCommands.isOwn(this, intent)) {
             pendingWhatsNewTap = true
             try { whatsNewChannel?.invokeMethod("openWhatsNew", null) } catch (_: Exception) {}
         }
@@ -1541,28 +1590,58 @@ class MainActivity : AudioServiceActivity() {
                 pending.success(null) // cancelled — not an error
                 return
             }
-            try {
-                // Copied into the cache so Dart works with a real File, exactly as
-                // it does for a path-based backup. The SAF grant does not survive
-                // the process, and a backup import must not depend on it doing so.
-                var name = "picked.backup"
-                contentResolver.query(uri, null, null, null, null)?.use { c ->
-                    val idx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
-                    if (idx >= 0 && c.moveToFirst()) {
-                        c.getString(idx)?.let { name = it }
+            val resolver = contentResolver
+            val dir = cacheDir
+            // Copy off the UI thread with a 256 MB hard cap so a huge file or
+            // slow SAF provider cannot ANR the main thread or exhaust cacheDir.
+            kotlin.concurrent.thread(name = "auvy-pick-copy") {
+                val maxBytes = 256L * 1024L * 1024L
+                val out = java.io.File(dir, "picked_backup_${System.currentTimeMillis()}")
+                try {
+                    var name = "picked.backup"
+                    resolver.query(uri, null, null, null, null)?.use { c ->
+                        val idx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                        if (idx >= 0 && c.moveToFirst()) {
+                            c.getString(idx)?.let { name = it }
+                        }
                     }
+                    val stream = resolver.openInputStream(uri)
+                    if (stream == null) {
+                        runOnUiThread { pending.success(null) }
+                        return@thread
+                    }
+                    var total = 0L
+                    var tooLarge = false
+                    stream.use { input ->
+                        out.outputStream().use { dst ->
+                            val buf = ByteArray(64 * 1024)
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n <= 0) break
+                                total += n
+                                if (total > maxBytes) {
+                                    tooLarge = true
+                                    break
+                                }
+                                dst.write(buf, 0, n)
+                            }
+                        }
+                    }
+                    if (tooLarge) {
+                        try { out.delete() } catch (_: Exception) {}
+                        runOnUiThread {
+                            pending.error("TOO_LARGE", "Selected file exceeds 256 MB limit", null)
+                        }
+                        return@thread
+                    }
+                    runOnUiThread {
+                        pending.success(mapOf("path" to out.absolutePath, "name" to name))
+                    }
+                } catch (e: Exception) {
+                    try { out.delete() } catch (_: Exception) {}
+                    Log.w("AuvyBackup", "reading picked file failed: ${e.javaClass.simpleName}")
+                    runOnUiThread { pending.success(null) }
                 }
-                val out = java.io.File(cacheDir, "picked_backup_${System.currentTimeMillis()}")
-                contentResolver.openInputStream(uri)?.use { input ->
-                    out.outputStream().use { input.copyTo(it) }
-                } ?: run {
-                    pending.success(null)
-                    return
-                }
-                pending.success(mapOf("path" to out.absolutePath, "name" to name))
-            } catch (e: Exception) {
-                Log.w("AuvyBackup", "reading picked file failed: ${e.message}")
-                pending.success(null)
             }
             return
         }

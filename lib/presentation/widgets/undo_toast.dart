@@ -2,14 +2,14 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:auvy/providers/player_provider.dart';
 import 'package:auvy/providers/theme_provider.dart';
 import 'package:auvy/services/haptic_service.dart';
 
-/// Floating "Undo" pill shown above the mini-player after a destructive
-/// action (native Android toasts can't hold buttons). One at a time: showing a
-/// new one finalizes the previous one first (its onExpire runs immediately),
-/// so deferred work like disk cleanup is never skipped.
+/// Floating "Undo" pill shown at the top of the app (below the status bar)
+/// after a destructive action so it never crowds or covers the mini-player.
+/// One at a time: showing a new one finalizes the previous one first (its
+/// onExpire runs immediately), so deferred work like disk cleanup is never
+/// skipped.
 class UndoToast {
   UndoToast._();
 
@@ -40,14 +40,11 @@ class UndoToast {
     // Commit any existing toast before showing the new one.
     _finalizeExisting();
 
-    // Same positioning as QueueFlyOverlay: nav bar (70 + inset), plus the 64px
-    // mini-player and its 10px gap when a song is loaded.
-    final player = container.read(playerProvider);
+    // Float cleanly below the status bar (top of the app, matching
+    // ConnectionBanner) so destructive-action undo pills never crowd the
+    // mini-player or bottom tab bar.
     final media = MediaQuery.of(overlay.context);
-    final bool barVisible =
-        player.currentSong != null && player.miniPlayerVisible;
-    final double bottom =
-        70.0 + media.padding.bottom + 10.0 + (barVisible ? 74.0 : 0.0) + 16.0;
+    final double top = media.padding.top + 10.0;
 
     _pendingExpire = onExpire;
     _pillKey = GlobalKey<_UndoPillState>();
@@ -61,7 +58,7 @@ class UndoToast {
         actionLabel: actionLabel,
         actionIcon: actionIcon,
         duration: duration,
-        bottom: bottom,
+        top: top,
         accent: container.read(themeProvider),
         onUndo: () {
           if (_entry != entry) return;
@@ -69,6 +66,14 @@ class UndoToast {
           _pendingExpire = null;
           HapticService.light();
           onUndo();
+          _dismiss();
+        },
+        onDismissed: () {
+          if (_entry != entry) return;
+          _timer?.cancel();
+          final expire = _pendingExpire;
+          _pendingExpire = null;
+          expire?.call();
           _dismiss();
         },
       ),
@@ -135,9 +140,10 @@ class _UndoPill extends StatefulWidget {
   final String actionLabel;
   final IconData actionIcon;
   final Duration duration;
-  final double bottom;
+  final double top;
   final Color accent;
   final VoidCallback onUndo;
+  final VoidCallback onDismissed;
 
   const _UndoPill({
     super.key,
@@ -146,9 +152,10 @@ class _UndoPill extends StatefulWidget {
     required this.actionLabel,
     required this.actionIcon,
     required this.duration,
-    required this.bottom,
+    required this.top,
     required this.accent,
     required this.onUndo,
+    required this.onDismissed,
   });
 
   @override
@@ -198,22 +205,25 @@ class _UndoPillState extends State<_UndoPill> with TickerProviderStateMixin {
     return Positioned(
       left: 0,
       right: 0,
-      bottom: widget.bottom,
+      top: widget.top,
       child: Center(
-        child: AnimatedBuilder(
-          animation: _controller,
-          builder: (context, child) => Opacity(
-            opacity: _fade.value.clamp(0.0, 1.0),
-            child: Transform.translate(
-              // Slides smoothly up from slightly below, and back down on dismiss.
-              offset: Offset(0, 18 * (1 - _slide.value)),
-              child: Transform.scale(
-                scale: 0.94 + 0.06 * _scale.value,
-                child: child,
-              ),
-            ),
-          ),
-          child: Material(
+        child: GestureDetector(
+          onVerticalDragEnd: (details) {
+            if ((details.primaryVelocity ?? 0) < -180) {
+              widget.onDismissed();
+            }
+          },
+          child: FadeTransition(
+            opacity: _fade,
+            child: SlideTransition(
+              position: Tween<Offset>(
+                begin: const Offset(0, -0.35),
+                end: Offset.zero,
+              ).animate(_slide),
+              child: ScaleTransition(
+                scale: Tween<double>(begin: 0.94, end: 1.0).animate(_scale),
+                child: RepaintBoundary(
+                  child: Material(
             color: Colors.transparent,
             child: ConstrainedBox(
               constraints: BoxConstraints(
@@ -304,21 +314,28 @@ class _UndoPillState extends State<_UndoPill> with TickerProviderStateMixin {
                         ],
                       ),
                     ),
-                    // Countdown drain: how long until the action commits.
-                    AnimatedBuilder(
-                      animation: _drain,
-                      builder: (_, __) => Align(
-                        alignment: Alignment.centerLeft,
-                        child: FractionallySizedBox(
-                          widthFactor: (1 - _drain.value).clamp(0.0, 1.0),
-                          child: Container(
-                            height: 2.5,
-                            color: widget.accent.withValues(alpha: 0.9),
+                    // Countdown drain isolated in its own RepaintBoundary so
+                    // 120 Hz ticks never re-blur the pill's outer BoxShadows.
+                    RepaintBoundary(
+                      child: AnimatedBuilder(
+                        animation: _drain,
+                        builder: (_, __) => Align(
+                          alignment: Alignment.centerLeft,
+                          child: FractionallySizedBox(
+                            widthFactor: (1 - _drain.value).clamp(0.0, 1.0),
+                            child: Container(
+                              height: 2.5,
+                              color: widget.accent.withValues(alpha: 0.9),
+                            ),
                           ),
                         ),
                       ),
                     ),
                   ],
+                ),
+              ),
+            ),
+          ),
                 ),
               ),
             ),

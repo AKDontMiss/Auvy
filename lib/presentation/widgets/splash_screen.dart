@@ -78,6 +78,8 @@ class _SplashScreenState extends ConsumerState<SplashScreen>
   late final Animation<double> _quietScale;
 
   late final DateTime _startTime;
+  Timer? _slowBootTimer;
+  Timer? _failsafeTimer;
 
   bool _navigating = false;
   bool _dataReady = false;
@@ -136,13 +138,25 @@ class _SplashScreenState extends ConsumerState<SplashScreen>
     _decideAndStart();
     _bootstrap();
 
-    Timer(const Duration(milliseconds: 1400), () {
+    _slowBootTimer = Timer(const Duration(milliseconds: 1400), () {
       if (mounted && !_navigating && _animate == false) {
         setState(() => _slowBoot = true);
       }
     });
 
-    Timer(const Duration(seconds: 8), () {
+    // 10 s failsafe (longer than ensureSession 6 s + verifyAccess 3 s) so a
+    // slow wake-from-Doze never gets cut off mid-flight; if still not settled,
+    // consult the durable persistent session marker before routing so an
+    // established user isn't falsely dropped on LoginGatePage.
+    _failsafeTimer = Timer(const Duration(seconds: 10), () async {
+      if (!mounted || _navigating) return;
+      if (!_loggedIn) {
+        try {
+          _loggedIn = await SessionCookieManager()
+              .hasPersistentSession()
+              .timeout(const Duration(seconds: 1));
+        } catch (_) {}
+      }
       if (mounted && !_navigating) _navigate(force: true);
     });
   }
@@ -247,6 +261,8 @@ class _SplashScreenState extends ConsumerState<SplashScreen>
 
   @override
   void dispose() {
+    _slowBootTimer?.cancel();
+    _failsafeTimer?.cancel();
     _seq.dispose();
     _quietCtrl.dispose();
     super.dispose();

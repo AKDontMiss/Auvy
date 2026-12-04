@@ -466,6 +466,12 @@ class SessionCookieManager {
         await const MethodChannel('com.auvy.app/cookies').invokeMethod<bool>('clearCookies');
       } else {
         await WebViewCookieManager().clearCookies();
+        if (Platform.isAndroid) {
+          // Also wipe the cached native chooser email in MainActivity.
+          await const MethodChannel('com.auvy.app/cookies')
+              .invokeMethod<bool>('clearCookies')
+              .catchError((_) => false);
+        }
       }
     } catch (e) {
       print("WARN: WebView cookie jar clear failed: $e");

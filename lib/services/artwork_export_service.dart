@@ -1,6 +1,7 @@
 import 'dart:io';
 
 import 'package:flutter/services.dart';
+import 'package:auvy/core/utils/safe_network.dart';
 import 'package:auvy/services/http_pool.dart';
 import 'package:path_provider/path_provider.dart';
 
@@ -70,7 +71,7 @@ class ArtworkExportService {
   /// a CDN size parameter (`=w544-h544`), which would save a thumbnail.
   static Future<({String? path, String? error})> saveCover(Song song) async {
     final raw = song.image;
-    if (raw.isEmpty || !raw.startsWith('http')) {
+    if (!isPublicHttpUrl(raw)) {
       return (path: null, error: 'No cover art for this track');
     }
 
@@ -81,14 +82,24 @@ class ArtworkExportService {
     if (size != null) url = '${url.substring(0, size.start)}=s1200';
 
     try {
-      var res = await HttpPool().getClient().get(Uri.parse(url)).timeout(const Duration(seconds: 20));
+      var bytes = await readHttpBytesBounded(
+        HttpPool().getClient(),
+        Uri.parse(url),
+        maxBytes: 15 * 1024 * 1024,
+        timeout: const Duration(seconds: 20),
+      );
       // A rejected size parameter is common on non-Google hosts (podcast and
       // radio artwork), so fall back to exactly what the app displays rather
       // than failing on a URL that was working a moment ago.
-      if (res.statusCode != 200 && url != raw) {
-        res = await HttpPool().getClient().get(Uri.parse(raw)).timeout(const Duration(seconds: 20));
+      if (bytes == null && url != raw) {
+        bytes = await readHttpBytesBounded(
+          HttpPool().getClient(),
+          Uri.parse(raw),
+          maxBytes: 15 * 1024 * 1024,
+          timeout: const Duration(seconds: 20),
+        );
       }
-      if (res.statusCode != 200) {
+      if (bytes == null || bytes.isEmpty) {
         return (path: null, error: "Couldn't download the cover");
       }
 
@@ -98,7 +109,7 @@ class ArtworkExportService {
 
       // Pick the extension from the bytes, not the URL: these CDNs serve WebP from
       // paths ending in .jpg, and some galleries won't open a mislabelled file.
-      final b = res.bodyBytes;
+      final b = bytes;
       String ext = '.jpg';
       if (b.length > 12) {
         if (b[0] == 0x89 && b[1] == 0x50) {

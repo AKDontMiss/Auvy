@@ -76,6 +76,9 @@ class DatabaseService {
       // Enable it so the cascades actually enforce.
       onConfigure: (db) async {
         await db.execute('PRAGMA foreign_keys = ON');
+        // Zero freed pages on DELETE so wiped listening/search history cannot
+        // be recovered from SQLite free-list slack space.
+        await db.execute('PRAGMA secure_delete = ON');
       },
       onOpen: (db) async {
         try {
@@ -263,9 +266,19 @@ class DatabaseService {
   ///
   /// Nothing currently READS this table, which is exactly why it needs clearing
   /// on request — an unread log is still a record of what the user played.
+  Future<void> _reclaimDeletedPages(Database db) async {
+    try {
+      await db.execute('PRAGMA wal_checkpoint(TRUNCATE)');
+    } catch (_) {}
+    try {
+      await db.execute('VACUUM');
+    } catch (_) {}
+  }
+
   Future<void> clearListenHistoryTable() async {
     final db = await database;
     await db.delete('listen_history');
+    await _reclaimDeletedPages(db);
   }
 
   /// Full wipe for "Delete Account": empties EVERY table (songs, artists,
@@ -287,6 +300,7 @@ class DatabaseService {
         await txn.delete(table);
       }
     });
+    await _reclaimDeletedPages(db);
     print("Local database wiped (all tables emptied).");
   }
 }

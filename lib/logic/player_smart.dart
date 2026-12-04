@@ -1682,7 +1682,10 @@ extension PlayerSmartController on PlayerNotifier {
           if (currentState.gaplessPlayback && !viaHistory) {
             // Re-check it is still up next: the user may have edited the queue during the
             // awaits above.
-            if (gen == _preloadGen && stillNext(upcoming.id)) {
+            if (gen == _preloadGen &&
+                stillNext(upcoming.id) &&
+                currentState.repeatMode != RepeatMode.one &&
+                !currentState.sleepAtEndOfTrack) {
               await NativeAudioEngine.setUpcoming(
                 upcoming.id,
                 '', // no URL needed — it plays from the file
@@ -1721,7 +1724,11 @@ extension PlayerSmartController on PlayerNotifier {
           // The queue may have changed during the resolve. Only prepare this as the
           // native upcoming item if it is still up next; resyncUpcomingIfChanged clears
           // it on edits, and this stops an in-flight resolve from re-adding it.
-          if (url != null && url.isNotEmpty && stillNext(upcoming.id)) {
+          if (url != null &&
+              url.isNotEmpty &&
+              stillNext(upcoming.id) &&
+              currentState.repeatMode != RepeatMode.one &&
+              !currentState.sleepAtEndOfTrack) {
             if (currentState.gaplessPlayback && !viaHistory) {
               // Queue it as the native player's next item, which plays with no gap.
               await NativeAudioEngine.setUpcoming(
@@ -2024,6 +2031,10 @@ extension PlayerSmartController on PlayerNotifier {
           currentPositionProvider.value = interruptionPoint;
           final holdFrom = interruptionPoint;
           void reheal() {
+            if (_pendingNetworkRetry == reheal) {
+              _pendingNetworkRetry = null;
+              _pendingRetryIsStall = false;
+            }
             if (mounted && currentState.currentSong?.id == currentSong.id) {
               // Force fresh URLs; the block affects cached ones too.
               _audioService.invalidateAllStreams();
@@ -2034,6 +2045,7 @@ extension PlayerSmartController on PlayerNotifier {
             }
           }
           _pendingNetworkRetry = reheal;
+          _pendingRetryIsStall = false;
           _recoveryTimer?.cancel();
           _recoveryTimer = Timer(const Duration(seconds: 15), reheal);
           return;
@@ -2068,6 +2080,13 @@ extension PlayerSmartController on PlayerNotifier {
       final bool healLow = _healCount >= 2 ? !sessionLow : sessionLow;
       if (_healCount >= 2) {
         print('Heal #$_healCount: switching audio format tier (low=$healLow) to dodge gating');
+      }
+
+      // Honour the global refusal back-off here too instead of hammering YouTube
+      // and cascade-blocking the whole queue via _handlePersistentFailure.
+      if (_resolvesBackedOff()) {
+        _giveUpOnRefusedSong(currentSong, wasPlaying);
+        return;
       }
 
       // Two attempts before giving up, so one flaky resolve doesn't skip the track.
@@ -2116,6 +2135,9 @@ extension PlayerSmartController on PlayerNotifier {
 
         _healNetHoldSongId = null;
         _healNetHoldCount = 0;
+        if (!wasPlaying && currentState.isLoading) {
+          currentState = currentState.copyWith(isLoading: false);
+        }
         print('Playback successfully restored gaplessly. Exiting self-heal loop.');
       } else {
         throw Exception("No fresh stream available during heal (2 attempts).");
@@ -2147,7 +2169,8 @@ extension PlayerSmartController on PlayerNotifier {
           err.contains('reset') || err.contains('broken pipe') ||
           err.contains('closed') || err.contains('unavailable') ||
           err.contains('503') || err.contains('502') || err.contains('504') || err.contains('429'));
-      if (looksNetwork && mounted && currentState.currentSong?.id == currentSong.id) {
+      final backedOff = online && _resolvesBackedOff();
+      if (looksNetwork && !backedOff && mounted && currentState.currentSong?.id == currentSong.id) {
         if (_healNetHoldSongId != currentSong.id) {
           _healNetHoldSongId = currentSong.id;
           _healNetHoldCount = 0;
@@ -2168,6 +2191,10 @@ extension PlayerSmartController on PlayerNotifier {
           // Keep the slider at the drop point, not frozen at the end of the track.
           currentPositionProvider.value = holdFrom;
           void reheal() {
+            if (_pendingNetworkRetry == reheal) {
+              _pendingNetworkRetry = null;
+              _pendingRetryIsStall = false;
+            }
             if (mounted && currentState.currentSong?.id == currentSong.id) {
               handleStreamLeaseExpiration(
                 intendedPlaying: intendedPlaying ?? true,
@@ -2179,6 +2206,7 @@ extension PlayerSmartController on PlayerNotifier {
           // for Doze, where the connection never visibly toggles but the timer runs once
           // the device wakes.
           _pendingNetworkRetry = reheal;
+          _pendingRetryIsStall = false;
           _recoveryTimer?.cancel();
           _recoveryTimer = Timer(const Duration(seconds: 20), reheal);
           return;
@@ -2186,6 +2214,11 @@ extension PlayerSmartController on PlayerNotifier {
         print('STOP: Heal network-hold exhausted for "${currentSong.title}" — advancing');
         _healNetHoldSongId = null;
         _healNetHoldCount = 0;
+      }
+      if (refused) {
+        await _handlePersistentFailure(currentSong);
+        playNext(autoAdvance: true);
+        return;
       }
       if (_healCount < 3 && mounted && currentState.currentSong?.id == currentSong.id) {
         print('Heal encountered transient error ($recoveryException) — retrying ($_healCount/3)');

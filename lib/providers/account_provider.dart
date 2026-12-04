@@ -5,9 +5,15 @@ import 'package:auvy/core/net/app_token.dart';
 import 'dart:convert';
 // SocketException / HandshakeException — telling a "cannot reach the service"
 // failure apart from a definite answer. See _isTransientNetworkError.
-import 'dart:io' show HandshakeException, SocketException;
+import 'dart:io' show File, HandshakeException, Platform, SocketException;
 import 'dart:math';
 import 'dart:ui' show Color;
+import 'package:path_provider/path_provider.dart';
+import 'package:auvy/services/activity_log.dart';
+import 'package:auvy/services/scrobble_service.dart';
+import 'package:auvy/services/widget_service.dart';
+import 'package:auvy/providers/audiobook_provider.dart';
+import 'package:auvy/providers/whats_new_provider.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:crypto/crypto.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -610,12 +616,52 @@ class AccountNotifier extends StateNotifier<AccountState> {
       final prefs = await SharedPreferences.getInstance();
       final fresh = await SessionAuthService().lastLoginEmail();
       if (fresh != null && fresh.contains('@')) {
-        await prefs.setString(_deviceEmailKey, fresh);
+        await _secureStorage.write(key: _deviceEmailKey, value: fresh);
+        // Remove any legacy plaintext copy from SharedPreferences.
+        if (prefs.containsKey(_deviceEmailKey)) {
+          await prefs.remove(_deviceEmailKey);
+        }
         return fresh;
       }
-      return prefs.getString(_deviceEmailKey);
+      final stored = await _secureStorage.read(key: _deviceEmailKey);
+      if (stored != null && stored.isNotEmpty) return stored;
+      // One-time migration from legacy plaintext SharedPreferences.
+      final legacy = prefs.getString(_deviceEmailKey);
+      if (legacy != null && legacy.contains('@')) {
+        await _secureStorage.write(key: _deviceEmailKey, value: legacy);
+        await prefs.remove(_deviceEmailKey);
+        return legacy;
+      }
+      return null;
     } catch (_) {
       return null;
+    }
+  }
+
+  /// Cleans up OS-level background artifacts, alarms, third-party scrobble
+  /// tokens, and diagnostic files belonging to the outgoing account.
+  Future<void> _wipeBackgroundAndAuxFiles() async {
+    try {
+      await ScrobbleService.instance.setToken(null);
+    } catch (_) {}
+    try {
+      await _secureStorage.delete(key: _deviceEmailKey);
+    } catch (_) {}
+    try {
+      await ActivityLog.instance.clear();
+    } catch (_) {}
+    try {
+      await _ref.read(whatsNewProvider.notifier).stopAndReset();
+    } catch (_) {}
+    try {
+      await AlarmService.resetForAccountWipe();
+    } catch (_) {}
+    if (Platform.isIOS) {
+      try {
+        final docs = await getApplicationDocumentsDirectory();
+        final diag = File('${docs.path}/auvy-diagnostics.txt');
+        if (diag.existsSync()) await diag.delete();
+      } catch (_) {}
     }
   }
 
@@ -1387,6 +1433,10 @@ class AccountNotifier extends StateNotifier<AccountState> {
   static const List<String> _userDataPrefixes = [
     'intel_',
     'auvy_lib::',
+    'auvy_alarm_',
+    'artist_bio_v2_',
+    'artist_portrait_',
+    'cloud_shard_seen_v1_',
     // The sync records of what this phone last pushed and which backup parts it
     // holds, per account. Left behind, a sign-out and sign-in would have the
     // emptied phone believe it still held the old library: the restore would
@@ -1414,6 +1464,7 @@ class AccountNotifier extends StateNotifier<AccountState> {
     'auvy_user_queue', 'auvy_context_queue', 'auvy_autoplay_queue',
     'auvy_user_queue_end', 'auvy_queue', 'auvy_original_queue',
     'auvy_current_song', 'auvy_position', 'auvy_history',
+    'auvy_history_v2', 'auvy_handoff_v1', _deviceEmailKey,
     'auvy_ctx_id', 'auvy_ctx_type', 'auvy_ctx_title',
     'player_resume_song', 'player_resume_position_ms',
     'player_resume_source', 'player_resume_context_title',
@@ -1425,6 +1476,7 @@ class AccountNotifier extends StateNotifier<AccountState> {
     'auvy_recognition_history',
     'auvy_artwork_overrides_v1',
     'auvy_artwork_overrides_v2',
+    'auvy_view_counts_v1',
     // Personalised home feed.
     'cached_home_data',
     // "This account has used Auvy before" flags — a genuinely new account must
@@ -1479,8 +1531,11 @@ class AccountNotifier extends StateNotifier<AccountState> {
     // cookie so it could not be misapplied anyway, but there is no reason to keep
     // a departing account's response body in memory.
     _forgetWorkerAnswer();
-    // 0. Leave any active Listen Together session before clearing playback or
-    //    signing out of Firebase so timers/snapshots stop and presence cleans up.
+    // 0. Leave any active Listen Together session, clear home-screen widgets
+    //    & stop device presence before wiping local state.
+    WidgetService.clear();
+    //    clearing playback or signing out of Firebase.
+    try { DevicePresenceService.instance.stop(); } catch (_) {}
     try {
       if (_ref.read(listenTogetherProvider).active) {
         await _ref.read(listenTogetherProvider.notifier).leaveSession();
@@ -1533,6 +1588,7 @@ class AccountNotifier extends StateNotifier<AccountState> {
     // The event log names tracks and playlists, so it is this account's too.
     // In memory only, so this is the only place it can be cleared from.
     EventLog.clear();
+    await _wipeBackgroundAndAuxFiles();
 
     // 3. The SQLite ledger (play history, playlists, search history, page
     //    caches) — a separate store that prefs cleanup never touches.
@@ -1546,6 +1602,7 @@ class AccountNotifier extends StateNotifier<AccountState> {
     try { await _ref.read(pinnedRadioStationsProvider.notifier).clear(); } catch (e) { failed.add('pinned radio ($e)'); }
     try { await RecognitionHistory.clear(); } catch (e) { failed.add('recognition history ($e)'); }
     try { AudiobookService.clearCache(); } catch (e) { failed.add('audiobook cache ($e)'); }
+    try { _ref.read(audiobookListedProvider.notifier).state = const {}; } catch (e) { failed.add('audiobook listed ($e)'); }
     try { LyricsTranslationService().clearCache(); } catch (e) { failed.add('lyrics translation cache ($e)'); }
 
     // 4. On-device audio, only on a real account change (see [wipeAudio]). A false
@@ -1576,6 +1633,9 @@ class AccountNotifier extends StateNotifier<AccountState> {
     }
     try { await _ref.read(intelligenceProvider.notifier).reloadFromStorage(); } catch (e) { failed.add('taste reload ($e)'); }
     try { await _ref.read(libraryProvider.notifier).reloadFromStorage(); } catch (e) { failed.add('library reload ($e)'); }
+    // Re-stop What's New AFTER libraryProvider.reloadFromStorage() so the
+    // library listener cannot re-create whats_new/watch.json or re-arm jobs.
+    try { await _ref.read(whatsNewProvider.notifier).stopAndReset(); } catch (e) { failed.add('whats new reset ($e)'); }
     await _rebuildDerivedCollections();
     try { _ref.read(recentPlaylistsProvider.notifier).clear(); } catch (e) { failed.add('recent playlists ($e)'); }
     try { await _ref.read(searchProvider.notifier).loadHistory(); } catch (e) { failed.add('search history ($e)'); }
@@ -2325,6 +2385,7 @@ class AccountNotifier extends StateNotifier<AccountState> {
     // End the YouTube cookie session so the login gate re-appears and the
     // session isn't silently re-registered on next launch.
     await SessionCookieManager().clearCookies();
+    AuvyAppToken.set(null);
     CatalogApiClient.clearCaches();
     CloudSyncService.instance.deactivate();
     if (CloudSyncService.isAvailable) {
@@ -2355,6 +2416,7 @@ class AccountNotifier extends StateNotifier<AccountState> {
   /// The data-owner stamps are kept: nothing is wiped here, so they're what lets the
   /// next sign-in notice a different account and clear the previous library.
   Future<void> resetDeviceSession() async {
+    try { DevicePresenceService.instance.stop(); } catch (_) {}
     try {
       if (_ref.read(listenTogetherProvider).active) {
         await _ref.read(listenTogetherProvider.notifier).leaveSession();
@@ -2372,7 +2434,13 @@ class AccountNotifier extends StateNotifier<AccountState> {
       await prefs.remove(_everApprovedKey);
       await prefs.remove(_approvedForKey);
       await prefs.remove(_lastApprovedMsKey);
+      await prefs.remove(_deviceEmailKey);
     } catch (_) {}
+    try {
+      await _forgetCloudCredential();
+    } catch (_) {}
+    EventLog.clear();
+    await _wipeBackgroundAndAuxFiles();
     try {
       await SessionCookieManager().clearCookies();
     } catch (_) {}
@@ -2474,7 +2542,23 @@ class AccountNotifier extends StateNotifier<AccountState> {
     } catch (e) {
       print('ERROR: delete account: cloud erase threw ($e)');
     }
+    // Remove this device from Firestore presence BEFORE deactivating cloud sync.
+    try {
+      await DevicePresenceService.instance.leave().timeout(const Duration(seconds: 5));
+    } catch (_) {
+      DevicePresenceService.instance.stop();
+    }
     CloudSyncService.instance.deactivate();
+
+    // Deregister this device from the Worker BEFORE wiping cookies & session.
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final myDeviceId = prefs.getString(_deviceIdKey);
+      if (myDeviceId != null && myDeviceId.isNotEmpty) {
+        await fetchDevices(revokeDeviceId: myDeviceId, selfLogout: true)
+            .timeout(const Duration(seconds: 8));
+      }
+    } catch (_) {}
 
     // 2. Sign out everywhere + end the YouTube cookie session. The Firebase
     //    Auth USER is deleted too (best-effort — may require a recent login),
@@ -2498,6 +2582,9 @@ class AccountNotifier extends StateNotifier<AccountState> {
       print('ALERT: DELETE ACCOUNT: could not clear the session cookies ($e) — the '
           'signed-out session may still be usable on this device');
     }
+    AuvyAppToken.set(null);
+    EventLog.clear();
+    await _wipeBackgroundAndAuxFiles();
     CatalogApiClient.clearCaches();
     if (CloudSyncService.isAvailable) {
       try { await fb_auth.FirebaseAuth.instance.signOut(); } catch (_) {}
@@ -2536,11 +2623,16 @@ class AccountNotifier extends StateNotifier<AccountState> {
     }
     final prefs = await SharedPreferences.getInstance();
     await prefs.clear();
+    // Re-stamp yt_signed_out AFTER prefs.clear() so SessionAuthService.ensureSession()
+    // cannot re-import cookies from an async platform cookie jar that hasn't finished flushing.
+    await prefs.setBool('yt_signed_out', true);
 
     // 6. Reload the data providers from the now-empty stores so nothing in memory
     // (feed, search history, stats) leaks or gets re-saved by a later save.
     try { await _ref.read(intelligenceProvider.notifier).reloadFromStorage(); } catch (_) {}
     try { await _ref.read(libraryProvider.notifier).reloadFromStorage(); } catch (_) {}
+    try { await _ref.read(whatsNewProvider.notifier).stopAndReset(); } catch (_) {}
+    try { _ref.read(audiobookListedProvider.notifier).state = const {}; } catch (_) {}
     await _rebuildDerivedCollections();
     // Home mosaic recents live in an in-memory StateNotifier — prefs.clear()
     // doesn't touch them, so wipe explicitly or the deleted user's recently-played

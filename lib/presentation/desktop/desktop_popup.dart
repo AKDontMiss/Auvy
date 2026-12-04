@@ -1,23 +1,41 @@
+import 'dart:math' as math;
+
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:auvy/presentation/widgets/flow_sheet_route.dart';
 
 import 'package:auvy/presentation/desktop/desktop_shell.dart';
 
-/// Where the last click landed, so a menu opens beside it as a computer's
-/// context menu does. Fed by a global pointer route (see [listen]).
+/// Where the last tap or click landed, so popovers and context menus expand
+/// cleanly out of the icon or row that opened them. Fed by a global pointer
+/// route (see [listen]).
 class DesktopPointer {
   DesktopPointer._();
   static Offset? lastDown;
+  static DateTime? lastDownAt;
   static bool _listening = false;
 
-  /// Starts following clicks; safe to call repeatedly.
+  /// Starts following taps/clicks; safe to call repeatedly.
   static void listen() {
     if (_listening) return;
     _listening = true;
     GestureBinding.instance.pointerRouter.addGlobalRoute((event) {
-      if (event is PointerDownEvent) lastDown = event.position;
+      if (event is PointerDownEvent) {
+        lastDown = event.position;
+        lastDownAt = DateTime.now();
+      }
     });
+  }
+
+  /// Returns [lastDown] only when the tap happened recently (so keyboard
+  /// shortcuts or programmatic popups don't anchor to a stale tap from minutes
+  /// ago).
+  static Offset? recentAnchor({Duration maxAge = const Duration(milliseconds: 900)}) {
+    final pos = lastDown;
+    final at = lastDownAt;
+    if (pos == null || at == null) return null;
+    if (DateTime.now().difference(at) > maxAge) return null;
+    return pos;
   }
 }
 
@@ -35,25 +53,29 @@ class DesktopPopupScope extends InheritedWidget {
 }
 
 /// A computer's popup: [builder]'s content in a floating card at most [width]
-/// wide and as tall as the window allows. Beside the click that opened it
-/// when [atPointer] (a menu), else centred (a dialog). A click outside or Esc
-/// closes it; the content closes it with Navigator.pop, as it closes a sheet.
+/// wide and as tall as the window allows. Expands smoothly out of the click
+/// that opened it when [atPointer] (a menu), else zooms gently in the center
+/// (a dialog), using [FlowPopoverMotion] for zero-jank GPU-snapshotted frames.
 Future<T?> showDesktopPopup<T>(
   BuildContext context, {
   required WidgetBuilder builder,
   double width = 460,
   bool atPointer = false,
+  Offset? anchor,
 }) {
-  final anchor = atPointer ? DesktopPointer.lastDown : null;
+  final resolvedAnchor = anchor ?? (atPointer ? DesktopPointer.lastDown : null);
   final radius = BorderRadius.circular(atPointer ? 14 : 18);
+  final geometry = PopoverAnchorGeometry();
+  const shadowPad = EdgeInsets.fromLTRB(20, 14, 20, 26);
+
   return showGeneralDialog<T>(
     context: context,
     useRootNavigator: true,
     barrierDismissible: true,
     barrierLabel: 'Close',
-    barrierColor: Colors.black.withValues(alpha: anchor == null ? 0.48 : 0.08),
-    transitionDuration: const Duration(milliseconds: 140),
-    pageBuilder: (ctx, _, _) {
+    barrierColor: Colors.black.withValues(alpha: resolvedAnchor == null ? 0.48 : 0.08),
+    transitionDuration: const Duration(milliseconds: 170),
+    pageBuilder: (ctx, anim, _) {
       final size = MediaQuery.sizeOf(ctx);
       final panel = DesktopPopupScope(
         child: Material(
@@ -69,9 +91,9 @@ Future<T?> showDesktopPopup<T>(
                 ),
                 boxShadow: [
                   BoxShadow(
-                    color: Colors.black.withValues(alpha: atPointer ? 0.56 : 0.48),
-                    blurRadius: atPointer ? 28 : 36,
-                    offset: Offset(0, atPointer ? 10 : 14),
+                    color: Colors.black.withValues(alpha: atPointer ? 0.52 : 0.44),
+                    blurRadius: atPointer ? 22 : 26,
+                    offset: Offset(0, atPointer ? 8 : 10),
                   ),
                 ],
               ),
@@ -80,32 +102,39 @@ Future<T?> showDesktopPopup<T>(
           ),
         ),
       );
-      if (anchor == null) return Center(child: panel);
-      return CustomSingleChildLayout(delegate: _PopupLayout(anchor), child: panel);
-    },
-    transitionBuilder: (ctx, anim, _, child) {
-      final curved = CurvedAnimation(parent: anim, curve: Curves.easeOutCubic);
-      return FadeTransition(
-        opacity: curved,
-        child: ScaleTransition(
-          scale: Tween(begin: 0.96, end: 1.0).animate(curved),
-          alignment: anchor == null ? Alignment.center : Alignment.topLeft,
-          child: child,
-        ),
+
+      final motion = FlowPopoverMotion(
+        animation: anim,
+        geometry: geometry,
+        startScale: resolvedAnchor != null ? 0.84 : 0.94,
+        exitScale: resolvedAnchor != null ? 0.88 : 0.95,
+        child: Padding(padding: shadowPad, child: panel),
+      );
+
+      if (resolvedAnchor == null) {
+        return Center(child: motion);
+      }
+      return CustomSingleChildLayout(
+        delegate: _PopupLayout(resolvedAnchor, shadowPad, geometry),
+        child: motion,
       );
     },
+    transitionBuilder: (_, _, _, child) => child,
   );
 }
 
-/// A sheet: Flow's bottom sheet on a phone; on a computer a centred popup
-/// (see [showDesktopPopup]), not a panel rising from the window's bottom
-/// edge. Takes `showModalBottomSheet`'s arguments; [width] is the popup's.
+/// A sheet: Flow's bottom sheet on a phone (or an icon-anchored expanding
+/// popover when [anchored] / [fromTop] is true); on a computer a floating
+/// popup (see [showDesktopPopup]).
 Future<T?> showAdaptiveSheet<T>({
   required BuildContext context,
   required WidgetBuilder builder,
   bool useRootNavigator = false,
   bool isScrollControlled = false,
   bool useSafeArea = false,
+  bool anchored = false,
+  bool fromTop = false,
+  Offset? anchor,
   Color? backgroundColor,
   Color? barrierColor,
   double? elevation,
@@ -113,24 +142,26 @@ Future<T?> showAdaptiveSheet<T>({
   double width = 460,
   bool atPointer = false,
 }) {
+  final isAnchored = anchored || fromTop;
   if (DesktopShell.computer(context)) {
     return showDesktopPopup<T>(
       context,
       width: width,
-      atPointer: atPointer,
+      atPointer: atPointer || isAnchored,
+      anchor: anchor,
       builder: (ctx) => backgroundColor == null || backgroundColor == Colors.transparent
           ? builder(ctx)
           : ColoredBox(color: backgroundColor, child: builder(ctx)),
     );
   }
-  // Flow's sheet motion and one drag-to-close for every sheet.
   return showFlowSheet<T>(
     context: context,
     useRootNavigator: useRootNavigator,
     isScrollControlled: isScrollControlled,
     useSafeArea: useSafeArea,
-    // A tall sheet opens half way and grows as it is pulled up.
-    halfOpen: true,
+    halfOpen: !isAnchored,
+    anchored: isAnchored,
+    anchor: anchor,
     backgroundColor: backgroundColor,
     barrierColor: barrierColor,
     shape: shape,
@@ -139,8 +170,10 @@ Future<T?> showAdaptiveSheet<T>({
 }
 
 class _PopupLayout extends SingleChildLayoutDelegate {
-  _PopupLayout(this.anchor);
+  _PopupLayout(this.anchor, this.shadowPad, this.geometry);
   final Offset anchor;
+  final EdgeInsets shadowPad;
+  final PopoverAnchorGeometry geometry;
   static const double _margin = 8;
 
   @override
@@ -148,14 +181,23 @@ class _PopupLayout extends SingleChildLayoutDelegate {
 
   @override
   Offset getPositionForChild(Size size, Size child) {
+    final cardW = (child.width - shadowPad.horizontal).clamp(1.0, size.width);
+    final cardH = (child.height - shadowPad.vertical).clamp(1.0, size.height);
     var x = anchor.dx;
-    if (x + child.width > size.width - _margin) x = anchor.dx - child.width;
+    if (x + cardW > size.width - _margin) x = anchor.dx - cardW;
     var y = anchor.dy;
-    if (y + child.height > size.height - _margin) y = anchor.dy - child.height;
-    return Offset(
-      x.clamp(_margin, (size.width - child.width - _margin).clamp(_margin, double.infinity)),
-      y.clamp(_margin, (size.height - child.height - _margin).clamp(_margin, double.infinity)),
-    );
+    if (y + cardH > size.height - _margin) y = anchor.dy - cardH;
+    final cardX = x.clamp(_margin, math.max(_margin, size.width - cardW - _margin));
+    final cardY = y.clamp(_margin, math.max(_margin, size.height - cardH - _margin));
+
+    final localX = (anchor.dx - cardX).clamp(0.0, cardW);
+    final localY = (anchor.dy - cardY).clamp(0.0, cardH);
+    geometry
+      ..pivot = Offset(shadowPad.left + localX, shadowPad.top + localY)
+      ..nudge = Offset.zero
+      ..ready = true;
+
+    return Offset(cardX - shadowPad.left, cardY - shadowPad.top);
   }
 
   @override

@@ -36,6 +36,19 @@ class AppCommands {
   /// start playback until the listener taps Play. Unmarked counts as untrusted.
   static bool _isTrusted(Map<String, dynamic> args) => args['trusted'] == true;
 
+  /// Untrusted external callers may only ask confirmation for this explicit
+  /// allowlist of playback commands (never arbitrary or internal commands like
+  /// toggleLike that would get a misleading fallback description).
+  static const _confirmableExternal = {
+    'play',
+    'togglePlay',
+    'next',
+    'previous',
+    'searchPlay',
+    'playPlaylist',
+    'playCollection',
+  };
+
   /// What an outside command would do, for the question asked before it runs.
   static String describe(String name, Map<String, dynamic> args) {
     String quoted(Object? v) {
@@ -185,6 +198,10 @@ class AppCommands {
           // Only Siri's own links play in the background.
           args = {...args}..remove('background');
         } else if (!_screenCommands.contains(name) && !_harmless.contains(name)) {
+          if (!_confirmableExternal.contains(name)) {
+            print('command: rejected unrecognized untrusted command $name');
+            return null;
+          }
           return await _toScreen('confirmCommand', {'name': name, 'args': args});
         }
       }

@@ -40,6 +40,20 @@ class WidgetService {
   static int? _lastAnchorMs;
   static bool? _lastPlaying;
 
+  static void clear() {
+    _lastSig = null;
+    _lastAnchorMs = null;
+    _lastPlaying = null;
+    push(
+      title: '',
+      artist: '',
+      imageUrl: '',
+      isPlaying: false,
+      isLiked: false,
+      hasSong: false,
+    );
+  }
+
   static void push({
     required String title,
     required String artist,

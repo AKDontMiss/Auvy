@@ -27,8 +27,9 @@ $appId = 'Auvy.Desktop'
 
 function Stop-Auvy {
     # Only the installed copy: a development run elsewhere is left alone.
+    $targetPrefix = $target.TrimEnd('\') + '\'
     Get-Process auvy -ErrorAction SilentlyContinue |
-        Where-Object { $_.Path -and $_.Path.StartsWith($target, [StringComparison]::OrdinalIgnoreCase) } |
+        Where-Object { $_.Path -and $_.Path.StartsWith($targetPrefix, [StringComparison]::OrdinalIgnoreCase) } |
         ForEach-Object { $_ | Stop-Process -Force; $_.WaitForExit(5000) | Out-Null }
 }
 

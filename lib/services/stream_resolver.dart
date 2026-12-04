@@ -33,8 +33,10 @@ class StreamResolver {
     failureThreshold: 5,
     cooldown: const Duration(seconds: 20),
   );
+  String? _lastFailedVideoId;
 
-  bool _isVideoId(String id) => id.length == 11 && !id.contains('/') && !id.startsWith('http');
+  static final RegExp _videoIdRe = RegExp(r'^[A-Za-z0-9_-]{11}$');
+  bool _isVideoId(String id) => _videoIdRe.hasMatch(id);
 
   /// Resolves a video id to `{url, userAgent, mimeType, bitrate, contentLength,
   /// videoId, source}` or null. Cached, de-duplicated and breaker-guarded.
@@ -95,10 +97,18 @@ class StreamResolver {
           // A skip isn't a YouTube failure and must not trip the breaker; otherwise a few
           // quick skips could make it refuse resolves for new tracks.
           if (isStillWanted != null && !isStillWanted()) return null;
+          // Retrying the same unavailable video must not trip the global breaker
+          // and block the next healthy track in the queue unless the refusal is
+          // already known to be session-wide.
+          final sameVideo = _lastFailedVideoId == videoId;
+          final sessionWide = CatalogApiClient.lastRefusal?.sessionWide ?? false;
+          _lastFailedVideoId = videoId;
+          if (sameVideo && !sessionWide) return null;
           // Treat "no playable stream" as a failure so the breaker can trip
           // when YouTube is gating many requests in a row.
           throw StateError('no playable stream for $videoId');
         }
+        _lastFailedVideoId = null;
         return res;
       }, onOpen: () => null, countsAsSuccess: (res) => res != null);
     } catch (_) {
@@ -108,7 +118,10 @@ class StreamResolver {
 
   /// Resets the stream circuit breaker so an explicit manual play tap always
   /// gets a real resolve attempt instead of being rejected by a recent cooldown.
-  void resetCircuit() => _breaker.reset();
+  void resetCircuit() {
+    _lastFailedVideoId = null;
+    _breaker.reset();
+  }
 
   /// Drops every cached URL for [videoId] (e.g. after a 403 mid-playback) so the
   /// next request resolves a fresh one. Every variant: the ceiling is part of the

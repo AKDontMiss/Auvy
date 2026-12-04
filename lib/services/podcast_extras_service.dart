@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'package:auvy/core/utils/html_entities.dart';
+import 'package:auvy/core/utils/safe_network.dart';
 import 'package:auvy/services/http_pool.dart';
 import 'package:auvy/data/podcast_model.dart';
 import 'package:auvy/data/lyrics_model.dart';
@@ -32,13 +33,17 @@ class PodcastExtrasService {
   /// Podcast Index chapters format:
   /// `{"chapters":[{"startTime":123.0,"title":"...","endTime":...}, ...]}`.
   Future<List<PodcastChapter>> _fetchChaptersJson(String url) async {
+    if (!isPublicHttpUrl(url)) return [];
     try {
-      final res = await HttpPool()
-          .getClient()
-          .get(Uri.parse(url), headers: const {'User-Agent': 'Auvy/1.0'})
-          .timeout(const Duration(seconds: 10));
-      if (res.statusCode != 200) return [];
-      final data = jsonDecode(utf8.decode(res.bodyBytes));
+      final bytes = await readHttpBytesBounded(
+        HttpPool().getClient(),
+        Uri.parse(url),
+        maxBytes: 4 * 1024 * 1024,
+        headers: const {'User-Agent': 'Auvy/1.0'},
+        timeout: const Duration(seconds: 10),
+      );
+      if (bytes == null) return [];
+      final data = jsonDecode(utf8.decode(bytes));
       final raw = (data is Map ? data['chapters'] : null) as List? ?? [];
       final chapters = <PodcastChapter>[];
       for (final c in raw) {
@@ -125,14 +130,17 @@ class PodcastExtrasService {
   /// Downloads and parses a `<podcast:transcript>` file into timed lines.
   /// Handles SRT, WebVTT and the Podcast Index JSON transcript format.
   Future<List<LyricLine>> fetchTranscript(String url) async {
-    if (url.isEmpty) return [];
+    if (!isPublicHttpUrl(url)) return [];
     try {
-      final res = await HttpPool()
-          .getClient()
-          .get(Uri.parse(url), headers: const {'User-Agent': 'Auvy/1.0'})
-          .timeout(const Duration(seconds: 15));
-      if (res.statusCode != 200) return [];
-      final body = utf8.decode(res.bodyBytes, allowMalformed: true);
+      final bytes = await readHttpBytesBounded(
+        HttpPool().getClient(),
+        Uri.parse(url),
+        maxBytes: 4 * 1024 * 1024,
+        headers: const {'User-Agent': 'Auvy/1.0'},
+        timeout: const Duration(seconds: 15),
+      );
+      if (bytes == null) return [];
+      final body = utf8.decode(bytes, allowMalformed: true);
       final trimmed = body.trimLeft();
       if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
         return _parseJsonTranscript(trimmed);

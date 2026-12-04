@@ -91,6 +91,7 @@ class AudioService {
       if (isStillWanted != null && !isStillWanted()) return null;
       final res2 = await _resolver.resolve(other, lowQuality: lowQuality, clientStartIndex: clientStartIndex, maxBitrate: maxBitrate, preferMp4: preferMp4, isStillWanted: isStillWanted);
       if (res2 == null) return null;
+      CatalogApiClient.forgetRefusal(id);
       print('another upload of "$title" stands in for unavailable $id: $other');
       return _withUa({...res2, 'videoId': other});
     }

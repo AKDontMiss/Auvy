@@ -25,20 +25,35 @@ import 'package:auvy/services/haptic_service.dart';
 ColorScheme _scheme(WidgetRef ref) => AccentTones.of(ref.watch(themeProvider)).scheme;
 
 /// Shows a menu built from these pieces.
-/// A phone: a bottom sheet. A computer: a compact native-style context menu
-/// floating beside the click that opened it.
-Future<T?> showFlowMenu<T>(BuildContext context, {required WidgetBuilder builder, bool useRootNavigator = true}) {
+/// A phone: a bottom sheet (or an icon-anchored expanding popover when
+/// [anchored] / [fromTop] is true).
+/// A computer: a compact native-style context menu expanding beside the click
+/// that opened it.
+Future<T?> showFlowMenu<T>(
+  BuildContext context, {
+  required WidgetBuilder builder,
+  bool useRootNavigator = true,
+  bool anchored = false,
+  bool fromTop = false,
+  Offset? anchor,
+}) {
+  final isAnchored = anchored || fromTop;
   if (DesktopShell.computer(context)) {
     return showDesktopPopup<T>(context,
-        width: 288, atPointer: true, builder: (sheet) => FlowMenuSheet(child: builder(sheet)));
+        width: 288,
+        atPointer: true,
+        anchor: anchor,
+        builder: (sheet) => FlowMenuSheet(child: builder(sheet)));
   }
   return showFlowSheet<T>(
     context: context,
     useRootNavigator: useRootNavigator,
     backgroundColor: Colors.transparent,
     isScrollControlled: true,
-    // Flow's menus: a tall one opens half way and grows as it is pulled up.
-    halfOpen: true,
+    halfOpen: !isAnchored,
+    anchored: isAnchored,
+    anchor: anchor,
+    maxWidth: isAnchored ? 320 : null,
     builder: (sheet) => FlowMenuSheet(child: builder(sheet)),
   );
 }
@@ -68,8 +83,21 @@ class FlowMenuSheet extends ConsumerWidget {
         ),
       );
     }
+    final inPopover = FlowPopoverScope.of(context);
+    if (inPopover) {
+      // Icon-anchored popover: outer FlowPopoverRoute already applies the
+      // rounded card clip, border, shadow, and max-height constraint.
+      return ColoredBox(
+        color: scheme.surfaceContainerLow,
+        child: SingleChildScrollView(
+          physics: const ClampingScrollPhysics(),
+          padding: const EdgeInsets.only(top: 12, bottom: 12),
+          child: child,
+        ),
+      );
+    }
     // As tall as the menu, not a set share of the screen: a short menu sits
-    // low with no gap under it, a long one stops at nine tenths and scrolls.
+    // compactly with no gap, a long one stops at nine tenths and scrolls.
     // Clamping physics, so a menu that fits doesn't scroll at all and the
     // sheet's own drag closes it from anywhere on it.
     return ConstrainedBox(
@@ -82,6 +110,7 @@ class FlowMenuSheet extends ConsumerWidget {
             physics: const ClampingScrollPhysics(),
             child: SafeArea(
               top: false,
+              bottom: true,
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.stretch,

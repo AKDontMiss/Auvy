@@ -182,13 +182,15 @@ class ActivityLog {
         (m) => '${m[1]}<app>');
 
     // A computer's home folder is named after its account ("C:\Users\Ann",
-    // "/Users/ann"), which says who the user is; the rest of the path is kept.
+    // "/Users/ann", "file:///Users/ann"), which says who the user is; the rest
+    // of the path is kept.
     s = s.replaceAllMapped(
         RegExp(r'\b([A-Za-z]:[\\/](?:Users|Documents and Settings)[\\/])[^\\/\s"<>:|?*]+',
             caseSensitive: false),
         (m) => '${m[1]}<user>');
     s = s.replaceAllMapped(
-        RegExp(r'(^|[\s"(=])(/(?:Users|home)/)[^/\s"]+'), (m) => '${m[1]}${m[2]}<user>');
+        RegExp(r'''(^|[\s"(='\\]|file://)(/(?:Users|home)/)[^/\s"']+'''),
+        (m) => '${m[1]}${m[2]}<user>');
 
     // Bare IPv4 addresses: the network, not the device.
     s = s.replaceAllMapped(
@@ -204,7 +206,7 @@ class ActivityLog {
     // `Authorization: Token abc123def456` had the word "Token" replaced and kept the
     // secret. replaceAllMapped, because Dart's replaceAll doesn't expand `$1`.
     s = s.replaceAllMapped(
-        RegExp(r'\b(Bearer|Token)\s+\S+', caseSensitive: false),
+        RegExp(r'\b(Bearer|Token|SAPISIDHASH)\s+\S+', caseSensitive: false),
         (m) => '${m[1]} [redacted]');
 
     // Anything self-described as a secret. `\S+` on purpose: a value with spaces
@@ -320,7 +322,7 @@ class ActivityLog {
         out.writeln(await f.readAsString());
       }
     } catch (e) {
-      out.writeln('# could not read the log files: $e');
+      out.writeln('# could not read the log files: ${e.runtimeType}');
     }
     return out.toString();
   }

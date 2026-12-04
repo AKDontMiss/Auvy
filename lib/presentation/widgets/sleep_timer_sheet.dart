@@ -26,6 +26,7 @@ Future<void> showSleepTimerSheet(
     useRootNavigator: true,
     backgroundColor: Colors.transparent,
     isScrollControlled: true,
+    anchored: true,
     builder: (_) => const _SleepTimerSheet(),
   );
 }

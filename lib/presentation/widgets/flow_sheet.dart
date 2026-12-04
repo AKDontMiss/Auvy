@@ -109,95 +109,109 @@ class FlowSheetScaffold extends StatelessWidget {
   Widget build(BuildContext context) {
     final mq = MediaQuery.of(context);
     final inDesktopPopup = DesktopPopupScope.of(context);
+    final inPopover = FlowPopoverScope.of(context);
+    final floating = inDesktopPopup || inPopover;
     final divider = Divider(height: 1, thickness: 1, color: Colors.white.withValues(alpha: 0.10));
+    final content = ColoredBox(
+      color: color,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          // Drag handle belongs on edge-docked bottom sheets only; floating
+          // icon-anchored popovers and desktop dialogs omit it.
+          if (!floating)
+            Padding(
+              padding: const EdgeInsets.only(top: 22, bottom: 14),
+              child: Center(
+                child: Container(
+                  width: 32,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: Colors.white.withValues(alpha: 0.4),
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+              ),
+            ),
+          Padding(
+            padding: floating
+                ? const EdgeInsets.fromLTRB(18, 14, 10, 12)
+                : const EdgeInsets.fromLTRB(20, 0, 8, 8),
+            child: Row(
+              children: [
+                Icon(icon, color: accent, size: inDesktopPopup ? 20 : 22),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                              color: Colors.white,
+                              fontSize: floating ? 17 : 20,
+                              fontWeight: FontWeight.w600)),
+                      if (subtitle != null && subtitle!.isNotEmpty)
+                        Text(subtitle!,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                                color: Colors.white.withValues(alpha: 0.7),
+                                fontSize: 12,
+                                fontWeight: FontWeight.w500)),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Close',
+                  icon: Icon(Icons.close_rounded,
+                      color: Colors.white70, size: inDesktopPopup ? 20 : 22),
+                  onPressed: () => Navigator.of(context).maybePop(),
+                ),
+              ],
+            ),
+          ),
+          divider,
+          Flexible(
+            child: SingleChildScrollView(
+              padding: EdgeInsets.fromLTRB(
+                floating ? 18 : 20,
+                14,
+                floating ? 18 : 20,
+                16,
+              ),
+              child: body,
+            ),
+          ),
+          if (actions != null) ...[
+            divider,
+            Padding(
+              padding: EdgeInsets.fromLTRB(
+                floating ? 18 : 20,
+                12,
+                floating ? 18 : 20,
+                floating ? 14 : 12 + mq.padding.bottom,
+              ),
+              child: actions,
+            ),
+          ] else if (!floating)
+            SizedBox(height: mq.padding.bottom),
+        ],
+      ),
+    );
+    // Floating popovers and desktop dialogs already clip at the outer route
+    // card; avoiding a second nested ClipRRect saves an offscreen clip pass.
+    if (floating) return content;
     return Padding(
       padding: EdgeInsets.only(bottom: mq.viewInsets.bottom),
       child: ConstrainedBox(
         constraints: BoxConstraints(maxHeight: mq.size.height * 0.9),
         child: ClipRRect(
-          borderRadius: inDesktopPopup
-              ? BorderRadius.circular(18)
-              : const BorderRadius.vertical(top: Radius.circular(28)),
-          child: ColoredBox(
-            color: color,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                // Mobile drag handle only — omitted inside desktop centered dialogs.
-                if (!inDesktopPopup)
-                  Padding(
-                    padding: const EdgeInsets.only(top: 22, bottom: 14),
-                    child: Center(
-                      child: Container(
-                        width: 32,
-                        height: 4,
-                        decoration: BoxDecoration(
-                          color: Colors.white.withValues(alpha: 0.4),
-                          borderRadius: BorderRadius.circular(2),
-                        ),
-                      ),
-                    ),
-                  ),
-                Padding(
-                  padding: inDesktopPopup
-                      ? const EdgeInsets.fromLTRB(20, 14, 10, 12)
-                      : const EdgeInsets.fromLTRB(20, 0, 8, 8),
-                  child: Row(
-                    children: [
-                      Icon(icon, color: accent, size: inDesktopPopup ? 20 : 24),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Text(title,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                    color: Colors.white,
-                                    fontSize: inDesktopPopup ? 17 : 22,
-                                    fontWeight: FontWeight.w600)),
-                            if (subtitle != null && subtitle!.isNotEmpty)
-                              Text(subtitle!,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                      color: Colors.white.withValues(alpha: 0.7),
-                                      fontSize: 12,
-                                      fontWeight: FontWeight.w500)),
-                          ],
-                        ),
-                      ),
-                      IconButton(
-                        tooltip: 'Close',
-                        icon: Icon(Icons.close_rounded,
-                            color: Colors.white70, size: inDesktopPopup ? 20 : 24),
-                        onPressed: () => Navigator.of(context).maybePop(),
-                      ),
-                    ],
-                  ),
-                ),
-                divider,
-                Flexible(
-                  child: SingleChildScrollView(
-                    padding: const EdgeInsets.fromLTRB(20, 16, 20, 16),
-                    child: body,
-                  ),
-                ),
-                if (actions != null) ...[
-                  divider,
-                  Padding(
-                    padding: EdgeInsets.fromLTRB(
-                        20, 12, 20, 12 + (inDesktopPopup ? 2 : mq.padding.bottom)),
-                    child: actions,
-                  ),
-                ] else if (!inDesktopPopup)
-                  SizedBox(height: mq.padding.bottom),
-              ],
-            ),
-          ),
+          borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
+          child: content,
         ),
       ),
     );

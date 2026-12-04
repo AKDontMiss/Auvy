@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
+import 'package:auvy/core/net/app_token.dart';
+import 'package:auvy/core/utils/safe_network.dart';
 import 'package:auvy/data/audiobook_model.dart';
 import 'package:auvy/services/http_pool.dart';
 import 'package:auvy/services/updater_service.dart' show UpdaterService;
@@ -60,25 +62,32 @@ class AudiobookService {
   /// the list nears its end.
   static const int pageSize = 30;
 
+  static const int _maxResponseBytes = 4 * 1024 * 1024;
+
   /// GETs an Archive search through the Worker, falling back to direct.
   static Future<String?> _fetchSearch(String query) async {
     try {
-      final res = await _http.get(
+      final bytes = await readHttpBytesBounded(
+        _http,
         Uri.parse('https://${UpdaterService.updateHost}/audiobooks'
             '?q=${Uri.encodeQueryComponent(query)}'),
-        headers: const {'User-Agent': 'Auvy/1.0'},
-      ).timeout(const Duration(seconds: 10));
-      if (res.statusCode == 200 && res.bodyBytes.isNotEmpty) return utf8.decode(res.bodyBytes, allowMalformed: true);
+        headers: {'User-Agent': 'Auvy/1.0', ...AuvyAppToken.header},
+        timeout: const Duration(seconds: 10),
+        maxBytes: _maxResponseBytes,
+      );
+      if (bytes != null && bytes.isNotEmpty) return utf8.decode(bytes, allowMalformed: true);
     } catch (_) {
       // Fall through to direct. See above.
     }
     try {
-      final res = await _http.get(
+      final bytes = await readHttpBytesBounded(
+        _http,
         Uri.parse('$_archiveSearch?$query'),
         headers: const {'User-Agent': 'Auvy/1.0'},
-      ).timeout(_timeout);
-      if (res.statusCode == 200 && res.bodyBytes.isNotEmpty) return utf8.decode(res.bodyBytes, allowMalformed: true);
-      print('Archive returned ${res.statusCode}');
+        timeout: _timeout,
+        maxBytes: _maxResponseBytes,
+      );
+      if (bytes != null && bytes.isNotEmpty) return utf8.decode(bytes, allowMalformed: true);
     } catch (e) {
       print('Archive request failed: $e');
     }
@@ -252,15 +261,15 @@ class AudiobookService {
     final hit = _bookCache[id];
     if (hit != null) return hit;
     try {
-      final res = await _http
-          .get(Uri.parse('https://archive.org/metadata/$id'),
-              headers: const {'User-Agent': 'Auvy/1.0'})
-          .timeout(_timeout);
-      if (res.statusCode != 200) {
-        print('Archive metadata returned ${res.statusCode} for $id');
-        return listed;
-      }
-      final parsed = await compute(_parseItem, (id, utf8.decode(res.bodyBytes, allowMalformed: true)));
+      final bytes = await readHttpBytesBounded(
+        _http,
+        Uri.parse('https://archive.org/metadata/${Uri.encodeComponent(id)}'),
+        headers: const {'User-Agent': 'Auvy/1.0'},
+        timeout: _timeout,
+        maxBytes: _maxResponseBytes,
+      );
+      if (bytes == null || bytes.isEmpty) return listed;
+      final parsed = await compute(_parseItem, (id, utf8.decode(bytes, allowMalformed: true)));
       if (parsed == null) return listed;
       // A listing knows the rating; the item knows the description and files.
       final book = listed == null
@@ -387,8 +396,21 @@ List<AudiobookChapter> parseChapters(Map<String, dynamic> decoded) {
   // `server` + `dir` build the direct file URL. Using them rather than the
   // /download/ redirect saves a hop per chapter and gives the player a URL that
   // supports range requests, which seeking within a fifty-minute chapter needs.
-  final server = (decoded['server'] ?? 'archive.org').toString();
-  final dir = (decoded['dir'] ?? '').toString();
+  // Validate untrusted `server` and `dir` from Archive metadata so a malformed
+  // or tampered response cannot direct audio playback to a non-archive.org or
+  // internal host.
+  final rawServer = (decoded['server'] ?? 'archive.org').toString().trim().toLowerCase();
+  final server = RegExp(r'^(?:[a-z0-9-]+\.)*archive\.org$').hasMatch(rawServer)
+      ? rawServer
+      : 'archive.org';
+  final rawDir = (decoded['dir'] ?? '').toString().trim();
+  final dir = (rawDir.isEmpty ||
+          (rawDir.startsWith('/') &&
+              !rawDir.contains('..') &&
+              !RegExp(r'[\s?#\\]').hasMatch(rawDir)))
+      ? rawDir
+      : '';
+  if (dir.isEmpty && rawDir.isNotEmpty) return const [];
 
   List<(Map, String)> pick(bool Function(String format, String name) want) => [
         for (final f in files)

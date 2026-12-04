@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -6,6 +7,8 @@ import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'package:auvy/services/http_pool.dart';
+import 'package:auvy/core/utils/safe_network.dart';
 import 'package:auvy/data/dummy_data.dart';
 
 /// Wake up to music instead of a ringtone.
@@ -456,13 +459,57 @@ class AlarmService {
     }
   }
 
+  /// Cancels any armed OS alarms/snoozes, removes cached alarm audio and iOS
+  /// `Library/Sounds/auvy_alarm_*.caf` clips, wipes `auvy_alarm_*` preferences,
+  /// and resets in-memory statics. Called on logout, device revocation, account
+  /// switch, and account deletion so alarms never ring or leak across accounts.
+  static Future<void> resetForAccountWipe() async {
+    enabled = false;
+    hour = 7;
+    minute = 30;
+    days = <int>{};
+    source = 'liked';
+    pickedSong = null;
+    pickedCollection = null;
+    fadeIn = true;
+    volume = 1.0;
+    background = 'accent';
+    pulse = true;
+    snoozeMinutes = kSnoozeMinutesDefault;
+    fadeSeconds = 30;
+    try {
+      await _ch.invokeMethod('cancel', {'includeSnooze': true, 'clearClip': true});
+    } catch (_) {}
+    try {
+      await _ch.invokeMethod('stopAlarmAudio');
+    } catch (_) {}
+    try {
+      final f = await _alarmFile();
+      if (f.existsSync()) await f.delete();
+      final part = File('${f.path}.part');
+      if (part.existsSync()) await part.delete();
+    } catch (_) {}
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final alarmKeys = prefs.getKeys().where((k) => k.startsWith('auvy_alarm_')).toList();
+      for (final k in alarmKeys) {
+        await prefs.remove(k);
+      }
+    } catch (_) {}
+  }
+
   /// Download a track into the alarm slot.
   ///
   /// Writes to a temp file and renames on success, so an interrupted download
   /// can never leave a truncated file where the alarm expects a playable one —
   /// which would trade "wrong song" for "no alarm".
+  static const int _maxAlarmAudioBytes = 32 * 1024 * 1024;
+
   static Future<bool> storeFromUrl(Song song, String url, String? userAgent) async {
-    final client = http.Client();
+    if (!isPublicHttpUrl(url)) {
+      print('WARN: alarm track download refused (non-public URL)');
+      return false;
+    }
     try {
       final dst = await _alarmFile();
       final tmp = File('${dst.path}.part');
@@ -475,16 +522,34 @@ class AlarmService {
       // minute and died whenever the phone was locked meanwhile (on iOS, as
       // "File closed" on the next resume).
       final clen = int.tryParse(RegExp(r'[?&]clen=(\d+)').firstMatch(url)?.group(1) ?? '');
+      if (clen != null && clen > _maxAlarmAudioBytes) {
+        print('WARN: alarm track too large ($clen bytes)');
+        return false;
+      }
       if (clen != null && clen > 0) request.headers['Range'] = 'bytes=0-${clen - 1}';
-      final response =
-          await client.send(request).timeout(const Duration(minutes: 3));
+      final response = await HttpPool()
+          .getClient()
+          .send(request)
+          .timeout(const Duration(seconds: 30));
       if (response.statusCode != 200 && response.statusCode != 206) {
         print('WARN: alarm track download refused (${response.statusCode})');
         return false;
       }
+      if ((response.contentLength ?? 0) > _maxAlarmAudioBytes) {
+        print('WARN: alarm track exceeds size limit');
+        return false;
+      }
       final sink = tmp.openWrite();
+      var written = 0;
       try {
-        await response.stream.pipe(sink);
+        await for (final chunk in response.stream.timeout(const Duration(seconds: 45))) {
+          written += chunk.length;
+          if (written > _maxAlarmAudioBytes) {
+            throw StateError('Alarm audio exceeded $_maxAlarmAudioBytes bytes');
+          }
+          sink.add(chunk);
+        }
+        await sink.flush();
       } finally {
         await sink.close();
       }
@@ -506,8 +571,6 @@ class AlarmService {
         if (tmp.existsSync()) tmp.deleteSync();
       } catch (_) {}
       return false;
-    } finally {
-      client.close();
     }
   }
 

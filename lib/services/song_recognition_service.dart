@@ -121,7 +121,7 @@ class SongRecognitionService {
       'Dalvik/2.1.0 (Linux; U; Android 13; Pixel 7 Build/TQ3A.230805.001)';
 
   final AudioRecorder _recorder = AudioRecorder();
-  final Random _random = Random();
+  final Random _random = Random.secure();
   bool _cancelled = false;
 
   /// How loud the microphone is right now, 0..1 (-55 to -15 dBFS), for

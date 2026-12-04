@@ -6,6 +6,7 @@ import 'package:auvy/presentation/desktop/desktop_hover.dart';
 import 'package:auvy/presentation/desktop/desktop_popup.dart';
 import 'package:auvy/presentation/desktop/desktop_shell.dart';
 import 'package:auvy/presentation/widgets/flow_menu.dart';
+import 'package:auvy/presentation/widgets/flow_row_surface.dart';
 import 'package:auvy/presentation/widgets/auvy_pill.dart';
 import 'package:auvy/logic/library_integrity.dart';
 import 'package:auvy/presentation/widgets/auvy_search_field.dart';
@@ -255,8 +256,11 @@ Future<void> confirmAndSignOut(BuildContext context, WidgetRef ref) async {
   );
 }
 
+enum _PlaylistOriginFilter { all, created, saved }
+
 class _LibraryPageState extends ConsumerState<LibraryPage> {
   bool _isSearching = false;
+  _PlaylistOriginFilter _playlistFilter = _PlaylistOriginFilter.all;
 
   /// The order of the rows under "Your content" (keys: 'history',
   /// 'playlists', 'albums', and each folder's title). Rows not in it go last.
@@ -317,9 +321,9 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
     HapticService.selection();
     final pageContext = context;
     final tones = AccentTones.of(ref.read(themeProvider));
-    // A phone: the shared menu.
+    // A phone: icon-anchored account popover expanding out of the tapped avatar.
     {
-      showFlowMenu<void>(context, builder: (sheet) {
+      showFlowMenu<void>(context, anchored: true, builder: (sheet) {
         final account = ref.read(accountProvider);
         return Column(
           mainAxisSize: MainAxisSize.min,
@@ -537,6 +541,24 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
     final bool isKeyboardOpen = keyboardHeight > 0;
     final double bottomGap = isKeyboardOpen ? 20.0 : 150.0;
 
+    final savedPlaylistTitles = {
+      for (final p in libState.likedPlaylists) p.title,
+    };
+    final showPlaylistOriginFilters = widget.collections &&
+        libState.selectedCategory == LibraryCategory.playlist;
+    int createdPlaylistCount = 0;
+    int savedPlaylistCount = 0;
+    if (showPlaylistOriginFilters) {
+      for (final i in libState.filteredItems) {
+        if (i.isSystemFolder) continue;
+        if (savedPlaylistTitles.contains(i.title)) {
+          savedPlaylistCount++;
+        } else {
+          createdPlaylistCount++;
+        }
+      }
+    }
+
     // One list per zone (pinned, the built-in folders, the user's own; see
     // LibraryZone), computed ONCE per build instead of re-filtering in both
     // itemCount and itemBuilder of each SliverReorderableList. filteredItems is
@@ -546,6 +568,11 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
       // The Albums and Playlists pages hold their own kind only: Auvy's
       // folders live on the Library menu.
       if (widget.collections && i.isSystemFolder) continue;
+      if (showPlaylistOriginFilters) {
+        final isSaved = savedPlaylistTitles.contains(i.title);
+        if (_playlistFilter == _PlaylistOriginFilter.created && isSaved) continue;
+        if (_playlistFilter == _PlaylistOriginFilter.saved && !isSaved) continue;
+      }
       zoned[libraryZoneOf(i)]!.add(i);
     }
     final shownZones =
@@ -597,6 +624,39 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
         // Progress strip for a playlist import that keeps running after its sheet
         // is closed. Rendered only while an import is running.
         SliverToBoxAdapter(child: _importBanner(themeColor)),
+
+        if (!_isSearching && showPlaylistOriginFilters)
+          SliverToBoxAdapter(
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+              child: Row(
+                children: [
+                  _FilterChip(
+                    label: 'All',
+                    isSelected: _playlistFilter == _PlaylistOriginFilter.all,
+                    onTap: () => setState(() => _playlistFilter = _PlaylistOriginFilter.all),
+                  ),
+                  const SizedBox(width: 8),
+                  _FilterChip(
+                    label: createdPlaylistCount > 0
+                        ? 'Created ($createdPlaylistCount)'
+                        : 'Created',
+                    isSelected: _playlistFilter == _PlaylistOriginFilter.created,
+                    onTap: () => setState(() => _playlistFilter = _PlaylistOriginFilter.created),
+                  ),
+                  const SizedBox(width: 8),
+                  _FilterChip(
+                    label: savedPlaylistCount > 0
+                        ? 'Saved ($savedPlaylistCount)'
+                        : 'Saved',
+                    isSelected: _playlistFilter == _PlaylistOriginFilter.saved,
+                    onTap: () => setState(() => _playlistFilter = _PlaylistOriginFilter.saved),
+                  ),
+                ],
+              ),
+            ),
+          ),
 
         if (!_isSearching && !widget.collections)
           SliverToBoxAdapter(
@@ -652,7 +712,35 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
       ],
       body: AnimatedSwitcher(
         duration: const Duration(milliseconds: 300),
-        child: libState.isGrid || DesktopShell.computer(context)
+        child: shownZones.isEmpty
+            ? Center(
+                key: ValueKey('empty_${libState.selectedCategory}_${_playlistFilter.name}_$_isSearching'),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(
+                      showPlaylistOriginFilters && _playlistFilter == _PlaylistOriginFilter.saved
+                          ? Icons.bookmark_border_rounded
+                          : Icons.playlist_play_rounded,
+                      size: 48,
+                      color: Colors.white.withOpacity(0.18),
+                    ),
+                    const SizedBox(height: 12),
+                    Text(
+                      showPlaylistOriginFilters && _playlistFilter == _PlaylistOriginFilter.created
+                          ? 'No playlists created yet'
+                          : (showPlaylistOriginFilters && _playlistFilter == _PlaylistOriginFilter.saved
+                              ? 'No saved playlists yet'
+                              : 'Nothing here yet'),
+                      style: TextStyle(
+                        color: Colors.white.withOpacity(0.72),
+                        fontSize: AuvyTokens.fontMd,
+                      ),
+                    ),
+                  ],
+                ),
+              )
+            : libState.isGrid || DesktopShell.computer(context)
             // Grid mode: pin and reorder.
             //
             // Grids can't swipe or use SliverReorderableList, so each tile gets a pin
@@ -661,7 +749,7 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
             // zone and reuses reorderLibraryItems(zone:), so a drag never changes a
             // tile's pinned state or moves it under another header.
             ? CustomScrollView(
-                key: ValueKey('grid_${libState.selectedCategory}_$_isSearching'),
+                key: ValueKey('grid_${libState.selectedCategory}_${_playlistFilter.name}_$_isSearching'),
                 slivers: [
                   for (final z in shownZones) ...[
                     if (ownHeader(z))
@@ -676,6 +764,8 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                       suffix: suffix,
                       zone: z,
                       notifier: notifier,
+                      savedPlaylistTitles: savedPlaylistTitles,
+                      allowReorder: _playlistFilter == _PlaylistOriginFilter.all,
                       onTapItem: (it) => _handleItemTap(context, it, ref),
                     ),
                   ],
@@ -683,7 +773,7 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                 ],
               )
             : CustomScrollView(
-                key: ValueKey('list_scroll_${libState.selectedCategory}_$_isSearching'),
+                key: ValueKey('list_scroll_${libState.selectedCategory}_${_playlistFilter.name}_$_isSearching'),
                 slivers: [
                   // One reorderable list per zone, each under its header.
                   for (final z in LibraryZone.values) ...[
@@ -693,16 +783,24 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                           onSort: () => _showSortSheet(notifier),
                           large: true),
                     SliverReorderableList(
-                      onReorder: (oldIdx, newIdx) => notifier.reorderLibraryItems(zone: z, oldIndex: oldIdx, newIndex: newIdx),
+                      onReorder: (oldIdx, newIdx) {
+                        if (_playlistFilter != _PlaylistOriginFilter.all) return;
+                        notifier.reorderLibraryItems(zone: z, oldIndex: oldIdx, newIndex: newIdx);
+                      },
                       itemCount: zoned[z]!.length,
                       itemBuilder: (context, index) {
                         final item = zoned[z]![index];
+                        final isSavedPlaylist = !item.isSystemFolder &&
+                            item.category == LibraryCategory.playlist &&
+                            savedPlaylistTitles.contains(item.title);
                         return ReorderableDelayedDragStartListener(
                           key: ValueKey(zoneKeys[z]![index]),
                           index: index,
+                          enabled: _playlistFilter == _PlaylistOriginFilter.all,
                           child: _SwipeableLibraryTile(
                                   item: item,
                                   suffix: suffix,
+                                  isSavedPlaylist: isSavedPlaylist,
                                   onTap: () => _handleItemTap(context, item, ref),
                                   onPin: () => notifier.togglePin(item),
                                   onDelete: (pos) => _showDeleteConfirmation(context, item, notifier, pos),
@@ -1342,7 +1440,7 @@ void openLibraryItem(BuildContext context, WidgetRef ref, LibraryItem item,
         const _FolderPage(title: "Followed Podcasts", type: 'podcast'));
   }
   else if (item.title == "Liked Albums") {
-    push(const _FolderPage(title: "Liked Albums", type: 'album'));
+    push(const _FolderPage(title: "Liked Albums", type: 'album_liked'));
   }
   else if (item.title == "Liked Playlists") {
     push(const _FolderPage(title: "Liked Playlists", type: 'playlist_liked'));
@@ -1489,20 +1587,75 @@ class _CloudBackupCardState extends ConsumerState<_CloudBackupCard> {
   }
 }
 
-class _FolderPage extends ConsumerWidget with DesktopWidePage {
+class _FolderPage extends ConsumerStatefulWidget with DesktopWidePage {
   final String title;
   final String type;
 
   const _FolderPage({required this.title, required this.type});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<_FolderPage> createState() => _FolderPageState();
+}
+
+enum _AlbumFilter { all, liked, downloaded }
+
+class _FolderPageState extends ConsumerState<_FolderPage> {
+  _AlbumFilter _albumFilter = _AlbumFilter.all;
+  String _query = '';
+  bool _gridView = true;
+  final TextEditingController _searchCtrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  bool _isAlbumDownloaded(
+    String albumTitle,
+    LibraryState libState,
+    AudioCacheManager cacheManager,
+  ) {
+    final albumTracks = libState.playlistSongs[albumTitle] ?? const <Song>[];
+    if (albumTracks.isEmpty) return false;
+    return albumTracks.every((t) => cacheManager.isExplicitlyDownloaded(t.id));
+  }
+
+  bool _hasAnyDownloadedTrack(
+    String albumTitle,
+    LibraryState libState,
+    AudioCacheManager cacheManager,
+  ) {
+    final albumTracks = libState.playlistSongs[albumTitle] ?? const <Song>[];
+    return albumTracks.any((t) => cacheManager.isExplicitlyDownloaded(t.id));
+  }
+
+  bool _isAlbumCached(
+    String albumTitle,
+    LibraryState libState,
+    AudioCacheManager cacheManager,
+  ) {
+    final albumTracks = libState.playlistSongs[albumTitle] ?? const <Song>[];
+    if (albumTracks.isEmpty) return false;
+    return albumTracks.every((t) =>
+        cacheManager.isExplicitlyDownloaded(t.id) || cacheManager.isCached(t.id));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final title = widget.title;
+    final type = widget.type;
     final libState = ref.watch(libraryProvider);
+    final themeColor = ref.watch(themeProvider);
     final cacheManager = AudioCacheManager();
     // Build a Set of cached song ids ONCE per build instead of linear-scanning
     // the "Cached" list with .any() for every row in the itemBuilder below.
     final Set<String> cachedIds =
         (libState.playlistSongs["Cached"] ?? const []).map((s) => s.id).toSet();
+    final likedAlbumTitles = {
+      for (final a in libState.likedAlbums)
+        if (a.recordType != 'podcast') a.title,
+    };
     List<dynamic> items = [];
 
     if (type == 'cached') {
@@ -1511,23 +1664,109 @@ class _FolderPage extends ConsumerWidget with DesktopWidePage {
       items = libState.playlistSongs["Downloads"] ?? [];
     } else if (type == 'artist') {
       items = libState.subscribedArtists;
+    } else if (type == 'album_liked') {
+      items = libState.likedAlbums.where((a) => a.recordType != 'podcast').toList();
     } else if (type == 'album') {
       // Followed podcasts are stored in likedAlbums too (recordType 'podcast');
       // filter them out so this folder only lists albums, matching its count.
       final liked = libState.likedAlbums.where((a) => a.recordType != 'podcast').toList();
-      final likedTitles = {for (final a in liked) a.title};
-      items = [
-        ...liked,
-        // Albums saved to the library (downloaded ones) that aren't liked.
-        ...libState.allItems.where((i) =>
-            i.category == LibraryCategory.album &&
-            !i.isSystemFolder &&
-            !likedTitles.contains(i.title)),
-      ];
+      final downloadedOnly = libState.allItems
+          .where((i) =>
+              i.category == LibraryCategory.album &&
+              !i.isSystemFolder &&
+              !likedAlbumTitles.contains(i.title))
+          .toList();
+      final allAlbums = <dynamic>[...liked, ...downloadedOnly];
+      items = switch (_albumFilter) {
+        _AlbumFilter.all => allAlbums,
+        _AlbumFilter.liked => liked,
+        _AlbumFilter.downloaded => allAlbums.where((entry) {
+            final t = entry is Album ? entry.title : (entry as LibraryItem).title;
+            return _hasAnyDownloadedTrack(t, libState, cacheManager);
+          }).toList(),
+      };
     } else if (type == 'podcast') {
       items = libState.likedAlbums.where((a) => a.recordType == 'podcast').toList();
     } else if (type == 'playlist_liked') {
       items = libState.likedPlaylists;
+    }
+
+    final showAlbumFilters = type == 'album';
+    final isFollowingFolder = type == 'podcast' || type == 'artist';
+    final totalUnfilteredCount = items.length;
+    final q = _query.trim().toLowerCase();
+    if (isFollowingFolder && q.isNotEmpty) {
+      items = items.where((entry) {
+        if (entry is Album) {
+          return entry.title.toLowerCase().contains(q) ||
+              entry.artist.toLowerCase().contains(q);
+        }
+        if (entry is Song) {
+          return entry.title.toLowerCase().contains(q) ||
+              entry.artist.toLowerCase().contains(q);
+        }
+        return true;
+      }).toList();
+    }
+    final totalLikedCount = likedAlbumTitles.length;
+    final totalDownloadedCount = showAlbumFilters
+        ? {
+            ...likedAlbumTitles,
+            for (final i in libState.allItems)
+              if (i.category == LibraryCategory.album && !i.isSystemFolder) i.title,
+          }.where((t) => _hasAnyDownloadedTrack(t, libState, cacheManager)).length
+        : 0;
+
+    final tones = AccentTones.of(themeColor);
+
+    void openFolderEntry(dynamic item) {
+      if (type == 'artist') {
+        final s = item as Song;
+        AppNavigation.push(context, ArtistPage(artist: s),
+            name: AppNavigation.artistTag(s));
+      } else if ((type == 'album' || type == 'album_liked') && item is Album) {
+        final album = item;
+        String artistName = album.artist;
+        if (artistName.isEmpty) {
+          final match = libState.allItems
+              .where((i) => i.title == album.title && i.subtitle.contains('•'))
+              .toList();
+          if (match.isNotEmpty) {
+            artistName = match.first.subtitle.split('•').last.trim();
+          }
+        }
+        AppNavigation.push(context,
+            AlbumPage(album: album, artistName: artistName),
+            name: AppNavigation.albumTag(album));
+      } else if (type == 'podcast') {
+        final album = item as Album;
+        String artistName = album.artist;
+        if (artistName.isEmpty) {
+          final match = libState.allItems
+              .where((i) =>
+                  i.title == album.title &&
+                  i.subtitle.startsWith('Podcast • '))
+              .toList();
+          if (match.isNotEmpty) {
+            artistName = match.first.subtitle.substring('Podcast • '.length);
+          }
+        }
+        final show = PodcastShow(
+          collectionName: album.title,
+          artistName: artistName,
+          artworkUrl: album.image,
+          feedUrl: album.id,
+        );
+        if (!ref.read(connectivityProvider).isOffline) {
+          ref.invalidate(podcastEpisodesProvider(show));
+        }
+        openPodcastShow(context, show, ref.read(themeProvider));
+      } else if (item is LibraryItem) {
+        openLibraryItem(context, ref, item);
+      } else if (item is Song) {
+        ref.read(playerProvider.notifier)
+            .playSong(item, source: 'Library', locationName: title);
+      }
     }
 
     return DynamicBackground(child: Scaffold(
@@ -1538,9 +1777,50 @@ class _FolderPage extends ConsumerWidget with DesktopWidePage {
         elevation: 0,
         centerTitle: false,
         // Flow's top bar: the title at 22, regular weight.
-        title: Text(title, style: AuvyTokens.pageTitle),
+        title: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Flexible(
+              child: Text(title,
+                  style: AuvyTokens.pageTitle,
+                  overflow: TextOverflow.ellipsis),
+            ),
+            if (isFollowingFolder && totalUnfilteredCount > 0) ...[
+              const SizedBox(width: 10),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+                decoration: BoxDecoration(
+                  color: themeColor.withOpacity(0.14),
+                  borderRadius: BorderRadius.circular(999),
+                ),
+                child: Text(
+                  '$totalUnfilteredCount',
+                  style: TextStyle(
+                    color: themeColor,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ),
+            ],
+          ],
+        ),
         iconTheme: const IconThemeData(color: Colors.white),
         actions: [
+          if (isFollowingFolder && totalUnfilteredCount > 0)
+            IconButton(
+              tooltip: _gridView ? 'Switch to list' : 'Switch to grid',
+              icon: Icon(
+                _gridView ? Icons.view_list_rounded : Icons.grid_view_rounded,
+                color: Colors.white70,
+                size: 22,
+              ),
+              onPressed: () {
+                HapticService.selection();
+                setState(() => _gridView = !_gridView);
+              },
+            ),
           if (type == 'cached' || type == 'downloads')
             IconButton(
               tooltip: 'Rescan folder',
@@ -1556,204 +1836,401 @@ class _FolderPage extends ConsumerWidget with DesktopWidePage {
             ),
         ],
       ),
-      body: items.isEmpty
-        ? Center(
-            child: Column(
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Icon(Icons.folder_open_rounded,
-                    size: 48, color: Colors.white.withOpacity(0.18)),
-                const SizedBox(height: 12),
-                Text("Nothing here yet",
-                    style: TextStyle(
-                        color: Colors.white.withOpacity(0.72), fontSize: AuvyTokens.fontMd)),
-              ],
-            ),
-          )
-        : DesktopShell.rows(
-            context,
-            padding: const EdgeInsets.only(bottom: 120),
-            itemCount: items.length,
-            itemBuilder: (context, index) {
-              final item = items[index];
-              String imageUrl = '';
-              String titleText = '';
-              String subtitleText = '';
-              bool isDownloaded = false;
-              bool isCached = false; 
-              
-              if (item is Song) { 
-                imageUrl = item.image; 
-                titleText = item.title; 
-              subtitleText = item.artist; 
-              isDownloaded = cacheManager.isExplicitlyDownloaded(item.id);                
-              isCached = !isDownloaded && cachedIds.contains(item.id);
-              }
-              else if (item is Album) {
-                imageUrl = item.image;
-                titleText = item.title;
-                // A followed show is stored as an Album, so the kind has to come
-                // from the folder being viewed — otherwise every podcast row in
-                // Followed Podcasts introduces itself as "Album • …".
-                final kind = type == 'podcast' ? 'Podcast' : 'Album';
-                subtitleText =
-                    item.artist.isNotEmpty ? "$kind • ${item.artist}" : kind;
-                // Album badges: a tick when every track is an explicit download, a bolt
-                // when every track is at least cached, nothing when the album is only liked.
-                final albumTracks = libState.playlistSongs[item.title] ?? const <Song>[];
-                if (albumTracks.isNotEmpty) {
-                  final allDownloaded = albumTracks
-                      .every((t) => cacheManager.isExplicitlyDownloaded(t.id));
-                  final allOffline = allDownloaded ||
-                      albumTracks.every((t) =>
-                          cacheManager.isExplicitlyDownloaded(t.id) ||
-                          cacheManager.isCached(t.id));
-                  isDownloaded = allDownloaded;
-                  isCached = !allDownloaded && allOffline;
-                }
-              }
-              else if (item is LibraryItem) { 
-                imageUrl = item.image;
-                titleText = item.title;
-                subtitleText = item.subtitle;
-              }
-
-              // Artists show their official channel picture once it resolves. The stored
-              // image (whatever was on screen when the artist was followed, often a track
-              // thumbnail) is shown until then. Lookups are memoised per name for the
-              // session (see artistImageProvider).
-              final String artworkPath = type == 'artist'
-                  ? (ref.watch(artistImageProvider(titleText)).valueOrNull
-                          ?.isNotEmpty ==
-                      true
-                      ? ref.watch(artistImageProvider(titleText)).value!
-                      : imageUrl)
-                  : imageUrl;
-
-              // Charged hold. See HoldToOpen. Wrapping keeps the ListTile own
-              // onTap and ripple exactly as they were; that ripple is the hold
-              // animation, so HoldToOpen draws none of its own.
-              return HoldToOpen(
-                borderRadius: BorderRadius.circular(10),
-                ripple: false,
-                onHold: item is Song
-                    ? () => ContentMenus.showSongMenu(context, item, ref)
-                    : null,
-                child: ListTile(
-                leading: Stack(
-                  clipBehavior: Clip.none,
-                  children: [
-                    // Artists are circles (radius is half the 52px tile); other covers get
-                    // rounded corners. AuvyImage scales the radius by the roundness setting.
-                    AuvyImage(
-                        path: artworkPath,
-                        width: 52,
-                        height: 52,
-                        borderRadius: type == 'artist' ? 26 : 12),
-                    if (isDownloaded || isCached)
-                      Positioned(
-                        right: -4,
-                        bottom: -4,
-                        child: Container(
-                          padding: const EdgeInsets.all(2),
-                          decoration: const BoxDecoration(
-                            color: Colors.black,
-                            shape: BoxShape.circle,
-                          ),
-                          child: Icon(
-                            isDownloaded ? Icons.check_circle : Icons.offline_bolt_rounded, 
-                            color: isDownloaded ? Colors.greenAccent : Colors.blueGrey, 
-                            size: 18
-                          ),
-                        ),
+      body: Column(
+        children: [
+          if (isFollowingFolder && totalUnfilteredCount >= 5)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
+              child: AuvySearchField(
+                controller: _searchCtrl,
+                hint: type == 'podcast' ? 'Filter podcasts' : 'Filter artists',
+                onChanged: (v) => setState(() => _query = v),
+                trailing: _query.isEmpty
+                    ? null
+                    : IconButton(
+                        tooltip: 'Clear filter',
+                        icon: const Icon(Icons.close_rounded, color: Colors.white70, size: 18),
+                        onPressed: () {
+                          _searchCtrl.clear();
+                          setState(() => _query = '');
+                        },
                       ),
-                  ],
-                ),
-                title: Text(titleText,
-                    style: const TextStyle(
-                        color: Colors.white, fontWeight: FontWeight.w500, fontSize: AuvyTokens.fontLg),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis),
-                subtitle: Text(subtitleText,
-                    style: const TextStyle(
-                        color: AuvyTokens.textSecondary, fontSize: AuvyTokens.fontMd),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis),
-                onTap: () {
-                  if (type == 'artist') {
-                    final s = item as Song;
-                    AppNavigation.push(context, ArtistPage(artist: s),
-                        name: AppNavigation.artistTag(s));
-                  } else if (type == 'album' && item is Album) {
-                    final album = item;
-                    // Resolve the REAL artist: stored on the album (new likes),
-                    // else recover it from the LibraryItem subtitle
-                    // ("Album • <artist>") for albums liked before the artist
-                    // was persisted. Passing "Unknown" broke name-resolution
-                    // and made liked albums open empty.
-                    String artistName = album.artist;
-                    if (artistName.isEmpty) {
-                      final match = libState.allItems
-                          .where((i) => i.title == album.title && i.subtitle.contains('•'))
-                          .toList();
-                      if (match.isNotEmpty) {
-                        artistName = match.first.subtitle.split('•').last.trim();
+              ),
+            ),
+          if (showAlbumFilters)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
+              child: Row(
+                children: [
+                  _FilterChip(
+                    label: 'All',
+                    isSelected: _albumFilter == _AlbumFilter.all,
+                    onTap: () => setState(() => _albumFilter = _AlbumFilter.all),
+                  ),
+                  const SizedBox(width: 8),
+                  _FilterChip(
+                    label: totalLikedCount > 0 ? 'Liked ($totalLikedCount)' : 'Liked',
+                    isSelected: _albumFilter == _AlbumFilter.liked,
+                    onTap: () => setState(() => _albumFilter = _AlbumFilter.liked),
+                  ),
+                  const SizedBox(width: 8),
+                  _FilterChip(
+                    label: totalDownloadedCount > 0
+                        ? 'Downloaded ($totalDownloadedCount)'
+                        : 'Downloaded',
+                    isSelected: _albumFilter == _AlbumFilter.downloaded,
+                    onTap: () => setState(() => _albumFilter = _AlbumFilter.downloaded),
+                  ),
+                ],
+              ),
+            ),
+          Expanded(
+            child: items.isEmpty
+                ? Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(32),
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Container(
+                            width: 76,
+                            height: 76,
+                            alignment: Alignment.center,
+                            decoration: BoxDecoration(
+                              color: AuvyTokens.raised,
+                              borderRadius: BorderRadius.circular(22),
+                              border: Border.all(color: tones.primary.withOpacity(0.16)),
+                            ),
+                            child: Icon(
+                              q.isNotEmpty
+                                  ? Icons.search_off_rounded
+                                  : (type == 'podcast'
+                                      ? Icons.podcasts_rounded
+                                      : (type == 'artist'
+                                          ? Icons.person_outline_rounded
+                                          : Icons.folder_open_rounded)),
+                              size: 36,
+                              color: tones.primary.withOpacity(0.85),
+                            ),
+                          ),
+                          const SizedBox(height: 14),
+                          Text(
+                            q.isNotEmpty
+                                ? 'No matches for "$_query"'
+                                : showAlbumFilters && _albumFilter == _AlbumFilter.downloaded
+                                    ? "No downloaded albums yet"
+                                    : (showAlbumFilters && _albumFilter == _AlbumFilter.liked
+                                        ? "No liked albums yet"
+                                        : (type == 'podcast'
+                                            ? "No followed podcasts yet"
+                                            : (type == 'artist'
+                                                ? "No followed artists yet"
+                                                : "Nothing here yet"))),
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.w600,
+                                fontSize: AuvyTokens.fontLg),
+                          ),
+                          if (isFollowingFolder && q.isEmpty) ...[
+                            const SizedBox(height: 6),
+                            Text(
+                              type == 'podcast'
+                                  ? 'Follow shows from Podcasts or Search to keep them here.'
+                                  : 'Follow artists you love to see their releases and jump right in.',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(
+                                  color: Colors.white.withOpacity(0.58),
+                                  fontSize: AuvyTokens.fontSm),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  )
+                : (isFollowingFolder && _gridView)
+                    ? GridView.builder(
+                        physics: const BouncingScrollPhysics(),
+                        padding: const EdgeInsets.fromLTRB(16, 6, 16, 140),
+                        gridDelegate: SliverGridDelegateWithMaxCrossAxisExtent(
+                          maxCrossAxisExtent: type == 'artist' ? 168 : 200,
+                          mainAxisSpacing: 14,
+                          crossAxisSpacing: 14,
+                          childAspectRatio: type == 'artist' ? 0.78 : 0.76,
+                        ),
+                        itemCount: items.length,
+                        itemBuilder: (context, index) {
+                          final entry = items[index];
+                          final isArtist = type == 'artist';
+                          final titleText = entry is Album
+                              ? entry.title
+                              : (entry is Song ? entry.title : '');
+                          final rawImage = entry is Album
+                              ? entry.image
+                              : (entry is Song ? entry.image : '');
+                          final subtitleText = entry is Album
+                              ? (entry.artist.isNotEmpty ? entry.artist : 'Podcast')
+                              : 'Artist';
+                          final artworkPath = isArtist
+                              ? (ref.watch(artistImageProvider(titleText)).valueOrNull
+                                          ?.isNotEmpty ==
+                                      true
+                                  ? ref.watch(artistImageProvider(titleText)).value!
+                                  : rawImage)
+                              : rawImage;
+
+                          return FlowRowSurface(
+                            enabled: true,
+                            radius: 18,
+                            child: Material(
+                              color: AuvyTokens.raised,
+                              child: InkWell(
+                                onTap: () {
+                                  HapticService.light();
+                                  openFolderEntry(entry);
+                                },
+                                child: Padding(
+                                  padding: const EdgeInsets.all(10),
+                                  child: Column(
+                                    crossAxisAlignment: isArtist
+                                        ? CrossAxisAlignment.center
+                                        : CrossAxisAlignment.start,
+                                    children: [
+                                      Expanded(
+                                        child: Center(
+                                          child: AspectRatio(
+                                            aspectRatio: 1,
+                                            child: Container(
+                                              decoration: BoxDecoration(
+                                                shape: isArtist
+                                                    ? BoxShape.circle
+                                                    : BoxShape.rectangle,
+                                                borderRadius: isArtist
+                                                    ? null
+                                                    : BorderRadius.circular(14),
+                                                border: Border.all(
+                                                  color: Colors.white.withOpacity(0.07),
+                                                ),
+                                              ),
+                                              clipBehavior: Clip.antiAlias,
+                                              child: AuvyImage(
+                                                path: artworkPath,
+                                                width: double.infinity,
+                                                height: double.infinity,
+                                                decodeWidth: 400,
+                                                borderRadius: isArtist ? 200 : 14,
+                                                fit: BoxFit.cover,
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(height: 10),
+                                      Text(
+                                        titleText,
+                                        textAlign: isArtist
+                                            ? TextAlign.center
+                                            : TextAlign.start,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          color: Colors.white,
+                                          fontWeight: FontWeight.w600,
+                                          fontSize: 14,
+                                        ),
+                                      ),
+                                      const SizedBox(height: 2),
+                                      Text(
+                                        subtitleText,
+                                        textAlign: isArtist
+                                            ? TextAlign.center
+                                            : TextAlign.start,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          color: Colors.white.withOpacity(0.56),
+                                          fontSize: 11.5,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                          );
+                        },
+                      )
+                    : DesktopShell.rows(
+                    context,
+                    padding: const EdgeInsets.only(bottom: 120),
+                    itemCount: items.length,
+                    itemBuilder: (context, index) {
+                      final item = items[index];
+                      String imageUrl = '';
+                      String titleText = '';
+                      String subtitleText = '';
+                      bool isDownloaded = false;
+                      bool isCached = false;
+                      bool isLikedEntry = false;
+
+                      if (item is Song) {
+                        imageUrl = item.image;
+                        titleText = item.title;
+                        subtitleText = item.artist;
+                        isDownloaded = cacheManager.isExplicitlyDownloaded(item.id);
+                        isCached = !isDownloaded && cachedIds.contains(item.id);
+                      } else if (item is Album) {
+                        imageUrl = item.image;
+                        titleText = item.title;
+                        isLikedEntry = type != 'podcast';
+                        final kind = type == 'podcast' ? 'Podcast' : 'Album';
+                        final allDl = _isAlbumDownloaded(item.title, libState, cacheManager);
+                        final anyDl = allDl || _hasAnyDownloadedTrack(item.title, libState, cacheManager);
+                        final allOff = allDl || _isAlbumCached(item.title, libState, cacheManager);
+                        isDownloaded = anyDl;
+                        isCached = !anyDl && allOff;
+                        final statusTag = type == 'podcast'
+                            ? null
+                            : (anyDl ? 'Liked · Downloaded' : 'Liked');
+                        subtitleText = [
+                          if (item.artist.isNotEmpty) item.artist else kind,
+                          if (statusTag != null) statusTag,
+                        ].join(' • ');
+                      } else if (item is LibraryItem) {
+                        imageUrl = item.image;
+                        titleText = item.title;
+                        isLikedEntry = likedAlbumTitles.contains(item.title);
+                        if (type == 'album' || item.category == LibraryCategory.album) {
+                          final allDl = _isAlbumDownloaded(item.title, libState, cacheManager);
+                          final anyDl = allDl || _hasAnyDownloadedTrack(item.title, libState, cacheManager);
+                          final allOff = allDl || _isAlbumCached(item.title, libState, cacheManager);
+                          isDownloaded = anyDl;
+                          isCached = !anyDl && allOff;
+                          final parts = item.subtitle.split('•').map((p) => p.trim()).toList();
+                          final artistPart = parts.length >= 2 ? parts[1] : 'Album';
+                          final statusTag = anyDl
+                              ? (isLikedEntry ? 'Liked · Downloaded' : 'Downloaded')
+                              : (isLikedEntry ? 'Liked' : 'Saved');
+                          subtitleText = '$artistPart • $statusTag';
+                        } else {
+                          subtitleText = item.subtitle;
+                        }
                       }
-                    }
-                    AppNavigation.push(context,
-                        AlbumPage(album: album, artistName: artistName),
-                        name: AppNavigation.albumTag(album));
-                  } else if (type == 'podcast') {
-                    // Followed podcasts are Album objects with recordType 'podcast', so they
-                    // need their own branch; without it the tap matched nothing. Opens the live
-                    // episode sheet, the same as tapping the show in the library grid.
-                    final album = item as Album;
-                    String artistName = album.artist;
-                    if (artistName.isEmpty) {
-                      final match = libState.allItems
-                          .where((i) =>
-                              i.title == album.title &&
-                              i.subtitle.startsWith('Podcast • '))
-                          .toList();
-                      if (match.isNotEmpty) {
-                        artistName = match.first.subtitle
-                            .substring('Podcast • '.length);
+
+                      // Artists show their official channel picture once it resolves. The stored
+                      // image (whatever was on screen when the artist was followed, often a track
+                      // thumbnail) is shown until then. Lookups are memoised per name for the
+                      // session (see artistImageProvider).
+                      final String artworkPath = type == 'artist'
+                          ? (ref.watch(artistImageProvider(titleText)).valueOrNull
+                                  ?.isNotEmpty ==
+                              true
+                              ? ref.watch(artistImageProvider(titleText)).value!
+                              : imageUrl)
+                          : imageUrl;
+
+                      final tile = HoldToOpen(
+                        borderRadius: BorderRadius.circular(14),
+                        ripple: false,
+                        onHold: item is Song && type != 'artist'
+                            ? () => ContentMenus.showSongMenu(context, item, ref)
+                            : null,
+                        child: ListTile(
+                        leading: Stack(
+                          clipBehavior: Clip.none,
+                          children: [
+                            // Artists are circles (radius is half the 52px tile); other covers get
+                            // rounded corners. AuvyImage scales the radius by the roundness setting.
+                            AuvyImage(
+                                path: artworkPath,
+                                width: 52,
+                                height: 52,
+                                borderRadius: type == 'artist' ? 26 : 12),
+                            if (isDownloaded || isCached)
+                              Positioned(
+                                right: -4,
+                                bottom: -4,
+                                child: Container(
+                                  padding: const EdgeInsets.all(2),
+                                  decoration: const BoxDecoration(
+                                    color: Colors.black,
+                                    shape: BoxShape.circle,
+                                  ),
+                                  child: Icon(
+                                    isDownloaded ? Icons.check_circle : Icons.offline_bolt_rounded,
+                                    color: isDownloaded ? Colors.greenAccent : Colors.blueGrey,
+                                    size: 18,
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                        title: Text(titleText,
+                            style: const TextStyle(
+                                color: Colors.white, fontWeight: FontWeight.w600, fontSize: AuvyTokens.fontLg),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis),
+                        subtitle: Text(subtitleText,
+                            style: const TextStyle(
+                                color: AuvyTokens.textSecondary, fontSize: AuvyTokens.fontMd),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis),
+                        trailing: (type == 'album' || type == 'album_liked')
+                            ? Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  if (isLikedEntry)
+                                    Icon(
+                                      Icons.favorite_rounded,
+                                      size: 16,
+                                      color: themeColor.withOpacity(0.9),
+                                    ),
+                                  if (isLikedEntry && isDownloaded)
+                                    const SizedBox(width: 6),
+                                  if (isDownloaded)
+                                    const Icon(
+                                      Icons.download_done_rounded,
+                                      size: 18,
+                                      color: Colors.greenAccent,
+                                    ),
+                                ],
+                              )
+                            : (isFollowingFolder
+                                ? Icon(Icons.chevron_right_rounded,
+                                    color: Colors.white.withOpacity(0.35), size: 20)
+                                : null),
+                        onTap: () => openFolderEntry(item),
+                        // The hold lives on HoldToOpen above, so the visual and the
+                        // action share one clock.
+                      ));
+
+                      if (isFollowingFolder) {
+                        return Padding(
+                          padding: const EdgeInsets.fromLTRB(14, 3, 14, 3),
+                          child: FlowRowSurface(
+                            enabled: true,
+                            radius: 14,
+                            child: Material(
+                              color: AuvyTokens.raised,
+                              child: tile,
+                            ),
+                          ),
+                        );
                       }
-                    }
-                    final show = PodcastShow(
-                      collectionName: album.title,
-                      artistName: artistName,
-                      artworkUrl: album.image,
-                      feedUrl: album.id,
-                    );
-                    if (!ref.read(connectivityProvider).isOffline) {
-                      // Past the provider's keepAlive so today's episodes show.
-                      ref.invalidate(podcastEpisodesProvider(show));
-                    }
-                    openPodcastShow(context, show, ref.read(themeProvider));
-                  } else if (item is LibraryItem) {
-                    openLibraryItem(context, ref, item);
-                  } else if (item is Song) {
-                    // Kind on the first line, NAME on the second — passing the
-                    // shelf title as `source` put it on the kind line and left
-                    // the name line showing the track's own album instead.
-                    ref.read(playerProvider.notifier)
-                        .playSong(item, source: 'Library', locationName: title);
-                  }
-                },
-                // The hold lives on HoldToOpen above, so the visual and the
-                // action share one clock.
-              ));
-            },
+                      return tile;
+                    },
+                  ),
           ),
-        ),
-      );
-    }
+        ],
+      ),
+    ));
+  }
 }
 
 class _SwipeableLibraryTile extends ConsumerWidget {
   final LibraryItem item;
   final String suffix;
+  final bool isSavedPlaylist;
   final VoidCallback onTap;
   final VoidCallback onPin;
   final Function(Offset) onDelete;
@@ -1767,6 +2244,7 @@ class _SwipeableLibraryTile extends ConsumerWidget {
   const _SwipeableLibraryTile({
     required this.item,
     required this.suffix,
+    this.isSavedPlaylist = false,
     required this.onTap,
     required this.onPin,
     required this.onDelete,
@@ -1834,8 +2312,18 @@ class _SwipeableLibraryTile extends ConsumerWidget {
             ),
             // Holding a row still drags it (the reorderable wrapper at the
             // call site); the chevron says a tap opens it.
-            trailing: withSwipeHover(
-                Icon(Icons.chevron_right_rounded, color: Colors.white.withOpacity(0.55), size: 24)),
+            trailing: withSwipeHover(Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                if (isSavedPlaylist) ...[
+                  Icon(Icons.bookmark_rounded,
+                      color: themeColor.withOpacity(0.85), size: 17),
+                  const SizedBox(width: 4),
+                ],
+                Icon(Icons.chevron_right_rounded,
+                    color: Colors.white.withOpacity(0.55), size: 24),
+              ],
+            )),
             title: Row(
               children: [
                 if (item.isPinned) ...[
@@ -1859,7 +2347,10 @@ class _SwipeableLibraryTile extends ConsumerWidget {
               children: [
                 Padding(
                   padding: const EdgeInsets.only(top: 2),
-                  child: Text(item.subtitle,
+                  child: Text(
+                      isSavedPlaylist && !item.subtitle.toLowerCase().contains('saved')
+                          ? '${item.subtitle} • Saved'
+                          : item.subtitle,
                       style: TextStyle(
                           color: Colors.white.withOpacity(0.66),
                           fontSize: AuvyTokens.fontSm),
@@ -2024,6 +2515,8 @@ Widget _gridSection({
   required String suffix,
   required LibraryZone zone,
   required dynamic notifier,
+  Set<String> savedPlaylistTitles = const {},
+  bool allowReorder = true,
   // Passed in rather than called directly: _handleItemTap is a State method and
   // this builder is top-level, so the tap has to arrive as a callback.
   required void Function(LibraryItem) onTapItem,
@@ -2052,17 +2545,24 @@ Widget _gridSection({
             slotOfKey[(key as ValueKey<String>).value],
         (context, index) {
           final item = items[index];
+          final isSavedPlaylist = !item.isSystemFolder &&
+              item.category == LibraryCategory.playlist &&
+              savedPlaylistTitles.contains(item.title);
           final tile = GestureDetector(
             onTap: () => onTapItem(item),
             child: _LibraryGridItem(
               item: item,
               suffix: suffix,
+              isSavedPlaylist: isSavedPlaylist,
               // Still no PIN on a system folder — Liked Songs, Downloads, Cached
               // and My Top 50 are structural, and the list mode locks their swipe
               // side for the same reason.
               onPin: item.isSystemFolder ? null : () => notifier.togglePin(item),
             ),
           );
+          if (!allowReorder) {
+            return KeyedSubtree(key: ValueKey(keys[index]), child: tile);
+          }
           // System folders can be dragged and accept drops too: they can't be pinned,
           // but they can be reordered, the same as in list mode. reorderLibraryItems
           // only permutes `allItems`, so nothing downstream special-cases them.
@@ -2123,12 +2623,17 @@ Widget _gridSection({
 class _LibraryGridItem extends ConsumerWidget {
   final LibraryItem item;
   final String suffix;
+  final bool isSavedPlaylist;
 
   /// Pin toggle. Null on system folders and on the drag ghost, which needs no
   /// controls. Block mode has no swipe to offer, so pinning needs a real target.
   final VoidCallback? onPin;
-  const _LibraryGridItem(
-      {required this.item, required this.suffix, this.onPin});
+  const _LibraryGridItem({
+    required this.item,
+    required this.suffix,
+    this.isSavedPlaylist = false,
+    this.onPin,
+  });
   
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -2200,6 +2705,16 @@ class _LibraryGridItem extends ConsumerWidget {
                         child: Icon(Icons.push_pin_rounded, color: themeColor, size: 12),
                       ),
                     ),
+                  if (isSavedPlaylist)
+                    Positioned(
+                      bottom: 10,
+                      right: 10,
+                      child: Container(
+                        padding: const EdgeInsets.all(5),
+                        decoration: const BoxDecoration(color: Colors.black54, shape: BoxShape.circle),
+                        child: Icon(Icons.bookmark_rounded, color: themeColor, size: 14),
+                      ),
+                    ),
                 ],
               ),
             ),
@@ -2212,7 +2727,10 @@ class _LibraryGridItem extends ConsumerWidget {
             maxLines: 1,
             overflow: TextOverflow.ellipsis),
         const SizedBox(height: 2),
-        Text(item.subtitle,
+        Text(
+            isSavedPlaylist && !item.subtitle.toLowerCase().contains('saved')
+                ? '${item.subtitle} • Saved'
+                : item.subtitle,
             style: TextStyle(color: Colors.white.withOpacity(0.66), fontSize: AuvyTokens.fontXs),
             maxLines: 1,
             overflow: TextOverflow.ellipsis)

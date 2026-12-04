@@ -39,6 +39,8 @@ import java.util.concurrent.TimeUnit
 
 class NativePlayerManager(context: Context, private val channel: MethodChannel) {
     private val appContext = context.applicationContext
+    private val isDebugBuild: Boolean =
+        (appContext.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
 
     companion object {
         // The single, process-wide ExoPlayer. Created once and reused across every
@@ -730,7 +732,11 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                 // than replay the same file.
                 if (error.errorCode in 2000..3999 &&
                     TrackFetcher.discardIfFetched(p.currentMediaItem?.localConfiguration?.uri)) {
-                    android.util.Log.w("AuvyPlayer", "fetched file of ${p.currentMediaItem?.mediaId} unreadable; deleted")
+                    if (isDebugBuild) {
+                        android.util.Log.w("AuvyPlayer", "fetched file of ${p.currentMediaItem?.mediaId} unreadable; deleted")
+                    } else {
+                        android.util.Log.w("AuvyPlayer", "fetched file unreadable; deleted")
+                    }
                 }
                 // Error recovery re-resolves over the network from Dart — keep
                 // the CPU/WiFi up so the retry can actually run with screen off.
@@ -782,7 +788,9 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                 if (state == Player.STATE_ENDED && awaitingVideo != null) {
                     // The previous song ran out while the next one is being fetched: the
                     // fetched song starts on its own, so this end moves nothing on.
-                    android.util.Log.i("AuvyPlayer", "previous song ended while $awaitingVideo is fetched; waiting for it")
+                    if (isDebugBuild) {
+                        android.util.Log.i("AuvyPlayer", "previous song ended while $awaitingVideo is fetched; waiting for it")
+                    }
                 } else if (state == Player.STATE_ENDED) {
                     // Bridge the Dart-driven advance (see companion docs) BEFORE
                     // notifying, so the device can't suspend under the resolve.
@@ -823,7 +831,9 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                     } else {
                         title ?: artist
                     }
-                    android.util.Log.i("AuvyPlayer", "ICY onMediaMetadataChanged: title='$streamTitle' station='$station'")
+                    if (isDebugBuild) {
+                        android.util.Log.i("AuvyPlayer", "ICY onMediaMetadataChanged: title='$streamTitle' station='$station'")
+                    }
                     activeChannel?.invokeMethod("onIcyMetadata", mapOf(
                         "streamTitle" to streamTitle,
                         "stationName" to station,
@@ -838,13 +848,17 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                     if (entry is IcyInfo) {
                         val title = entry.title?.trim()
                         if (!title.isNullOrEmpty()) {
-                            android.util.Log.i("AuvyPlayer", "ICY onMetadata IcyInfo: title='$title'")
+                            if (isDebugBuild) {
+                                android.util.Log.i("AuvyPlayer", "ICY onMetadata IcyInfo: title='$title'")
+                            }
                             activeChannel?.invokeMethod("onIcyMetadata", mapOf(
                                 "streamTitle" to title
                             ))
                         }
                     } else if (entry is IcyHeaders) {
-                        android.util.Log.i("AuvyPlayer", "ICY onMetadata IcyHeaders: name='${entry.name}' bitrate='${entry.bitrate}'")
+                        if (isDebugBuild) {
+                            android.util.Log.i("AuvyPlayer", "ICY onMetadata IcyHeaders: name='${entry.name}' bitrate='${entry.bitrate}'")
+                        }
                         activeChannel?.invokeMethod("onIcyMetadata", mapOf(
                             "stationName" to entry.name?.trim(),
                             "genre" to entry.genre?.trim(),
@@ -876,7 +890,9 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                     }
                     if (upcomingWanted == vid) upcomingWanted = null
                     if (upcomingToFetch == vid) upcomingToFetch = null
-                    android.util.Log.i("AuvyPlayer", "gapless auto-advance → $vid")
+                    if (isDebugBuild) {
+                        android.util.Log.i("AuvyPlayer", "gapless auto-advance → $vid")
+                    }
                     activeChannel?.invokeMethod("onNativeAutoAdvance", mapOf("videoId" to vid))
                     // DON'T trim the just-finished item here — mutating the
                     // playlist AT the transition instant caused a slight hitch.
@@ -1202,7 +1218,9 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                         if (localFile != null && localFile.exists() && localFile.length() > 0) {
                             // Already fully on disk (Auvy's explicit-download cache) —
                             // play it directly: instant, no network, instant seeking.
-                            android.util.Log.i("AuvyPlayer", "playing LOCAL cached file ($videoId)")
+                            if (isDebugBuild) {
+                                android.util.Log.i("AuvyPlayer", "playing LOCAL cached file ($videoId)")
+                            }
                             playGeneration++
                             awaitingVideo = null
                             streamingVideo = null
@@ -1228,12 +1246,21 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                             if (url != null && url.isNotEmpty()) {
                                 seedUrl(videoId, url, userAgent, contentLength,
                                     freshStart = true)
+                            } else if (!TrackFetcher.isFetching(videoId) && TrackFetcher.fileFor(videoId) == null) {
+                                // Clear any stale format pin from an earlier play/preload
+                                // so a fresh play or stall reload isn't misclassified as a
+                                // mid-track pinned re-resolve.
+                                inUseContentLength.remove(videoId)
                             }
                             fetchThenPlay(videoId, autoPlay)
                             result.success(null)
                         } else if (url != null) {
                             // RADIO / direct stream (m3u8 / icecast) — a real playable URL,
-                            // nothing to resolve. Play it directly.
+                            // nothing to resolve. Validate public HTTP(S) host before playing.
+                            if (!SafeNativeNet.isPlausiblePublicHttpUrl(url)) {
+                                result.error("INVALID_URL", "Blocked non-public stream URL", null)
+                                return@setMethodCallHandler
+                            }
                             playGeneration++
                             awaitingVideo = null
                             streamingVideo = null
@@ -1296,7 +1323,7 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                                 val localFile = localPath?.let { File(it) }
                                 if (localFile != null && localFile.exists() && localFile.length() > 0) {
                                     player.addMediaSource(localFileSource(localFile, vid))
-                                    android.util.Log.i("AuvyPlayer", "setUpcoming ($vid) — gapless next queued from LOCAL file")
+                                    if (isDebugBuild) android.util.Log.i("AuvyPlayer", "setUpcoming ($vid) — gapless next queued from LOCAL file")
                                     activeChannel?.invokeMethod("onFetched", mapOf("videoId" to vid))
                                 } else {
                                     // Seed the URL so its format pin is set (freshStart: this
@@ -1309,10 +1336,10 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                                     val ready = TrackFetcher.take(vid)
                                     if (ready != null) {
                                         player.addMediaSource(localFileSource(ready, vid))
-                                        android.util.Log.i("AuvyPlayer", "setUpcoming ($vid) — gapless next queued from its fetched file")
+                                        if (isDebugBuild) android.util.Log.i("AuvyPlayer", "setUpcoming ($vid) — gapless next queued from its fetched file")
                                     } else {
                                         upcomingToFetch = vid
-                                        android.util.Log.i("AuvyPlayer", "setUpcoming ($vid) — fetched whole near the end, then queued")
+                                        if (isDebugBuild) android.util.Log.i("AuvyPlayer", "setUpcoming ($vid) — fetched whole near the end, then queued")
                                     }
                                 }
                             }
@@ -1331,8 +1358,10 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                         val armed = if (nextIdx in 0 until player.mediaItemCount)
                             player.getMediaItemAt(nextIdx).mediaId else ""
                         if (want.isEmpty() || armed != want) {
-                            android.util.Log.i("AuvyPlayer",
-                                "advanceToUpcoming declined: armed='$armed' wanted='$want'")
+                            if (isDebugBuild) {
+                                android.util.Log.i("AuvyPlayer",
+                                    "advanceToUpcoming declined: armed='$armed' wanted='$want'")
+                            }
                             result.success(false)
                         } else {
                             playGeneration++
@@ -1346,7 +1375,7 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                             if (prevStreaming != null && prevStreaming != want) TrackFetcher.abortIfUnwanted(prevStreaming)
                             player.seekToNextMediaItem()
                             player.play()
-                            android.util.Log.i("AuvyPlayer", "advanceToUpcoming → $want (no re-prepare)")
+                            if (isDebugBuild) android.util.Log.i("AuvyPlayer", "advanceToUpcoming → $want (no re-prepare)")
                             result.success(true)
                         }
                     }
@@ -1402,8 +1431,10 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                                     val len = part.length()
                                     if (declaredLen > 0 && len != declaredLen) {
                                         part.delete()
-                                        android.util.Log.w("AuvyPlayer",
-                                            "promote $vid: fetched file is $len of $declaredLen bytes; discarded")
+                                        if (isDebugBuild) {
+                                            android.util.Log.w("AuvyPlayer",
+                                                "promote $vid: fetched file is $len of $declaredLen bytes; discarded")
+                                        }
                                         mainH.post { result.success(mapOf("promoted" to false, "reason" to "short-write")) }
                                     } else {
                                         if (target.exists()) target.delete()
@@ -1411,7 +1442,7 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                                             part.copyTo(target, overwrite = true)
                                             part.delete()
                                         }
-                                        android.util.Log.i("AuvyPlayer", "promote $vid from its fetched file → ${target.length()} bytes (0 network)")
+                                        if (isDebugBuild) android.util.Log.i("AuvyPlayer", "promote $vid from its fetched file → ${target.length()} bytes (0 network)")
                                         mainH.post { result.success(mapOf("promoted" to true, "bytes" to target.length())) }
                                     }
                                 } catch (e: Exception) {
@@ -1463,8 +1494,10 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                                     // length is known, so check it exactly and delete a short file.
                                     if (written != total) {
                                         try { part.delete() } catch (_: Exception) {}
-                                        android.util.Log.w("AuvyPlayer",
-                                            "promoteFromPlayCache $vid SHORT: $written of $total bytes — discarded")
+                                        if (isDebugBuild) {
+                                            android.util.Log.w("AuvyPlayer",
+                                                "promoteFromPlayCache $vid SHORT: $written of $total bytes — discarded")
+                                        }
                                         mainH.post { result.success(mapOf("promoted" to false, "reason" to "short-write")) }
                                         return@Thread
                                     }
@@ -1473,10 +1506,10 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                                         part.copyTo(target, overwrite = true)
                                         part.delete()
                                     }
-                                    android.util.Log.i("AuvyPlayer", "promoteFromPlayCache $vid → $written bytes (0 network)")
+                                    if (isDebugBuild) android.util.Log.i("AuvyPlayer", "promoteFromPlayCache $vid → $written bytes (0 network)")
                                     mainH.post { result.success(mapOf("promoted" to true, "bytes" to written)) }
                                 } catch (e: Exception) {
-                                    android.util.Log.w("AuvyPlayer", "promoteFromPlayCache failed for $vid: ${e.message}")
+                                    if (isDebugBuild) android.util.Log.w("AuvyPlayer", "promoteFromPlayCache failed for $vid: ${e.message}")
                                     try { part.delete() } catch (_: Exception) {}
                                     mainH.post { result.success(mapOf("promoted" to false, "reason" to (e.message ?: "error"))) }
                                 }
@@ -1803,9 +1836,11 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                                 val peaks = WaveformDecoder.decode(appContext, uri, buckets) {
                                     waveformRequest.get() != request
                                 }
-                                android.util.Log.i("AuvyPlayer", "waveform: $videoId " +
-                                    (if (peaks != null) "decoded" else "not decoded") +
-                                    " in ${android.os.SystemClock.elapsedRealtime() - began} ms")
+                                if (isDebugBuild) {
+                                    android.util.Log.i("AuvyPlayer", "waveform: $videoId " +
+                                        (if (peaks != null) "decoded" else "not decoded") +
+                                        " in ${android.os.SystemClock.elapsedRealtime() - began} ms")
+                                }
                                 mainHandler.post {
                                     result.success(peaks?.let { mapOf("videoId" to videoId, "peaks" to it.toList()) })
                                 }
@@ -1994,10 +2029,12 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
             val mismatch = (onDisk > 0L && onDisk != contentLength) ||
                 (pinned > 0L && pinned != contentLength)
             if (mismatch && cache.getCachedBytes(videoId, 0, Long.MAX_VALUE) > 0L) {
-                android.util.Log.w(
-                    "AuvyPlayer",
-                    "format changed for $videoId (onDisk=$onDisk pinned=$pinned " +
-                        "now=$contentLength) — dropping mixed play-cache")
+                if (isDebugBuild) {
+                    android.util.Log.w(
+                        "AuvyPlayer",
+                        "format changed for $videoId (onDisk=$onDisk pinned=$pinned " +
+                            "now=$contentLength) — dropping mixed play-cache")
+                }
                 cache.removeResource(videoId)
             }
             cache.applyContentMetadataMutations(
@@ -2005,10 +2042,12 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                 ContentMetadataMutations().set(META_FORMAT_CLEN, contentLength),
             )
         } catch (e: Exception) {
-            android.util.Log.w(
-                "AuvyPlayer",
-                "cache format reconcile skipped for $videoId: " +
-                    "${e.javaClass.simpleName} ${e.message}")
+            if (isDebugBuild) {
+                android.util.Log.w(
+                    "AuvyPlayer",
+                    "cache format reconcile skipped for $videoId: " +
+                        "${e.javaClass.simpleName} ${e.message}")
+            }
         }
     }
 
@@ -2024,14 +2063,14 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
         }
         val latch = CountDownLatch(1)
         val holder = arrayOfNulls<UrlEntry>(1)
+        // Ask Dart for the SAME format, not just a fresh URL. A different itag is a
+        // different file with a different length and byte layout, so continuing
+        // mid-file from another format would 403 and loop. expectContentLength tells
+        // Dart this is a mid-track re-resolve and it must not rotate clients.
+        val expectClen = inUseContentLength[videoId] ?: 0L
         mainHandler.post {
             val ch = activeChannel
             if (ch == null) { latch.countDown(); return@post }
-            // Ask Dart for the SAME format, not just a fresh URL. A different itag is a
-            // different file with a different length and byte layout, so continuing
-            // mid-file from another format would 403 and loop. expectContentLength tells
-            // Dart this is a mid-track re-resolve and it must not rotate clients.
-            val expectClen = inUseContentLength[videoId] ?: 0L
             ch.invokeMethod(
                 "resolveStream",
                 mapOf("videoId" to videoId, "expectContentLength" to expectClen),
@@ -2071,7 +2110,7 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
         // the URL's `clen` when Dart sent none, and the fetch checks against it.
         return seedUrl(
             videoId, resolved.url, resolved.userAgent, resolved.contentLength,
-            freshStart = false,
+            freshStart = (expectClen == 0L),
         )
     }
 
@@ -2151,7 +2190,7 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                             // cached regions.
                             val c = getPlayerCache(appContext)
                             val k2 = currentResolveKey
-                            if (k2 != null) {
+                            if (k2 != null && isDebugBuild) {
                                 android.util.Log.w(
                                     "AuvyPlayer",
                                     "403 CACHE key=$k2 cachedBytes=${c.getCachedBytes(k2, 0, Long.MAX_VALUE)} " +
@@ -2244,7 +2283,7 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
 
     private fun createResolvingDataSourceFactory(): DataSource.Factory {
         val httpFactory = DefaultHttpDataSource.Factory()
-            .setAllowCrossProtocolRedirects(true)
+            .setAllowCrossProtocolRedirects(false)
             .setConnectTimeoutMs(15000)
             .setReadTimeoutMs(15000)
             .setDefaultRequestProperties(mapOf("Connection" to "keep-alive"))
@@ -2271,6 +2310,9 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
             currentResolveKey = key
             val entry = resolveUrlBlocking(key)
                 ?: throw java.io.IOException("No stream URL for $key (resolve failed)")
+            if (!SafeNativeNet.isPublicHttpUrl(entry.url)) {
+                throw java.io.IOException("Blocked non-public stream URL")
+            }
             dataSpec
                 .withUri(Uri.parse(entry.url))
                 .subrange(dataSpec.uriPositionOffset, CHUNK_LENGTH)
@@ -2313,12 +2355,17 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
             if (prevAwaiting != null && prevAwaiting != videoId) TrackFetcher.abortIfUnwanted(prevAwaiting)
             if (prevStreaming != null && prevStreaming != videoId) TrackFetcher.abortIfUnwanted(prevStreaming)
             if (prevUpcoming != null && prevUpcoming != videoId) TrackFetcher.abortIfUnwanted(prevUpcoming)
+            if (isDebugBuild) {
+                if (ready != null) {
+                    android.util.Log.i("AuvyPlayer", "playVideo $videoId: fetched already, starting from disk")
+                } else {
+                    android.util.Log.i("AuvyPlayer", "playVideo $videoId: too long to fetch first; streaming it")
+                }
+            }
             if (ready != null) {
-                android.util.Log.i("AuvyPlayer", "playVideo $videoId: fetched already, starting from disk")
                 startSong(localFileSource(ready, videoId), autoPlay, 0L)
                 activeChannel?.invokeMethod("onFetched", mapOf("videoId" to videoId))
             } else {
-                android.util.Log.i("AuvyPlayer", "playVideo $videoId: too long to fetch first; streaming it")
                 startSong(buildResolvingSource(videoId), autoPlay, 0L)
             }
             return
@@ -2342,15 +2389,24 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
             if (streamingVideo == videoId) {
                 // The player is already reading it.
                 if (file != null) {
-                    android.util.Log.i("AuvyPlayer", "playVideo $videoId: whole on disk")
+                    if (isDebugBuild) android.util.Log.i("AuvyPlayer", "playVideo $videoId: whole on disk")
                     activeChannel?.invokeMethod("onFetched", mapOf("videoId" to videoId))
                     return@fetch
                 }
                 streamingVideo = null
                 val at = if (player.currentMediaItem?.mediaId == videoId) player.currentPosition else 0L
-                android.util.Log.w("AuvyPlayer", "playVideo $videoId: " +
-                    (if (TrackFetcher.isLong(videoId)) "too long to fetch" else "fetch failed") +
-                    " while playing; streaming it from ${at}ms")
+                if (!TrackFetcher.isLong(videoId) && at <= 0L && songUrlCache[videoId] == null) {
+                    // Initial resolve itself failed before any bytes played:
+                    // let Dart's error/heal policy handle it instead of starting
+                    // a second 12-retry ExoPlayer resolving source on a dead track.
+                    if (isDebugBuild) android.util.Log.w("AuvyPlayer", "playVideo $videoId: unresolvable at start; skipping resolving fallback")
+                    return@fetch
+                }
+                if (isDebugBuild) {
+                    android.util.Log.w("AuvyPlayer", "playVideo $videoId: " +
+                        (if (TrackFetcher.isLong(videoId)) "too long to fetch" else "fetch failed") +
+                        " while playing; streaming it from ${at}ms")
+                }
                 startSong(buildResolvingSource(videoId), player.playWhenReady, at)
                 return@fetch
             }
@@ -2361,8 +2417,15 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                 startSong(localFileSource(file, videoId), awaitingPlay, held)
                 activeChannel?.invokeMethod("onFetched", mapOf("videoId" to videoId))
             } else {
-                android.util.Log.w("AuvyPlayer", "playVideo $videoId: " +
-                    (if (TrackFetcher.isLong(videoId)) "too long to fetch first" else "fetch failed") + ", streaming it instead")
+                if (!TrackFetcher.isLong(videoId) && songUrlCache[videoId] == null) {
+                    if (isDebugBuild) android.util.Log.w("AuvyPlayer", "playVideo $videoId: unresolvable; reporting error instead of resolving fallback")
+                    activeChannel?.invokeMethod("onPlayerError", mapOf("playWhenReady" to awaitingPlay))
+                    return@fetch
+                }
+                if (isDebugBuild) {
+                    android.util.Log.w("AuvyPlayer", "playVideo $videoId: " +
+                        (if (TrackFetcher.isLong(videoId)) "too long to fetch first" else "fetch failed") + ", streaming it instead")
+                }
                 startSong(buildResolvingSource(videoId), awaitingPlay, held)
             }
         }
@@ -2373,12 +2436,12 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
             // while it is written.
             awaitingVideo = null
             streamingVideo = videoId
-            android.util.Log.i("AuvyPlayer", "playVideo $videoId: playing while it is fetched")
+            if (isDebugBuild) android.util.Log.i("AuvyPlayer", "playVideo $videoId: playing while it is fetched")
             startSong(growingFileSource(progress, videoId), autoPlay, 0L)
             return
         }
         // No fetch to read along (none could start): wait for the whole file.
-        android.util.Log.i("AuvyPlayer", "playVideo $videoId: fetching the whole song, then playing the file")
+        if (isDebugBuild) android.util.Log.i("AuvyPlayer", "playVideo $videoId: fetching the whole song, then playing the file")
         activeChannel?.invokeMethod("onBuffering", mapOf("buffering" to true, "midTrack" to false))
         silencePreviousSong()
     }
@@ -2439,15 +2502,15 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
         val leadMs = (PREFETCH_LEAD_MS * maxOf(1.0f, player.playbackParameters.speed)).toLong()
         if (!playing || durationMs <= 0 || durationMs - positionMs > leadMs) return
         upcomingToFetch = null
-        android.util.Log.i("AuvyPlayer", "prefetch: fetching $next whole before its turn")
+        if (isDebugBuild) android.util.Log.i("AuvyPlayer", "prefetch: fetching $next whole before its turn")
         TrackFetcher.fetch(next, ::createFetchDataSource, { fetchLength(next) },
             { songUrlCache.remove(next) }, mainHandler, { upcomingWanted == next }) { file ->
             if (upcomingWanted != next) return@fetch
             if (file == null) {
-                android.util.Log.w("AuvyPlayer", "prefetch: $next failed; it is fetched when it plays")
+                if (isDebugBuild) android.util.Log.w("AuvyPlayer", "prefetch: $next failed; it is fetched when it plays")
                 return@fetch
             }
-            android.util.Log.i("AuvyPlayer", "prefetch: $next on disk before its turn")
+            if (isDebugBuild) android.util.Log.i("AuvyPlayer", "prefetch: $next on disk before its turn")
             if (upcomingGapless) {
                 val nextIdx = player.currentMediaItemIndex + 1
                 if (player.mediaItemCount == nextIdx) {
@@ -2482,7 +2545,7 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
      */
     private fun createFetchDataSource(): DataSource {
         val http = DefaultHttpDataSource.Factory()
-            .setAllowCrossProtocolRedirects(true)
+            .setAllowCrossProtocolRedirects(false)
             .setConnectTimeoutMs(15000)
             .setReadTimeoutMs(15000)
             .setDefaultRequestProperties(mapOf("Connection" to "keep-alive"))
@@ -2491,6 +2554,9 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
             val key = dataSpec.key ?: return@Factory dataSpec
             val entry = resolveUrlBlocking(key)
                 ?: throw java.io.IOException("No stream URL for $key (resolve failed)")
+            if (!SafeNativeNet.isPublicHttpUrl(entry.url)) {
+                throw java.io.IOException("Blocked non-public stream URL")
+            }
             dataSpec
                 .withUri(Uri.parse(entry.url))
                 .subrange(dataSpec.uriPositionOffset, CHUNK_LENGTH)
@@ -2546,7 +2612,9 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
         val clen = if (contentLength > 0) contentLength
             else Regex("[?&]clen=(\\d+)").find(url)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
 
-        android.util.Log.i("AuvyPlayer", "buildSource arg=$contentLength clen=$clen chunked=${clen > 0} host=${Uri.parse(url).host}")
+        if (isDebugBuild) {
+            android.util.Log.i("AuvyPlayer", "buildSource arg=$contentLength clen=$clen chunked=${clen > 0} host=${Uri.parse(url).host}")
+        }
 
         val uri = Uri.parse(url)
 
@@ -2554,7 +2622,9 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
         // these stations failed. Route them through HlsMediaSource with live speed adjustment
         // so ExoPlayer smoothly prevents buffer starvation.
         if (clen <= 0L && url.contains(".m3u8", ignoreCase = true)) {
-            android.util.Log.i("AuvyPlayer", "buildSource HLS live stream host=${uri.host}")
+            if (isDebugBuild) {
+                android.util.Log.i("AuvyPlayer", "buildSource HLS live stream host=${uri.host}")
+            }
             val liveItem = MediaItem.Builder()
                 .setUri(uri)
                 .setLiveConfiguration(

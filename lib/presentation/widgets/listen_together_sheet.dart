@@ -11,6 +11,7 @@ import 'package:auvy/providers/theme_provider.dart';
 import 'package:auvy/services/haptic_service.dart';
 import 'package:auvy/core/app_colors.dart';
 import 'package:auvy/presentation/desktop/desktop_popup.dart';
+import 'package:auvy/presentation/widgets/flow_sheet_route.dart';
 
 /// Listen Together sheet: start a session, join with a code, and while live see the
 /// code, invite people, and see who's listening.
@@ -24,12 +25,14 @@ import 'package:auvy/presentation/desktop/desktop_popup.dart';
 ///
 /// Joining expands in place, so the other choice stays on screen and no back button
 /// is needed. Tapping the code copies it; there's no separate Copy button.
-void showListenTogetherSheet(BuildContext context) {
+void showListenTogetherSheet(BuildContext context, {Offset? anchor}) {
   showAdaptiveSheet(
     context: context,
     useRootNavigator: true,
     backgroundColor: Colors.transparent,
     isScrollControlled: true,
+    anchored: true,
+    anchor: anchor,
     builder: (_) => const ListenTogetherSheet(),
   );
 }
@@ -143,40 +146,39 @@ class _ListenTogetherSheetState extends ConsumerState<ListenTogetherSheet>
     });
 
     final inDesktopPopup = DesktopPopupScope.of(context);
+    final inPopover = FlowPopoverScope.of(context);
+    final floating = inDesktopPopup || inPopover;
     return SafeArea(
-      top: !inDesktopPopup,
-      bottom: !inDesktopPopup,
+      top: !floating,
+      bottom: !floating,
       // Scrollable so the card can never overflow when the join keyboard eats
       // half the height — it overflowed on a tall screen without this, and
       // worse on small ones.
       child: SingleChildScrollView(
-        // A phone: Flow's sheet, attached to the bottom edge with large top
-        // corners. The computer keeps its clean floating dialog without a grabber.
         padding: EdgeInsets.only(
-          top: inDesktopPopup ? 0 : 24,
-          bottom: MediaQuery.of(context).viewInsets.bottom,
+          top: floating ? 0 : 24,
+          bottom: inPopover ? 0 : MediaQuery.of(context).viewInsets.bottom,
         ),
         child: Container(
           width: double.infinity,
           decoration: BoxDecoration(
             color: _card,
-            borderRadius: inDesktopPopup
-                ? BorderRadius.circular(18)
+            borderRadius: floating
+                ? null
                 : const BorderRadius.vertical(top: Radius.circular(28)),
             border: null,
           ),
           padding: EdgeInsets.fromLTRB(
             20,
-            inDesktopPopup ? 18 : 12,
+            floating ? 18 : 12,
             20,
-            inDesktopPopup ? 18 : 20 + (MediaQuery.of(context).padding.bottom),
+            floating ? 18 : 20 + (MediaQuery.of(context).padding.bottom),
           ),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              // A dialog on a computer: nothing to drag.
-              if (!inDesktopPopup) ...[
+              if (!floating) ...[
                 Center(child: _grabber()),
                 const SizedBox(height: 18),
               ],

@@ -83,10 +83,14 @@ class MixesWidgetProvider : AppWidgetProvider() {
     }
 
     override fun onUpdate(context: Context, mgr: AppWidgetManager, ids: IntArray) {
-        for (id in ids) render(context, mgr, id)
+        val owned = mgr.getAppWidgetIds(android.content.ComponentName(context, MixesWidgetProvider::class.java)).toSet()
+        for (id in ids) {
+            if (id in owned) render(context, mgr, id)
+        }
     }
 
     override fun onAppWidgetOptionsChanged(context: Context, mgr: AppWidgetManager, id: Int, newOptions: Bundle?) {
-        render(context, mgr, id)
+        val owned = mgr.getAppWidgetIds(android.content.ComponentName(context, MixesWidgetProvider::class.java))
+        if (id in owned) render(context, mgr, id)
     }
 }

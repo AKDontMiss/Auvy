@@ -77,9 +77,27 @@ std::string Lower(std::string s) {
 std::string HostOf(const std::string& url) {
   const auto scheme = url.find("://");
   if (scheme == std::string::npos) return "";
+  if (Lower(url.substr(0, scheme)) != "https") return "";
   const auto start = scheme + 3;
-  const auto end = url.find_first_of("/?#:", start);
-  return Lower(url.substr(start, end == std::string::npos ? std::string::npos : end - start));
+  const auto auth_end = url.find_first_of("/?#\\", start);
+  const std::string authority = url.substr(
+      start, auth_end == std::string::npos ? std::string::npos : auth_end - start);
+  // Reject embedded userinfo (e.g. https://music.youtube.com:443@evil.example/).
+  if (authority.empty() || authority.find('@') != std::string::npos) return "";
+  const auto port = authority.find(':');
+  return Lower(port == std::string::npos ? authority : authority.substr(0, port));
+}
+
+bool IsGoogleRejectedUrl(const std::string& url, const std::string& host) {
+  if (host != "accounts.google.com") return false;
+  const auto scheme = url.find("://");
+  if (scheme == std::string::npos) return false;
+  const auto path_start = url.find('/', scheme + 3);
+  if (path_start == std::string::npos) return false;
+  const auto path_end = url.find_first_of("?#", path_start);
+  const std::string path = url.substr(
+      path_start, path_end == std::string::npos ? std::string::npos : path_end - path_start);
+  return path.rfind("/v3/signin/rejected", 0) == 0;
 }
 
 bool IsYouTubeHost(const std::string& host) {
@@ -168,13 +186,39 @@ void AuvyLogin::Handle(const flutter::MethodCall<flutter::EncodableValue>& call,
     return;
   }
   if (method == "clearCookies") {
-    session_cookies_.clear();
+    if (!session_cookies_.empty()) {
+      ::SecureZeroMemory(&session_cookies_[0], session_cookies_.size());
+      session_cookies_.clear();
+    }
     if (cookies_) {
       cookies_->DeleteAllCookies();
     } else {
-      HANDLE marker = ::CreateFileW(ClearMarker().c_str(), GENERIC_WRITE, 0, nullptr,
-                                    CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-      if (marker != INVALID_HANDLE_VALUE) ::CloseHandle(marker);
+      // Remove persisted WebView2 cookie/storage DB files immediately on disk
+      // so live Google session cookies & autofill don't linger after logout.
+      const std::wstring profile = ProfileDir();
+      if (!profile.empty()) {
+        const std::wstring candidates[] = {
+            profile + L"\\EBWebView\\Default\\Network\\Cookies",
+            profile + L"\\EBWebView\\Default\\Network\\Cookies-journal",
+            profile + L"\\EBWebView\\Default\\Network\\Cookies-wal",
+            profile + L"\\EBWebView\\Default\\Network\\Cookies-shm",
+            profile + L"\\EBWebView\\Default\\Cookies",
+            profile + L"\\EBWebView\\Default\\Cookies-journal",
+            profile + L"\\EBWebView\\Default\\Web Data",
+            profile + L"\\EBWebView\\Default\\Web Data-journal",
+            profile + L"\\EBWebView\\Default\\History",
+            profile + L"\\EBWebView\\Default\\History-journal",
+        };
+        for (const auto& path : candidates) {
+          ::DeleteFileW(path.c_str());
+        }
+        const std::wstring marker_path = ClearMarker();
+        if (!marker_path.empty()) {
+          HANDLE marker = ::CreateFileW(marker_path.c_str(), GENERIC_WRITE, 0, nullptr,
+                                        CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+          if (marker != INVALID_HANDLE_VALUE) ::CloseHandle(marker);
+        }
+      }
     }
     result->Success(flutter::EncodableValue(true));
     return;
@@ -244,10 +288,12 @@ void AuvyLogin::OpenLogin(Result result) {
 }
 
 void AuvyLogin::CreateWebView() {
+  std::weak_ptr<bool> weak_alive = alive_;
   const HRESULT hr = ::CreateCoreWebView2EnvironmentWithOptions(
       nullptr, ProfileDir().c_str(), nullptr,
       Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
-          [this](HRESULT result, ICoreWebView2Environment* environment) -> HRESULT {
+          [this, weak_alive](HRESULT result, ICoreWebView2Environment* environment) -> HRESULT {
+            if (weak_alive.expired()) return S_OK;
             if (FAILED(result) || !environment || !window_) {
               Finish(false, "WebView2 could not start");
               return S_OK;
@@ -256,7 +302,8 @@ void AuvyLogin::CreateWebView() {
             environment_->CreateCoreWebView2Controller(
                 window_,
                 Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
-                    [this](HRESULT result, ICoreWebView2Controller* controller) -> HRESULT {
+                    [this, weak_alive](HRESULT result, ICoreWebView2Controller* controller) -> HRESULT {
+                      if (weak_alive.expired()) return S_OK;
                       if (FAILED(result) || !controller || !window_) {
                         Finish(false, "WebView2 could not open a view");
                         return S_OK;
@@ -279,13 +326,16 @@ void AuvyLogin::CreateWebView() {
                         return S_OK;
                       }
 
-                      // A page that opens a window opens it here instead.
+                      // A page that opens a window opens it here instead, only for https URLs.
                       webview_->add_NewWindowRequested(
                           Callback<ICoreWebView2NewWindowRequestedEventHandler>(
                               [](ICoreWebView2* sender,
                                  ICoreWebView2NewWindowRequestedEventArgs* args) -> HRESULT {
                                 LPWSTR uri = nullptr;
-                                if (SUCCEEDED(args->get_Uri(&uri)) && uri) sender->Navigate(uri);
+                                if (SUCCEEDED(args->get_Uri(&uri)) && uri) {
+                                  const std::string target = Utf8FromUtf16(uri);
+                                  if (!HostOf(target).empty()) sender->Navigate(uri);
+                                }
                                 ::CoTaskMemFree(uri);
                                 args->put_Handled(TRUE);
                                 return S_OK;
@@ -297,8 +347,9 @@ void AuvyLogin::CreateWebView() {
                       // navigation (some flows park on a youtube page).
                       webview_->add_SourceChanged(
                           Callback<ICoreWebView2SourceChangedEventHandler>(
-                              [this](ICoreWebView2*, ICoreWebView2SourceChangedEventArgs*)
+                              [this, weak_alive](ICoreWebView2*, ICoreWebView2SourceChangedEventArgs*)
                                   -> HRESULT {
+                                if (weak_alive.expired()) return S_OK;
                                 CheckForSession();
                                 return S_OK;
                               })
@@ -306,8 +357,9 @@ void AuvyLogin::CreateWebView() {
                           nullptr);
                       webview_->add_NavigationCompleted(
                           Callback<ICoreWebView2NavigationCompletedEventHandler>(
-                              [this](ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs*)
+                              [this, weak_alive](ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs*)
                                   -> HRESULT {
+                                if (weak_alive.expired()) return S_OK;
                                 CheckForSession();
                                 return S_OK;
                               })
@@ -328,11 +380,12 @@ void AuvyLogin::CreateWebView() {
 // password) leaves state in cookies that blocks later sign-ins. A surviving
 // session is kept, so signing in again is one click on the account chooser.
 void AuvyLogin::PrepareJarThenLoad() {
+  std::weak_ptr<bool> weak_alive = alive_;
   cookies_->GetCookies(
       L"https://accounts.google.com",
       Callback<ICoreWebView2GetCookiesCompletedHandler>(
-          [this](HRESULT result, ICoreWebView2CookieList* list) -> HRESULT {
-            if (finished_) return S_OK;
+          [this, weak_alive](HRESULT result, ICoreWebView2CookieList* list) -> HRESULT {
+            if (weak_alive.expired() || finished_) return S_OK;
             bool session = false;
             if (SUCCEEDED(result)) JoinCookies(list, &session);
             const std::wstring marker = ClearMarker();
@@ -372,7 +425,7 @@ void AuvyLogin::CheckForSession() {
   // Google refuses some browser profiles by redirecting here after the email
   // step. Start over, from a clean jar, with the next user agent (as
   // LoginActivity does).
-  if (url.find("accounts.google.com/v3/signin/rejected") != std::string::npos &&
+  if (IsGoogleRejectedUrl(url, host) &&
       ua_index_ + 1 < kUserAgentCount) {
     ++ua_index_;
     ComPtr<ICoreWebView2Settings> settings;
@@ -403,10 +456,12 @@ void AuvyLogin::CheckForSession() {
   // returned for it, and it is exactly what the app reads.
   if (!IsYouTubeHost(host)) return;
   checking_ = true;
+  std::weak_ptr<bool> weak_alive = alive_;
   cookies_->GetCookies(
       L"https://music.youtube.com",
       Callback<ICoreWebView2GetCookiesCompletedHandler>(
-          [this](HRESULT result, ICoreWebView2CookieList* list) -> HRESULT {
+          [this, weak_alive](HRESULT result, ICoreWebView2CookieList* list) -> HRESULT {
+            if (weak_alive.expired()) return S_OK;
             checking_ = false;
             if (finished_ || FAILED(result)) return S_OK;
             bool session = false;

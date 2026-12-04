@@ -184,9 +184,7 @@ class AlarmReceiver : BroadcastReceiver() {
                 val hour = prefs.getLong("flutter.auvy_alarm_hour", 7L).toInt()
                 val minute = prefs.getLong("flutter.auvy_alarm_minute", 30L).toInt()
                 val daysCsv = prefs.getString("flutter.auvy_alarm_days", "") ?: ""
-                val days = daysCsv.split(',')
-                    .mapNotNull { it.trim().toIntOrNull() }
-                    .toSet()
+                val days = parseDartDaysToCalendarDays(daysCsv)
                 AlarmScheduler.schedule(context, hour, minute, days)
                 Log.i("AuvyAlarm", if (rebooted) "re-armed after boot" else "re-armed for the new clock")
             } catch (e: Exception) {
@@ -241,9 +239,7 @@ class AlarmReceiver : BroadcastReceiver() {
                 "FlutterSharedPreferences", Context.MODE_PRIVATE)
             if (!prefs.getBoolean("flutter.auvy_alarm_enabled", false)) return
             val daysCsv = prefs.getString("flutter.auvy_alarm_days", "") ?: ""
-            val days = daysCsv.split(',')
-                .mapNotNull { it.trim().toIntOrNull() }
-                .toSet()
+            val days = parseDartDaysToCalendarDays(daysCsv)
             if (days.isEmpty()) return // one-shot: nothing to repeat
             val hour = prefs.getLong("flutter.auvy_alarm_hour", 7L).toInt()
             val minute = prefs.getLong("flutter.auvy_alarm_minute", 30L).toInt()
@@ -253,4 +249,16 @@ class AlarmReceiver : BroadcastReceiver() {
             Log.w("AuvyAlarm", "re-arm after firing FAILED: ${e.message} — this alarm will not ring again on this day until the app is opened")
         }
     }
+
+    /**
+     * Dart stores `auvy_alarm_days` using `DateTime.monday = 1 .. DateTime.sunday = 7`,
+     * whereas [AlarmScheduler.schedule] expects `java.util.Calendar` constants
+     * (`Calendar.SUNDAY = 1 .. Calendar.SATURDAY = 7`).
+     */
+    private fun parseDartDaysToCalendarDays(csv: String): Set<Int> =
+        csv.split(',')
+            .mapNotNull { it.trim().toIntOrNull() }
+            .filter { it in 1..7 }
+            .map { d -> if (d == 7) Calendar.SUNDAY else d + 1 }
+            .toSet()
 }

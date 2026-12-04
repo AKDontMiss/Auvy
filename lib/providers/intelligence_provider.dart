@@ -2282,6 +2282,93 @@ class IntelligenceNotifier extends StateNotifier<IntelligenceState> {
   /// each await could produce a torn snapshot if a play lands mid-save, and reading
   /// `state` on a disposed notifier throws (the save issued from dispose() outlives
   /// it).
+  /// Removes a single listening history event for [songId] (matching [playedAt]
+  /// if provided, or the most recent stamp) and persists the updated ledger.
+  /// Returns the removed raw timestamp (if any) so the caller can support Undo.
+  int? removePlayEvent(String songId, {DateTime? playedAt}) {
+    final existing = state.playHistory[songId];
+    final newPlayHistory = Map<String, List<int>>.from(state.playHistory);
+    final newCounts = Map<String, int>.from(state.playCounts);
+    final newLastTs = Map<String, int>.from(state.lastPlayTimestamps);
+    final newListening = List<Song>.from(state.listeningHistory);
+
+    int? removedRaw;
+    if (existing != null && existing.isNotEmpty) {
+      final list = List<int>.from(existing);
+      int idx = list.length - 1;
+      if (playedAt != null) {
+        final targetMs = playedAt.millisecondsSinceEpoch;
+        int bestIdx = -1;
+        int bestDiff = 1 << 60;
+        for (var i = 0; i < list.length; i++) {
+          var ts = list[i];
+          if (ts > 0 && ts < 10000000000) ts *= 1000;
+          final diff = (ts - targetMs).abs();
+          if (diff < bestDiff) {
+            bestDiff = diff;
+            bestIdx = i;
+          }
+        }
+        if (bestIdx >= 0) idx = bestIdx;
+      }
+      removedRaw = list.removeAt(idx);
+      if (list.isEmpty) {
+        newPlayHistory.remove(songId);
+        newLastTs.remove(songId);
+        newListening.removeWhere((s) => s.id == songId);
+      } else {
+        newPlayHistory[songId] = list;
+        final latest = list.reduce((a, b) => a > b ? a : b);
+        newLastTs[songId] = latest;
+      }
+      final nextCount = (newCounts[songId] ?? 1) - 1;
+      if (nextCount <= 0) {
+        newCounts.remove(songId);
+      } else {
+        newCounts[songId] = nextCount;
+      }
+    } else {
+      newLastTs.remove(songId);
+      newListening.removeWhere((s) => s.id == songId);
+    }
+
+    state = state.copyWith(
+      playHistory: newPlayHistory,
+      playCounts: newCounts,
+      lastPlayTimestamps: newLastTs,
+      listeningHistory: newListening,
+    );
+    _saveState();
+    return removedRaw;
+  }
+
+  /// Restores a previously removed listening history event (Undo from History).
+  void restorePlayEvent(Song song, int? rawTimestamp) {
+    final newPlayHistory = Map<String, List<int>>.from(state.playHistory);
+    final newCounts = Map<String, int>.from(state.playCounts);
+    final newLastTs = Map<String, int>.from(state.lastPlayTimestamps);
+    final newMeta = Map<String, Song>.from(state.trackMetadata);
+
+    newMeta.putIfAbsent(song.id, () => song);
+    if (rawTimestamp != null && rawTimestamp > 0) {
+      final list = List<int>.from(newPlayHistory[song.id] ?? const [])
+        ..add(rawTimestamp)
+        ..sort();
+      newPlayHistory[song.id] = list;
+      newCounts[song.id] = (newCounts[song.id] ?? 0) + 1;
+      final latest = list.reduce((a, b) => a > b ? a : b);
+      newLastTs[song.id] = latest;
+    }
+
+    state = state.copyWith(
+      playHistory: newPlayHistory,
+      playCounts: newCounts,
+      lastPlayTimestamps: newLastTs,
+      trackMetadata: newMeta,
+    );
+    _saveState();
+  }
+
   Future<void> _saveState() async {
     final snap = state;
     final prefs = await SharedPreferences.getInstance();

@@ -16,8 +16,10 @@ void showABLooperSheet(
     BuildContext context, WidgetRef ref, Color themeColor) {
   showAdaptiveSheet(
     context: context,
+    useRootNavigator: true,
     backgroundColor: Colors.transparent,
     isScrollControlled: true,
+    anchored: true,
     builder: (context) => _ABLooperSheetContent(themeColor: themeColor),
   );
 }

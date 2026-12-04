@@ -57,6 +57,11 @@ class ListeningPolicy {
   /// True when search queries must not be persisted, for either reason.
   static bool get searchPaused => pauseSearchHistory || privateSession;
 
+  /// Mirrors [ConnectivityState.isOffline] (set by `ConnectivityNotifier`) so
+  /// background services without a Riverpod `ref` (updater, scrobbler, audio
+  /// handler, artist bio) strictly honor Offline Mode too.
+  static bool offlineMode = false;
+
   /// A track counts as a play after EITHER this many seconds OR
   /// [scrobblePercent] of its length — whichever comes first (Last.fm's rule).
   /// Defaults match the previously hardcoded behaviour, so upgrading changes

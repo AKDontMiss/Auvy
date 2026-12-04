@@ -1,0 +1,185 @@
+import 'dart:io' show InternetAddress, InternetAddressType;
+import 'dart:typed_data';
+import 'package:http/http.dart' as http;
+
+/// Returns true iff [raw] is a valid public HTTP(S) URL:
+/// - scheme is `https` (or `http`/`https` when [httpsOnly] is false),
+/// - no embedded credentials (`userInfo`), no whitespace,
+/// - host is not loopback, RFC1918 private, link-local / cloud metadata,
+///   CGNAT, IPv6 ULA, unspecified (`0.0.0.0` / `::`), or `.local`/`.internal`.
+bool isPublicHttpUrl(String raw, {bool httpsOnly = false}) {
+  if (raw.isEmpty || raw.contains(RegExp(r'\s'))) return false;
+  final uri = Uri.tryParse(raw);
+  if (uri == null) return false;
+  if (httpsOnly) {
+    if (uri.scheme != 'https') return false;
+  } else {
+    if (uri.scheme != 'https' && uri.scheme != 'http') return false;
+  }
+  if (uri.userInfo.isNotEmpty) return false;
+  final host = uri.host.toLowerCase();
+  if (host.isEmpty) return false;
+  if (_isPrivateOrLocalHost(host)) return false;
+  return true;
+}
+
+bool _isPrivateOrLocalHost(String host) {
+  // Strip IPv6 brackets if present.
+  final clean = (host.startsWith('[') && host.endsWith(']'))
+      ? host.substring(1, host.length - 1)
+      : host;
+  if (clean.isEmpty) return true;
+  if (clean == 'localhost' ||
+      clean.endsWith('.localhost') ||
+      clean.endsWith('.local') ||
+      clean.endsWith('.internal') ||
+      clean == 'ip6-localhost' ||
+      clean == 'ip6-loopback') {
+    return true;
+  }
+
+  final ip = InternetAddress.tryParse(clean);
+  if (ip == null) {
+    // Reject non-standard integer / octal IPv4 literals (e.g. 2130706433, 0x7f000001).
+    if (RegExp(r'^(0x[0-9a-f]+|\d+)$').hasMatch(clean)) return true;
+    return false;
+  }
+  return _isPrivateIp(ip);
+}
+
+bool _isPrivateIp(InternetAddress ip) {
+  final raw = ip.rawAddress;
+  if (ip.type == InternetAddressType.IPv4 && raw.length == 4) {
+    return _isPrivateIpv4Bytes(raw[0], raw[1], raw[2], raw[3]);
+  }
+  if (ip.type == InternetAddressType.IPv6 && raw.length == 16) {
+    // Unspecified (::) or loopback (::1)
+    var allZeroPrefix = true;
+    for (var i = 0; i < 15; i++) {
+      if (raw[i] != 0) {
+        allZeroPrefix = false;
+        break;
+      }
+    }
+    if (allZeroPrefix && (raw[15] == 0 || raw[15] == 1)) return true;
+
+    // IPv4-mapped IPv6 (::ffff:a.b.c.d)
+    var isV4Mapped = true;
+    for (var i = 0; i < 10; i++) {
+      if (raw[i] != 0) {
+        isV4Mapped = false;
+        break;
+      }
+    }
+    if (isV4Mapped && raw[10] == 0xff && raw[11] == 0xff) {
+      return _isPrivateIpv4Bytes(raw[12], raw[13], raw[14], raw[15]);
+    }
+
+    // Unique local fc00::/7
+    if ((raw[0] & 0xfe) == 0xfc) return true;
+    // Link-local fe80::/10
+    if (raw[0] == 0xfe && (raw[1] & 0xc0) == 0x80) return true;
+    // Multicast ff00::/8
+    if (raw[0] == 0xff) return true;
+  }
+  return false;
+}
+
+bool _isPrivateIpv4Bytes(int a, int b, int c, int d) {
+  if (a == 0) return true; // 0.0.0.0/8 ("this network")
+  if (a == 10) return true; // 10.0.0.0/8 (RFC 1918)
+  if (a == 127) return true; // 127.0.0.0/8 (loopback)
+  if (a == 169 && b == 254) return true; // 169.254.0.0/16 (link-local / metadata)
+  if (a == 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC 1918)
+  if (a == 192 && b == 168) return true; // 192.168.0.0/16 (RFC 1918)
+  if (a == 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT)
+  if (a >= 224) return true; // Multicast & reserved
+  return false;
+}
+
+/// Fetches [uri] with [client] and reads up to [maxBytes] of response body.
+/// Returns `null` if status != 200 or the body exceeds [maxBytes] (aborting
+/// mid-stream without buffering the whole response).
+Future<Uint8List?> readHttpBytesBounded(
+  http.Client client,
+  Uri uri, {
+  required int maxBytes,
+  Map<String, String>? headers,
+  Duration timeout = const Duration(seconds: 15),
+}) async {
+  final req = http.Request('GET', uri);
+  if (headers != null) req.headers.addAll(headers);
+  final streamed = await client.send(req).timeout(timeout);
+  if (streamed.statusCode != 200) {
+    // Drain/cancel quietly so the socket can be reused or closed cleanly.
+    await streamed.stream.drain<void>().catchError((_) {});
+    return null;
+  }
+  return readStreamedBytesBounded(streamed, maxBytes: maxBytes, timeout: timeout);
+}
+
+/// Reads up to [maxBytes] from an already-opened [http.StreamedResponse],
+/// aborting mid-stream if the body exceeds [maxBytes] (returns empty/null).
+Future<Uint8List?> readStreamedBytesBounded(
+  http.StreamedResponse streamed, {
+  required int maxBytes,
+  Duration timeout = const Duration(seconds: 15),
+}) async {
+  final declared = streamed.contentLength;
+  if (declared != null && declared > maxBytes) {
+    final sub = streamed.stream.listen((_) {});
+    await sub.cancel();
+    return null;
+  }
+  final builder = BytesBuilder(copy: false);
+  var total = 0;
+  await for (final chunk in streamed.stream.timeout(timeout)) {
+    total += chunk.length;
+    if (total > maxBytes) {
+      return null;
+    }
+    builder.add(chunk);
+  }
+  return builder.takeBytes();
+}
+
+/// Checks whether [bytes] starts with PNG, JPEG, WebP, or GIF magic bytes.
+bool isValidImageMagic(List<int> bytes) {
+  if (bytes.length < 12) return false;
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (bytes[0] == 0x89 &&
+      bytes[1] == 0x50 &&
+      bytes[2] == 0x4E &&
+      bytes[3] == 0x47 &&
+      bytes[4] == 0x0D &&
+      bytes[5] == 0x0A &&
+      bytes[6] == 0x1A &&
+      bytes[7] == 0x0A) {
+    return true;
+  }
+  // JPEG: FF D8 FF
+  if (bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF) {
+    return true;
+  }
+  // WebP: RIFF....WEBP
+  if (bytes[0] == 0x52 &&
+      bytes[1] == 0x49 &&
+      bytes[2] == 0x46 &&
+      bytes[3] == 0x46 &&
+      bytes[8] == 0x57 &&
+      bytes[9] == 0x45 &&
+      bytes[10] == 0x42 &&
+      bytes[11] == 0x50) {
+    return true;
+  }
+  // GIF: GIF87a / GIF89a
+  if (bytes[0] == 0x47 &&
+      bytes[1] == 0x49 &&
+      bytes[2] == 0x46 &&
+      bytes[3] == 0x38 &&
+      (bytes[4] == 0x37 || bytes[4] == 0x39) &&
+      bytes[5] == 0x61) {
+    return true;
+  }
+  return false;
+}

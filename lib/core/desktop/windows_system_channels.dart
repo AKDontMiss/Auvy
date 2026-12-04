@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:ffi';
 import 'dart:io';
+import 'package:path/path.dart' as p;
 
 import 'package:auvy/core/desktop/hosted_channels.dart';
 import 'package:auvy/core/desktop/computer_folders.dart';
@@ -62,11 +63,24 @@ List<ChannelHost> windowsSystemChannels() => [
             return null;
           case 'open':
             final asked = '${args['path'] ?? ''}';
-            final path = asked.isNotEmpty && Directory(asked).existsSync()
-                ? asked
-                : (await ComputerFolders.downloads()).path;
-            await Directory(path).create(recursive: true);
-            await Process.start(Platform.isWindows ? 'explorer.exe' : 'open', [path]);
+            final allowedRoots = <String>[
+              p.normalize((await ComputerFolders.downloads()).path),
+              p.normalize(p.join((await ComputerFolders.userDownloads()).path, 'Auvy')),
+            ];
+            String target = allowedRoots.first;
+            if (asked.isNotEmpty) {
+              final normAsked = p.normalize(asked);
+              final isAllowed = allowedRoots.any((root) =>
+                  normAsked == root || p.isWithin(root, normAsked));
+              if (isAllowed && Directory(normAsked).existsSync()) {
+                target = normAsked;
+              }
+            }
+            await Directory(target).create(recursive: true);
+            await Process.start(
+              Platform.isWindows ? 'explorer.exe' : 'open',
+              Platform.isWindows ? [target] : ['--', target],
+            );
             return true;
         }
         return HostedChannels.notImplemented;
@@ -217,12 +231,29 @@ String? _localeRegion() {
   return null;
 }
 
+final RegExp _winReservedDeviceName = RegExp(
+  r'^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)',
+  caseSensitive: false,
+);
+
 Future<String?> _saveToDownloads(String name, Object? bytes) async {
   if (name.isEmpty || bytes is! List<int>) return null;
+  // Strip any directory components, NTFS ADS colons, control chars, and
+  // Windows reserved device names so the channel only writes safe filenames
+  // inside Downloads/Auvy.
+  final leaf = name.split(RegExp(r'[/\\]')).last.trim();
+  final safeName = leaf.replaceAll(RegExp(r'[:\x00-\x1f*?"<>|]'), '_').trim();
+  if (safeName.isEmpty ||
+      safeName == '.' ||
+      safeName == '..' ||
+      safeName.contains('..') ||
+      _winReservedDeviceName.hasMatch(safeName)) {
+    return null;
+  }
   final dir = Directory(
       '${(await ComputerFolders.userDownloads()).path}${Platform.pathSeparator}Auvy');
   await dir.create(recursive: true);
-  final file = File('${dir.path}${Platform.pathSeparator}$name');
+  final file = File('${dir.path}${Platform.pathSeparator}$safeName');
   await file.writeAsBytes(bytes, flush: true);
   return file.path;
 }

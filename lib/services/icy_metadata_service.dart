@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'package:auvy/core/utils/safe_network.dart';
 
 /// Holds metadata extracted from an Icecast/Shoutcast internet radio stream.
 class IcyMetadata {
@@ -150,7 +151,7 @@ class IcyMetadataService {
     bool isCurrentlyPlaying = false,
   }) async {
     final cleanUrl = streamUrl.trim();
-    if (!cleanUrl.startsWith('http://') && !cleanUrl.startsWith('https://')) {
+    if (!isPublicHttpUrl(cleanUrl)) {
       return null;
     }
 

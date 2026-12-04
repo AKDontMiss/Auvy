@@ -17,6 +17,8 @@ import 'package:auvy/core/app_navigation.dart';
 import 'package:auvy/presentation/widgets/auvy_image.dart';
 import 'package:auvy/presentation/pages/album_page.dart';
 import 'package:auvy/presentation/widgets/content_menus.dart';
+import 'package:auvy/presentation/widgets/add_to_playlist_sheet.dart';
+import 'package:auvy/presentation/widgets/swipe_action_tile.dart';
 import 'package:auvy/presentation/widgets/animated_toast.dart';
 import 'package:auvy/providers/conform_provider.dart';
 import 'package:auvy/providers/density_provider.dart';
@@ -408,76 +410,136 @@ class _QueueSheetState extends ConsumerState<QueueSheet> {
                                 notifier.playSong(song, source: "Queue");
                               },
                       );
-                      // HISTORY rows are swipeable: → View Album, ← re-Queue (add
-                      // the already-played track back to the queue). The CURRENT
-                      // track stays non-swipeable. buildDefaultDragHandles is
-                      // false, so a Dismissible here is naturally NOT draggable.
+                      // HISTORY rows are swipeable on phones (→ View Album, ← re-Queue);
+                      // on desktop, SwipeActionTile surfaces Add to Playlist / View Album /
+                      // Queue as hover buttons + right-click context menu instead of a
+                      // mouse-hostile Dismissible.
                       if (isHistory) {
-                        Widget swipeBg(Alignment a, IconData ic, Color c, String label) =>
-                            Container(
-                              color: c.withOpacity(0.15),
-                              alignment: a,
-                              padding: const EdgeInsets.symmetric(horizontal: 24),
-                              child: Row(mainAxisSize: MainAxisSize.min, children: [
-                                Icon(ic, color: c, size: 22),
-                                const SizedBox(width: 8),
-                                Text(label,
-                                    style: TextStyle(
-                                        color: c, fontWeight: FontWeight.w600, fontSize: AuvyTokens.fontSm)),
-                              ]),
+                        void openAlbum() {
+                          HapticService.light();
+                          final album = ContentMenus.buildAlbumForSong(song);
+                          final rootNav = Navigator.of(context, rootNavigator: true);
+                          if (widget.pull != null) {
+                            widget.pull!.close();
+                          } else if (!widget.embedded) {
+                            Navigator.pop(context);
+                          }
+                          if (AppNavigation.isPlayerOpen) {
+                            rootNav.popUntil((route) =>
+                                route.settings.name != AppNavigation.playerRouteName);
+                          }
+                          if (song.isSpokenWord) {
+                            openSpokenWordSource(ref, song);
+                          } else {
+                            AppNavigation.pushOnActiveTab(
+                              AlbumPage(
+                                  album: album,
+                                  artistName: song.artist,
+                                  fallbackTrack: song),
+                              name: AppNavigation.albumTag(album),
                             );
+                          }
+                        }
+
+                        void requeueSong() {
+                          HapticService.medium();
+                          final lt = ref.read(listenTogetherProvider.notifier);
+                          final added = lt.requestQueueAdd(song)
+                              ? true
+                              : notifier.toggleQueue(song);
+                          AnimatedToast.show(context,
+                              text: added ? "Added to queue" : "Removed from queue",
+                              icon: added
+                                  ? Icons.queue_music
+                                  : Icons.remove_circle_outline,
+                              color: themeColor);
+                        }
+
+                        if (DesktopShell.computer(context)) {
+                          return SwipeActionTile(
+                            key: ValueKey('hist_desk_${song.id}_$index'),
+                            swipeId: 'hist_${song.id}_$index',
+                            flyImageUrl: song.image,
+                            onLongPress: () => ContentMenus.showSongMenu(context, song, ref),
+                            leftAction: SwipeAction(
+                              icon: Icons.album_outlined,
+                              label: song.isSpokenWord ? 'View show' : 'View album',
+                              color: themeColor,
+                              onTap: (_) => openAlbum(),
+                            ),
+                            extraDesktopActions: [
+                              SwipeAction(
+                                icon: Icons.playlist_add_rounded,
+                                label: 'Add to playlist',
+                                color: themeColor,
+                                onTap: (_) => showAddToPlaylistSheet(context, ref, song, themeColor),
+                              ),
+                            ],
+                            rightAction: SwipeAction(
+                              icon: Icons.queue_music_rounded,
+                              label: 'Add to queue',
+                              color: const Color(0xFFFFD740),
+                              flyToMiniPlayer: true,
+                              onTap: (_) => requeueSong(),
+                            ),
+                            child: tile,
+                          );
+                        }
+
+                        Widget swipeBg(Alignment a, IconData ic, Color c, String label,
+                            {bool queue = false}) {
+                          final scheme = AccentTones.of(themeColor).scheme;
+                          final bg = queue ? scheme.primaryContainer : scheme.tertiaryContainer;
+                          final fg = queue ? scheme.onPrimaryContainer : scheme.onTertiaryContainer;
+                          return Container(
+                            margin: const EdgeInsets.symmetric(horizontal: 14, vertical: 3),
+                            decoration: BoxDecoration(
+                              color: bg,
+                              borderRadius: BorderRadius.circular(14),
+                            ),
+                            alignment: a,
+                            padding: const EdgeInsets.symmetric(horizontal: 24),
+                            child: Row(mainAxisSize: MainAxisSize.min, children: [
+                              Icon(ic, color: fg, size: 22),
+                              const SizedBox(width: 8),
+                              Text(label,
+                                  style: TextStyle(
+                                      color: fg, fontWeight: FontWeight.w500, fontSize: AuvyTokens.fontSm)),
+                            ]),
+                          );
+                        }
                         return Dismissible(
                           key: ValueKey('hist_${song.id}_$index'),
                           direction: DismissDirection.horizontal,
                           confirmDismiss: (dir) async {
                             if (dir == DismissDirection.startToEnd) {
-                              // → View Album (same as the upcoming tile).
-                              HapticService.light();
-                              final album = ContentMenus.buildAlbumForSong(song);
-                              final rootNav = Navigator.of(context, rootNavigator: true);
-                              if (widget.pull != null) {
-                                widget.pull!.close();
-                              } else if (!widget.embedded) {
-                                Navigator.pop(context);
-                              }
-                              if (AppNavigation.isPlayerOpen) {
-                                rootNav.popUntil((route) =>
-                                    route.settings.name != AppNavigation.playerRouteName);
-                              }
-                              // An episode's "album" is its show, a chapter's its book.
-                              if (song.isSpokenWord) {
-                                openSpokenWordSource(ref, song);
-                              } else {
-                                AppNavigation.pushOnActiveTab(
-                                  AlbumPage(
-                                      album: album,
-                                      artistName: song.artist,
-                                      fallbackTrack: song),
-                                  name: AppNavigation.albumTag(album),
-                                );
-                              }
+                              openAlbum();
                             } else {
-                              // ← re-Queue the played track.
-                              HapticService.medium();
-                              // A played track re-queued from history is a SHARED queue edit; done
-                              // locally it landed in a queue nobody else had.
-                              final lt = ref.read(listenTogetherProvider.notifier);
-                              final added = lt.requestQueueAdd(song)
-                                  ? true
-                                  : notifier.toggleQueue(song);
-                              AnimatedToast.show(context,
-                                  text: added ? "Added to queue" : "Removed from queue",
-                                  icon: added
-                                      ? Icons.queue_music
-                                      : Icons.remove_circle_outline,
-                                  color: themeColor);
+                              requeueSong();
                             }
                             return false; // never actually dismiss a history row
                           },
                           background: swipeBg(Alignment.centerLeft,
                               Icons.album_rounded, themeColor, "View Album"),
                           secondaryBackground: swipeBg(Alignment.centerRight,
-                              Icons.queue_music_rounded, const Color(0xFFFFD740), "Queue"),
+                              Icons.queue_music_rounded, const Color(0xFFFFD740), "Queue",
+                              queue: true),
+                          child: tile,
+                        );
+                      }
+                      if (DesktopShell.computer(context)) {
+                        return SwipeActionTile(
+                          key: ValueKey('${zone}_${song.id}_$index'),
+                          swipeId: 'cur_${song.id}_$index',
+                          onLongPress: () => ContentMenus.showSongMenu(context, song, ref),
+                          extraDesktopActions: [
+                            SwipeAction(
+                              icon: Icons.playlist_add_rounded,
+                              label: 'Add to playlist',
+                              color: themeColor,
+                              onTap: (_) => showAddToPlaylistSheet(context, ref, song, themeColor),
+                            ),
+                          ],
                           child: tile,
                         );
                       }
@@ -614,6 +676,7 @@ class _QueueSheetState extends ConsumerState<QueueSheet> {
                       ],
                     ),
                   ),
+                  const SwipeHoverSlot(),
                   _DownloadedMark(songId: song.id, color: AccentTones.of(themeColor).primary),
                 ],
               ),
@@ -1127,6 +1190,158 @@ class _QueueItemTile extends ConsumerWidget {
     // Show the audio cover + clean title for un-played video rows in the queue.
     final display = conformedForDisplay(ref, song);
 
+    final computer = DesktopShell.computer(context);
+
+    void openAlbum() {
+      HapticService.light();
+      final album = ContentMenus.buildAlbumForSong(song);
+
+      final rootNav = Navigator.of(context, rootNavigator: true);
+      if (pull != null) {
+        pull!.close();
+      } else if (!embedded) {
+        Navigator.pop(context); // close the queue sheet
+      }
+      if (AppNavigation.isPlayerOpen) {
+        rootNav.popUntil((route) =>
+            route.settings.name != AppNavigation.playerRouteName);
+      }
+
+      if (song.isSpokenWord) {
+        openSpokenWordSource(ref, song);
+      } else {
+        AppNavigation.pushOnActiveTab(
+          AlbumPage(album: album, artistName: song.artist, fallbackTrack: song),
+          name: AppNavigation.albumTag(album),
+        );
+      }
+    }
+
+    void removeTrack() {
+      HapticService.medium();
+      if (!ref
+          .read(listenTogetherProvider.notifier)
+          .requestQueueRemove(song)) {
+        ref.read(playerProvider.notifier).removeFromQueue(index);
+      }
+    }
+
+    final rowCard = Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 3),
+      // Holding anywhere on the row picks it up to reorder (Flow's queue
+      // has no handle).
+      child: ReorderableDelayedDragStartListener(
+        index: displayIndex,
+        child: StreamexRowHover(
+          borderRadius: BorderRadius.circular(14),
+          child: Material(
+            color: _kRowColor,
+            borderRadius: BorderRadius.circular(14),
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              hoverColor: computer ? Colors.transparent : null,
+              highlightColor: computer ? Colors.transparent : null,
+              onTap: () {
+                if (ref
+                    .read(listenTogetherProvider.notifier)
+                    .requestQueueJump(song)) {
+                  return;
+                }
+                ref.read(playerProvider.notifier).jumpToQueueIndex(index);
+              },
+              borderRadius: BorderRadius.circular(ListeningPolicy.roundArtwork(14)),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+                child: Row(
+                  children: [
+                    AuvyImage(path: display.image, width: 44, height: 44, borderRadius: 10),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(display.title,
+                              maxLines: 1, overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                  color: Colors.white,
+                                  fontSize: AuvyTokens.fontMd,
+                                  fontWeight: FontWeight.w600)),
+                          const SizedBox(height: 2),
+                          Text(_artistAndLength(ref, song, display),
+                              maxLines: 1, overflow: TextOverflow.ellipsis,
+                              style: const TextStyle(
+                                  color: AuvyTokens.textSecondary, fontSize: AuvyTokens.fontXs)),
+                        ],
+                      ),
+                    ),
+                    const SwipeHoverSlot(),
+                    if (isDownloaded) ...[
+                      const SizedBox(width: 8),
+                      Icon(Icons.check_circle_outline_rounded,
+                          size: 16, color: AccentTones.of(themeColor).primary),
+                    ],
+                    if (fromAutoplay) ...[
+                      const SizedBox(width: 8),
+                      Icon(Icons.sensors_rounded,
+                          size: 18,
+                          color: AccentTones.of(themeColor).primary.withValues(alpha: 0.75)),
+                      const SizedBox(width: 4),
+                    ],
+                    // The handle says the row can be moved, and drags at once
+                    // (holding anywhere on the row drags it too).
+                    ReorderableDragStartListener(
+                      index: displayIndex,
+                      child: Container(
+                        width: 40,
+                        height: 56,
+                        alignment: Alignment.center,
+                        color: Colors.transparent,
+                        child: Icon(Icons.drag_handle_rounded,
+                            color: Colors.white.withValues(alpha: 0.35), size: 22),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    if (computer) {
+      return SizedBox(
+        height: _kTileHeight,
+        child: SwipeActionTile(
+          key: ValueKey('queue_desk_${song.id}_$displayIndex'),
+          swipeId: 'queue_${song.id}_$displayIndex',
+          onLongPress: () => ContentMenus.showSongMenu(context, song, ref),
+          leftAction: SwipeAction(
+            icon: Icons.album_outlined,
+            label: song.isSpokenWord ? 'View show' : 'View album',
+            color: themeColor,
+            onTap: (_) => openAlbum(),
+          ),
+          extraDesktopActions: [
+            SwipeAction(
+              icon: Icons.playlist_add_rounded,
+              label: 'Add to playlist',
+              color: themeColor,
+              onTap: (_) => showAddToPlaylistSheet(context, ref, song, themeColor),
+            ),
+          ],
+          rightAction: SwipeAction(
+            icon: Icons.playlist_remove_rounded,
+            label: 'Remove from queue',
+            color: Colors.redAccent,
+            onTap: (_) => removeTrack(),
+          ),
+          child: rowCard,
+        ),
+      );
+    }
+
     return SizedBox(
       height: _kTileHeight,
       child: Dismissible(
@@ -1134,127 +1349,15 @@ class _QueueItemTile extends ConsumerWidget {
         direction: DismissDirection.horizontal,
         confirmDismiss: (direction) async {
           if (direction == DismissDirection.startToEnd) {
-            HapticService.light();
-            // Shared album resolution — handles missing/blank albumId by
-            // resolving the album by NAME (or opening as a single).
-            final album = ContentMenus.buildAlbumForSong(song);
-
-            final rootNav = Navigator.of(context, rootNavigator: true);
-            if (pull != null) {
-              pull!.close();
-            } else if (!embedded) {
-              Navigator.pop(context); // close the queue sheet
-            }
-            if (AppNavigation.isPlayerOpen) {
-              // Close the PlayerPage (and ONLY it) when it's actually open.
-              rootNav.popUntil((route) =>
-                  route.settings.name != AppNavigation.playerRouteName);
-            }
-
-            if (song.isSpokenWord) {
-              openSpokenWordSource(ref, song);
-            } else {
-              AppNavigation.pushOnActiveTab(
-                AlbumPage(album: album, artistName: song.artist, fallbackTrack: song),
-                name: AppNavigation.albumTag(album),
-              );
-            }
+            openAlbum();
             return false;
           }
           return true;
         },
-        onDismissed: (_) {
-          HapticService.medium();
-          if (!ref
-              .read(listenTogetherProvider.notifier)
-              .requestQueueRemove(song)) {
-            ref.read(playerProvider.notifier).removeFromQueue(index);
-          }
-        },
+        onDismissed: (_) => removeTrack(),
         background: _buildSwipeAction(Alignment.centerLeft, Icons.album_outlined, themeColor, "View album"),
         secondaryBackground: _buildSwipeAction(Alignment.centerRight, Icons.playlist_remove_rounded, themeColor, "Remove", remove: true),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 3),
-          // Holding anywhere on the row picks it up to reorder (Flow's queue
-          // has no handle).
-          child: ReorderableDelayedDragStartListener(
-            index: displayIndex,
-            child: StreamexRowHover(
-              borderRadius: BorderRadius.circular(14),
-              child: Material(
-                color: _kRowColor,
-                borderRadius: BorderRadius.circular(14),
-                clipBehavior: Clip.antiAlias,
-                child: InkWell(
-                  hoverColor: DesktopShell.computer(context) ? Colors.transparent : null,
-                  highlightColor: DesktopShell.computer(context) ? Colors.transparent : null,
-                  onTap: () {
-                    if (ref
-                        .read(listenTogetherProvider.notifier)
-                        .requestQueueJump(song)) {
-                      return;
-                    }
-                    ref.read(playerProvider.notifier).jumpToQueueIndex(index);
-                  },
-                  borderRadius: BorderRadius.circular(ListeningPolicy.roundArtwork(14)),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 10),
-                    child: Row(
-                      children: [
-                        AuvyImage(path: display.image, width: 44, height: 44, borderRadius: 10),
-                        const SizedBox(width: 12),
-                        Expanded(
-                          child: Column(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(display.title,
-                                  maxLines: 1, overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                      color: Colors.white,
-                                      fontSize: AuvyTokens.fontMd,
-                                      fontWeight: FontWeight.w600)),
-                              const SizedBox(height: 2),
-                              Text(_artistAndLength(ref, song, display),
-                                  maxLines: 1, overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                      color: AuvyTokens.textSecondary, fontSize: AuvyTokens.fontXs)),
-                            ],
-                          ),
-                        ),
-                        if (isDownloaded) ...[
-                          const SizedBox(width: 8),
-                          Icon(Icons.check_circle_outline_rounded,
-                              size: 16, color: AccentTones.of(themeColor).primary),
-                        ],
-                        if (fromAutoplay) ...[
-                          const SizedBox(width: 8),
-                          Icon(Icons.sensors_rounded,
-                              size: 18,
-                              color: AccentTones.of(themeColor).primary.withValues(alpha: 0.75)),
-                          const SizedBox(width: 4),
-                        ],
-                        // The handle says the row can be moved, and drags at once
-                        // (holding anywhere on the row drags it too).
-                        ReorderableDragStartListener(
-                          index: displayIndex,
-                          child: Container(
-                            width: 40,
-                            height: 56,
-                            alignment: Alignment.center,
-                            color: Colors.transparent,
-                            child: Icon(Icons.drag_handle_rounded,
-                                color: Colors.white.withValues(alpha: 0.35), size: 22),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
+        child: rowCard,
       ),
     );
   }
@@ -1271,7 +1374,7 @@ class _QueueItemTile extends ConsumerWidget {
       margin: const EdgeInsets.symmetric(horizontal: 14, vertical: 3),
       padding: const EdgeInsets.symmetric(horizontal: 24),
       alignment: alignment,
-      decoration: BoxDecoration(color: bg, borderRadius: BorderRadius.circular(16)),
+      decoration: BoxDecoration(color: bg, borderRadius: BorderRadius.circular(14)),
       child: Row(
         mainAxisSize: MainAxisSize.min,
         children: [

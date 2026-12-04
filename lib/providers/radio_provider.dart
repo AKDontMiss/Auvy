@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../data/radio_station_model.dart';
 import '../data/dummy_data.dart' show Song;
+import '../providers/connectivity_provider.dart';
 import '../services/radio_service.dart';
 
 final radioServiceProvider = Provider((ref) => RadioService());
@@ -13,6 +14,7 @@ final radioSearchQueryProvider = StateProvider<String>((ref) => '');
 /// station count, from the country index (a few KB). Each country's stations are
 /// fetched when its section opens.
 final radioCountriesProvider = FutureProvider<List<RadioCountry>>((ref) async {
+  if (ref.watch(connectivityProvider.select((c) => c.isOffline))) return const [];
   return ref.read(radioServiceProvider).getCountries();
 });
 
@@ -22,24 +24,28 @@ final radioCountriesProvider = FutureProvider<List<RadioCountry>>((ref) async {
 /// re-hit the network, and the payload is small.
 final radioByCountryProvider =
     FutureProvider.family<List<RadioStation>, String>((ref, country) async {
+  if (ref.watch(connectivityProvider.select((c) => c.isOffline))) return const [];
   return ref.read(radioServiceProvider).getByCountry(country, limit: 150);
 });
 
 /// The global chart for the hub: the stations most listened in the last 24
 /// hours, worldwide. Once per session.
 final radioTrendingProvider = FutureProvider<List<RadioStation>>((ref) async {
+  if (ref.watch(connectivityProvider.select((c) => c.isOffline))) return const [];
   return ref.read(radioServiceProvider).getTrendingStations(limit: 40);
 });
 
 /// What is popular now in a country, by ISO code (the listener's, on the hub).
 final radioHotInCountryProvider =
     FutureProvider.family<List<RadioStation>, String>((ref, code) async {
+  if (ref.watch(connectivityProvider.select((c) => c.isOffline))) return const [];
   return ref.read(radioServiceProvider).getHotInCountryCode(code);
 });
 
 /// What is popular now in one genre, kept while its page is open.
 final radioByTagProvider =
     FutureProvider.autoDispose.family<List<RadioStation>, String>((ref, tag) async {
+  if (ref.watch(connectivityProvider.select((c) => c.isOffline))) return const [];
   return ref.read(radioServiceProvider).getHotByTag(tag);
 });
 
@@ -48,6 +54,7 @@ final radioByTagProvider =
 /// per letter (each is two requests of up to 300 stations).
 final radioSearchResultsProvider =
     FutureProvider<List<RadioStation>>((ref) async {
+  if (ref.watch(connectivityProvider.select((c) => c.isOffline))) return const [];
   final q = ref.watch(radioSearchQueryProvider).trim();
   if (q.length < 2) return const [];
   return ref.read(radioServiceProvider).searchStations(query: q, limit: 150);

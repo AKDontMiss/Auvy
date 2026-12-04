@@ -8,6 +8,7 @@ import 'package:flutter/widgets.dart' show FileImage;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:auvy/core/utils/safe_network.dart';
 import 'package:auvy/presentation/widgets/auvy_image.dart' show auvyImageForgetFile;
 import 'package:auvy/services/cloud_sync_service.dart';
 
@@ -113,9 +114,15 @@ class ArtworkOverrideNotifier extends StateNotifier<Map<String, String>> {
               continue;
             }
             // Nothing on disk for this key — a restore, or a wipe. Materialise
-            // it from the backed-up bytes under the deterministic name.
+            // it from the backed-up bytes under the deterministic name after
+            // enforcing a size cap and verifying image magic bytes.
+            if (e.value.length > 14 * 1024 * 1024) continue;
+            final decoded = base64Decode(e.value);
+            if (decoded.length > 10 * 1024 * 1024 || !isValidImageMagic(decoded)) {
+              continue;
+            }
             final f = File('${dir.path}/${_safe(e.key)}.png');
-            await f.writeAsBytes(base64Decode(e.value));
+            await f.writeAsBytes(decoded);
             paths[e.key] = f.path;
             rebuilt++;
           } catch (_) {

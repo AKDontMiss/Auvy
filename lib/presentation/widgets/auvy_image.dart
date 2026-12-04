@@ -8,6 +8,7 @@ import 'package:auvy/core/image_cache_manager.dart';
 import 'package:auvy/services/listening_policy.dart';
 import 'package:auvy/core/utils/container_path_resolver.dart';
 import 'package:auvy/core/utils/local_path.dart';
+import 'package:auvy/core/utils/safe_network.dart';
 
 /// Memoised `File.existsSync()`. The local-file branches below run in `build`,
 /// and a blocking stat per visible tile per rebuild causes scroll jank. Only
@@ -240,14 +241,24 @@ class AuvyImage extends ConsumerWidget {
       return _buildPlaceholder();
     }
 
-    // Normalize path: Convert file:// URI to a raw platform path
+    // Normalize path: Convert local file:// URI to a raw platform path.
+    // Reject file:// URIs with a remote host (e.g. file://attacker/share/x)
+    // and raw Windows UNC/device paths so untrusted metadata can never trigger
+    // outbound SMB authentication on Windows.
     String localPath = path;
     if (path.startsWith('file://')) {
       try {
-        localPath = Uri.parse(path).toFilePath();
+        final parsed = Uri.parse(path);
+        if (parsed.host.isNotEmpty && parsed.host.toLowerCase() != 'localhost') {
+          return _buildPlaceholder();
+        }
+        localPath = parsed.toFilePath();
       } catch (e) {
-        localPath = path.replaceFirst('file://', '');
+        return _buildPlaceholder();
       }
+    }
+    if (isUncOrDevicePath(localPath)) {
+      return _buildPlaceholder();
     }
 
     // Local Assets. Kept as its own widget because an asset path never changes
@@ -328,6 +339,9 @@ class AuvyImage extends ConsumerWidget {
         provider = FileImage(File(localResolvedPath));
         fileToInvalidate = localResolvedPath;
       } else {
+        if (!isPublicHttpUrl(optimizedUrl)) {
+          return _buildPlaceholder();
+        }
         provider = CachedNetworkImageProvider(
           optimizedUrl,
           cacheManager: CustomImageCacheManager(),
@@ -343,7 +357,7 @@ class AuvyImage extends ConsumerWidget {
                 allowMaxres: true),
             declaredPx,
             allowHighRes);
-        if (wantsMaxres && upgradeUrl != optimizedUrl) {
+        if (wantsMaxres && upgradeUrl != optimizedUrl && isPublicHttpUrl(upgradeUrl)) {
           upgradeSource = CachedNetworkImageProvider(
             upgradeUrl,
             cacheManager: CustomImageCacheManager(),

@@ -22,7 +22,8 @@ import java.io.IOException
  *
  * Each answer is a whole file, not a slice of the APK: some image loaders open a
  * content address with openFileDescriptor, which refuses a slice ("Not a whole
- * file"). The copy is unlinked once opened, so nothing accumulates in the cache.
+ * file"). Each allowlisted tile is materialized once under cacheDir/car_art/ so
+ * repeated calls reuse one bounded cache (~36 files max) without temp-file churn.
  */
 class CarArtProvider : ContentProvider() {
 
@@ -34,15 +35,26 @@ class CarArtProvider : ContentProvider() {
         if (name == null || !TILE.matches(name)) throw FileNotFoundException(uri.toString())
         val ctx = context ?: throw FileNotFoundException(uri.toString())
         try {
-            val copy = File.createTempFile(name, ".webp", ctx.cacheDir)
-            try {
-                ctx.assets.open("flutter_assets/assets/images/$name.webp").use { input ->
-                    copy.outputStream().use { input.copyTo(it) }
+            // Cache each allowlisted tile once under cacheDir/car_art/ so repeated
+            // external openFile() calls share one bounded file (~800 KB max total)
+            // instead of allocating/unlinking a fresh ~25 KB temp inode per open FD.
+            val dir = File(ctx.cacheDir, "car_art").apply { mkdirs() }
+            val copy = File(dir, "$name.webp")
+            if (!copy.isFile || copy.length() == 0L) {
+                synchronized(CarArtProvider::class.java) {
+                    if (!copy.isFile || copy.length() == 0L) {
+                        val tmp = File(dir, "$name.webp.tmp")
+                        ctx.assets.open("flutter_assets/assets/images/$name.webp").use { input ->
+                            tmp.outputStream().use { input.copyTo(it) }
+                        }
+                        if (!tmp.renameTo(copy)) {
+                            tmp.copyTo(copy, overwrite = true)
+                            tmp.delete()
+                        }
+                    }
                 }
-                return ParcelFileDescriptor.open(copy, ParcelFileDescriptor.MODE_READ_ONLY)
-            } finally {
-                copy.delete()
             }
+            return ParcelFileDescriptor.open(copy, ParcelFileDescriptor.MODE_READ_ONLY)
         } catch (e: IOException) {
             // A full disk, say: the car shows its placeholder, as for any missing art.
             throw FileNotFoundException("$uri: ${e.message}")

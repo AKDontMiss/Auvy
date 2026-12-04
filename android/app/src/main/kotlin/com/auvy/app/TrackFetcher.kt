@@ -109,8 +109,10 @@ object TrackFetcher {
     private val wishes = ConcurrentHashMap<String, List<() -> Boolean>>()
 
     @Volatile private var dir: File? = null
+    @Volatile private var isDebugBuild: Boolean = false
 
     fun setUp(context: Context) {
+        isDebugBuild = (context.applicationInfo.flags and android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0
         if (dir != null) return
         dir = File(context.cacheDir, "auvy-tracks").apply {
             mkdirs()
@@ -296,7 +298,7 @@ object TrackFetcher {
                 // The open resolved the URL, so this is the format now being read.
                 val total = expected()
                 if (written > 0 && length > 0 && total > 0 && total != length) {
-                    Log.w(TAG, "$videoId is another format after a new URL ($length → $total bytes); starting over")
+                    if (isDebugBuild) Log.w(TAG, "$videoId is another format after a new URL ($length → $total bytes); starting over")
                     ds.close()
                     part.delete()
                     written = 0L
@@ -313,7 +315,7 @@ object TrackFetcher {
                     if (long.size > 64) long.clear()
                     long.add(videoId)
                     part.delete()
-                    Log.i(TAG, "$videoId is ${total / (1024 * 1024)} MB, too long to fetch first; it streams")
+                    if (isDebugBuild) Log.i(TAG, "$videoId is ${total / (1024 * 1024)} MB, too long to fetch first; it streams")
                     return Outcome(null)
                 }
                 if (total > 0) length = total
@@ -325,6 +327,22 @@ object TrackFetcher {
                         if (length > 0 && written >= length) break
                         val n = ds.read(buffer, 0, buffer.size)
                         if (n == C.RESULT_END_OF_INPUT) break
+                        if (written + n > LONG_BYTES) {
+                            // Stream had unknown length and grew past the pre-fetch cap:
+                            // bail out cleanly so playback falls back to direct streaming
+                            // instead of filling device storage.
+                            if (long.size > 64) long.clear()
+                            long.add(videoId)
+                            part.delete()
+                            progress?.let {
+                                it.failed = true
+                                it.notifyWaiters()
+                            }
+                            if (isDebugBuild) {
+                                Log.i(TAG, "$videoId exceeded ${LONG_BYTES / (1024 * 1024)} MB cap while streaming; falling back")
+                            }
+                            return Outcome(null)
+                        }
                         out.write(buffer, 0, n)
                         written += n
                         // After the write: a reader never reads past what is in the file.
@@ -335,7 +353,7 @@ object TrackFetcher {
                 if (dropped) break
                 if (length > 0 && written < length) {
                     // Ended short of the song's length: the rest is fetched on the next try.
-                    Log.w(TAG, "$videoId ended at $written of $length bytes (try $attempt)")
+                    if (isDebugBuild) Log.w(TAG, "$videoId ended at $written of $length bytes (try $attempt)")
                     continue
                 }
                 if (written <= 0 || !part.renameTo(whole)) break
@@ -345,14 +363,18 @@ object TrackFetcher {
                     it.notifyWaiters()
                 }
                 prune(d, keep = videoId)
-                Log.i(TAG, "$videoId fetched whole (${written / 1024} KB)")
+                if (isDebugBuild) Log.i(TAG, "$videoId fetched whole (${written / 1024} KB)")
                 return Outcome(whole)
             } catch (e: HttpDataSource.InvalidResponseCodeException) {
                 if (e.responseCode == 403 || e.responseCode == 410) dropUrl()
-                Log.w(TAG, "$videoId refused (${e.responseCode}) at $written bytes (try $attempt)")
+                if (isDebugBuild) Log.w(TAG, "$videoId refused (${e.responseCode}) at $written bytes (try $attempt)")
             } catch (e: IOException) {
                 if (!stillWanted()) { dropped = true; break }
-                Log.w(TAG, "$videoId interrupted at $written bytes (try $attempt): ${e.message}")
+                if (isDebugBuild) Log.w(TAG, "$videoId interrupted at $written bytes (try $attempt): ${e.message}")
+                // Resolution itself failed with zero bytes fetched: Dart already
+                // swept all InnerTube clients, so stop instead of spinning 3 more
+                // sweeps with 1s–4s sleeps on an unavailable upload.
+                if (written == 0L && e.message?.contains("(resolve failed)") == true) break
                 try { Thread.sleep(1000L * attempt) } catch (_: InterruptedException) { break }
             } finally {
                 activeSources.remove(videoId, ds)
@@ -367,10 +389,10 @@ object TrackFetcher {
             }
         }
         if (dropped) {
-            Log.i(TAG, "$videoId no longer wanted; stopped at ${written / 1024} KB")
+            if (isDebugBuild) Log.i(TAG, "$videoId no longer wanted; stopped at ${written / 1024} KB")
             return Outcome(null, dropped = true)
         }
-        Log.w(TAG, "$videoId could not be fetched whole")
+        if (isDebugBuild) Log.w(TAG, "$videoId could not be fetched whole")
         return Outcome(null)
     }
 

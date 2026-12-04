@@ -69,7 +69,6 @@ struct ThrowInfo {
 // std::exception, what() says.
 void DescribeCppException(const EXCEPTION_RECORD* record, FILE* out) {
   if (record->NumberParameters < 4) return;
-  auto* object = reinterpret_cast<char*>(record->ExceptionInformation[1]);
   const auto* info = reinterpret_cast<const ThrowInfo*>(record->ExceptionInformation[2]);
   const auto base = static_cast<uintptr_t>(record->ExceptionInformation[3]);
   if (!info || !base) return;
@@ -79,13 +78,9 @@ void DescribeCppException(const EXCEPTION_RECORD* record, FILE* out) {
     for (int i = 0; i < types->count; ++i) {
       const auto* type = reinterpret_cast<const CatchableType*>(base + types->types[i]);
       const auto* descriptor = reinterpret_cast<const TypeDescriptor*>(base + type->type);
+      // Log only the C++ exception type name, never e->what(), which can carry
+      // HTTP/Firebase/WebView2 URLs, cookies, or local paths in plaintext.
       fprintf(out, "  thrown type: %s\n", descriptor->name);
-      if (object && type->this_displacement.pdisp == -1 &&
-          strcmp(descriptor->name, ".?AVexception@std@@") == 0) {
-        const auto* e =
-            reinterpret_cast<const std::exception*>(object + type->this_displacement.mdisp);
-        fprintf(out, "  what(): %s\n", e->what());
-      }
     }
   } __except (EXCEPTION_EXECUTE_HANDLER) {
     fprintf(out, "  (the thrown object could not be read)\n");
@@ -166,16 +161,23 @@ LONG WINAPI OnUnhandledException(EXCEPTION_POINTERS* pointers) {
     fclose(out);
   }
 
-  HANDLE dump = ::CreateFileW((base + L".dmp").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                              FILE_ATTRIBUTE_NORMAL, nullptr);
-  if (dump != INVALID_HANDLE_VALUE) {
-    MINIDUMP_EXCEPTION_INFORMATION info = {};
-    info.ThreadId = ::GetCurrentThreadId();
-    info.ExceptionPointers = pointers;
-    info.ClientPointers = FALSE;
-    ::MiniDumpWriteDump(::GetCurrentProcess(), ::GetCurrentProcessId(), dump,
-                        MiniDumpWithThreadInfo, &info, nullptr, nullptr);
-    ::CloseHandle(dump);
+  // Only write raw thread-stack minidumps when explicitly opted in via
+  // AUVY_CRASH_DUMP=1 so Release crashes never persist live session cookies or
+  // tokens from native thread stacks to disk.
+  wchar_t want_dump[8] = {};
+  if (::GetEnvironmentVariableW(L"AUVY_CRASH_DUMP", want_dump, 8) > 0 &&
+      want_dump[0] == L'1') {
+    HANDLE dump = ::CreateFileW((base + L".dmp").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (dump != INVALID_HANDLE_VALUE) {
+      MINIDUMP_EXCEPTION_INFORMATION info = {};
+      info.ThreadId = ::GetCurrentThreadId();
+      info.ExceptionPointers = pointers;
+      info.ClientPointers = FALSE;
+      ::MiniDumpWriteDump(::GetCurrentProcess(), ::GetCurrentProcessId(), dump,
+                          MiniDumpWithThreadInfo, &info, nullptr, nullptr);
+      ::CloseHandle(dump);
+    }
   }
   // Windows' own handling (its error report) still runs.
   return EXCEPTION_CONTINUE_SEARCH;

@@ -1,8 +1,11 @@
 import 'dart:convert';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:auvy/core/utils/safe_network.dart';
 import 'package:auvy/services/artist_metadata_service.dart';
 import 'package:auvy/services/http_pool.dart';
+import 'package:auvy/services/listening_policy.dart';
 
 /// An externally-sourced artist bio, used when YouTube Music's "About" blurb
 /// is missing or thin. Last.fm is the primary source (music-specific, already
@@ -150,9 +153,12 @@ class ArtistInfoService {
       // Network failure: don't cache, retry next visit.
       return null;
     }
-    await prefs.setString(cacheKey, bio == null ? '' : jsonEncode(bio.toMap()));
-    await prefs.setInt('${cacheKey}_ts', DateTime.now().millisecondsSinceEpoch);
-    await _pruneCache(prefs);
+    if (ListeningPolicy.offlineMode) return null;
+    if (!ListeningPolicy.privateSession) {
+      await prefs.setString(cacheKey, bio == null ? '' : jsonEncode(bio.toMap()));
+      await prefs.setInt('${cacheKey}_ts', DateTime.now().millisecondsSinceEpoch);
+      await _pruneCache(prefs);
+    }
     return bio;
   }
 
@@ -173,17 +179,20 @@ class ArtistInfoService {
       return prefs.getString(key) ?? '';
     }
 
+    if (ListeningPolicy.offlineMode) return '';
+
     String found = '';
     try {
-      // One line per real request: this is the fallback portrait, only needed for
-      // artists without a YouTube channel picture, so it should be rare.
-      print('artist portrait: asking Deezer for "$name" '
+      print('artist portrait: asking Deezer for fallback image '
           '(no YouTube channel picture)');
       final uri = Uri.https('api.deezer.com', '/search/artist',
           {'q': name, 'limit': '5'});
-      final res = await HttpPool().getClient().get(uri).timeout(const Duration(seconds: 8));
-      if (res.statusCode == 200) {
-        final data = (jsonDecode(res.body)['data'] as List?) ?? const [];
+      final req = http.Request('GET', uri)..followRedirects = false;
+      final streamed = await HttpPool().getClient().send(req).timeout(const Duration(seconds: 8));
+      if (streamed.statusCode == 200) {
+        final bytes = await readStreamedBytesBounded(streamed, maxBytes: 2 * 1024 * 1024);
+        if (bytes == null) return '';
+        final data = (jsonDecode(utf8.decode(bytes, allowMalformed: true))['data'] as List?) ?? const [];
         final want = _normalise(name);
         for (final a in data) {
           if (_normalise((a['name'] ?? '').toString()) != want) continue;
@@ -192,21 +201,25 @@ class ArtistInfoService {
           // d41d8cd98f00b204e9800998ecf8427e is the MD5 of an empty string: Deezer's
           // placeholder for an artist without a photo. It looks like a valid URL but
           // renders a grey silhouette, so an exact name match isn't enough; keep looking.
-          if (pic.isNotEmpty &&
+          if (isPublicHttpUrl(pic) &&
               !pic.contains('d41d8cd98f00b204e9800998ecf8427e')) {
             found = pic;
             break;
           }
         }
+      } else {
+        await streamed.stream.drain<void>().catchError((_) {});
       }
     } catch (_) {
       // Network failure: do not cache, try again next visit.
       return '';
     }
 
-    await prefs.setString(key, found);
-    await prefs.setInt('${key}_ts', DateTime.now().millisecondsSinceEpoch);
-    await _pruneCache(prefs);
+    if (!ListeningPolicy.privateSession) {
+      await prefs.setString(key, found);
+      await prefs.setInt('${key}_ts', DateTime.now().millisecondsSinceEpoch);
+      await _pruneCache(prefs);
+    }
     return found;
   }
 
@@ -226,10 +239,15 @@ class ArtistInfoService {
     // 1. Title search (biased toward music) → best-matching page key.
     final searchUri = Uri.https('en.wikipedia.org', '/w/rest.php/v1/search/page',
         {'q': name, 'limit': '3'});
-    final searchRes =
-        await HttpPool().getClient().get(searchUri).timeout(const Duration(seconds: 8));
-    if (searchRes.statusCode != 200) return null;
-    final pages = (jsonDecode(searchRes.body)['pages'] as List?) ?? const [];
+    final searchReq = http.Request('GET', searchUri)..followRedirects = false;
+    final searchStream = await HttpPool().getClient().send(searchReq).timeout(const Duration(seconds: 8));
+    if (searchStream.statusCode != 200) {
+      await searchStream.stream.drain<void>().catchError((_) {});
+      return null;
+    }
+    final searchBytes = await readStreamedBytesBounded(searchStream, maxBytes: 1024 * 1024);
+    if (searchBytes == null) return null;
+    final pages = (jsonDecode(utf8.decode(searchBytes, allowMalformed: true))['pages'] as List?) ?? const [];
     if (pages.isEmpty) return null;
 
     // Exact title first: a page titled exactly with the artist's name is the
@@ -257,11 +275,18 @@ class ArtistInfoService {
     if (key == null || key.isEmpty) return null;
 
     // 2. Lead summary of that page.
+    final encodedKey = Uri.encodeComponent(key);
     final sumUri =
-        Uri.https('en.wikipedia.org', '/api/rest_v1/page/summary/$key');
-    final sumRes = await HttpPool().getClient().get(sumUri).timeout(const Duration(seconds: 8));
-    if (sumRes.statusCode != 200) return null;
-    final data = jsonDecode(sumRes.body) as Map<String, dynamic>;
+        Uri.https('en.wikipedia.org', '/api/rest_v1/page/summary/$encodedKey');
+    final sumReq = http.Request('GET', sumUri)..followRedirects = false;
+    final sumStream = await HttpPool().getClient().send(sumReq).timeout(const Duration(seconds: 8));
+    if (sumStream.statusCode != 200) {
+      await sumStream.stream.drain<void>().catchError((_) {});
+      return null;
+    }
+    final sumBytes = await readStreamedBytesBounded(sumStream, maxBytes: 1024 * 1024);
+    if (sumBytes == null) return null;
+    final data = jsonDecode(utf8.decode(sumBytes, allowMalformed: true)) as Map<String, dynamic>;
     final extract = (data['extract'] ?? '').toString().trim();
     if (extract.length < 60) return null;
 
@@ -281,8 +306,8 @@ class ArtistInfoService {
 
     final pageUrl =
         (data['content_urls']?['desktop']?['page'] ?? '').toString();
-    // Portrait, if the page has one. See WikiBio.imageUrl.
-    final thumb = (data['thumbnail']?['source'] ?? '').toString();
+    final rawThumb = (data['thumbnail']?['source'] ?? '').toString();
+    final thumb = isPublicHttpUrl(rawThumb) ? rawThumb : '';
     return WikiBio(extract: extract, pageUrl: pageUrl, imageUrl: thumb);
   }
 }

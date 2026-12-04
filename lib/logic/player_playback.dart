@@ -344,6 +344,16 @@ extension PlayerPlaybackController on PlayerNotifier {
     // advance), so update Dart state and UI but don't issue a new play, which
     // would restart the track with a gap.
     bool alreadyPlayingNatively = false,
+    // Collection Play/Shuffle buttons pass true so starting an album/playlist
+    // never trips the single-row togglePlay() pause guard when track 1 happens
+    // to be playing from another context (Search, Home, etc.).
+    bool replaceContext = false,
+    // Ordered track list for a newly shuffled collection so turning Shuffle OFF
+    // later restores the true album/playlist order instead of the shuffled one.
+    List<Song>? unshuffledQueue,
+    // Explicit shuffle state when starting a collection (Play = false,
+    // Shuffle = true); null leaves currentState.isShuffle untouched.
+    bool? shuffleOverride,
     // Internal: ids already visited by this chain of audio-only swaps. Set only by
     // playSong's own recursion. Kept per call rather than on the notifier because
     // plays can overlap, and a shared field would let one chain stop another.
@@ -352,7 +362,10 @@ extension PlayerPlaybackController on PlayerNotifier {
     // Diagnostic: time from a tap to sound (see PlayTiming).
     if (isManual && !alreadyPlayingNatively) PlayTiming.tapped(inputSong.id);
     if (!mounted) return;
-    final int playSeq = ++_playSeq;
+    // Duplicate-tap loading guard and Listen Together listenerPick must run
+    // BEFORE bumping _playSeq, otherwise they abort an in-flight playSong and
+    // skip its finally block, stranding _isProcessingTransition = true.
+    if (currentState.isLoading && _currentFetchId == inputSong.id) return;
     // A listener in Listen Together opening something: it changes what everyone
     // hears, so the host plays it. Not the session's own switches, nor this
     // device's queue moving on, nor the second half of an audio-only swap.
@@ -365,10 +378,12 @@ extension PlayerPlaybackController on PlayerNotifier {
         (PlayerNotifier.listenerPick?.call(inputSong) ?? false)) {
       return;
     }
+    final int playSeq = ++_playSeq;
     // A new track cancels any pending error-recovery retry, so an old retry can't
     // later reload the now-current track. (See _handlePlaybackError.)
     _recoveryTimer?.cancel();
     _pendingNetworkRetry = null;
+    _pendingRetryIsStall = false;
 
     // Audio-only mode: swap a music video for its studio audio version.
     //
@@ -445,6 +460,7 @@ extension PlayerPlaybackController on PlayerNotifier {
           originalQueue: currentState.originalQueue.map(swap).toList(),
         );
         final mappedQueue = newQueue?.map(swap).toList();
+        final mappedUnshuffled = unshuffledQueue?.map(swap).toList();
         return playSong(
           audio,
           newQueue: mappedQueue,
@@ -458,6 +474,10 @@ extension PlayerPlaybackController on PlayerNotifier {
           contextTitle: contextTitle,
           isNextOrPrev: isNextOrPrev,
           viaQueueAdvance: viaQueueAdvance,
+          alreadyPlayingNatively: alreadyPlayingNatively,
+          replaceContext: replaceContext,
+          unshuffledQueue: mappedUnshuffled,
+          shuffleOverride: shuffleOverride,
           conformChain: chain,
         );
       } else {
@@ -518,7 +538,9 @@ extension PlayerPlaybackController on PlayerNotifier {
           ],
           userQueueEndIndex: su.length,
         );
-        if (isManual) await playNext();
+        if (isManual || viaQueueAdvance) {
+          await playNext(autoAdvance: viaQueueAdvance);
+        }
         return;
       }
     }
@@ -529,7 +551,7 @@ extension PlayerPlaybackController on PlayerNotifier {
       _currentFetchId = null;
     });
 
-    if (!isNextOrPrev && !viaQueueAdvance && currentState.currentSong?.id == song.id) {
+    if (!isNextOrPrev && !viaQueueAdvance && !replaceContext && currentState.currentSong?.id == song.id) {
        togglePlay();
        return;
     }
@@ -728,10 +750,16 @@ extension PlayerPlaybackController on PlayerNotifier {
       // Keep the pre-shuffle order while shuffle is on, so turning shuffle off can
       // restore it. Also keep it when just advancing inside the queue: the queue
       // shrinks as it plays, and re-snapshotting would leave Repeat All with nothing
-      // to loop by the last track. Only a genuinely new context replaces it.
-      originalQueue: (currentState.isShuffle || advancedWithinQueue)
-          ? currentState.originalQueue
-          : List.from(activeQueue),
+      // to loop by the last track. A genuinely new collection (newQueue /
+      // unshuffledQueue) always replaces originalQueue with its true ordered list.
+      originalQueue: unshuffledQueue != null && unshuffledQueue.isNotEmpty
+          ? List<Song>.from(unshuffledQueue)
+          : (newQueue != null && newQueue.isNotEmpty
+              ? List<Song>.from(newQueue)
+              : ((currentState.isShuffle || advancedWithinQueue)
+                  ? currentState.originalQueue
+                  : List.from(activeQueue))),
+      isShuffle: shuffleOverride ?? currentState.isShuffle,
       currentIndex: 0,
       userQueue: userQueueSegment,
       contextQueue: contextQueueSegment,
@@ -1052,6 +1080,9 @@ extension PlayerPlaybackController on PlayerNotifier {
 
   Future<void> _loadAndPlay(Song song, {Duration? startFrom, bool playImmediately = true}) async {
     _playDebounceTimer?.cancel();
+    // Clear any stale transition flag left behind by an aborted playSong so
+    // stall recovery and error retries are never stranded.
+    _isProcessingTransition = false;
     final mySeq = ++_playSeq;
     try {
       if (!mounted) return;
@@ -1221,6 +1252,7 @@ extension PlayerPlaybackController on PlayerNotifier {
       NativeAudioEngine.clearUpcoming();
     } catch (_) {}
     _preloadedSongId = null;
+    _preloadGen++;
     if (mode != RepeatMode.one && currentState.isPlaying) {
       Future.microtask(() => _preloadNextTrack());
     }
@@ -1362,6 +1394,7 @@ extension PlayerPlaybackController on PlayerNotifier {
   // at the same second later. Finished items clear their bookmark.
 
   Future<void> _savePodcastPosition(Song episode, Duration position) async {
+    if (ListeningPolicy.privateSession) return;
     try {
       final prefs = await SharedPreferences.getInstance();
       final raw = prefs.getString(_podcastPositionsKey);

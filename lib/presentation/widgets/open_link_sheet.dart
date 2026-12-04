@@ -11,6 +11,7 @@ import 'package:auvy/providers/library_provider.dart';
 import 'package:auvy/providers/player_provider.dart';
 import 'package:auvy/providers/theme_provider.dart';
 import 'package:auvy/services/haptic_service.dart';
+import 'package:auvy/services/listening_policy.dart';
 import 'package:auvy/services/music_link_resolver.dart';
 import 'package:auvy/services/search_service.dart';
 import 'package:auvy/presentation/desktop/desktop_popup.dart';
@@ -53,13 +54,19 @@ class _OpenLinkSheetState extends ConsumerState<OpenLinkSheet> {
   }
 
   Future<void> _resolve() async {
+    if (ListeningPolicy.offlineMode) {
+      if (mounted) {
+        setState(() => _error = "You're in Offline Mode — turn it off to open external links.");
+      }
+      return;
+    }
     try {
       final r = await _resolver.resolve(widget.link);
       if (mounted) setState(() => _resolved = r);
     } on MusicLinkException catch (e) {
       if (mounted) setState(() => _error = e.message);
     } catch (e) {
-      print('ERROR: open link failed: $e');
+      print('ERROR: open link failed (${e.runtimeType})');
       if (mounted) setState(() => _error = "Couldn't open that link. Check your connection and try again.");
     }
   }

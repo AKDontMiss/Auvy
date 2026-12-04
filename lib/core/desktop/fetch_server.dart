@@ -66,6 +66,16 @@ class FetchServer {
     _binding = null;
   }
 
+  static bool _constantTimeEquals(String a, String b) {
+    final len = a.length;
+    var diff = len ^ b.length;
+    for (var i = 0; i < len; i++) {
+      final bc = i < b.length ? b.codeUnitAt(i) : 0;
+      diff |= a.codeUnitAt(i) ^ bc;
+    }
+    return diff == 0;
+  }
+
   Future<void> _serve(HttpRequest req) async {
     final res = req.response;
     var clientDisconnected = false;
@@ -81,7 +91,7 @@ class FetchServer {
       }
       // Without this run's secret, nothing is served, not even a "no".
       final segments = req.uri.pathSegments;
-      if (segments.length != 2 || segments.first != _secret) {
+      if (segments.length != 2 || !_constantTimeEquals(segments.first, _secret)) {
         res.statusCode = HttpStatus.notFound;
         await res.close();
         return;
@@ -101,13 +111,34 @@ class FetchServer {
         return;
       }
 
-      // "bytes=START-" or "bytes=START-END".
+      // "bytes=START-", "bytes=START-END", or suffix "bytes=-LEN".
       var start = 0, end = total - 1;
       final range = req.headers.value(HttpHeaders.rangeHeader);
-      final m = range == null ? null : RegExp(r'bytes=(\d*)-(\d*)').firstMatch(range);
+      final m = range == null ? null : RegExp(r'^bytes=(\d*)-(\d*)$').firstMatch(range.trim());
+      var validRange = false;
       if (m != null) {
-        if (m.group(1)!.isNotEmpty) start = int.parse(m.group(1)!);
-        if (m.group(2)!.isNotEmpty) end = math.min(int.parse(m.group(2)!), total - 1);
+        final sStr = m.group(1)!;
+        final eStr = m.group(2)!;
+        if (sStr.isEmpty && eStr.isNotEmpty) {
+          final suffix = int.tryParse(eStr);
+          if (suffix != null && suffix > 0) {
+            start = math.max(0, total - suffix);
+            end = total - 1;
+            validRange = true;
+          } else {
+            start = total; // force 416
+          }
+        } else if (sStr.isNotEmpty) {
+          final parsedStart = int.tryParse(sStr);
+          final parsedEnd = eStr.isEmpty ? total - 1 : int.tryParse(eStr);
+          if (parsedStart != null && parsedEnd != null && parsedStart >= 0) {
+            start = parsedStart;
+            end = math.min(parsedEnd, total - 1);
+            validRange = true;
+          } else {
+            start = total; // force 416
+          }
+        }
       }
       if (start >= total || start > end) {
         res.statusCode = HttpStatus.requestedRangeNotSatisfiable;
@@ -115,12 +146,12 @@ class FetchServer {
         await res.close();
         return;
       }
-      res.statusCode = m == null ? HttpStatus.ok : HttpStatus.partialContent;
+      res.statusCode = validRange ? HttpStatus.partialContent : HttpStatus.ok;
       res.headers
         ..set(HttpHeaders.acceptRangesHeader, 'bytes')
         ..set(HttpHeaders.contentTypeHeader, 'application/octet-stream')
         ..contentLength = end - start + 1;
-      if (m != null) res.headers.set(HttpHeaders.contentRangeHeader, 'bytes $start-$end/$total');
+      if (validRange) res.headers.set(HttpHeaders.contentRangeHeader, 'bytes $start-$end/$total');
       if (req.method == 'HEAD') {
         await res.close();
         return;

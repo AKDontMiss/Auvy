@@ -133,6 +133,11 @@ final class AuvyPlayer: NSObject {
     }
 
     private func observePlayer() {
+        // Keep the finished item in `currentItem` instead of popping it to nil at
+        // EOF, so Repeat One (`seek(0)` + `resume()`) and `itemDidEnd` always see
+        // the finished track cleanly.
+        player.actionAtItemEnd = .pause
+
         // ~2Hz, matching the Android feed the UI clock is built around.
         timeObserver = player.addPeriodicTimeObserver(
             forInterval: CMTime(seconds: 0.5, preferredTimescale: 600),
@@ -486,13 +491,18 @@ final class AuvyPlayer: NSObject {
         // enough to run inline.
         if let localPath = args["localPath"] as? String, !localPath.isEmpty {
             let fileURL = URL(fileURLWithPath: localPath)
+            // Hold any immediate seek() (cold restore, podcast resume, handoff)
+            // and honour any intervening pause() while box-header repair runs.
+            playWhenReady = autoPlay
+            awaitingItem = true
+            silencePreviousSong()
             // Offload box-header repair off Main Thread so local playback never janks UI.
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 _ = AuvyMP4Repair.repairIfFragmented(at: fileURL)
                 DispatchQueue.main.async {
                     guard let self = self, self.playGeneration == generation else { return }
                     self.send("onBuffering", ["buffering": false])
-                    self.start(AVPlayerItem(url: fileURL), autoPlay: autoPlay)
+                    self.start(AVPlayerItem(url: fileURL), autoPlay: self.playWhenReady)
                     self.send("onFetched", ["videoId": videoId])
                 }
             }
@@ -1015,10 +1025,21 @@ final class AuvyPlayer: NSObject {
     ///    can be pulled with `devicectl device copy from`.
     static func log(_ message: String) {
         console(message)
-        logQueue.async { appendToLogFile(message) }
         #if DEBUG
+        logQueue.async { appendToLogFile(message) }
         shared?.note(message)
+        #else
+        logQueue.async { purgeLegacyReleaseLogOnce() }
         #endif
+    }
+
+    private static var purgedLegacyLog = false
+    private static func purgeLegacyReleaseLogOnce() {
+        guard !purgedLegacyLog else { return }
+        purgedLegacyLog = true
+        if let url = logFileURL {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
     /// NSLog in DEBUG, stderr otherwise. NSLog writes to the persistent unified
@@ -1060,6 +1081,10 @@ final class AuvyPlayer: NSObject {
         let fm = FileManager.default
         guard fm.fileExists(atPath: url.path) else {
             try? data.write(to: url)
+            var values = URLResourceValues()
+            values.isExcludedFromBackup = true
+            var mutableUrl = url
+            try? mutableUrl.setResourceValues(values)
             return
         }
         // Bounded: start over rather than grow without limit on a long session.

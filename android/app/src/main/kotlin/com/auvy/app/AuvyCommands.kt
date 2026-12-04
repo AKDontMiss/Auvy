@@ -339,20 +339,26 @@ object AuvyCommands {
     private fun coverIcon(image: String): Icon? {
         if (image.isBlank()) return null
         return try {
-            val raw: Bitmap = (if (image.startsWith("http")) {
-                URL(image).openStream().use { BitmapFactory.decodeStream(it) }
+            val raw: Bitmap = (if (image.startsWith("http://", ignoreCase = true) ||
+                image.startsWith("https://", ignoreCase = true)) {
+                val bytes = SafeNativeNet.fetchBytesBounded(image, 5 * 1024 * 1024)
+                bytes?.let { SafeNativeNet.decodeSampledBitmap(it, 432) }
             } else {
-                BitmapFactory.decodeFile(image.removePrefix("file://"))
+                SafeNativeNet.decodeSampledFile(image.removePrefix("file://"), 432)
             }) ?: return null
             // An adaptive icon is 108 units with the middle 72 always visible; the
             // cover fills it, so nothing important is cropped by any mask shape.
             val size = 216
             val side = minOf(raw.width, raw.height)
             val square = Bitmap.createBitmap(raw, (raw.width - side) / 2, (raw.height - side) / 2, side, side)
+            val scaled = Bitmap.createScaledBitmap(square, size, size, true)
             val out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
-            Canvas(out).drawBitmap(Bitmap.createScaledBitmap(square, size, size, true), 0f, 0f, null)
+            Canvas(out).drawBitmap(scaled, 0f, 0f, null)
+            if (scaled !== square) scaled.recycle()
+            if (square !== raw) square.recycle()
+            raw.recycle()
             Icon.createWithAdaptiveBitmap(out)
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
             null
         }
     }

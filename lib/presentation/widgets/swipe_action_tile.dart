@@ -65,6 +65,11 @@ class SwipeActionTile extends ConsumerStatefulWidget {
   /// Artwork for the queue ghost flight (used by flyToMiniPlayer actions).
   final String? flyImageUrl;
 
+  /// Extra quick actions shown alongside [leftAction] / [rightAction] as hover
+  /// buttons on desktop (e.g. "Add to playlist" in Up Next where mobile only
+  /// has two swipe directions). Ignored on phones.
+  final List<SwipeAction> extraDesktopActions;
+
   const SwipeActionTile({
     super.key,
     required this.swipeId,
@@ -75,6 +80,7 @@ class SwipeActionTile extends ConsumerStatefulWidget {
     this.onLongPress,
     this.enableTapShrink = false,
     this.flyImageUrl,
+    this.extraDesktopActions = const [],
   });
 
   @override
@@ -228,21 +234,34 @@ class _SwipeActionTileState extends ConsumerState<SwipeActionTile>
           SwipeTone.other => (scheme.tertiaryContainer, scheme.onTertiaryContainer),
         };
     final computer = DesktopShell.computer(context);
+    final desktopActions = <SwipeAction>[
+      if (widget.leftAction != null) widget.leftAction!,
+      ...widget.extraDesktopActions,
+      if (widget.rightAction != null) widget.rightAction!,
+    ];
     return LayoutBuilder(builder: (context, box) {
       _width = box.maxWidth.isFinite ? box.maxWidth : 360;
       final row = GestureDetector(
-        onHorizontalDragStart: (_) => _flowStart(),
-        onHorizontalDragUpdate: _flowUpdate,
-        onHorizontalDragEnd: _flowEnd,
-        onHorizontalDragCancel: () {
-          _isDragging = false;
-          _flowBack(0);
-          _releaseIfOwner();
-        },
+        // Disable sideways mouse-drag swipe on desktop: hover buttons + right-click
+        // replace touch swipes universally so mouse dragging never fights selection
+        // or vertical reordering.
+        onHorizontalDragStart: computer ? null : (_) => _flowStart(),
+        onHorizontalDragUpdate: computer ? null : _flowUpdate,
+        onHorizontalDragEnd: computer ? null : _flowEnd,
+        onHorizontalDragCancel: computer
+            ? null
+            : () {
+                _isDragging = false;
+                _flowBack(0);
+                _releaseIfOwner();
+              },
         onTap: () {
           if (_isDragging) return;
           widget.onTap?.call();
         },
+        onSecondaryTapUp: (computer && widget.onLongPress != null)
+            ? (_) => widget.onLongPress!()
+            : null,
         child: HoldToOpen(
           onHold: widget.onLongPress,
           borderRadius: BorderRadius.circular(12),
@@ -254,55 +273,66 @@ class _SwipeActionTileState extends ConsumerState<SwipeActionTile>
             child: _SwipeHover(
               shown: computer && _hover,
               buttons: [
-                for (final a in [widget.leftAction, widget.rightAction])
-                  if (a != null) _hoverButton(a, colors(a)),
+                for (final a in desktopActions) _hoverButton(a, colors(a)),
               ],
               child: widget.child,
             ),
             builder: (context, x, child) {
               final action = x > 0 ? widget.leftAction : (x < 0 ? widget.rightAction : null);
+              // Consistent curved swipe pill everywhere (matching AlbumPage's
+              // rounded row feel even on pages without FlowRowSurface).
+              const pillRadius = BorderRadius.all(Radius.circular(14));
               // The same tree at rest and mid-swipe, so the row keeps its state.
-              return Stack(
-                children: [
-                  Positioned.fill(
-                    child: action == null
-                        ? const SizedBox.shrink()
-                        : Builder(builder: (_) {
-                            final (bg, fg) = colors(action);
-                            return ColoredBox(
-                              color: bg,
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(horizontal: 24),
-                                child: Align(
-                                  alignment: x > 0 ? Alignment.centerLeft : Alignment.centerRight,
-                                  child: Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      Icon(action.icon, color: fg, size: 24),
-                                      const SizedBox(width: 8),
-                                      Text(action.label,
-                                          style: TextStyle(color: fg, fontSize: 14, fontWeight: FontWeight.w500)),
-                                    ],
+              return ClipRRect(
+                borderRadius: x == 0 ? BorderRadius.zero : pillRadius,
+                child: Stack(
+                  children: [
+                    Positioned.fill(
+                      child: action == null
+                          ? const SizedBox.shrink()
+                          : Builder(builder: (_) {
+                              final (bg, fg) = colors(action);
+                              return DecoratedBox(
+                                decoration: BoxDecoration(
+                                  color: bg,
+                                  borderRadius: pillRadius,
+                                ),
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(horizontal: 24),
+                                  child: Align(
+                                    alignment: x > 0 ? Alignment.centerLeft : Alignment.centerRight,
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Icon(action.icon, color: fg, size: 24),
+                                        const SizedBox(width: 8),
+                                        Text(action.label,
+                                            style: TextStyle(color: fg, fontSize: 14, fontWeight: FontWeight.w500)),
+                                      ],
+                                    ),
                                   ),
                                 ),
-                              ),
-                            );
-                          }),
-                  ),
-                  Transform.translate(
-                    offset: Offset(x, 0),
-                    child: ColoredBox(
-                      color: x == 0 ? Colors.transparent : tones.page,
-                      child: child,
+                              );
+                            }),
                     ),
-                  ),
-                ],
+                    Transform.translate(
+                      offset: Offset(x, 0),
+                      child: DecoratedBox(
+                        decoration: BoxDecoration(
+                          color: x == 0 ? Colors.transparent : tones.page,
+                          borderRadius: x == 0 ? BorderRadius.zero : pillRadius,
+                        ),
+                        child: child,
+                      ),
+                    ),
+                  ],
+                ),
               );
             },
           ),
         ),
       );
-      if (!computer || (widget.leftAction == null && widget.rightAction == null)) return row;
+      if (!computer || desktopActions.isEmpty) return row;
       return MouseRegion(
         onEnter: (_) => setState(() => _hover = true),
         onExit: (_) => setState(() => _hover = false),
@@ -311,33 +341,93 @@ class _SwipeActionTileState extends ConsumerState<SwipeActionTile>
     });
   }
 
-  /// One swipe action as a round button, in the same tones as its swipe,
-  /// named on hover.
+  /// One swipe action as a compact desktop hover button, tinted quietly at rest
+  /// and lighting into its action tone on hover.
   Widget _hoverButton(SwipeAction a, (Color, Color) tone) {
     final (bg, fg) = tone;
+    return _DesktopHoverActionButton(
+      action: a,
+      hoverBg: bg,
+      hoverFg: fg,
+      onInvoke: (pos) {
+        HapticService.selection();
+        a.onTap(pos);
+        if (a.flyToMiniPlayer && mounted) {
+          QueueFlyOverlay.fly(
+            context,
+            from: pos,
+            imageUrl: widget.flyImageUrl,
+            accent: ref.read(themeProvider),
+          );
+        }
+      },
+    );
+  }
+
+}
+
+class _DesktopHoverActionButton extends StatefulWidget {
+  const _DesktopHoverActionButton({
+    required this.action,
+    required this.hoverBg,
+    required this.hoverFg,
+    required this.onInvoke,
+  });
+
+  final SwipeAction action;
+  final Color hoverBg;
+  final Color hoverFg;
+  final void Function(Offset globalPos) onInvoke;
+
+  @override
+  State<_DesktopHoverActionButton> createState() => _DesktopHoverActionButtonState();
+}
+
+class _DesktopHoverActionButtonState extends State<_DesktopHoverActionButton> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final isRemove = widget.action.tone == SwipeTone.remove;
+    final restFg = isRemove
+        ? Colors.redAccent.withValues(alpha: 0.85)
+        : Colors.white.withValues(alpha: 0.82);
     return Padding(
-      padding: const EdgeInsets.only(left: 6),
+      padding: const EdgeInsets.only(left: 5),
       child: Center(
         child: Tooltip(
-          message: a.label,
-          child: Material(
-            color: bg,
-            shape: const CircleBorder(),
-            clipBehavior: Clip.antiAlias,
+          message: widget.action.label,
+          waitDuration: const Duration(milliseconds: 350),
+          child: MouseRegion(
+            cursor: SystemMouseCursors.click,
+            onEnter: (_) => setState(() => _hovered = true),
+            onExit: (_) => setState(() => _hovered = false),
             child: GestureDetector(
               behavior: HitTestBehavior.opaque,
-              onTapUp: (d) {
-                HapticService.selection();
-                a.onTap(d.globalPosition);
-              },
-              child: SizedBox.square(dimension: 36, child: Icon(a.icon, size: 20, color: fg)),
+              onTapUp: (d) => widget.onInvoke(d.globalPosition),
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 120),
+                width: 30,
+                height: 30,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: _hovered
+                      ? widget.hoverBg
+                      : Colors.white.withValues(alpha: 0.08),
+                ),
+                alignment: Alignment.center,
+                child: Icon(
+                  widget.action.icon,
+                  size: 16,
+                  color: _hovered ? widget.hoverFg : restFg,
+                ),
+              ),
             ),
           ),
         ),
       ),
     );
   }
-
 }
 
 /// The hover buttons of the [SwipeActionTile] above, for its [SwipeHoverSlot].

@@ -12,6 +12,7 @@ import 'package:auvy/presentation/widgets/flow_sheet.dart';
 import 'package:auvy/presentation/widgets/flow_track_lanes.dart';
 import 'package:auvy/presentation/widgets/hub_kit.dart';
 import 'package:auvy/providers/conform_provider.dart';
+import 'package:auvy/providers/listen_together_provider.dart';
 import 'package:auvy/providers/player_provider.dart';
 import 'package:auvy/providers/theme_provider.dart';
 import 'package:auvy/providers/view_count_provider.dart';
@@ -31,16 +32,38 @@ class SectionPage extends ConsumerWidget with DesktopWidePage {
 
   /// Plays [queue] from [index]. A section is always opened from Home, so the
   /// player names Home as the kind of place and the section as its name.
-  void _play(WidgetRef ref, List<Song> queue, int index) {
+  void _play(
+    WidgetRef ref,
+    List<Song> queue,
+    int index, {
+    bool replaceContext = false,
+    List<Song>? unshuffledQueue,
+    bool? shuffleOverride,
+  }) {
     if (queue.isEmpty) return;
-    ref
-        .read(playerProvider.notifier)
-        .playSong(queue[index], newQueue: queue, index: index, source: 'Home', locationName: title);
+    ref.read(playerProvider.notifier).playSong(
+          queue[index],
+          newQueue: queue,
+          index: index,
+          unshuffledQueue: unshuffledQueue,
+          replaceContext: replaceContext,
+          shuffleOverride: shuffleOverride,
+          source: 'Home',
+          locationName: title,
+          contextId: title,
+          contextType: 'section',
+          contextTitle: title,
+        );
   }
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final tones = AccentTones.of(ref.watch(themeProvider));
+    final isThisSectionActive = ref.watch(playerProvider.select((s) =>
+        s.contextType == 'section' &&
+        (s.contextTitle == title || s.locationName == title)));
+    final isPlaying =
+        ref.watch(playerProvider.select((s) => s.isPlaying)) && isThisSectionActive;
 
     return HubListPage(
       title: title,
@@ -58,11 +81,32 @@ class SectionPage extends ConsumerWidget with DesktopWidePage {
                   children: [
                     Expanded(
                       child: FlowButton(
-                        label: 'Play',
-                        icon: Icons.play_arrow_rounded,
+                        label: isPlaying ? 'Pause' : 'Play',
+                        icon: isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
                         filled: true,
                         tones: tones,
-                        onTap: songs.isEmpty ? null : () => _play(ref, songs, 0),
+                        onTap: songs.isEmpty
+                            ? null
+                            : () {
+                                if (isThisSectionActive) {
+                                  HapticService.light();
+                                  if (!ref
+                                      .read(listenTogetherProvider.notifier)
+                                      .scheduleToggle()) {
+                                    ref.read(playerProvider.notifier).togglePlay();
+                                  }
+                                } else {
+                                  HapticService.medium();
+                                  _play(
+                                    ref,
+                                    songs,
+                                    0,
+                                    replaceContext: true,
+                                    unshuffledQueue: songs,
+                                    shuffleOverride: false,
+                                  );
+                                }
+                              },
                       ),
                     ),
                     const SizedBox(width: 8),
@@ -71,7 +115,26 @@ class SectionPage extends ConsumerWidget with DesktopWidePage {
                         label: 'Shuffle',
                         icon: Icons.shuffle_rounded,
                         tones: tones,
-                        onTap: songs.isEmpty ? null : () => _play(ref, songs.toList()..shuffle(), 0),
+                        onTap: songs.isEmpty
+                            ? null
+                            : () {
+                                HapticService.medium();
+                                final shuffled = songs.toList()..shuffle();
+                                final curId = ref.read(playerProvider).currentSong?.id;
+                                if (shuffled.length > 1 && shuffled.first.id == curId) {
+                                  final tmp = shuffled[0];
+                                  shuffled[0] = shuffled[1];
+                                  shuffled[1] = tmp;
+                                }
+                                _play(
+                                  ref,
+                                  shuffled,
+                                  0,
+                                  replaceContext: true,
+                                  unshuffledQueue: songs,
+                                  shuffleOverride: true,
+                                );
+                              },
                       ),
                     ),
                   ],

@@ -976,12 +976,28 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
     return (batch: batch, failed: failed);
   }
   Future<void> downloadFullPlaylist(LibraryItem playlistItem, List<Song> tracks,
-      {int attempt = 0}) async {
-    // 1. Save to Library (ensures it shows up as a distinct playlist)
-    savePlaylistFromSearch(
+      {int attempt = 0, bool fromExternal = false}) async {
+    // 1. Save to Library (ensures it shows up as a distinct playlist).
+    // When downloading an external playlist from Search/Browse, also record it
+    // in likedPlaylists so Library -> Playlists classifies it under "Saved"
+    // rather than "Created" by the user.
+    final created = savePlaylistFromSearch(
       Song(id: '', title: playlistItem.title, artist: '', image: playlistItem.image),
-      tracks
+      tracks,
     );
+    if (fromExternal && created &&
+        !state.likedPlaylists.any((p) => p.title == playlistItem.title)) {
+      final savedItem = state.allItems.firstWhere(
+        (i) => i.title == playlistItem.title && i.category == LibraryCategory.playlist,
+        orElse: () => playlistItem,
+      );
+      final newLiked = [savedItem, ...state.likedPlaylists];
+      SetLog.instance.record(SetLog.playlists, playlistItem.title, member: true);
+      state = state.copyWith(likedPlaylists: newLiked);
+      _updateSystemFolder("Liked Playlists", "${newLiked.length} Playlists", null);
+      _applyFilterAndSort();
+      _saveToDisk();
+    }
     
     // 2. Resolve Stream URLs (Identify which songs fail lookup immediately)
     final cache = AudioCacheManager();
@@ -1491,7 +1507,15 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
         int throttleWaits = 0;
         while (next != null && guard < 50) {
           guard++;
-          final tr = await HttpPool().getClient().get(Uri.parse(next), headers: auth)
+          final nextUri = Uri.tryParse(next);
+          if (nextUri == null ||
+              nextUri.scheme != 'https' ||
+              nextUri.host.toLowerCase() != 'api.spotify.com' ||
+              nextUri.userInfo.isNotEmpty) {
+            print('WARN: Spotify API: refused untrusted pagination URL');
+            break;
+          }
+          final tr = await HttpPool().getClient().get(nextUri, headers: auth)
               .timeout(const Duration(seconds: 12));
 
           // Throttled isn't failed (see [_kSpotifyMaxThrottleWaits]). Spotify's Retry-After
@@ -3135,8 +3159,21 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
 
     if (exists) {
       newList = state.likedAlbums.where((a) => a.title != album.title).toList();
-      newAllItems.removeWhere((i) => i.title == album.title);
-      newPlaylistSongs.remove(album.title);
+      final cache = AudioCacheManager();
+      final albumTracks = state.playlistSongs[album.title] ?? const <Song>[];
+      final hasDownloadedTracks = !isPodcast &&
+          albumTracks.any((t) => cache.isExplicitlyDownloaded(t.id));
+      if (!hasDownloadedTracks) {
+        final targetCat =
+            isPodcast ? LibraryCategory.playlist : LibraryCategory.album;
+        newAllItems.removeWhere((i) =>
+            !i.isSystemFolder &&
+            i.title == album.title &&
+            i.category == targetCat);
+        if (!newAllItems.any((i) => i.title == album.title)) {
+          newPlaylistSongs.remove(album.title);
+        }
+      }
     } else {
       // Persist the ARTIST with the liked album — the library needs it to
       // resolve the album's tracks later (an artist-less album resolved with

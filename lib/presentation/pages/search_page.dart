@@ -35,6 +35,7 @@ import 'package:auvy/presentation/widgets/content_menus.dart';
 import 'package:auvy/providers/conform_provider.dart';
 import 'package:auvy/providers/density_provider.dart';
 import 'package:auvy/services/haptic_service.dart'; // Phase 7
+import 'package:auvy/services/search_ranker.dart';
 import 'package:auvy/presentation/desktop/desktop_tokens.dart';
 
 class SearchPage extends ConsumerStatefulWidget with DesktopWidePage {
@@ -151,18 +152,16 @@ class _SearchPageState extends ConsumerState<SearchPage> {
     return true;
   }
 
-  // Cached ranking and interleave for the All filter, keyed on the identities it
-  // reads: the result lists and the affinity map. Typing changes none of them, so
-  // keystrokes don't re-sort results. SearchState replaces its lists on every new
-  // result set, so identity changing is exactly the signal to recompute.
+  // Cached ranking for the current search results, keyed on the query and list
+  // identities it reads. Typing in the field doesn't change state.query or the
+  // result lists, so keystrokes never re-rank stale results.
+  String? _rankedQuery;
   Object? _splitFromSongs;
   Object? _splitFromArtists;
   Object? _splitFromAlbums;
   Object? _splitFromPlaylists;
   Object? _splitFromAffinities;
-  List<Song>? _splitSongs;
-  List<Map<String, dynamic>>? _splitTop;
-  List<Map<String, dynamic>>? _splitOther;
+  RankedSearchResults? _ranked;
 
   void _handleRecentSearchTap(String query) {
     _completionsOpen = false;
@@ -278,143 +277,78 @@ class _SearchPageState extends ConsumerState<SearchPage> {
     ];
   }
 
-  // --- ALL FILTER: Sectioned & Ranked UI ---
-  if (_selectedFilter == 'All') {
+  RankedSearchResults _rankState(SearchState state) {
     final trackAffinities = ref.watch(
-        intelligenceProvider.select((s) => s.trackAffinities)); // Inject listening history
-    final bool splitIsFresh = _splitTop != null &&
+        intelligenceProvider.select((s) => s.trackAffinities));
+    final effectiveQuery =
+        state.query.isNotEmpty ? state.query : _searchController.text.trim();
+    final bool cacheFresh = _ranked != null &&
+        _rankedQuery == effectiveQuery &&
         identical(_splitFromSongs, state.songs) &&
         identical(_splitFromArtists, state.artists) &&
         identical(_splitFromAlbums, state.albums) &&
         identical(_splitFromPlaylists, state.playlists) &&
         identical(_splitFromAffinities, trackAffinities);
-    final songs =
-        splitIsFresh ? _splitSongs! : List<Song>.from(state.songs);
-    // Declared out here so the slivers below read the same names in both cases:
-    // the cached lists when nothing changed, freshly built ones when it did.
-    final List<Map<String, dynamic>> topResults =
-        splitIsFresh ? _splitTop! : <Map<String, dynamic>>[];
-    final List<Map<String, dynamic>> otherResults =
-        splitIsFresh ? _splitOther! : <Map<String, dynamic>>[];
-    
-    // Hits/Affinity Ranking: Sort songs by your personal listening frequency
-    if (!splitIsFresh) {
-      songs.sort((a, b) {
-        final affinityA = trackAffinities[a.id] ?? 0.0;
-        final affinityB = trackAffinities[b.id] ?? 0.0;
-        // Only affinity-boost songs where user has meaningful history (>0.3 affinity)
-        // Otherwise preserve original search order via stable index comparison
-        final aHasHistory = affinityA > 0.3;
-        final bHasHistory = affinityB > 0.3;
-        if (aHasHistory && !bHasHistory) return -1;
-        if (bHasHistory && !aHasHistory) return 1;
-        if (aHasHistory && bHasHistory) return affinityB.compareTo(affinityA);
-        return 0; // Both unknown — keep original search-service order
-      });
+    if (cacheFresh) return _ranked!;
 
-      // Split Logic: Categorize into Top Results and Other
+    final ranked = SearchRanker.rank(
+      query: effectiveQuery,
+      songs: state.songs,
+      artists: state.artists,
+      albums: state.albums,
+      playlists: state.playlists,
+      trackAffinities: trackAffinities,
+    );
+    _rankedQuery = effectiveQuery;
+    _splitFromSongs = state.songs;
+    _splitFromArtists = state.artists;
+    _splitFromAlbums = state.albums;
+    _splitFromPlaylists = state.playlists;
+    _splitFromAffinities = trackAffinities;
+    _ranked = ranked;
+    print('search results ranked: ${ranked.songs.length} song(s), '
+        '${ranked.artists.length} artist(s), ${ranked.albums.length} album(s) — '
+        'top: ${ranked.topResult?.type ?? 'none'} "${ranked.topResult?.data.title ?? ''}"');
+    return ranked;
+  }
 
-    
-      int sIdx = 0, artIdx = 0, albIdx = 0, plIdx = 0;
-      const maxHits = 200; // Increased depth for comprehensive results
-    
-      // Fill "Top Results" section (First 5 highly relevant/high-stream matches)
-      while (topResults.length < 5) {
-        if (sIdx < songs.length) {
-          topResults.add({'type': 'song', 'data': songs[sIdx++]});
-        }
-        if (artIdx < state.artists.length && topResults.length < 5) {
-          topResults.add({'type': 'artist', 'data': state.artists[artIdx++]});
-        }
-        if (albIdx < state.albums.length && topResults.length < 5) {
-          topResults.add({'type': 'album', 'data': state.albums[albIdx++]});
-        }
-        if (sIdx >= songs.length && artIdx >= state.artists.length && albIdx >= state.albums.length) break;
-      }
-
-      // Fill "Other" section (The remaining 195+ items)
-      while (otherResults.length < maxHits) {
-        if (sIdx < songs.length) {
-          otherResults.add({'type': 'song', 'data': songs[sIdx++]});
-        }
-        if (artIdx < state.artists.length) {
-          otherResults.add({'type': 'artist', 'data': state.artists[artIdx++]});
-        }
-        if (albIdx < state.albums.length) {
-          otherResults.add({'type': 'album', 'data': state.albums[albIdx++]});
-        }
-        if (plIdx < state.playlists.length) {
-          otherResults.add({'type': 'playlist', 'data': state.playlists[plIdx++]});
-        }
-        if (sIdx >= songs.length && artIdx >= state.artists.length && albIdx >= state.albums.length && plIdx >= state.playlists.length) break;
-      }
-      _splitFromSongs = state.songs;
-      _splitFromArtists = state.artists;
-      _splitFromAlbums = state.albums;
-      _splitFromPlaylists = state.playlists;
-      _splitFromAffinities = trackAffinities;
-      _splitSongs = songs;
-      _splitTop = topResults;
-      _splitOther = otherResults;
-      print('search results ranked: ${songs.length} song(s) sorted, '
-          '${topResults.length} top + ${otherResults.length} other — '
-          'cached until the results or the taste profile change');
-    }
-
-    {
-      return _flowAllResults(state, themeColor, songs, topResults);
-    }
-
+  // --- ALL FILTER: Sectioned & Ranked UI ---
+  final ranked = _rankState(state);
+  if (_selectedFilter == 'All') {
+    return _flowAllResults(ranked, themeColor);
   }
 
   // --- SPECIFIC FILTERS: Tracks ---
   if (_selectedFilter == 'Tracks') {
     return [
-      _rowsSliver(context, state.results.length, (index) => _buildTrackTile(state.results[index], state.results, index, themeColor)),
+      _rowsSliver(context, ranked.songs.length,
+          (index) => _buildTrackTile(ranked.songs[index], ranked.songs, index, themeColor)),
     ];
   }
 
   // --- SPECIFIC FILTERS: Artists ---
   if (_selectedFilter == 'Artists') {
     return [
-      _rowsSliver(context, state.artists.length, (index) => Padding(
+      _rowsSliver(context, ranked.artists.length, (index) => Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-            child: _buildArtistListItem(state.artists[index]),
+            child: _buildArtistListItem(ranked.artists[index]),
           )),
-    ];
-  }
-  if (_selectedFilter == 'Artists') {
-    return [
-      SliverPadding(
-        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 16),
-        sliver: SliverGrid(
-          // As many columns as fit in the computer layout; three on a phone.
-          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-            crossAxisCount: 3, 
-            childAspectRatio: 0.8, 
-            crossAxisSpacing: 16, 
-            mainAxisSpacing: 16,
-          ),
-          delegate: SliverChildBuilderDelegate(
-            (context, index) => _buildArtistCircle(state.artists[index]),
-            childCount: state.artists.length,
-          ),
-        ),
-      ),
     ];
   }
 
   // --- SPECIFIC FILTERS: Albums ---
   if (_selectedFilter == 'Albums') {
     return [
-      _rowsSliver(context, state.albums.length, (index) => _buildSwipeableAlbumTile(state.albums[index], themeColor)),
+      _rowsSliver(context, ranked.albums.length,
+          (index) => _buildSwipeableAlbumTile(ranked.albums[index], themeColor)),
     ];
   }
 
   // --- SPECIFIC FILTERS: Playlists ---
   if (_selectedFilter == 'Playlists') {
     return [
-      _rowsSliver(context, state.playlists.length, (index) => _buildPlaylistListTile(state.playlists[index])),
+      _rowsSliver(context, ranked.playlists.length,
+          (index) => _buildPlaylistListTile(ranked.playlists[index])),
     ];
   }
   return [];
@@ -449,24 +383,25 @@ class _SearchPageState extends ConsumerState<SearchPage> {
   /// A phone's All view, after Flow's music search: the top result as a card
   /// of its own, then a section per kind (Songs, Artists, Albums, Playlists),
   /// each a few rows; a section's title opens that kind alone.
-  List<Widget> _flowAllResults(SearchState state, Color themeColor, List<Song> songs,
-      List<Map<String, dynamic>> topResults) {
-    // An artist whose name is what was typed is the answer ("Coldplay" means
-    // the band, not the first song with Coldplay in it); otherwise the
-    // ranked list's first.
-    String norm(String t) => t.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), '');
-    final typed = norm(_searchController.text);
-    final namedArtist = typed.isEmpty
-        ? null
-        : state.artists.where((a) => norm(a.title) == typed).firstOrNull;
-    final top = namedArtist != null
-        ? <String, dynamic>{'type': 'artist', 'data': namedArtist}
-        : (topResults.isEmpty ? null : topResults.first);
-    final topId = (top?['data'] as Song?)?.id;
-    final topSongs = songs.where((s) => s.id != topId).take(5).toList();
-    final artists = state.artists.where((a) => a.id != topId).take(3).toList();
-    final albums = state.albums.where((a) => a.id != topId).take(3).toList();
-    final playlists = state.playlists.take(3).toList();
+  List<Widget> _flowAllResults(RankedSearchResults ranked, Color themeColor) {
+    final top = ranked.topResult;
+    final topId = top?.data.id;
+    final topSongs = ranked.songs
+        .where((s) => !(top?.type == 'song' && s.id == topId))
+        .take(5)
+        .toList();
+    final artists = ranked.artists
+        .where((a) => !(top?.type == 'artist' && a.id == topId))
+        .take(3)
+        .toList();
+    final albums = ranked.albums
+        .where((a) => !(top?.type == 'album' && a.id == topId))
+        .take(3)
+        .toList();
+    final playlists = ranked.playlists
+        .where((p) => !(top?.type == 'playlist' && p.id == topId))
+        .take(3)
+        .toList();
     Widget header(String title, String filter) => SliverToBoxAdapter(
           child: HubTitle(title, onSeeAll: () {
             FocusScope.of(context).unfocus();
@@ -476,11 +411,11 @@ class _SearchPageState extends ConsumerState<SearchPage> {
     return [
       if (top != null) ...[
         const SliverToBoxAdapter(child: HubTitle('Top result')),
-        SliverToBoxAdapter(child: _topResultCard(top['type'] as String, top['data'] as Song, themeColor)),
+        SliverToBoxAdapter(child: _topResultCard(top.type, top.data, themeColor)),
       ],
       if (topSongs.isNotEmpty) ...[
         header('Songs', 'Tracks'),
-        _rowsSliver(context, topSongs.length, (i) => _buildTrackTile(topSongs[i], songs, i, themeColor)),
+        _rowsSliver(context, topSongs.length, (i) => _buildTrackTile(topSongs[i], topSongs, i, themeColor)),
       ],
       if (artists.isNotEmpty) ...[
         header('Artists', 'Artists'),
@@ -1205,71 +1140,11 @@ return TweenAnimationBuilder<double>(
   }
   
 
-  // A round artist result that scales slightly when pressed.
-  Widget _buildArtistCircle(Song artist) {
-    return _PressableScale(
-      onTap: () {
-        HapticService.selection();
-        _safeNavigate(() {
-        AppNavigation.push(context, ArtistPage(artist: artist),
-            name: AppNavigation.artistTag(artist));
-        },
-      );
-      },
-      child: Container(
-        width: 100,
-        margin: const EdgeInsets.only(right: 12),
-        child: Column(
-          children: [
-            ClipOval(
-              child: AuvyImage(path: artist.image, width: 80, height: 80, fit: BoxFit.cover),
-            ),
-            const SizedBox(height: 8),
-            Text(
-              artist.title,
-              style: const TextStyle(color: Colors.white, fontSize: AuvyTokens.fontXs, fontWeight: FontWeight.w500),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              textAlign: TextAlign.center,
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
   /// Delegates to the shared sheet. See [showAddToPlaylistSheet]. Was one of five
   /// hand-rolled copies; this one carried its own create-playlist dialog too.
   void _handleAddToPlaylist(BuildContext context, WidgetRef ref, Song song, Offset tapPos) {
     showAddToPlaylistSheet(context, ref, song, ref.read(themeProvider),
         toastOrigin: tapPos);
-  }
-}
-
-// Scales its child down slightly while pressed.
-class _PressableScale extends StatefulWidget {
-  final Widget child;
-  final VoidCallback onTap;
-  const _PressableScale({required this.child, required this.onTap});
-  @override
-  State<_PressableScale> createState() => _PressableScaleState();
-}
-
-class _PressableScaleState extends State<_PressableScale> {
-  double _scale = 1.0;
-  @override
-  Widget build(BuildContext context) {
-    return AnimatedScale(
-      scale: _scale,
-      duration: const Duration(milliseconds: 100),
-      child: GestureDetector(
-        onTapDown: (_) => setState(() => _scale = 0.95),
-        onTapUp: (_) => setState(() => _scale = 1.0),
-        onTapCancel: () => setState(() => _scale = 1.0),
-        onTap: widget.onTap,
-        child: widget.child,
-      ),
-    );
   }
 }
 
@@ -1410,67 +1285,72 @@ class _SwipeableAlbumSearchTile extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final themeColor = ref.watch(themeProvider);
 
-    return SwipeActionTile(
-      swipeId: album.id,
-      onTap: onTap,
-      enableTapShrink: true,
-      flyImageUrl: album.image,
-      // Queue is the LEFT pill on every page. See _SwipeableAlbumTrackTile.
-      leftAction: SwipeAction(
-        icon: Icons.queue_music_rounded,
-        label: "Queue",
-        color: const Color(0xFFFFD740),
-        flyToMiniPlayer: true,
-        onTap: (pos) => onQueue(pos),
-      ),
-      rightAction: SwipeAction(
-        icon: Icons.favorite,
-        label: "Like",
-        color: themeColor,
-        onTap: (pos) => onFavorite(pos),
-      ),
-      child: Container(
-        color: Colors.transparent,
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-        child: Row(
-          children: [
-            ClipRRect(
-              borderRadius: BorderRadius.circular(ListeningPolicy.roundArtwork(8)),
-              child: AuvyImage(
-                path: album.image,
-                width: 56,
-                height: 56,
-                fit: BoxFit.cover,
-              ),
-            ),
-            const SizedBox(width: 16),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    album.title,
-                    style: const TextStyle(
-                      color: Colors.white,
-                      fontWeight: FontWeight.w500,
-                    ),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 2, 12, 2),
+      child: FlowRowSurface(
+        child: SwipeActionTile(
+          swipeId: album.id,
+          onTap: onTap,
+          enableTapShrink: true,
+          flyImageUrl: album.image,
+          // Queue is the LEFT pill on every page. See _SwipeableAlbumTrackTile.
+          leftAction: SwipeAction(
+            icon: Icons.queue_music_rounded,
+            label: "Queue",
+            color: const Color(0xFFFFD740),
+            flyToMiniPlayer: true,
+            onTap: (pos) => onQueue(pos),
+          ),
+          rightAction: SwipeAction(
+            icon: Icons.favorite,
+            label: "Like",
+            color: themeColor,
+            onTap: (pos) => onFavorite(pos),
+          ),
+          child: Container(
+            color: Colors.transparent,
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+            child: Row(
+              children: [
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(ListeningPolicy.roundArtwork(8)),
+                  child: AuvyImage(
+                    path: album.image,
+                    width: 56,
+                    height: 56,
+                    fit: BoxFit.cover,
                   ),
-                  Text(
-                    "Album • ${album.artist}",
-                    style: const TextStyle(
-                      color: Colors.white54,
-                      fontSize: AuvyTokens.fontSm,
-                    ),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
+                ),
+                const SizedBox(width: 14),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        album.title,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontWeight: FontWeight.w500,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      Text(
+                        "Album • ${album.artist}",
+                        style: const TextStyle(
+                          color: Colors.white54,
+                          fontSize: AuvyTokens.fontSm,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ],
                   ),
-                ],
-              ),
+                ),
+                const SwipeHoverSlot(),
+              ],
             ),
-            const SwipeHoverSlot(),
-          ],
+          ),
         ),
       ),
     );

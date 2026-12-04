@@ -205,6 +205,9 @@ class _MainLayoutState extends ConsumerState<MainLayout>
   @override
   void initState() {
     super.initState();
+    // Track tap/click coordinates globally across phones and computers so
+    // anchored popovers expand smoothly out of the icon that opened them.
+    DesktopPointer.listen();
     WidgetsBinding.instance.addObserver(this);
     CoachTour.armedSignal.addListener(_maybeStartTour);
     accessRevokedProvider.addListener(_onRevokedSignal);
@@ -1194,16 +1197,17 @@ class _MainLayoutState extends ConsumerState<MainLayout>
                 ),
               ),
 
-              // 2. Download progress banner
+              // 2. Download progress banner — floats cleanly below the status bar
+              // (top of the app) instead of stacking above the mini-player.
               Consumer(
                 builder: (context, ref, child) {
                   final downloadState = ref.watch(downloadProvider);
-                  final bottomPadding = totalBottomHeight + (hasSong ? 85 : 15);
+                  final topOffset = MediaQuery.of(context).padding.top + 10.0;
                   
                   return AnimatedPositioned(
-                    duration: const Duration(milliseconds: 500),
+                    duration: const Duration(milliseconds: 420),
                     curve: Curves.easeOutExpo,
-                    bottom: downloadState.isDownloading ? bottomPadding : -100,
+                    top: downloadState.isDownloading ? topOffset : -100,
                     left: 16,
                     right: 16,
                     child: ClipRRect(

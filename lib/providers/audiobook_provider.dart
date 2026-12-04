@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:auvy/data/audiobook_model.dart';
 import 'package:auvy/data/dummy_data.dart';
 import 'package:auvy/logic/media_kind.dart';
+import 'package:auvy/providers/connectivity_provider.dart';
 import 'package:auvy/providers/player_provider.dart';
 import 'package:auvy/services/audiobook_service.dart';
 
@@ -54,15 +55,20 @@ class AudiobookListState {
 /// A list that pages in as it is scrolled: 30 books at a time, the next page
 /// when the end comes near, until the catalogue has no more.
 class AudiobookListNotifier extends StateNotifier<AudiobookListState> {
-  AudiobookListNotifier(this.query) : super(const AudiobookListState()) {
+  AudiobookListNotifier(this._ref, this.query) : super(const AudiobookListState()) {
     loadMore();
   }
 
+  final Ref _ref;
   final AudiobookQuery query;
   int _page = 0;
 
   Future<void> loadMore() async {
     if (state.loading || state.done) return;
+    if (_ref.read(connectivityProvider).isOffline) {
+      state = state.copyWith(loading: false, failed: state.books.isEmpty);
+      return;
+    }
     state = state.copyWith(loading: true, failed: false);
     final next = _page + 1;
     try {
@@ -109,6 +115,9 @@ class AudiobookListNotifier extends StateNotifier<AudiobookListState> {
 
   /// Starts over (pull to refresh, retry after a failure).
   Future<void> reload() async {
+    _retry?.cancel();
+    _retry = null;
+    _retries = 0;
     _page = 0;
     state = const AudiobookListState();
     await loadMore();
@@ -117,14 +126,15 @@ class AudiobookListNotifier extends StateNotifier<AudiobookListState> {
 
 final audiobookListProvider = StateNotifierProvider.autoDispose
     .family<AudiobookListNotifier, AudiobookListState, AudiobookQuery>(
-        (ref, query) => AudiobookListNotifier(query));
+        (ref, query) => AudiobookListNotifier(ref, query));
 
 /// One book with its description and chapters, fetched when its page opens.
 /// Keyed by id; [audiobookListedProvider] lends the listing's details (rating)
 /// while it loads.
 final audiobookDetailsProvider =
-    FutureProvider.autoDispose.family<Audiobook?, String>((ref, id) {
+    FutureProvider.autoDispose.family<Audiobook?, String>((ref, id) async {
   final listed = ref.read(audiobookListedProvider)[id];
+  if (ref.watch(connectivityProvider.select((c) => c.isOffline))) return listed;
   return AudiobookService.details(id, listed: listed);
 });
 
@@ -196,12 +206,13 @@ class AudiobookLibraryNotifier extends StateNotifier<AudiobookLibraryState> {
         unawaited(_ready.then((_) => _noteChapter(next)));
       }
     });
-    SpokenWordHooks.chapterFinished =
-        (song) => unawaited(_ready.then((_) => _chapterFinished(song)));
+    _chapterFinishedHook = (song) => unawaited(_ready.then((_) => _chapterFinished(song)));
+    SpokenWordHooks.chapterFinished = _chapterFinishedHook;
   }
 
   final Ref _ref;
   late final Future<void> _ready;
+  late final void Function(Song) _chapterFinishedHook;
   static const kPrefsKey = 'auvy_audiobooks_v1';
 
   /// Books kept in "Continue listening" at most; the oldest drop off.
@@ -209,7 +220,9 @@ class AudiobookLibraryNotifier extends StateNotifier<AudiobookLibraryState> {
 
   @override
   void dispose() {
-    SpokenWordHooks.chapterFinished = null;
+    if (identical(SpokenWordHooks.chapterFinished, _chapterFinishedHook)) {
+      SpokenWordHooks.chapterFinished = null;
+    }
     super.dispose();
   }
 
@@ -298,6 +311,7 @@ class AudiobookLibraryNotifier extends StateNotifier<AudiobookLibraryState> {
     final id = audiobookIdOf(song);
     final p = state.progress[id];
     if (id.isEmpty || p == null || !mounted) return;
+    if (_ref.read(connectivityProvider).isOffline) return;
     final book = await AudiobookService.details(id);
     final chapters = book?.chapters ?? const [];
     if (chapters.isEmpty || chapters.last.streamUrl != song.id || !mounted) return;

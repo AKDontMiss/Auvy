@@ -2,6 +2,7 @@
 
 import 'dart:async';
 import 'package:auvy/core/utils/html_entities.dart';
+import 'package:auvy/core/utils/safe_network.dart';
 import 'dart:convert';
 import 'package:auvy/services/event_log.dart';
 import 'package:auvy/logic/track_identity.dart'
@@ -162,8 +163,14 @@ class KuGouProvider implements LyricsProvider {
           final contentBody = await _LyricsEdge.get(
             source: 'kugou-download',
             params: {'id': '$id', 'accesskey': '$accessKey'},
-            direct: Uri.parse('https://lyrics.kugou.com/download?ver=1&client=pc'
-                '&id=$id&accesskey=$accessKey&fmt=lrc&charset=utf8'),
+            direct: Uri.https('lyrics.kugou.com', '/download', {
+              'ver': '1',
+              'client': 'pc',
+              'id': '$id',
+              'accesskey': '$accessKey',
+              'fmt': 'lrc',
+              'charset': 'utf8',
+            }),
             directTimeout: const Duration(seconds: 5),
           );
           if (contentBody != null) {
@@ -264,7 +271,12 @@ class NetEaseProvider implements LyricsProvider {
       final lyricBody = await _LyricsEdge.get(
         source: 'netease-lyric',
         params: {'id': '$id'},
-        direct: Uri.parse("https://music.163.com/api/song/lyric?id=$id&lv=1&kv=1&tv=-1"),
+        direct: Uri.https('music.163.com', '/api/song/lyric', {
+          'id': '$id',
+          'lv': '1',
+          'kv': '1',
+          'tv': '-1',
+        }),
         directHeaders: _headers,
         directTimeout: const Duration(seconds: 5),
       );
@@ -860,20 +872,25 @@ class LyricsService {
             if (_similarEnough(showName, artist, threshold: 0.7) ||
                 _similarEnough(showArtist, artist, threshold: 0.7)) {
 
-              final feedUrl = result['feedUrl'];
-              if (feedUrl != null) {
+              final feedUrl = result['feedUrl']?.toString();
+              if (feedUrl != null && isPublicHttpUrl(feedUrl)) {
                 // Hand the resolved feed URL to the Worker to fetch just this episode's notes.
                 // Everything below is the fallback, which downloads the whole feed.
                 final viaWorker = await _podcastNotesViaWorker(
-                    track, artist, feedUrl.toString());
+                    track, artist, feedUrl);
                 if (viaWorker != null) return viaWorker;
 
                 final cacheBuster = DateTime.now().millisecondsSinceEpoch;
                 final separator = feedUrl.contains('?') ? '&' : '?';
-                final rssResp = await HttpPool().getClient().get(Uri.parse('$feedUrl${separator}_t=$cacheBuster')).timeout(const Duration(seconds: 10));
+                final rssBytes = await readHttpBytesBounded(
+                  HttpPool().getClient(),
+                  Uri.parse('$feedUrl${separator}_t=$cacheBuster'),
+                  maxBytes: 8 * 1024 * 1024,
+                  timeout: const Duration(seconds: 10),
+                );
 
-                if (rssResp.statusCode == 200) {
-                  final xmlString = rssResp.body;
+                if (rssBytes != null) {
+                  final xmlString = utf8.decode(rssBytes, allowMalformed: true);
 
                   final itemRegex = RegExp(r'''<item(?:\s[^>]*)?>([\s\S]*?)<\/item>''', caseSensitive: false);
                   final titleRegex = RegExp(r'''<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>''', caseSensitive: false);

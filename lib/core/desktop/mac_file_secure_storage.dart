@@ -78,12 +78,29 @@ class MacFileSecureStorage extends FlutterSecureStoragePlatform {
     if (!await dir.exists()) await dir.create(recursive: true);
     await _chmod('700', dir.path);
     final tmp = File('${_file.path}.tmp');
-    // Created empty and made owner-only BEFORE the secrets go in, so they are
-    // never in a file anyone else could read, even for a moment.
-    await tmp.writeAsString('', flush: true);
-    await _chmod('600', tmp.path);
-    await tmp.writeAsString(jsonEncode(map), flush: true);
-    await tmp.rename(_file.path);
+    // Unlink any pre-existing temp entry (including a symlink) before creating
+    // a fresh owner-only file, and remove it on error so partial secrets never
+    // remain on disk.
+    try {
+      if (await FileSystemEntity.type(tmp.path, followLinks: false) !=
+          FileSystemEntityType.notFound) {
+        await tmp.delete();
+      }
+      // Created empty and made owner-only BEFORE the secrets go in, so they are
+      // never in a file anyone else could read, even for a moment.
+      await tmp.writeAsString('', flush: true);
+      await _chmod('600', tmp.path);
+      await tmp.writeAsString(jsonEncode(map), flush: true);
+      await tmp.rename(_file.path);
+    } catch (_) {
+      try {
+        if (await FileSystemEntity.type(tmp.path, followLinks: false) !=
+            FileSystemEntityType.notFound) {
+          await tmp.delete();
+        }
+      } catch (_) {}
+      rethrow;
+    }
     _cache = map;
   }
 

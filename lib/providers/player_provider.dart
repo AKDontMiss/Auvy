@@ -14,6 +14,8 @@ import 'package:auvy/services/artist_metadata_service.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:auvy/core/native_audio_engine.dart';
+import 'package:auvy/core/utils/local_path.dart';
+import 'package:auvy/core/utils/safe_network.dart';
 import 'package:auvy/logic/track_waveform.dart';
 import 'package:audio_session/audio_session.dart';
 import 'package:audio_service/audio_service.dart';
@@ -486,6 +488,10 @@ class PlayerNotifier extends StateNotifier<PlayerState> {
   // listener fires it the moment the network returns instead of letting it
   // wait out its backoff timer.
   void Function()? _pendingNetworkRetry;
+  // True only when `_pendingNetworkRetry` / `_recoveryTimer` was armed by
+  // `onBuffering`'s stall timer, so `onBuffering(false)` (e.g. from pausing
+  // during a heal/error hold) never wipes out an active outage hold.
+  bool _pendingRetryIsStall = false;
   // Timestamp of the previous playSong request — drives the ADAPTIVE transition
   // debounce (a lone tap / natural track end starts instantly; only a rapid
   // skip-storm coalesces behind a short delay).

@@ -36,6 +36,11 @@ static bool AnotherInstanceIsRunning() {
 
 int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
                       _In_ wchar_t *command_line, _In_ int show_command) {
+  // Harden DLL search order against CWD DLL hijacking (e.g. launching from Downloads).
+  if (!::SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR |
+                                  LOAD_LIBRARY_SEARCH_SYSTEM32)) {
+    ::SetDllDirectoryW(L"");
+  }
   if (AnotherInstanceIsRunning()) return EXIT_SUCCESS;
   InstallCrashReport();
 

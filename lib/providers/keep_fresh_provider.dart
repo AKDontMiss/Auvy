@@ -142,10 +142,12 @@ class KeepFreshNotifier extends StateNotifier<KeepFreshState> {
 
   Future<void>? _running;
   bool _weeklyBusy = false;
+  int _generation = 0;
 
   /// Reads the stored state. Also called before each check, because a restore
   /// can have brought another phone's refreshes in since this one last looked.
   Future<void> reload() async {
+    _generation++;
     final prefs = await SharedPreferences.getInstance();
     if (!mounted) return;
     final raw = prefs.getString(kPrefsKey);
@@ -249,14 +251,16 @@ class KeepFreshNotifier extends StateNotifier<KeepFreshState> {
         '(${entry.suggestionIds.length - 1} still rotating)');
   }
 
-  void rename(String oldTitle, String newTitle) {
+  Future<void> rename(String oldTitle, String newTitle) async {
+    await _ready;
+    if (!mounted) return;
     final entry = state.playlists[oldTitle];
     if (entry == null || oldTitle == newTitle) return;
     state = state.copyWith(
         playlists: {...state.playlists}
           ..remove(oldTitle)
           ..[newTitle] = entry);
-    unawaited(_save());
+    await _save();
   }
 
   /// Runs whatever is due: each Keep fresh playlist past its period, then Weekly
@@ -266,6 +270,7 @@ class KeepFreshNotifier extends StateNotifier<KeepFreshState> {
 
   Future<void> _refreshDue() async {
     await reload();
+    final gen = _generation;
     if (!mounted) return;
     if (_ref.read(connectivityProvider).isOffline) {
       if (state.playlists.isNotEmpty) {
@@ -307,10 +312,10 @@ class KeepFreshNotifier extends StateNotifier<KeepFreshState> {
     }
     var refreshed = 0;
     for (final title in state.playlists.keys.toList()) {
-      if (!mounted) return;
+      if (!mounted || _generation != gen || _ref.read(connectivityProvider).isOffline) return;
       if (await refreshPlaylist(title)) refreshed++;
     }
-    if (!mounted) return;
+    if (!mounted || _generation != gen || _ref.read(connectivityProvider).isOffline) return;
     final built = await refreshWeeklyDiscovery();
     // One line per check, and only when there is something to say, since this
     // runs on every resume.
@@ -498,6 +503,7 @@ class KeepFreshNotifier extends StateNotifier<KeepFreshState> {
     final least = math.max(_weeklyMin, target ~/ 2);
 
     _weeklyBusy = true;
+    final gen = _generation;
     try {
       // One pass reads only a few songs and artists, and its one-per-artist rule
       // trims the rest, so it often falls short of a full week. Further passes
@@ -506,6 +512,7 @@ class KeepFreshNotifier extends StateNotifier<KeepFreshState> {
       final pickedSigs = <String>{};
       final passes = (target / 12).ceil() + 1;
       for (var pass = 0; pass < passes && picks.length < target; pass++) {
+        if (!mounted || _generation != gen || _ref.read(connectivityProvider).isOffline) return false;
         final more = await suggestTracksForPlaylist(
           search: _ref.read(searchServiceProvider),
           intel: _ref.read(intelligenceProvider.notifier),
@@ -514,12 +521,13 @@ class KeepFreshNotifier extends StateNotifier<KeepFreshState> {
           exclude: {...inLibrary, for (final s in picks) s.id},
           limit: target - picks.length,
         );
-        if (!mounted) return false;
+        if (!mounted || _generation != gen || _ref.read(connectivityProvider).isOffline) return false;
         if (more.isEmpty) break;
         for (final s in more) {
           if (pickedSigs.add(suggestionSig(s))) picks.add(s);
         }
       }
+      if (!mounted || _generation != gen) return false;
       if (picks.length > target) picks.removeRange(target, picks.length);
       if (picks.length < least) {
         print('weekly discovery: only ${picks.length} new song(s) came back '

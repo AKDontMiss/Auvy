@@ -8,6 +8,7 @@ import 'package:auvy/data/artist_model.dart';
 import 'package:auvy/data/mood_shelf.dart';
 import 'dart:convert';
 import 'package:auvy/services/event_log.dart';
+import 'package:auvy/services/listening_policy.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 enum SearchContextScope { tracks, albums, artists, playlists }
@@ -119,12 +120,14 @@ class SearchService {
         rawMaps.add(itemMap);
         stronglyTypedSongs.add(_mapJsonToSong(itemMap));
 
-        if (itemMap['type'] == 'track') {
+        if (itemMap['type'] == 'track' && !ListeningPolicy.searchPaused && !ListeningPolicy.historyPaused) {
           await _databaseService.cacheSong(itemMap);
         }
       }
 
-      if (continuationToken == null && rawMaps.isNotEmpty) {
+      if (continuationToken == null &&
+          rawMaps.isNotEmpty &&
+          !ListeningPolicy.searchPaused) {
         await _databaseService.writePageCache(cacheKey, {
           'items': rawMaps,
           'continuation': nextToken,
@@ -2169,6 +2172,12 @@ class SearchService {
       final db = await _databaseService.database;
       await db.delete('page_caches',
           where: 'cacheKey LIKE ?', whereArgs: ['${_historyPrefix(scope)}%']);
+      // Also purge cached search result keys (`search:...:<raw_query>:...`)
+      // which embed the raw search query in the SQLite cacheKey.
+      if (scope.isEmpty) {
+        await db.delete('page_caches',
+            where: 'cacheKey LIKE ?', whereArgs: ['search:%']);
+      }
     } catch (_) {}
   }
 }

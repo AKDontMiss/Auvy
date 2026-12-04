@@ -1,3 +1,6 @@
+import 'package:auvy/services/activity_log.dart';
+import 'package:auvy/services/listening_policy.dart';
+
 /// A small ring of notable events that is kept even in release builds.
 ///
 /// main.dart drops every print() in release builds unless
@@ -27,12 +30,15 @@ class EventLog {
 
   static void add(String message) {
     if (message.isEmpty) return;
+    // Never retain private-session track/playlist activity in the diagnostics ring.
+    if (ListeningPolicy.privateSession) return;
+    final safe = ActivityLog.redact(message);
     final now = DateTime.now();
     final t = now.difference(_startedAt);
     final stamp = '${t.inMinutes.toString().padLeft(3, '0')}:'
         '${(t.inSeconds % 60).toString().padLeft(2, '0')}.'
         '${(t.inMilliseconds % 1000).toString().padLeft(3, '0')}';
-    _entries.add('$stamp  $message');
+    _entries.add('$stamp  $safe');
     // Trimmed from the FRONT: the newest events are the ones worth keeping when
     // something has just gone wrong.
     if (_entries.length > _cap) {

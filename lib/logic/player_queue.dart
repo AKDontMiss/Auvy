@@ -535,26 +535,109 @@ extension PlayerQueueController on PlayerNotifier {
     if (!autoAdvance && currentState.repeatMode == RepeatMode.one) {
       setRepeatMode(RepeatMode.off);
     }
-    if (_navIndex > 0) {
-      if (!autoAdvance) {
-        HapticService.light();
-      } else {
-        final finished = currentState.currentSong;
-        if (finished != null) {
-          if (finished.isSpokenWord) {
-            _savePodcastPosition(finished, Duration.zero);
+    if (autoAdvance) {
+      // A finished episode or audiobook chapter starts from the beginning next time,
+      // instead of resuming at its last few seconds.
+      final finished = currentState.currentSong;
+      if (finished != null) {
+        if (finished.isSpokenWord) {
+          _savePodcastPosition(finished, Duration.zero);
+          if (finished.mediaKind == MediaKind.audiobook) {
+            final finishedPod = finished;
+            SpokenWordHooks.chapterFinished?.call(finishedPod);
           }
-          if (!finished.id.startsWith('http') &&
-              finished.albumTitle != 'Podcast' &&
-              finished.albumTitle != 'RADIO') {
-            ref.read(intelligenceProvider.notifier).bumpLastPlayTimestamp(finished.id);
-            ref.read(intelligenceProvider.notifier).trackInteraction(
-              finished,
-              percent: 1.0,
-              genreContext: _genreContextFor(finished),
+        }
+        // The track finished on its own: credit the full listen while it is still
+        // currentSong.
+        if (!finished.id.startsWith('http') &&
+            finished.albumTitle != 'Podcast' &&
+            finished.albumTitle != 'RADIO' &&
+            !ListeningPolicy.historyPaused) {
+          ref.read(intelligenceProvider.notifier).bumpLastPlayTimestamp(finished.id);
+          ref.read(intelligenceProvider.notifier).trackInteraction(
+            finished,
+            percent: 1.0,
+            genreContext: _genreContextFor(finished),
+          );
+          // Keep My Top 50 current (ranked by real listen counts).
+          final intel = ref.read(intelligenceProvider);
+          ref.read(libraryProvider.notifier).refreshTop50(
+              intel.playCounts, intel.trackMetadata, intel.firstPlayTimestamps);
+          // Skip reordering `history` while walking through `_navIndex > 0` so
+          // the index pointer stays aligned with the list being walked.
+          if (_navIndex == 0) {
+            final updatedHistory =
+                [finished, ...currentState.history.where((s) => s.id != finished.id)]
+                    .take(_kHistoryCap)
+                    .toList();
+            _historyPlayedAt[finished.id] = DateTime.now().millisecondsSinceEpoch;
+            final curDevice = DeviceInfoService.currentDeviceName;
+            if (curDevice.isNotEmpty) _historyPlayedDevice[finished.id] = curDevice;
+            currentState = currentState.copyWith(
+              history: updatedHistory,
+              historyPlayedAt: Map<String, int>.from(_historyPlayedAt),
+              historyPlayedDevice: Map<String, String>.from(_historyPlayedDevice),
             );
           }
         }
+      }
+    }
+
+    // Honour "Sleep at end of track" and Repeat One BEFORE walking forward
+    // through `_navIndex > 0` history — otherwise pressing Previous then
+    // turning on Repeat One (or Sleep at end of track) advanced instead of
+    // repeating/stopping.
+    if (autoAdvance && currentState.sleepAtEndOfTrack) {
+      final finishedSong = currentState.currentSong;
+      print('End-of-track sleep — pausing instead of advancing'
+          '${alreadyPlayingNatively ? ' (undoing a gapless roll-over)' : ''}');
+      currentState = currentState.copyWith(
+        clearSleepTimer: true, // also resets sleepAtEndOfTrack
+        isPlaying: false,
+      );
+      NativeAudioEngine.pause();
+      if (alreadyPlayingNatively) {
+        try {
+          NativeAudioEngine.clearUpcoming();
+        } catch (_) {}
+        _preloadedSongId = null;
+        _preloadGen++;
+        if (finishedSong != null) {
+          await _loadAndPlay(finishedSong, playImmediately: false);
+        }
+      } else {
+        await NativeAudioEngine.seek(Duration.zero);
+      }
+      return;
+    }
+
+    if (currentState.repeatMode == RepeatMode.one && autoAdvance) {
+      final loopingSong = currentState.currentSong;
+      _currentPlayRecorded = false;
+      _pendingSeekTarget = null;
+      _pendingSeekAt = null;
+      currentPositionProvider.value = Duration.zero;
+      currentState = currentState.copyWith(
+        position: Duration.zero,
+        isPlaying: true,
+      );
+      if (alreadyPlayingNatively && loopingSong != null) {
+        try {
+          NativeAudioEngine.clearUpcoming();
+        } catch (_) {}
+        _preloadedSongId = null;
+        _preloadGen++;
+        await _loadAndPlay(loopingSong, playImmediately: true);
+      } else {
+        await NativeAudioEngine.seek(Duration.zero);
+        await NativeAudioEngine.resume();
+      }
+      return;
+    }
+
+    if (_navIndex > 0) {
+      if (!autoAdvance) {
+        HapticService.light();
       }
       _navIndex--;
       if (_navIndex > 0 && _navIndex < currentState.history.length) {
@@ -614,98 +697,6 @@ extension PlayerQueueController on PlayerNotifier {
           );
         }
       }
-    }
-
-    if (autoAdvance) {
-      // A finished episode or audiobook chapter starts from the beginning next time,
-      // instead of resuming at its last few seconds.
-      final finishedPod = currentState.currentSong;
-      if (finishedPod != null && finishedPod.isSpokenWord) {
-        _savePodcastPosition(finishedPod, Duration.zero);
-        if (finishedPod.mediaKind == MediaKind.audiobook) {
-          SpokenWordHooks.chapterFinished?.call(finishedPod);
-        }
-      }
-      // The track finished on its own: credit the full listen while it is still
-      // currentSong.
-      final finished = currentState.currentSong;
-      if (finished != null &&
-          !finished.id.startsWith('http') &&
-          finished.albumTitle != 'Podcast' &&
-          finished.albumTitle != 'RADIO') {
-        if (!ListeningPolicy.historyPaused) {
-          ref.read(intelligenceProvider.notifier).bumpLastPlayTimestamp(finished.id);
-          ref.read(intelligenceProvider.notifier).trackInteraction(
-            finished, percent: 1.0,
-            genreContext: _genreContextFor(finished),
-          );
-          // Keep My Top 50 current (ranked by real listen counts).
-          final intel = ref.read(intelligenceProvider);
-          ref.read(libraryProvider.notifier).refreshTop50(
-              intel.playCounts, intel.trackMetadata, intel.firstPlayTimestamps);
-          final updatedHistory =
-              [finished, ...currentState.history.where((s) => s.id != finished.id)]
-                  .take(_kHistoryCap)
-                  .toList();
-          _historyPlayedAt[finished.id] = DateTime.now().millisecondsSinceEpoch;
-          final curDevice = DeviceInfoService.currentDeviceName;
-          if (curDevice.isNotEmpty) _historyPlayedDevice[finished.id] = curDevice;
-          currentState = currentState.copyWith(
-            history: updatedHistory,
-            historyPlayedAt: Map<String, int>.from(_historyPlayedAt),
-            historyPlayedDevice: Map<String, String>.from(_historyPlayedDevice),
-          );
-        }
-      }
-    }
-
-    if (autoAdvance && currentState.sleepAtEndOfTrack) {
-      // "Sleep at end of track": stop here instead of advancing. One-shot; pressing
-      // play later resumes normal queue behaviour.
-      final finishedSong = currentState.currentSong;
-      print('End-of-track sleep — pausing instead of advancing'
-          '${alreadyPlayingNatively ? ' (undoing a gapless roll-over)' : ''}');
-      currentState = currentState.copyWith(
-        clearSleepTimer: true, // also resets sleepAtEndOfTrack
-        isPlaying: false,
-      );
-      NativeAudioEngine.pause();
-      if (alreadyPlayingNatively) {
-        // With gapless on, the native player has already rolled into the next track by
-        // the time Dart hears the old one ended. Just not advancing would pause and
-        // rewind the wrong track, so undo the roll-over: drop the upcoming item and put
-        // the finished track back, paused at its start, so the player and the screen
-        // agree about what is loaded. The Repeat One and A-B loop guards do the same.
-        try {
-          NativeAudioEngine.clearUpcoming();
-        } catch (_) {}
-        _preloadedSongId = null;
-        if (finishedSong != null) {
-          await _loadAndPlay(finishedSong, playImmediately: false);
-        }
-      } else {
-        await NativeAudioEngine.seek(Duration.zero);
-      }
-      return;
-    }
-
-    if (currentState.repeatMode == RepeatMode.one && autoAdvance) {
-      final loopingSong = currentState.currentSong;
-      _currentPlayRecorded = false;
-      _pendingSeekTarget = null;
-      _pendingSeekAt = null;
-      currentPositionProvider.value = Duration.zero;
-      if (alreadyPlayingNatively && loopingSong != null) {
-        try {
-          NativeAudioEngine.clearUpcoming();
-        } catch (_) {}
-        _preloadedSongId = null;
-        await _loadAndPlay(loopingSong, playImmediately: true);
-      } else {
-        await NativeAudioEngine.seek(Duration.zero);
-        await NativeAudioEngine.resume();
-      }
-      return;
     }
 
     if (currentState.queue.isEmpty) return;

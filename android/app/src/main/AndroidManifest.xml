@@ -104,6 +104,18 @@
             android:authorities="com.auvy.app.carart"
             android:exported="true" />
 
+        <!-- Scoped FileProvider for verified update APKs only (cache/updates/).
+             Replaces open_filex's broad <root-path>/<files-path> provider. -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.updater"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/update_file_paths" />
+        </provider>
+
         <receiver
             android:name="com.ryanheise.audioservice.MediaButtonReceiver"
             android:exported="true">

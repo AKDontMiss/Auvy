@@ -8,12 +8,23 @@ import 'dart:io' show Platform;
 /// either slash separates, so a test for a leading '/' read every Windows path
 /// as a web address. On the phones both functions answer exactly as the old
 /// checks did.
-final RegExp _windowsAbsolute = RegExp(r'^([A-Za-z]:[\\/]|\\\\)');
+// Only local drive-letter paths (e.g. C:\...) count as local Windows paths.
+// UNC / network shares (\\server\share) and device paths (\\.\, \\?\) are
+// intentionally excluded so untrusted metadata can never trigger outbound SMB
+// authentication (Net-NTLMv2 leak).
+final RegExp _windowsDriveAbsolute = RegExp(r'^[A-Za-z]:[\\/]');
+final RegExp _uncOrDevicePath = RegExp(r'^(\\\\|//)');
 final RegExp _anySlash = RegExp(r'[\\/]');
 
-/// Whether [path] is an absolute path on this device.
-bool isLocalAbsolutePath(String path) =>
-    path.startsWith('/') || (Platform.isWindows && _windowsAbsolute.hasMatch(path));
+/// Whether [path] is a Windows UNC share (`\\host\share`) or device path.
+bool isUncOrDevicePath(String path) => _uncOrDevicePath.hasMatch(path);
+
+/// Whether [path] is a local absolute path on this device (excludes UNC shares).
+bool isLocalAbsolutePath(String path) {
+  if (path.isEmpty || isUncOrDevicePath(path)) return false;
+  if (path.startsWith('/')) return true;
+  return Platform.isWindows && _windowsDriveAbsolute.hasMatch(path);
+}
 
 /// The last part of [path]: its file name.
 String localFileName(String path) =>

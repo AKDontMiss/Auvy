@@ -17,6 +17,7 @@ import 'package:auvy/providers/search_provider.dart';
 import 'package:auvy/providers/theme_provider.dart';
 import 'package:auvy/services/haptic_service.dart';
 import 'package:auvy/services/song_recognition_service.dart';
+import 'package:auvy/services/listening_policy.dart';
 import 'package:auvy/services/recognition_history.dart';
 import 'package:auvy/services/audio_capture_service.dart';
 import 'package:auvy/data/dummy_data.dart';
@@ -179,7 +180,9 @@ class _SongRecognitionSheetState extends ConsumerState<_SongRecognitionSheet>
 
     // History is also worth keeping whether or not the sheet survived — the user
     // asked what was playing, and the answer belongs in their list either way.
-    if (outcome.isSuccess) {
+    if (outcome.isSuccess &&
+        !ListeningPolicy.pauseListeningHistory &&
+        !ListeningPolicy.privateSession) {
       final r = outcome.result!;
       await RecognitionHistory.add(RecognitionEntry(
         title: r.title,

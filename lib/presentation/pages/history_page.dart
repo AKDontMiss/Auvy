@@ -1,7 +1,6 @@
 import 'package:auvy/services/listening_policy.dart';
 import 'package:auvy/presentation/desktop/desktop_wide.dart';
 import 'package:flutter/material.dart';
-import 'package:auvy/presentation/widgets/setup_chrome.dart';
 import 'package:auvy/presentation/widgets/flow_motion.dart';
 import 'package:auvy/presentation/widgets/now_playing_row.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -15,7 +14,12 @@ import 'package:auvy/services/haptic_service.dart';
 import 'package:auvy/services/device_info_service.dart';
 import 'package:auvy/services/play_devices.dart';
 import 'package:auvy/presentation/widgets/content_menus.dart';
+import 'package:auvy/presentation/widgets/add_to_playlist_sheet.dart';
+import 'package:auvy/presentation/widgets/flow_row_surface.dart';
+import 'package:auvy/presentation/widgets/swipe_action_tile.dart';
+import 'package:auvy/presentation/widgets/undo_toast.dart';
 import 'package:auvy/presentation/theme/accent_tones.dart';
+import 'package:auvy/presentation/theme/auvy_tokens.dart';
 import 'package:auvy/presentation/widgets/auvy_pill.dart';
 import 'package:auvy/presentation/widgets/auvy_search_field.dart';
 import 'package:auvy/presentation/widgets/settings_kit.dart';
@@ -457,9 +461,38 @@ class _HistoryPageState extends ConsumerState<HistoryPage> {
     }
     _revealMore(loaded);
 
+    void deleteEntry(_HistoryEntry entry) {
+      final song = entry.song;
+      final removedRaw = ref
+          .read(intelligenceProvider.notifier)
+          .removePlayEvent(song.id, playedAt: entry.playedAt);
+      final wasInSession =
+          ref.read(playerProvider).history.any((s) => s.id == song.id);
+      if (wasInSession && removedRaw == null) {
+        ref.read(playerProvider.notifier).removeFromSessionHistory(song.id);
+      }
+      if (!mounted) return;
+      UndoToast.show(
+        context,
+        text: 'Removed "${song.title}" from history',
+        onUndo: () {
+          if (removedRaw != null) {
+            ref.read(intelligenceProvider.notifier).restorePlayEvent(song, removedRaw);
+          } else if (wasInSession) {
+            ref.read(playerProvider.notifier).restoreSessionHistory(
+                  song,
+                  playedAtMs: entry.playedAt?.millisecondsSinceEpoch,
+                  device: entry.deviceName,
+                );
+          }
+        },
+      );
+    }
+
     Widget row(_HistoryEntry entry, BorderRadius radius) => _FlowHistoryRow(
           entry: entry,
           tones: tones,
+          themeColor: theme,
           radius: radius,
           onTap: () {
             HapticService.light();
@@ -472,6 +505,9 @@ class _HistoryPageState extends ConsumerState<HistoryPage> {
                   source: 'History',
                 );
           },
+          onAddToPlaylist: () => showAddToPlaylistSheet(context, ref, entry.song, theme),
+          onQueue: () => ref.read(playerProvider.notifier).addToQueue(entry.song),
+          onDelete: () => deleteEntry(entry),
           onMenu: () => ContentMenus.showSongMenu(context, entry.song, ref),
         );
 
@@ -528,26 +564,26 @@ class _HistoryPageState extends ConsumerState<HistoryPage> {
                               SliverMainAxisGroup(slivers: [
                                 SliverPersistentHeader(
                                   pinned: true,
-                                  delegate: _DayHeader(group.label, FlowMotion.background(ref)),
+                                  delegate: _DayHeader(
+                                    group.label,
+                                    group.entries.length,
+                                    FlowMotion.background(ref),
+                                    theme,
+                                  ),
                                 ),
                                 // A phone's single column; on a computer the
                                 // day's plays across as many columns as fit.
                                 DesktopShell.rowsSliver(
                                   context,
                                   itemCount: built,
-                                  // Flow's grouped list: on a phone each day is
-                                  // one group (tiles 2 apart, only the group's
-                                  // outer corners fully rounded); on a computer,
-                                  // where the day runs across columns, each play
-                                  // is a rounded tile of its own.
                                   itemBuilder: (context, i) => wide
                                       ? Padding(
                                           padding: const EdgeInsets.only(bottom: 4),
-                                          child: row(group.entries[i], BorderRadius.circular(16)),
+                                          child: row(group.entries[i], BorderRadius.circular(14)),
                                         )
                                       : Padding(
-                                          padding: const EdgeInsets.fromLTRB(16, 0, 16, 2),
-                                          child: row(group.entries[i], setupRowRadius(i, built)),
+                                          padding: const EdgeInsets.fromLTRB(14, 2, 14, 2),
+                                          child: row(group.entries[i], BorderRadius.circular(14)),
                                         ),
                                 ),
                               ]),
@@ -644,34 +680,50 @@ class _HistoryPageState extends ConsumerState<HistoryPage> {
     );
   }
 
-  /// The plays today, this week and in all, as one tonal card.
+  /// The plays today, this week and in all, as one on-theme glass summary strip.
   Widget _countsCard(AccentTones tones, int today, int week, int total, {int? found}) {
-    Widget cell(String value, String label) => Expanded(
+    Widget cell(String value, String label, {bool highlight = false}) => Expanded(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               FittedBox(
                 fit: BoxFit.scaleDown,
-                child: Text(value,
-                    style: const TextStyle(
-                        color: Colors.white, fontSize: 22, fontWeight: FontWeight.w400)),
+                child: Text(
+                  value,
+                  style: TextStyle(
+                    color: highlight ? tones.primary : Colors.white,
+                    fontSize: 21,
+                    fontWeight: FontWeight.w700,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
               ),
               const SizedBox(height: 2),
-              Text(label,
-                  style: TextStyle(color: Colors.white.withValues(alpha: 0.6), fontSize: 12)),
+              Text(
+                label,
+                style: TextStyle(
+                  color: Colors.white.withValues(alpha: 0.58),
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
             ],
           ),
         );
     return Container(
-      padding: const EdgeInsets.fromLTRB(20, 16, 20, 16),
+      padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
       decoration: BoxDecoration(
-        color: tones.surfaceHigh,
-        borderRadius: BorderRadius.circular(24),
+        color: AuvyTokens.raised,
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(
+          color: tones.primary.withValues(alpha: 0.16),
+          width: 1,
+        ),
       ),
       child: Row(
         children: [
-          if (found != null) cell('$found', found == 1 ? 'Play found' : 'Plays found'),
-          cell('$today', 'Today'),
+          if (found != null) cell('$found', found == 1 ? 'Found' : 'Found', highlight: true),
+          cell('$today', 'Today', highlight: found == null && today > 0),
           cell('$week', 'This week'),
           cell('$total', 'All plays'),
         ],
@@ -720,14 +772,15 @@ class _HistoryPageState extends ConsumerState<HistoryPage> {
 }
 
 
-/// Flow's day header: semibold, on the page's own colour so it covers the
-/// rows that scroll under it while it sticks to the top.
+/// Sticky day header with clean section count pill on the page background.
 class _DayHeader extends SliverPersistentHeaderDelegate {
-  _DayHeader(this.label, this.background);
+  _DayHeader(this.label, this.count, this.background, this.accent);
   final String label;
+  final int count;
   final Color background;
+  final Color accent;
 
-  static const double _height = 48;
+  static const double _height = 44;
 
   @override
   double get minExtent => _height;
@@ -740,36 +793,73 @@ class _DayHeader extends SliverPersistentHeaderDelegate {
       color: background,
       alignment: Alignment.centerLeft,
       padding: const EdgeInsets.symmetric(horizontal: 16),
-      child: Text(label,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: const TextStyle(
-              color: Colors.white, fontSize: 16, fontWeight: FontWeight.w600)),
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 15,
+                fontWeight: FontWeight.w700,
+                letterSpacing: -0.2,
+              ),
+            ),
+          ),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+            decoration: BoxDecoration(
+              color: accent.withValues(alpha: 0.14),
+              borderRadius: BorderRadius.circular(999),
+            ),
+            child: Text(
+              '$count',
+              style: TextStyle(
+                color: accent,
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+                fontFeatures: const [FontFeature.tabularFigures()],
+              ),
+            ),
+          ),
+        ],
+      ),
     );
   }
 
   @override
-  bool shouldRebuild(_DayHeader old) => old.label != label || old.background != background;
+  bool shouldRebuild(_DayHeader old) =>
+      old.label != label ||
+      old.count != count ||
+      old.background != background ||
+      old.accent != accent;
 }
 
-/// Flow's history row: 72 tall, a 56 cover, the title over "artist • when"
-/// (and on which device), the song's menu at the end. The playing song's row
-/// is filled with the accent's container colour, as Flow does.
+/// On-theme history row wrapped in [FlowRowSurface] + [SwipeActionTile]:
+/// single swipe right adds to a playlist, single swipe left deletes from
+/// history (with Undo), and desktop gets hover quick actions + right-click.
 class _FlowHistoryRow extends ConsumerWidget {
   const _FlowHistoryRow({
     required this.entry,
     required this.tones,
+    required this.themeColor,
     required this.onTap,
+    required this.onAddToPlaylist,
+    required this.onQueue,
+    required this.onDelete,
     required this.onMenu,
     required this.radius,
   });
   final _HistoryEntry entry;
   final AccentTones tones;
-
-  /// The tile's corners: its place in the day's group, or a whole round
-  /// tile. The playing row is always fully rounded.
+  final Color themeColor;
   final BorderRadius radius;
   final VoidCallback onTap;
+  final VoidCallback onAddToPlaylist;
+  final VoidCallback onQueue;
+  final VoidCallback onDelete;
   final VoidCallback onMenu;
 
   @override
@@ -779,72 +869,124 @@ class _FlowHistoryRow extends ConsumerWidget {
     final time = entry.playedAt != null ? HistoryPage._timeLabel(entry.playedAt!) : '';
     final name = entry.deviceName?.trim() ?? '';
     final device = name.isEmpty || name == 'Unknown device' ? null : name;
-    final fg = playing ? tones.scheme.onSecondaryContainer : Colors.white;
-    final sub = fg.withValues(alpha: playing ? 0.8 : 0.6);
+    final fg = playing ? tones.primary : Colors.white;
+    final sub = Colors.white.withValues(alpha: playing ? 0.72 : 0.56);
     final details = [
       if (song.displayArtist.isNotEmpty) song.displayArtist,
       if (time.isNotEmpty) time,
       if (device != null) device,
     ].join(' • ');
+    final swipeId =
+        'hist_${song.id}_${entry.playedAt?.millisecondsSinceEpoch ?? 0}';
 
-    return Material(
-      color: playing ? tones.scheme.secondaryContainer : tones.surfaceHigh,
-      shape: RoundedRectangleBorder(
-          borderRadius: playing ? BorderRadius.circular(20) : radius),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        onTap: onTap,
-        onLongPress: () {
-          HapticService.medium();
-          onMenu();
-        },
-        child: SizedBox(
-          height: 72,
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-            child: Row(
-              children: [
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(ListeningPolicy.roundArtwork(8)),
-                  child: Stack(children: [
-                    AuvyImage(path: song.image, width: 56, height: 56, fit: BoxFit.cover),
-                    NowPlayingArtOverlay(
-                        rowId: song.id,
-                        title: song.title,
-                        artist: song.displayArtist,
-                        duration: song.duration,
-                        size: 56,
-                        borderRadius: 0),
-                  ]),
-                ),
-                const SizedBox(width: 16),
-                Expanded(
-                  child: Column(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(song.title,
+    return FlowRowSurface(
+      enabled: true,
+      radius: 14,
+      child: Material(
+        color: playing ? nowPlayingRowFill(ref) : AuvyTokens.raised,
+        child: SwipeActionTile(
+          swipeId: swipeId,
+          onTap: onTap,
+          onLongPress: onMenu,
+          enableTapShrink: true,
+          flyImageUrl: song.image,
+          leftAction: SwipeAction(
+            icon: Icons.playlist_add_rounded,
+            label: 'Playlist',
+            color: themeColor,
+            onTap: (_) => onAddToPlaylist(),
+          ),
+          extraDesktopActions: [
+            SwipeAction(
+              icon: Icons.queue_music_rounded,
+              label: 'Add to queue',
+              color: const Color(0xFFFFD740),
+              flyToMiniPlayer: true,
+              onTap: (_) => onQueue(),
+            ),
+          ],
+          rightAction: SwipeAction(
+            icon: Icons.delete_outline_rounded,
+            label: 'Remove',
+            color: Colors.redAccent,
+            onTap: (_) => onDelete(),
+          ),
+          child: SizedBox(
+            height: 68,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+              child: Row(
+                children: [
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(ListeningPolicy.roundArtwork(10)),
+                    child: Stack(children: [
+                      AuvyImage(path: song.image, width: 50, height: 50, fit: BoxFit.cover),
+                      NowPlayingArtOverlay(
+                          rowId: song.id,
+                          title: song.title,
+                          artist: song.displayArtist,
+                          duration: song.duration,
+                          size: 50,
+                          borderRadius: 0),
+                    ]),
+                  ),
+                  const SizedBox(width: 14),
+                  Expanded(
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          song.title,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
-                              color: fg,
-                              fontSize: 16,
-                              fontWeight: playing ? FontWeight.w700 : FontWeight.w500)),
-                      const SizedBox(height: 4),
-                      Text(details,
+                            color: fg,
+                            fontSize: 15,
+                            fontWeight: playing ? FontWeight.w700 : FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(height: 3),
+                        Text(
+                          details,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: TextStyle(color: sub, fontSize: 12)),
-                    ],
+                          style: TextStyle(color: sub, fontSize: 12),
+                        ),
+                      ],
+                    ),
                   ),
-                ),
-                IconButton(
-                  tooltip: 'More options',
-                  icon: Icon(Icons.more_vert_rounded,
-                      color: playing ? fg : Colors.white.withValues(alpha: 0.7), size: 22),
-                  onPressed: onMenu,
-                ),
-              ],
+                  if (entry.playCount > 1) ...[
+                    const SizedBox(width: 6),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: Colors.white.withValues(alpha: 0.07),
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Text(
+                        '${entry.playCount}×',
+                        style: TextStyle(
+                          color: Colors.white.withValues(alpha: 0.62),
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ),
+                  ],
+                  const SwipeHoverSlot(),
+                  IconButton(
+                    tooltip: 'More options',
+                    icon: Icon(
+                      Icons.more_vert_rounded,
+                      color: Colors.white.withValues(alpha: 0.65),
+                      size: 20,
+                    ),
+                    onPressed: onMenu,
+                  ),
+                ],
+              ),
             ),
           ),
         ),

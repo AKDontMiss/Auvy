@@ -1,3 +1,4 @@
+import 'package:auvy/core/utils/safe_network.dart';
 import 'package:auvy/data/dummy_data.dart'; // Adjust import to where your Song model lives
 
 /// A live internet radio station from radio-browser.info.
@@ -33,16 +34,18 @@ class RadioStation {
     final preferHttps = resolved.startsWith('http://') &&
         published.startsWith('https://');
 
+    final chosenUrl = preferHttps
+        ? published
+        : (resolved.isNotEmpty ? resolved : published);
+    final rawFavicon = (json['favicon'] ?? '').toString().trim();
     return RadioStation(
-      id: json['stationuuid'] ?? '',
+      id: (json['stationuuid'] ?? '').toString(),
       name: json['name']?.toString().trim() ?? 'Unknown Station',
-      urlResolved: preferHttps
-          ? published
-          : (resolved.isNotEmpty ? resolved : published),
-      favicon: json['favicon'] ?? '',
-      country: json['country'] ?? 'Unknown',
-      tags: json['tags'] ?? '',
-      votes: json['votes'] ?? 0,
+      urlResolved: isPublicHttpUrl(chosenUrl) ? chosenUrl : '',
+      favicon: isPublicHttpUrl(rawFavicon) ? rawFavicon : '',
+      country: (json['country'] ?? 'Unknown').toString(),
+      tags: (json['tags'] ?? '').toString(),
+      votes: (json['votes'] as num?)?.toInt() ?? 0,
     );
   }
 

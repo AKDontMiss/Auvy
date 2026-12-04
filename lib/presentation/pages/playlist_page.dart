@@ -34,6 +34,9 @@ import 'package:auvy/logic/library_integrity.dart';
 import 'package:auvy/logic/playlist_suggester.dart';
 import 'package:auvy/providers/keep_fresh_provider.dart';
 import 'package:auvy/services/haptic_service.dart';
+import 'package:auvy/core/net/app_token.dart';
+import 'package:auvy/core/utils/safe_network.dart';
+import 'package:auvy/services/updater_service.dart' show UpdaterService;
 import 'package:auvy/presentation/widgets/fullscreen_artwork.dart';
 import 'package:auvy/providers/library_provider.dart';
 import 'package:auvy/presentation/widgets/undo_toast.dart';
@@ -572,8 +575,11 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
   /// backed-up key, so the cover survives reinstalls and works offline.
   Future<void> _applyCoverFromUrl(String title, String url) async {
     try {
+      if (!isPublicHttpUrl(url)) throw Exception('blocked url');
+      final uri = Uri.parse(url);
+      final isWorker = uri.host == UpdaterService.updateHost;
       final res = await http
-          .get(Uri.parse(url))
+          .get(uri, headers: isWorker ? AuvyAppToken.header : const {})
           .timeout(const Duration(seconds: 20));
       if (res.statusCode != 200) throw Exception(res.statusCode);
 
@@ -1716,9 +1722,10 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
     // Match against locationName / contextTitle as well as playbackSource
     // (playSong sets source: "Playlist", locationName: title).
     final isThisPlaylistActive = ref.watch(playerProvider.select((s) =>
-        s.locationName == title ||
-        s.contextTitle == title ||
-        s.playbackSource == title));
+        (s.contextType == 'playlist' || s.playbackSource == 'Playlist' || s.playbackSource == title) &&
+        (s.locationName == title ||
+            s.contextTitle == title ||
+            s.playbackSource == title)));
     final isPlaying =
         ref.watch(playerProvider.select((s) => s.isPlaying)) && isThisPlaylistActive;
     final isLiked = ref.watch(libraryProvider.select((s) =>
@@ -1750,28 +1757,19 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
                   if (filteredTracks.isNotEmpty) {
                     final player = ref.read(playerProvider.notifier);
                     if (!isThisPlaylistActive) {
-                      // `source` is the kind of place ("PLAYING FROM PLAYLIST") and `locationName` its
-                      // name; the header shows them as two lines.
-                      if (ref.read(playerProvider).isShuffle) {
-                        final shuffled = List<Song>.from(filteredTracks)..shuffle();
-                        _recordPlayFromPlaylist(shuffled.first);
-                        player.playSong(shuffled.first,
-                            newQueue: shuffled,
-                            source: "Playlist",
-                            locationName: title,
-                            contextId: title,
-                            contextType: 'playlist',
-                            contextTitle: title);
-                      } else {
-                        _recordPlayFromPlaylist(filteredTracks.first);
-                        player.playSong(filteredTracks.first,
-                            newQueue: filteredTracks,
-                            source: "Playlist",
-                            locationName: title,
-                            contextId: title,
-                            contextType: 'playlist',
-                            contextTitle: title);
-                      }
+                      // Play starts the playlist in order from track 1, replacing any
+                      // prior context (even if track 1 was playing from Search/Home).
+                      _recordPlayFromPlaylist(filteredTracks.first);
+                      player.playSong(filteredTracks.first,
+                          newQueue: filteredTracks,
+                          unshuffledQueue: filteredTracks,
+                          replaceContext: true,
+                          shuffleOverride: false,
+                          source: "Playlist",
+                          locationName: title,
+                          contextId: title,
+                          contextType: 'playlist',
+                          contextTitle: title);
                     } else {
                       if (!ref
                           .read(listenTogetherProvider.notifier)
@@ -1809,19 +1807,27 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
             const SizedBox(width: 10),
             _ActionIcon(
               icon: Icons.shuffle_rounded,
-              color: isShuffleOn && isThisPlaylistActive
-                  ? themeColor
-                  : Colors.white.withOpacity(0.85),
+              color: Colors.white.withOpacity(0.85),
               onTap: () {
                 if (filteredTracks.isEmpty) return;
                 final player = ref.read(playerProvider.notifier);
-                // Shuffle the list before handing it to playSong, so the result doesn't depend on
-                // the global shuffle flag or on reordering the previous queue.
+                // Always starts this playlist shuffled right now, turns Shuffle ON,
+                // and keeps the ordered tracklist in originalQueue so turning Shuffle
+                // OFF later restores playlist order.
                 final shuffled = List<Song>.from(filteredTracks)..shuffle();
+                final curId = ref.read(playerProvider).currentSong?.id;
+                if (shuffled.length > 1 && shuffled.first.id == curId) {
+                  final tmp = shuffled[0];
+                  shuffled[0] = shuffled[1];
+                  shuffled[1] = tmp;
+                }
                 player.setShuffle(true);
                 _recordPlayFromPlaylist(shuffled.first);
                 player.playSong(shuffled.first,
                     newQueue: shuffled,
+                    unshuffledQueue: filteredTracks,
+                    replaceContext: true,
+                    shuffleOverride: true,
                     source: "Playlist",
                     locationName: title,
                     contextId: title,
@@ -1975,7 +1981,11 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
                       }
                       if (isExternal) {
                         // downloadFullPlaylist drives the banner itself.
-                        ref.read(libraryProvider.notifier).downloadFullPlaylist(LibraryItem(title: title, subtitle: subtitle, image: image, category: LibraryCategory.playlist, dateAdded: DateTime.now()), filteredTracks);
+                        ref.read(libraryProvider.notifier).downloadFullPlaylist(
+                          LibraryItem(title: title, subtitle: subtitle, image: image, category: LibraryCategory.playlist, dateAdded: DateTime.now()),
+                          filteredTracks,
+                          fromExternal: true,
+                        );
                         AnimatedToast.show(context, text: "Saving & Downloading", icon: Icons.downloading, color: themeColor);
                       } else {
                         AnimatedToast.show(context, text: "Downloading tracks", icon: Icons.downloading, color: themeColor);

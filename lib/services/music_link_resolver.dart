@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'package:auvy/core/utils/html_entities.dart';
+import 'package:auvy/core/utils/safe_network.dart';
 import 'dart:convert';
 
 import 'package:http/http.dart' as http;
@@ -101,7 +102,12 @@ class MusicLinkResolver {
 
   static bool isShortLinkHop(Uri url) =>
       url.scheme == 'https' &&
+      url.userInfo.isEmpty &&
+      (!url.hasPort || url.port == 443) &&
       _shortLinkHosts.any((h) => url.host == h || url.host.endsWith('.$h'));
+
+  static const int _maxHtmlBytes = 4 * 1024 * 1024;
+  static const int _maxApiBytes = 2 * 1024 * 1024;
 
   /// Follows spotify.link and apple.co to the link they stand for. Redirects are
   /// followed by hand so the final address can be read; Spotify's short links
@@ -115,16 +121,20 @@ class MusicLinkResolver {
       final req = http.Request('GET', url)
         ..followRedirects = false
         ..headers['User-Agent'] = _browserAgent;
-      final resp = await http.Response.fromStream(await client.send(req).timeout(_timeout));
-      final location = resp.headers['location'];
-      if (resp.statusCode >= 300 && resp.statusCode < 400 && location != null) {
+      final streamed = await client.send(req).timeout(_timeout);
+      final location = streamed.headers['location'];
+      if (streamed.statusCode >= 300 && streamed.statusCode < 400 && location != null) {
+        await streamed.stream.drain<void>().catchError((_) {});
         url = url.resolve(location);
         final parsed = MusicLink.fromUri(url);
         if (parsed != null && parsed.kind != MusicLinkKind.short) return parsed;
         continue;
       }
+      final bodyBytes = await readStreamedBytesBounded(streamed, maxBytes: _maxHtmlBytes);
+      if (bodyBytes == null) break;
+      final body = utf8.decode(bodyBytes, allowMalformed: true);
       final inBody = RegExp(r'https://open\.spotify\.com/(?:intl-[a-z]+/)?(track|album|playlist|artist)/[A-Za-z0-9]+')
-          .firstMatch(resp.body);
+          .firstMatch(body);
       if (inBody != null) {
         final parsed = MusicLink.fromUri(Uri.parse(inBody.group(0)!));
         if (parsed != null) return parsed;
@@ -208,14 +218,22 @@ class MusicLinkResolver {
 
   Future<({String title, String image})> _oembed(String url) async {
     try {
-      final resp = await HttpPool()
-          .getClient()
-          .get(Uri.parse('https://open.spotify.com/oembed?url=${Uri.encodeComponent(url)}'))
-          .timeout(_timeout);
-      if (resp.statusCode == 200) {
-        final j = jsonDecode(resp.body);
-        return (title: (j['title'] ?? '').toString(), image: (j['thumbnail_url'] ?? '').toString());
+      final req = http.Request(
+        'GET',
+        Uri.parse('https://open.spotify.com/oembed?url=${Uri.encodeComponent(url)}'),
+      )..followRedirects = false;
+      final streamed = await HttpPool().getClient().send(req).timeout(_timeout);
+      if (streamed.statusCode == 200) {
+        final bytes = await readStreamedBytesBounded(streamed, maxBytes: _maxApiBytes);
+        if (bytes == null) return (title: '', image: '');
+        final j = jsonDecode(utf8.decode(bytes, allowMalformed: true));
+        final rawImg = (j['thumbnail_url'] ?? '').toString();
+        return (
+          title: (j['title'] ?? '').toString(),
+          image: isPublicHttpUrl(rawImg) ? rawImg : '',
+        );
       }
+      await streamed.stream.drain<void>().catchError((_) {});
     } catch (_) {}
     return (title: '', image: '');
   }
@@ -268,29 +286,65 @@ class MusicLinkResolver {
       if (entity != null) 'entity': entity,
       if (entity != null) 'limit': '200',
     });
-    final resp = await HttpPool().getClient().get(uri).timeout(_timeout);
-    if (resp.statusCode != 200) {
+    final req = http.Request('GET', uri)..followRedirects = false;
+    final streamed = await HttpPool().getClient().send(req).timeout(_timeout);
+    if (streamed.statusCode != 200) {
+      await streamed.stream.drain<void>().catchError((_) {});
       throw const MusicLinkException("Apple Music didn't answer. Try again in a moment.");
     }
-    final j = jsonDecode(resp.body);
+    final bytes = await readStreamedBytesBounded(streamed, maxBytes: _maxApiBytes);
+    if (bytes == null) return const [];
+    final j = jsonDecode(utf8.decode(bytes, allowMalformed: true));
     final results = j is Map ? j['results'] : null;
     if (results is! List) return const [];
     return [for (final r in results) if (r is Map) Map<String, dynamic>.from(r)];
   }
 
-  String _appleArt(Object? url) => (url ?? '').toString().replaceFirst('100x100bb', '600x600bb');
+  String _appleArt(Object? url) {
+    final s = (url ?? '').toString().replaceFirst('100x100bb', '600x600bb');
+    return isPublicHttpUrl(s) ? s : '';
+  }
 
   /// Apple Music playlists aren't in the iTunes lookup, but the public playlist
   /// page carries its track list as JSON for the web player.
   Future<ResolvedMusicLink> _applePlaylist(MusicLink link) async {
-    final resp = await HttpPool().getClient().get(link.uri, headers: const {
-      'User-Agent': _browserAgent,
-      'Accept-Language': 'en-US,en;q=0.9',
-    }).timeout(_timeout);
-    if (resp.statusCode != 200) {
+    var target = link.uri.scheme == 'https'
+        ? link.uri
+        : Uri(
+            scheme: 'https',
+            host: link.uri.host,
+            path: link.uri.path,
+            query: link.uri.hasQuery ? link.uri.query : null,
+          );
+    final client = HttpPool().getClient();
+    http.StreamedResponse? finalStream;
+    for (var hop = 0; hop < 4; hop++) {
+      if (!isShortLinkHop(target)) {
+        throw const MusicLinkException("Apple Music didn't share that playlist. Is it public?");
+      }
+      final req = http.Request('GET', target)
+        ..followRedirects = false
+        ..headers['User-Agent'] = _browserAgent
+        ..headers['Accept-Language'] = 'en-US,en;q=0.9';
+      final streamed = await client.send(req).timeout(_timeout);
+      final loc = streamed.headers['location'];
+      if (streamed.statusCode >= 300 && streamed.statusCode < 400 && loc != null) {
+        await streamed.stream.drain<void>().catchError((_) {});
+        target = target.resolve(loc);
+        continue;
+      }
+      finalStream = streamed;
+      break;
+    }
+    if (finalStream == null || finalStream.statusCode != 200) {
+      await finalStream?.stream.drain<void>().catchError((_) {});
       throw const MusicLinkException("Apple Music didn't share that playlist. Is it public?");
     }
-    final parsed = parseApplePlaylistPage(resp.body);
+    final bytes = await readStreamedBytesBounded(finalStream, maxBytes: _maxHtmlBytes);
+    if (bytes == null) {
+      throw const MusicLinkException("Apple Music didn't share that playlist. Is it public?");
+    }
+    final parsed = parseApplePlaylistPage(utf8.decode(bytes, allowMalformed: true));
     if (parsed.queries.isEmpty) {
       throw const MusicLinkException("Couldn't read the songs in that playlist.");
     }
@@ -338,16 +392,20 @@ class MusicLinkResolver {
   String meta(String property) =>
       RegExp('<meta property="$property" content="([^"]*)"').firstMatch(html)?.group(1) ?? '';
   final name = _htmlUnescape(meta('og:title')).replaceFirst(RegExp(r' on Apple Music$'), '').trim();
-  final image = meta('og:image');
+  final rawImage = meta('og:image');
+  final image = isPublicHttpUrl(rawImage) ? rawImage : '';
 
   final queries = <String>[];
   final seen = <String>{};
+  const maxDepth = 24;
+  const maxQueries = 5000;
   final data = RegExp(r'<script type="application/json" id="serialized-server-data">(.*?)</script>', dotAll: true)
       .firstMatch(html)
       ?.group(1);
   if (data != null) {
     try {
-      void walk(Object? o) {
+      void walk(Object? o, int depth) {
+        if (depth > maxDepth || queries.length >= maxQueries) return;
         if (o is Map) {
           final title = o['title'], artist = o['artistName'];
           // A song row also carries a duration; the playlist header doesn't.
@@ -355,13 +413,19 @@ class MusicLinkResolver {
             final q = '$title $artist';
             if (seen.add(q.toLowerCase())) queries.add(q);
           }
-          o.values.forEach(walk);
+          for (final v in o.values) {
+            walk(v, depth + 1);
+            if (queries.length >= maxQueries) return;
+          }
         } else if (o is List) {
-          o.forEach(walk);
+          for (final v in o) {
+            walk(v, depth + 1);
+            if (queries.length >= maxQueries) return;
+          }
         }
       }
 
-      walk(jsonDecode(data));
+      walk(jsonDecode(data), 0);
     } catch (_) {}
   }
   return (name: name, image: image, queries: queries);
@@ -431,7 +495,7 @@ class MusicLinkPlayer {
     if (_player.currentState.contextId == link.contextId && more.songs.isNotEmpty) {
       await _player.addAlbumToQueue([...first, ...more.songs], albumId: link.contextId);
     }
-    print('open link: ${first.length + more.songs.length} of ${order.length} song(s) found for "${r.title}"');
+    print('open link: ${first.length + more.songs.length} of ${order.length} song(s) matched');
     return true;
   }
 }

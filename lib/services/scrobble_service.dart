@@ -1,5 +1,7 @@
 import 'dart:convert';
 
+import 'package:http/http.dart' as http;
+import 'package:auvy/core/utils/safe_network.dart';
 import 'package:auvy/data/dummy_data.dart';
 import 'package:auvy/logic/media_kind.dart';
 import 'package:auvy/logic/session_cookie_manager.dart' show appSecureStorage;
@@ -57,17 +59,26 @@ class ScrobbleService {
     } catch (_) {}
   }
 
+  static final RegExp _ytVideoIdRe = RegExp(r'^[A-Za-z0-9_-]{11}$');
+
   /// Check a token before saving it, so a typo surfaces immediately instead of
   /// silently dropping every listen. Returns the user name on success.
   Future<String?> validate(String token) async {
-    if (token.trim().isEmpty) return null;
+    final clean = token.trim();
+    if (clean.isEmpty || clean.contains('\r') || clean.contains('\n')) return null;
+    if (ListeningPolicy.offlineMode) return null;
     try {
-      final r = await HttpPool().getClient().get(
-        Uri.parse(_validate),
-        headers: {'Authorization': 'Token ${token.trim()}'},
-      ).timeout(const Duration(seconds: 8));
-      if (r.statusCode != 200) return null;
-      final j = jsonDecode(r.body) as Map<String, dynamic>;
+      final req = http.Request('GET', Uri.parse(_validate))
+        ..followRedirects = false
+        ..headers['Authorization'] = 'Token $clean';
+      final streamed = await HttpPool().getClient().send(req).timeout(const Duration(seconds: 8));
+      if (streamed.statusCode != 200) {
+        await streamed.stream.drain<void>().catchError((_) {});
+        return null;
+      }
+      final bytes = await readStreamedBytesBounded(streamed, maxBytes: 256 * 1024);
+      if (bytes == null) return null;
+      final j = jsonDecode(utf8.decode(bytes, allowMalformed: true)) as Map<String, dynamic>;
       if (j['valid'] == true) return (j['user_name'] ?? '').toString();
       return null;
     } catch (_) {
@@ -127,7 +138,7 @@ class ScrobbleService {
       'additional_info': {
         'media_player': 'Auvy',
         'submission_client': 'Auvy',
-        if (!isLocal) ...{
+        if (!isLocal && _ytVideoIdRe.hasMatch(song.id)) ...{
           'music_service': 'youtube.com',
           // The video id, so a listen can be traced back to what was played.
           'origin_url': 'https://music.youtube.com/watch?v=${song.id}',
@@ -139,8 +150,8 @@ class ScrobbleService {
   Future<void> _post(Song song, {required bool playingNow, DateTime? startedAt}) async {
     await ensureLoaded();
     final token = _token;
-    if (token == null || token.isEmpty) return;
-    if (ListeningPolicy.historyPaused) return;
+    if (token == null || token.isEmpty || token.contains('\r') || token.contains('\n')) return;
+    if (ListeningPolicy.historyPaused || ListeningPolicy.offlineMode) return;
 
     // Radio streams, podcasts, audiobooks and untagged local files are filtered
     // here rather than sent to ListenBrainz.
@@ -154,20 +165,16 @@ class ScrobbleService {
     }
 
     try {
-      await HttpPool()
-          .getClient()
-          .post(
-            Uri.parse(_endpoint),
-            headers: {
-              'Authorization': 'Token $token',
-              'Content-Type': 'application/json',
-            },
-            body: jsonEncode({
-              'listen_type': playingNow ? 'playing_now' : 'single',
-              'payload': [payload],
-            }),
-          )
-          .timeout(const Duration(seconds: 10));
+      final req = http.Request('POST', Uri.parse(_endpoint))
+        ..followRedirects = false
+        ..headers['Authorization'] = 'Token $token'
+        ..headers['Content-Type'] = 'application/json'
+        ..body = jsonEncode({
+          'listen_type': playingNow ? 'playing_now' : 'single',
+          'payload': [payload],
+        });
+      final streamed = await HttpPool().getClient().send(req).timeout(const Duration(seconds: 10));
+      await streamed.stream.drain<void>().catchError((_) {});
       // Deliberately no retry queue and no error surfacing. A dropped scrobble is
       // a cosmetic loss; retrying in the background would mean persisting a queue
       // of everything the user listened to, which is more data at rest than the

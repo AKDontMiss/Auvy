@@ -48,13 +48,20 @@ object WidgetBridge {
         Thread(r, "auvy-widget-render").apply { isDaemon = true }
     }
 
+    private val artExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+        Thread(r, "auvy-widget-art").apply { isDaemon = true }
+    }
+
     private const val PREFS = "auvy_widget_state"
     private const val ART_FILE = "widget_art.png"
+    private const val MAX_ART_BYTES = 5 * 1024 * 1024
 
     // The current track's artwork, rounded, keyed by its source URL/path —
     // RemoteViews need a Bitmap, and only one track's art is ever shown. Also
     // kept on disk, so the widget still has it after the process is gone.
     @Volatile private var artKey: String? = null
+    @Volatile private var artRequestedKey: String? = null
+    @Volatile private var artGeneration: Long = 0L
     @Volatile private var artBitmap: Bitmap? = null
 
     /** Moves the widgets' progress bars while a song plays and this process lives. */
@@ -120,34 +127,57 @@ object WidgetBridge {
             .putString("upNext", ((args["upNext"] as? List<*>) ?: emptyList<Any>()).joinToString("\n"))
             .apply()
 
-        if (image.isNotEmpty() && image != artKey) {
-            // Fetch artwork off the main thread, then re-render with it.
-            thread(name = "auvy-widget-art") {
+        if (image.isNotEmpty() && image != artKey && image != artRequestedKey) {
+            artRequestedKey = image
+            val gen = ++artGeneration
+            val appCtx = context.applicationContext
+            // Fetch artwork off the main thread on a single serialized executor
+            // with SSRF validation, timeouts, a 5 MB byte cap, and downsampled decode.
+            artExecutor.execute {
+                var succeeded = false
                 try {
-                    val raw: Bitmap? = if (image.startsWith("http")) {
-                        URL(image).openStream().use { BitmapFactory.decodeStream(it) }
+                    val raw: Bitmap? = if (image.startsWith("http://", ignoreCase = true) ||
+                        image.startsWith("https://", ignoreCase = true)) {
+                        val bytes = SafeNativeNet.fetchBytesBounded(image, MAX_ART_BYTES)
+                        bytes?.let { SafeNativeNet.decodeSampledBitmap(it, 400) }
                     } else {
-                        BitmapFactory.decodeFile(image.removePrefix("file://"))
+                        SafeNativeNet.decodeSampledFile(image.removePrefix("file://"), 400)
                     }
-                    if (raw != null) {
-                        // 200px is plenty for a 112dp cover, and the four sized layouts
-                        // travel in one update, which has a size limit.
-                        val rounded = roundedSquare(raw, 200, 0.16f)
-                        artBitmap = rounded
-                        artKey = image
-                        val tint = coverTint(raw)
+                    if (raw != null && gen == artGeneration) {
                         try {
-                            File(context.filesDir, ART_FILE).outputStream().use {
-                                rounded.compress(Bitmap.CompressFormat.PNG, 100, it)
+                            // 200px is plenty for a 112dp cover, and the four sized layouts
+                            // travel in one update, which has a size limit.
+                            val rounded = roundedSquare(raw, 200, 0.16f)
+                            val tint = coverTint(raw)
+                            if (gen == artGeneration) {
+                                artBitmap = rounded
+                                artKey = image
+                                succeeded = true
+                                try {
+                                    File(appCtx.filesDir, ART_FILE).outputStream().use {
+                                        rounded.compress(Bitmap.CompressFormat.PNG, 100, it)
+                                    }
+                                } catch (_: Exception) {}
+                                prefs(appCtx).edit().putString("artKey", image).putInt("tint", tint).apply()
+                            } else {
+                                rounded.recycle()
                             }
-                        } catch (_: Exception) {}
-                        prefs(context).edit().putString("artKey", image).putInt("tint", tint).apply()
+                        } finally {
+                            raw.recycle()
+                        }
+                    } else {
+                        raw?.recycle()
                     }
-                } catch (_: Exception) {
+                } catch (_: Throwable) {
                     // Keep the previous art; the launcher icon is the final fallback.
                 }
-                val appCtx = context.applicationContext
-                widgetExecutor.execute { PlayerWidgetProvider.renderAll(appCtx) }
+                if (!succeeded && artRequestedKey == image) {
+                    // Allow a future update to retry if a transient network hiccup occurred.
+                    artRequestedKey = null
+                }
+                if (succeeded && gen == artGeneration) {
+                    widgetExecutor.execute { PlayerWidgetProvider.renderAll(appCtx) }
+                }
             }
         }
         val appCtx = context.applicationContext
@@ -191,12 +221,14 @@ object WidgetBridge {
         val side = minOf(src.width, src.height)
         val square = Bitmap.createBitmap(src, (src.width - side) / 2, (src.height - side) / 2, side, side)
         val scaled = Bitmap.createScaledBitmap(square, size, size, true)
+        if (square !== src && square !== scaled) square.recycle()
         val out = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             shader = BitmapShader(scaled, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
         }
         val r = size * radiusFraction
         Canvas(out).drawRoundRect(RectF(0f, 0f, size.toFloat(), size.toFloat()), r, r, paint)
+        if (scaled !== src) scaled.recycle()
         return out
     }
 
@@ -209,9 +241,13 @@ object WidgetBridge {
     private fun coverTint(src: Bitmap): Int {
         val tiny = Bitmap.createScaledBitmap(src, 8, 8, true)
         var r = 0L; var g = 0L; var b = 0L
-        for (x in 0 until 8) for (y in 0 until 8) {
-            val c = tiny.getPixel(x, y)
-            r += Color.red(c); g += Color.green(c); b += Color.blue(c)
+        try {
+            for (x in 0 until 8) for (y in 0 until 8) {
+                val c = tiny.getPixel(x, y)
+                r += Color.red(c); g += Color.green(c); b += Color.blue(c)
+            }
+        } finally {
+            if (tiny !== src) tiny.recycle()
         }
         val hsv = FloatArray(3)
         Color.RGBToHSV((r / 64).toInt(), (g / 64).toInt(), (b / 64).toInt(), hsv)
@@ -492,14 +528,18 @@ class PlayerWidgetProvider : AppWidgetProvider() {
     }
 
     override fun onUpdate(context: Context, mgr: AppWidgetManager, ids: IntArray) {
-        for (id in ids) render(context, mgr, id)
+        val owned = mgr.getAppWidgetIds(ComponentName(context, PlayerWidgetProvider::class.java)).toSet()
+        for (id in ids) {
+            if (id in owned) render(context, mgr, id)
+        }
     }
 
     /** Resized: below Android 12 the layout is chosen here, by height. */
     override fun onAppWidgetOptionsChanged(
         context: Context, mgr: AppWidgetManager, id: Int, newOptions: Bundle?,
     ) {
-        render(context, mgr, id)
+        val owned = mgr.getAppWidgetIds(ComponentName(context, PlayerWidgetProvider::class.java))
+        if (id in owned) render(context, mgr, id)
     }
 
     // No custom-action handling here (see the note in broadcast()): this

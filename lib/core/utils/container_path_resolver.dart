@@ -1,6 +1,8 @@
 import 'dart:io';
 import 'package:flutter/foundation.dart';
+import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
+import 'package:auvy/core/utils/local_path.dart';
 
 /// Repairs stored file paths after the iOS app container moves.
 ///
@@ -54,7 +56,10 @@ class ContainerPathResolver {
   /// Returns [path] re-based onto the current container when it points at an old
   /// one. Paths that exist, or are not container paths, are returned unchanged.
   static String rebaseIfNeeded(String path) {
-    if (path.isEmpty || path.startsWith('http') || path.startsWith('assets/')) {
+    if (path.isEmpty ||
+        path.startsWith('http') ||
+        path.startsWith('assets/') ||
+        isUncOrDevicePath(path)) {
       return path;
     }
 
@@ -75,12 +80,16 @@ class ContainerPathResolver {
 
       if (match != null) {
         final rel = match.group(1)!;
-        final candidate = '$root/$rel';
-        try {
-          if (File(candidate).existsSync()) {
-            return candidate;
+        if (!rel.contains('\x00') && !rel.split(RegExp(r'[\\/]')).contains('..')) {
+          final candidate = p.normalize(p.join(root, rel));
+          if (p.isWithin(p.normalize(root), candidate)) {
+            try {
+              if (File(candidate).existsSync()) {
+                return candidate;
+              }
+            } catch (_) {}
           }
-        } catch (_) {}
+        }
       }
     }
 
@@ -90,9 +99,16 @@ class ContainerPathResolver {
       final marker = '/$folder/';
       if (!path.contains(marker)) continue;
       final fileName = path.split(marker).last;
+      if (fileName.isEmpty ||
+          fileName.contains('\x00') ||
+          fileName.split(RegExp(r'[\\/]')).contains('..')) {
+        continue;
+      }
       for (final base in [_currentSupportDir, _currentDocumentsDir]) {
         if (base == null) continue;
-        final candidate = '$base/$folder/$fileName';
+        final folderRoot = p.normalize(p.join(base, folder));
+        final candidate = p.normalize(p.join(folderRoot, fileName));
+        if (!p.isWithin(folderRoot, candidate)) continue;
         try {
           if (File(candidate).existsSync()) return candidate;
         } catch (_) {}

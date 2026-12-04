@@ -53,24 +53,39 @@ class ArtistMetadataService {
       {Duration timeout = const Duration(seconds: 5)}) async {
     final method = uri.queryParameters['method'] ??
         (uri.path.endsWith('/batch') ? 'batch' : 'unknown');
+    // When the upstream Last.fm API key or egress is rejected (HTTP 403/503),
+    // pause outbound /lastfm calls for 10 minutes instead of burning Worker
+    // requests on every track play. (Skipped when a test injects a mock client.)
+    final blockedUntil = _injected == null ? _serviceBlockedUntil : null;
+    if (blockedUntil != null && DateTime.now().isBefore(blockedUntil)) {
+      return http.Response('{}', 503);
+    }
     try {
       final resp = await _client.get(uri).timeout(timeout);
       if (resp.statusCode != 200) {
         _noteFailure(method, 'HTTP ${resp.statusCode}');
-      } else if (_failures.containsKey(method)) {
-        // Log recovery too, so the log shows the outage ended.
-        print('last.fm $method recovered after '
-            '${_failures.remove(method)} failure(s)');
+        if (_injected == null &&
+            (resp.statusCode == 403 || resp.statusCode == 503)) {
+          _serviceBlockedUntil = DateTime.now().add(const Duration(minutes: 10));
+        }
+      } else {
+        _serviceBlockedUntil = null;
+        if (_failures.containsKey(method)) {
+          // Log recovery too, so the log shows the outage ended.
+          print('last.fm $method recovered after '
+              '${_failures.remove(method)} failure(s)');
+        }
       }
       return resp;
     } catch (e) {
-      _noteFailure(method, e.toString().split('\n').first);
+      _noteFailure(method, e.runtimeType.toString());
       rethrow;
     }
   }
 
   /// Failures per Last.fm method this session.
   static final Map<String, int> _failures = {};
+  static DateTime? _serviceBlockedUntil;
 
   /// Says it on the first failure and then sparingly. A Worker with no key fails
   /// EVERY call, so a line per failure would be hundreds of identical lines —
@@ -187,11 +202,12 @@ class ArtistMetadataService {
       final raw = (bioMap?['content'] ?? bioMap?['summary'] ?? '').toString();
       if (raw.isEmpty) return null;
 
-      var bio = decodeHtmlEntities(raw
-              // "Read more on Last.fm" anchor + license boilerplate tail.
-              .split('User-contributed text').first
-              .replaceAll(RegExp(r'<a href[^>]*>.*?</a>\.?', dotAll: true), '')
-              .replaceAll(RegExp(r'<[^>]*>'), ' '))
+      // Strip HTML anchors and tags without backtracking-prone regexes.
+      final cappedRaw = raw.length > 32768 ? raw.substring(0, 32768) : raw;
+      final beforeLicense = cappedRaw.split('User-contributed text').first;
+      final withoutReadMore = beforeLicense.split('<a href=').first;
+      var bio = decodeHtmlEntities(
+              withoutReadMore.replaceAll(RegExp(r'<[^>]{0,512}>'), ' '))
           .replaceAll(RegExp(r'\s+'), ' ')
           .trim();
       if (bio.length < 60) return null;
@@ -414,7 +430,11 @@ class ArtistMetadataService {
   ///   "spotify:artist:xyz"     → null            (legacy id, skip)
   String? _resolveArtistName(String input) {
     if (input.startsWith('artist_lfm_')) {
-      return Uri.decodeComponent(input.replaceFirst('artist_lfm_', ''));
+      try {
+        return Uri.decodeComponent(input.replaceFirst('artist_lfm_', ''));
+      } catch (_) {
+        return null;
+      }
     }
     if (input.startsWith('spotify:') || input.startsWith('artist_spotify:')) {
       return null;

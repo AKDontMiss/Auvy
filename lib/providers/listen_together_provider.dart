@@ -15,6 +15,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:auvy/presentation/widgets/animated_toast.dart';
 import 'package:auvy/core/backend_config.dart';
+import 'package:auvy/core/utils/safe_network.dart';
 import 'package:auvy/data/dummy_data.dart';
 import 'package:auvy/providers/account_provider.dart';
 import 'package:auvy/providers/player_provider.dart';
@@ -719,6 +720,7 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
         for (final m in members) {
           batch.delete(_roomRef(code).collection('members').doc(m.uid));
         }
+        batch.delete(_roomRef(code).collection('state').doc('queue'));
         batch.delete(_roomRef(code));
         await batch.commit();
         if (_uid != null) {
@@ -1462,17 +1464,18 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
       print('LT host: pushing "${s.currentSong?.title ?? 'nothing'}" '
           'playing=$isPlaying at ${posMs}ms (rev $_rev)');
     }
+    final safeCurrent = _publishableTrack(s.currentSong);
     _roomRef(code).set({
       'active': true,
       'rev': _rev,
-      'track': s.currentSong?.toMap(),
+      'track': safeCurrent?.toMap(),
       'isPlaying': isPlaying,
       'positionMs': posMs,
       'atServerMs': _nowServerMs() + heardInMs,
       'hostSeenMs': _nowServerMs(),
       // Written with every heartbeat too, so `songId` always reflects the current track
       // (the drift loop compares against it).
-      'songId': s.currentSong?.id,
+      'songId': safeCurrent?.id,
       // Everything that shapes the sound (speed, pitch, loop) is published too, so
       // everyone in the room hears the same thing.
       'speed': s.speed,
@@ -1530,9 +1533,18 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
     if (sig == _lastQueueSig) return;
     _lastQueueSig = sig;
 
-    final user = [for (final t in userQ) t.toMap()];
-    final ctx = [for (final t in ctxQ) t.toMap()];
-    final auto = [for (final t in autoQ) t.toMap()];
+    final user = [
+      for (final t in userQ)
+        if (_publishableTrack(t) case final st?) st.toMap(),
+    ];
+    final ctx = [
+      for (final t in ctxQ)
+        if (_publishableTrack(t) case final st?) st.toMap(),
+    ];
+    final auto = [
+      for (final t in autoQ)
+        if (_publishableTrack(t) case final st?) st.toMap(),
+    ];
     print('LT host: mirroring queue — ${user.length} queued, ${ctx.length} from context, ${auto.length} autoplay');
     _roomRef(code).collection('state').doc('queue').set({
       'user': user,
@@ -1746,10 +1758,13 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
       List<Song> parse(String key) {
         final raw = data[key];
         if (raw is! List) return const [];
-        return <Song>[
-          for (final t in raw)
-            if (t is Map) Song.fromMap(Map<String, dynamic>.from(t)),
-        ];
+        final out = <Song>[];
+        for (final t in raw) {
+          if (t is! Map) continue;
+          final accepted = acceptGuestTrack(Song.fromMap(Map<String, dynamic>.from(t)));
+          if (accepted != null) out.add(accepted);
+        }
+        return out;
       }
       _mirrorUser = parse('user');
       _mirrorContext = parse('context');
@@ -1787,7 +1802,12 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
 
     _applying = true;
     try {
-      final song = Song.fromMap(Map<String, dynamic>.from(track));
+      final rawSong = Song.fromMap(Map<String, dynamic>.from(track));
+      final song = acceptGuestTrack(rawSong);
+      if (song == null) {
+        print('LT guest: refused host track whose id is not a song or public https episode');
+        return;
+      }
       final wantPlaying = data['isPlaying'] == true;
       final notifier = _ref.read(playerProvider.notifier);
       final ps = _ref.read(playerProvider);
@@ -2691,18 +2711,35 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
   /// could otherwise make the host fetch any URL, over plain http too, or name
   /// a file outside the cache. A cover that isn't https is dropped rather than
   /// fetched.
+  /// Sanitizes a track before publishing to Firestore so local file paths,
+  /// OS usernames, `local_*` IDs, and ephemeral signed `audioUrl`s never leak
+  /// to other room participants.
+  static Song? _publishableTrack(Song? song) {
+    if (song == null) return null;
+    if (song.id.startsWith('local_')) return null;
+    return acceptGuestTrack(song);
+  }
+
+  static String _clampText(String s, int maxLen) =>
+      s.length <= maxLen ? s : s.substring(0, maxLen);
+
   @visibleForTesting
   static Song? acceptGuestTrack(Song song) {
     final id = song.id;
-    final uri = Uri.tryParse(id);
+    if (id.startsWith('local_')) return null;
     final isSong = _plainTrackId.hasMatch(id);
-    final isEpisode = uri != null && uri.scheme == 'https' && uri.host.isNotEmpty &&
-        !id.contains(RegExp(r'\s'));
+    final isEpisode = isPublicHttpUrl(id, httpsOnly: true);
     if (!isSong && !isEpisode) return null;
-    if (song.image.isNotEmpty && !song.image.startsWith('https://')) {
-      return song.copyWith(image: '');
-    }
-    return song;
+    final safeImage = (song.image.isNotEmpty && isPublicHttpUrl(song.image, httpsOnly: true))
+        ? song.image
+        : '';
+    return song.copyWith(
+      title: _clampText(song.title, 256),
+      artist: _clampText(song.artist, 256),
+      albumTitle: _clampText(song.albumTitle, 256),
+      image: safeImage,
+      audioUrl: '',
+    );
   }
 
   /// Asks the host to do something. Best-effort: if it fails, the enforcement

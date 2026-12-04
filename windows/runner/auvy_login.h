@@ -72,6 +72,9 @@ class AuvyLogin {
   std::string session_cookies_;
   // The host the window was last on, so the log gets a line per host.
   std::string last_host_;
+  // Lifetime sentinel captured as weak_ptr by async WebView2 COM callbacks so
+  // destroying AuvyLogin while a callback is in flight cannot use-after-free.
+  std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
 
   static AuvyLogin* instance_;
 };

@@ -133,7 +133,7 @@ class AlarmAudioService : Service() {
         } else {
             usingFallback = true
             playingId = null
-            Log.w(TAG, "no pre-cached alarm track (path=$path) — falling back to the system alarm tone")
+            Log.w(TAG, "no pre-cached alarm track — falling back to the system alarm tone")
             RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
                 ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
         }
@@ -260,15 +260,31 @@ class AlarmAudioService : Service() {
     /** Re-arm this same alarm [snoozeMinutes] from now, as a one-shot. */
     private fun snooze() {
         try {
+            val prefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+            // Always load snoozeMinutes from prefs here: ACTION_SNOOZE can arrive
+            // on a fresh service instance before the normal ringing path ran.
+            snoozeMinutes = prefs
+                .getLong("flutter.$PREF_SNOOZE_MIN", SNOOZE_MINUTES_DEFAULT.toLong()).toInt()
+                .coerceIn(1, 60)
             val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
             val at = System.currentTimeMillis() + snoozeMinutes * 60_000L
             val pi = snoozePendingIntent(this, create = true)!!
-            am.setAlarmClock(AlarmManager.AlarmClockInfo(at, pi), pi)
+            val canExact = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                am.canScheduleExactAlarms()
+            } else true
+            if (canExact) {
+                try {
+                    am.setAlarmClock(AlarmManager.AlarmClockInfo(at, pi), pi)
+                } catch (_: SecurityException) {
+                    am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
+                }
+            } else {
+                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
+            }
             // Record the snooze time: AlarmManager can't be asked what is pending, so
             // without this the app wouldn't know a snooze is coming and couldn't offer
             // to cancel it. Stored as a Long because that's how a Dart int arrives here.
-            getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
-                .edit().putLong("flutter.$PREF_SNOOZE_AT", at).apply()
+            prefs.edit().putLong("flutter.$PREF_SNOOZE_AT", at).apply()
             postSnoozeNotice(this, at)
             Log.i(TAG, "snoozed $snoozeMinutes min (until $at)")
         } catch (e: Exception) {

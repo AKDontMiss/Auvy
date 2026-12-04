@@ -1,7 +1,8 @@
 import 'dart:convert';
 import 'package:flutter/foundation.dart' show compute, visibleForTesting;
-import 'package:http/http.dart' as http;
 import '../data/podcast_model.dart';
+import 'package:auvy/core/utils/html_entities.dart';
+import 'package:auvy/core/utils/safe_network.dart';
 import 'package:auvy/services/updater_service.dart' show UpdaterService;
 import 'package:auvy/logic/stall_watchdog.dart';
 import 'package:auvy/services/http_pool.dart';
@@ -82,6 +83,7 @@ List<PodcastEpisode> parseRssEpisodes(RssParseRequest req) {
     String transcriptUrl = '';
     for (final t in _rssTranscript.allMatches(itemXml)) {
       final u = (t.group(1) ?? '').trim().replaceAll('&amp;', '&');
+      if (!isPublicHttpUrl(u)) continue;
       if (transcriptUrl.isEmpty) transcriptUrl = u;
       final tag = t.group(0)!.toLowerCase();
       if (tag.contains('srt') || tag.contains('vtt') || tag.contains('subrip')) {
@@ -90,14 +92,18 @@ List<PodcastEpisode> parseRssEpisodes(RssParseRequest req) {
       }
     }
 
-    final episodeImageMatch = _rssItunesImage.firstMatch(itemXml);
-    final episodeImage = episodeImageMatch?.group(1)?.trim().replaceAll('&amp;', '&');
-    final chaptersUrl =
+    final rawEpisodeImage = _rssItunesImage.firstMatch(itemXml)?.group(1)?.trim().replaceAll('&amp;', '&');
+    final episodeImage =
+        (rawEpisodeImage != null && isPublicHttpUrl(rawEpisodeImage)) ? rawEpisodeImage : null;
+    final rawChaptersUrl =
         (_rssChapters.firstMatch(itemXml)?.group(1) ?? '').trim().replaceAll('&amp;', '&');
+    final chaptersUrl = isPublicHttpUrl(rawChaptersUrl) ? rawChaptersUrl : '';
+    final streamUrl = PodcastService.unwrapTracking(urlMatch.group(1) ?? '');
+    if (!isPublicHttpUrl(streamUrl)) continue;
 
     episodes.add(PodcastEpisode(
       title: PodcastService.cleanHtml(titleMatch.group(1) ?? 'Unknown Episode'),
-      streamUrl: PodcastService.unwrapTracking(urlMatch.group(1) ?? ''),
+      streamUrl: streamUrl,
       pubDate: dateMatch?.group(1)?.split('00:00:00').first.trim() ?? '',
       podcastName: req.podcastName,
       imageUrl: (episodeImage != null && episodeImage.isNotEmpty)
@@ -517,25 +523,25 @@ class PodcastService {
     final viaWorker = await _episodesViaWorker(show, limit);
     if (viaWorker != null && viaWorker.isNotEmpty) return viaWorker;
 
+    if (!isPublicHttpUrl(show.feedUrl)) return [];
+
     try {
       final cacheBuster = DateTime.now().millisecondsSinceEpoch;
       final separator = show.feedUrl.contains('?') ? '&' : '?';
       final finalUrl = '${show.feedUrl}${separator}_t=$cacheBuster';
-      final response = await HttpPool().getClient().get(Uri.parse(finalUrl)).timeout(const Duration(seconds: 15),
-              onTimeout: () => http.Response('', 408));
-      
-      if (response.statusCode != 200) {
-        // Name the reason (404, 403, moved, timeout) instead of returning an empty list
-        // silently, so these can be told apart from a genuinely empty feed.
-        final why = response.statusCode == 408
-            ? 'nothing within 15s'
-            : 'HTTP ${response.statusCode}';
-        print('WARN: feed for "${show.collectionName}" returned $why — '
-            'showing no episodes');
+      final bodyBytes = await readHttpBytesBounded(
+        HttpPool().getClient(),
+        Uri.parse(finalUrl),
+        maxBytes: _maxFeedBytes,
+        timeout: const Duration(seconds: 15),
+      );
+      if (bodyBytes == null) {
+        print('WARN: feed for "${show.collectionName}" failed or exceeded '
+            '${_maxFeedBytes ~/ (1024 * 1024)}MB ceiling — showing no episodes');
         return [];
       }
       {
-        final xmlString = feedText(response.bodyBytes);
+        final xmlString = feedText(bodyBytes);
         // Parsed off the main isolate (via `compute`, like other heavy parses), since a
         // regex pass over a multi-MB feed would freeze the UI. Also size-limited,
         // because a feed is untrusted input; refusing is fine because the Worker path
@@ -586,23 +592,8 @@ class PodcastService {
   /// isolate entry point can only reach static or top-level code. Nothing in
   /// here ever used instance state.
   static String cleanHtml(String text) {
-    var t = text.replaceAll(RegExp(r'<[^>]*>'), '');
-    t = t
-        .replaceAll('&amp;', '&')
-        .replaceAll('&lt;', '<')
-        .replaceAll('&gt;', '>')
-        .replaceAll('&quot;', '"')
-        .replaceAll('&apos;', "'")
-        .replaceAll('&nbsp;', ' ')
-        .replaceAllMapped(RegExp(r'&#x([0-9a-fA-F]+);'), (m) {
-          final code = int.tryParse(m.group(1)!, radix: 16);
-          return code != null ? String.fromCharCode(code) : m.group(0)!;
-        })
-        .replaceAllMapped(RegExp(r'&#(\d+);'), (m) {
-          final code = int.tryParse(m.group(1)!);
-          return code != null ? String.fromCharCode(code) : m.group(0)!;
-        });
-    return t.trim();
+    final stripped = text.replaceAll(RegExp(r'<[^>]*>'), '');
+    return decodeHtmlEntities(stripped).trim();
   }
 }
 

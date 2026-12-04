@@ -87,6 +87,20 @@ class LoginActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
+        // Honour the user's screenshot-blocking privacy preference on the
+        // Google sign-in WebView too (passwords / 2FA codes live here).
+        val blockScreenshots = try {
+            getSharedPreferences("FlutterSharedPreferences", MODE_PRIVATE)
+                .getBoolean("flutter.auvy_block_screenshots", false)
+        } catch (_: Exception) {
+            false
+        }
+        if (blockScreenshots) {
+            try {
+                window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+            } catch (_: Exception) {}
+        }
+
         // Profile #1: the engine-true UA — the device's real WebView UA minus
         // the WebView markers. Reads as current mobile Chrome at the engine's
         // exact version. Profiles #2/#3 are fallbacks with known history.
@@ -126,9 +140,11 @@ class LoginActivity : Activity() {
 
                 // Google rejected this browser profile → advance to the next
                 // one automatically instead of dead-ending the user.
-                if (url.contains("accounts.google.com/v3/signin/rejected") &&
-                    uaIndex < userAgents.size - 1
-                ) {
+                val parsedUri = android.net.Uri.parse(url)
+                val isRejected = parsedUri.scheme.equals("https", ignoreCase = true) &&
+                    parsedUri.host.equals("accounts.google.com", ignoreCase = true) &&
+                    (parsedUri.path?.startsWith("/v3/signin/rejected") == true)
+                if (isRejected && uaIndex < userAgents.size - 1) {
                     uaIndex++
                     Log.i(TAG, "rejected — switching to UA profile #$uaIndex")
                     Toast.makeText(
@@ -235,8 +251,8 @@ class LoginActivity : Activity() {
         if (httpsHost(url) != "accounts.google.com") return
         if (!(url.contains("/signin/identifier") || url.contains("/signin/v2/identifier") ||
               url.contains("/ServiceLogin"))) return
-        if (hint.contains('\'') || hint.contains('\\')) return // never break the JS string
         identifierAutoAdvanced = true
+        val quotedHint = org.json.JSONObject.quote(hint)
         Log.i(TAG, "auto-advancing identifier step for hinted account")
         val js = """
             (function() {
@@ -247,7 +263,7 @@ class LoginActivity : Activity() {
                 if (!input) { if (tries < 20) setTimeout(go, 250); return; }
                 if (!input.value) {
                   input.focus();
-                  input.value = '$hint';
+                  input.value = $quotedHint;
                   input.dispatchEvent(new Event('input', {bubbles: true}));
                   input.dispatchEvent(new Event('change', {bubbles: true}));
                 }

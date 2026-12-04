@@ -93,9 +93,10 @@ class _WorkerTokenClient extends http.BaseClient {
 
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) {
-    // Exact host match, not `contains`: a substring test would also match a
-    // hostile lookalike that merely ENDS with the Worker's name.
-    if (request.url.host == BackendConfig.workerHost) {
+    // Exact HTTPS host match, not `contains`: never send the install gate token
+    // over cleartext HTTP or to a lookalike host.
+    if (request.url.scheme == 'https' &&
+        request.url.host == BackendConfig.workerHost) {
       request.headers.addAll(AuvyAppToken.header);
     }
     return _inner.send(request);

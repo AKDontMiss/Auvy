@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:archive/archive.dart';
+import 'package:auvy/core/utils/safe_archive.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -64,7 +65,27 @@ class LibraryExportService {
   /// There is no separate "can I write here?" probe: Android refuses hidden
   /// (dot) files in media folders regardless of permission, so a probe file
   /// gave wrong answers. Attempting the real write is the only reliable test.
+  static final RegExp _windowsReservedName = RegExp(
+    r'^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)',
+    caseSensitive: false,
+  );
+
+  static String _sanitizeFilename(String raw) {
+    final cleaned = raw
+        .replaceAll(RegExp(r'[/\\:\x00-\x1f*?"<>|]'), '_')
+        .replaceAll('..', '_')
+        .trim();
+    if (cleaned.isEmpty ||
+        cleaned == '.' ||
+        cleaned == '..' ||
+        _windowsReservedName.hasMatch(cleaned)) {
+      return 'auvy_export.dat';
+    }
+    return cleaned.length > 128 ? cleaned.substring(0, 128) : cleaned;
+  }
+
   Future<String?> _writeSomewhere(String filename, List<int> bytes) async {
+    final safeName = _sanitizeFilename(filename);
     // MediaStore first, because a plain file write can't work here. Auvy
     // deliberately has no "all files access", and under scoped storage every File
     // write into /Download or /Documents fails with EPERM. MediaStore's Downloads
@@ -73,7 +94,7 @@ class LibraryExportService {
     try {
       final saved = await const MethodChannel('com.auvy.app/backup')
           .invokeMethod<String>('saveToDownloads', {
-        'name': filename,
+        'name': safeName,
         'bytes': Uint8List.fromList(bytes),
       });
       if (saved != null && saved.isNotEmpty) return saved;
@@ -89,7 +110,7 @@ class LibraryExportService {
       try {
         final pub = Directory(path);
         if (!await pub.exists()) await pub.create(recursive: true);
-        final file = File('${pub.path}/$filename');
+        final file = File('${pub.path}/$safeName');
         await file.writeAsBytes(bytes, flush: true);
         return file.path;
       } catch (e) {
@@ -100,7 +121,7 @@ class LibraryExportService {
     final priv = await _privateDir();
     if (priv == null) return null;
     try {
-      final file = File('${priv.path}/$filename');
+      final file = File('${priv.path}/$safeName');
       await file.writeAsBytes(bytes, flush: true);
       return file.path;
     } catch (e) {
@@ -378,10 +399,14 @@ class LibraryExportService {
             return null;
           }
           if (f.name == _manifestEntry) {
-            final j = jsonDecode(utf8.decode(f.content as List<int>));
+            final raw = readArchiveFileBounded(f, maxBytes: _maxJsonEntryBytes);
+            if (raw == null) return null;
+            final j = jsonDecode(utf8.decode(raw));
             if (j is Map) manifest = j.cast<String, dynamic>();
           } else if (f.name == _payloadEntry) {
-            final j = jsonDecode(utf8.decode(f.content as List<int>));
+            final raw = readArchiveFileBounded(f, maxBytes: _maxJsonEntryBytes);
+            if (raw == null) return null;
+            final j = jsonDecode(utf8.decode(raw));
             if (j is Map) payload = j.cast<String, dynamic>();
           }
         }
@@ -392,6 +417,11 @@ class LibraryExportService {
       }
 
       // Format 1: the whole thing in one json object, data nested inside.
+      if (bytes.length > _maxJsonEntryBytes) {
+        print('WARN: import: refusing a ${bytes.length ~/ (1024 * 1024)}MB '
+            'bare JSON backup (ceiling ${_maxJsonEntryBytes ~/ (1024 * 1024)}MB)');
+        return null;
+      }
       final j = jsonDecode(utf8.decode(bytes));
       if (j is! Map) return null;
       final data = j['data'];
@@ -443,6 +473,16 @@ class LibraryExportService {
         if (!_exportKeys.contains(key)) continue;
         final incoming = entry.value;
         if (incoming is! String || incoming.isEmpty) continue;
+        // Every exported key is a JSON object or array. Reject malformed
+        // payloads so a corrupt/tampered backup can never overwrite valid
+        // SharedPreferences data.
+        Object? parsed;
+        try {
+          parsed = jsonDecode(incoming);
+        } catch (_) {
+          continue;
+        }
+        if (parsed is! Map && parsed is! List) continue;
         if (_isEmptyPayload(incoming) &&
             !_isEmptyPayload(prefs.getString(key) ?? '')) {
           continue; // would trade content for nothing

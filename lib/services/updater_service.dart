@@ -2,12 +2,13 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:path_provider/path_provider.dart';
-import 'package:open_filex/open_filex.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show MethodChannel;
+import 'package:auvy/core/utils/safe_network.dart';
 import 'package:auvy/logic/session_cookie_manager.dart';
 import 'package:http/http.dart' as http;
 import 'package:auvy/services/http_pool.dart';
+import 'package:auvy/services/listening_policy.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:auvy/presentation/widgets/animated_toast.dart';
 import 'package:auvy/services/update_state.dart';
@@ -76,8 +77,18 @@ class UpdaterService {
   static bool isTrustedReleaseUrl(String url) {
     final uri = Uri.tryParse(url);
     if (uri == null || uri.scheme != 'https') return false;
+    // Reject credential smuggling (`https://user@host/...`) and non-443 ports.
+    if (uri.userInfo.isNotEmpty) return false;
+    if (uri.hasPort && uri.port != 443) return false;
     final host = uri.host.toLowerCase();
     if (!_releaseHosts.any((h) => host == h || host.endsWith('.$h'))) return false;
+    // Reject raw or percent-encoded dot-segments and backslashes so a path
+    // like `/AKDontMiss/Auvy/%2e%2e/other/repo/...` cannot escape the repo prefix.
+    final rawLower = url.toLowerCase();
+    if (rawLower.contains('%2e') || rawLower.contains('%5c') || uri.path.contains(r'\')) {
+      return false;
+    }
+    if (uri.pathSegments.any((seg) => seg == '..' || seg == '.')) return false;
     final repo = '/${BackendConfig.releaseRepo.toLowerCase()}/';
     final path = uri.path.toLowerCase();
     if (host == 'api.github.com') return path.startsWith('/repos$repo');
@@ -139,6 +150,22 @@ class UpdaterService {
   /// `canLaunchUrl` on a custom scheme is false when that app isn't installed, so
   /// this falls back to opening the source over https, which at least shows what
   /// to add. Returns what actually happened so the caller can report it truthfully.
+  /// Hands the verified APK inside `cache/updates/` to Android's package
+  /// installer through Auvy's own scoped FileProvider (replacing `open_filex`,
+  /// which merged a `<root-path>` FileProvider and media permissions).
+  /// Returns null on success or a human-readable error message.
+  static Future<String?> installApk(String path) async {
+    try {
+      return await _apkCheck.invokeMethod<String>('installApk', {'path': path});
+    } catch (e) {
+      return e.runtimeType.toString();
+    }
+  }
+
+  /// Maximum allowed update metadata JSON (1 MB) and APK binary (250 MB).
+  static const int _maxReleaseMetaBytes = 1024 * 1024;
+  static const int _maxApkBytes = 250 * 1024 * 1024;
+
   static Future<String> openSideloadSource(String sourceUrl) async {
     if (!isSideloadSourceUrl(sourceUrl)) return 'refused';
     for (final scheme in const ['sidestore', 'altstore']) {
@@ -165,7 +192,7 @@ class UpdaterService {
           '${ok ? "opened the source in a browser" : "could not open the source"}');
       return ok ? 'browser' : 'failed';
     } catch (e) {
-      logEvent('update: could not open the sideload source ($e)');
+      logEvent('update: could not open the sideload source (${e.runtimeType})');
       return 'failed';
     }
   }
@@ -189,6 +216,15 @@ class UpdaterService {
       }
       return;
     }
+    if (ListeningPolicy.offlineMode) {
+      if (manualCheck && context.mounted) {
+        AnimatedToast.show(context,
+            text: "You're in Offline Mode — turn it off to check for updates",
+            icon: Icons.wifi_off_rounded,
+            color: themeColor);
+      }
+      return;
+    }
     if (manualCheck) {
       AnimatedToast.show(context, text: "Checking for updates...", icon: Icons.sync, color: themeColor);
     }
@@ -198,15 +234,27 @@ class UpdaterService {
       // launch stampede costs one GitHub call, which is right for the automatic check
       // but wrong for the button, which people tap because they expect something new.
       // The Worker rate-limits the bypass, so repeated taps can't hammer GitHub.
-      final response = await HttpPool().getClient().get(
+      final req = http.Request(
+        'GET',
         Uri.parse('https://$updateHost/release/latest'
             '${manualCheck ? '?fresh=1' : ''}'),
-        headers: {'User-Agent': 'Auvy-App'},
-      ).timeout(const Duration(seconds: 10),
-              onTimeout: () => http.Response('', 408));
+      )
+        ..followRedirects = false
+        ..headers['User-Agent'] = 'Auvy-App';
+      final streamed = await HttpPool()
+          .getClient()
+          .send(req)
+          .timeout(const Duration(seconds: 10));
 
-      if (response.statusCode == 200) {
-        final data = jsonDecode(response.body);
+      if (streamed.statusCode == 200) {
+        final rawBytes = await readStreamedBytesBounded(streamed, maxBytes: _maxReleaseMetaBytes);
+        if (rawBytes == null) {
+          if (manualCheck && context.mounted) {
+            AnimatedToast.show(context, text: "Update metadata response too large.", icon: Icons.error_outline, color: Colors.red);
+          }
+          return;
+        }
+        final data = jsonDecode(utf8.decode(rawBytes, allowMalformed: true));
 
         final tagName = data['tag_name'] as String?;
         if (tagName == null) {
@@ -284,7 +332,8 @@ class UpdaterService {
             AnimatedToast.show(context, text: "You are already on the latest version.", icon: Icons.check_circle, color: Colors.green);
           }
         }
-      } else if (response.statusCode == 404) {
+      } else if (streamed.statusCode == 404) {
+        await streamed.stream.drain<void>().catchError((_) {});
         // The releases repo is public, so a 404 here means no release has been
         // published yet.
         if (manualCheck && context.mounted) {
@@ -293,7 +342,8 @@ class UpdaterService {
               icon: Icons.inbox_rounded,
               color: Colors.orange);
         }
-      } else if (response.statusCode == 403 || response.statusCode == 429) {
+      } else if (streamed.statusCode == 403 || streamed.statusCode == 429) {
+        await streamed.stream.drain<void>().catchError((_) {});
         // Do NOT auto-retry: the previous `await delay(5s); return checkForUpdates(...)`
         // self-recursed forever while the page was open, hammering GitHub's
         // unauthenticated API (60 req/hr) and keeping it rate-limited. Just
@@ -302,9 +352,10 @@ class UpdaterService {
           AnimatedToast.show(context, text: "Rate limited. Try again in a few minutes.", icon: Icons.timer_outlined, color: Colors.orange);
         }
       } else {
+        await streamed.stream.drain<void>().catchError((_) {});
         if (!context.mounted) return;
         if (manualCheck) {
-          AnimatedToast.show(context, text: "Could not fetch updates (HTTP ${response.statusCode}).", icon: Icons.error_outline, color: Colors.red);
+          AnimatedToast.show(context, text: "Could not fetch updates (HTTP ${streamed.statusCode}).", icon: Icons.error_outline, color: Colors.red);
         }
       }
     } catch (e) {
@@ -705,7 +756,11 @@ class _UpdateDialogState extends State<_UpdateDialog> {
       // writable by other apps before Android 10, so one could swap the file
       // between the download and the install tap.
       final dir = await getTemporaryDirectory();
-      final path = '${dir.path}/auvy_update.apk';
+      final updatesDir = Directory('${dir.path}/updates');
+      if (!await updatesDir.exists()) {
+        await updatesDir.create(recursive: true);
+      }
+      final path = '${updatesDir.path}/auvy_update.apk';
       // Never install over a leftover from a failed/cancelled run.
       try {
         final stale = File(path);
@@ -770,6 +825,9 @@ class _UpdateDialogState extends State<_UpdateDialog> {
       }
 
       final total = response.contentLength ?? 0;
+      if (total > UpdaterService._maxApkBytes) {
+        throw Exception('Update package exceeds maximum allowed size.');
+      }
       int received = 0;
       // Redrawn when the shown figure changes (a percent, or a megabyte when the
       // size is unknown), not on every network chunk.
@@ -788,8 +846,11 @@ class _UpdateDialogState extends State<_UpdateDialog> {
             logEvent('update: first bytes after ${watch.elapsedMilliseconds} ms '
                 '(${total > 0 ? '${(total / 1048576).toStringAsFixed(1)} MB' : 'size not given'})');
           }
-          sink.add(chunk);
           received += chunk.length;
+          if (received > UpdaterService._maxApkBytes) {
+            throw Exception('Update package exceeds maximum allowed size.');
+          }
+          sink.add(chunk);
           final figure = total > 0 ? received * 100 ~/ total : received >> 20;
           if (figure != shown && mounted) {
             shown = figure;
@@ -831,7 +892,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
       if (mounted) setState(() { _isDone = true; _apkPath = path; });
     } catch (e) {
       if (_cancelled) return;
-      print('WARN: update download failed after ${watch.elapsedMilliseconds} ms: $e');
+      print('WARN: update download failed after ${watch.elapsedMilliseconds} ms (${e.runtimeType})');
       if (mounted) {
         setState(() { _isDownloading = false; _connecting = false; _progress = 0; });
         AnimatedToast.show(
@@ -1155,17 +1216,11 @@ class _UpdateDialogState extends State<_UpdateDialog> {
                                       }
                                       return;
                                     }
-                                    final result = await OpenFilex.open(_apkPath!,
-                                        type: 'application/vnd.android.package-archive');
-                                    // context.mounted, not mounted: identical
-                                    // here (this IS the State's build context),
-                                    // but the analyzer cannot prove that through
-                                    // the closure and the warning it raised would
-                                    // otherwise sit in the noise hiding a real one.
-                                    if (result.type != ResultType.done &&
+                                    final installErr = await UpdaterService.installApk(_apkPath!);
+                                    if (installErr != null &&
                                         context.mounted) {
                                       AnimatedToast.message(
-                                          'Install failed: ${result.message}');
+                                          'Install failed: $installErr');
                                     }
                                   } else {
                                     _startDownload();

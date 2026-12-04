@@ -10,7 +10,9 @@ import 'package:auvy/services/catalog_api_parser.dart';
 import 'package:auvy/logic/session_cookie_manager.dart';
 import 'package:auvy/core/cache/lru_cache.dart';
 import 'package:auvy/core/net/rate_limiter.dart';
+import 'package:auvy/core/utils/safe_network.dart';
 import 'package:auvy/services/http_pool.dart';
+import 'package:auvy/services/listening_policy.dart';
 import 'package:auvy/logic/adaptive_bitrate.dart';
 
 /// Transport layer for YouTube's private InnerTube API.
@@ -70,6 +72,7 @@ class CatalogApiClient {
   /// the signature of
   /// a visitor id that has gone stale, which affects every video.
   static int _chainRefusalsInARow = 0;
+  static String? _lastChainRefusalVideoId;
 
   /// What the last whole-chain refusal was about: that one video (taken down,
   /// region-locked), or the session (a stale visitor id, a sign-in or bot
@@ -115,6 +118,7 @@ class CatalogApiClient {
     refusalEpoch++;
     _refusedAt.clear();
     _chainRefusalsInARow = 0;
+    _lastChainRefusalVideoId = null;
     lastRefusal = null;
   }
 
@@ -509,8 +513,10 @@ class CatalogApiClient {
   /// [isStillWanted] is checked before each client; once the user has moved to
   /// another track the resolve stops and returns null without marking the visitor
   /// id stale, since a skip says nothing about the id.
+  static final RegExp _videoIdRe = RegExp(r'^[A-Za-z0-9_-]{11}$');
+
   Future<Map<String, String>?> getStreamUrl(String videoId, {bool lowQuality = false, int clientStartIndex = 0, int maxBitrate = 0, bool preferMp4 = false, bool Function()? isStillWanted}) async {
-    if (videoId.isEmpty || videoId.length != 11) return null;
+    if (!_videoIdRe.hasMatch(videoId)) return null;
     bool abandoned() => isStillWanted != null && !isStillWanted();
 
     // Stop trying further clients once the overall budget is spent, so a flaky
@@ -605,8 +611,8 @@ class CatalogApiClient {
         final fmt = _bestAudioFormat(raw,
             lowQuality: lowQuality, maxBitrate: maxBitrate, preferMp4: preferMp4);
         final url = (fmt?['url'] ?? '').toString();
-        if (url.isEmpty) {
-          print('${client.clientName}: OK but no direct audio URL');
+        if (url.isEmpty || !isPublicHttpUrl(url, httpsOnly: true)) {
+          print('${client.clientName}: OK but no valid public HTTPS audio URL');
           continue;
         }
 
@@ -675,6 +681,7 @@ class CatalogApiClient {
                   lowQuality: lowQuality, maxBitrate: maxBitrate, preferMp4: preferMp4);
               final url = (fmt?['url'] ?? '').toString();
               if (url.isNotEmpty &&
+                  isPublicHttpUrl(url, httpsOnly: true) &&
                   await _validateStreamUrl(url, client.userAgent,
                       contentLength: _audioContentLength(fmt!, url))) {
                 print('${client.clientName}: stream OK (${fmt['bitrate']} bps)');
@@ -726,6 +733,7 @@ class CatalogApiClient {
       final url = (small?['url'] ?? '').toString();
       final length = small == null ? 0 : _audioContentLength(small, url);
       if (url.isNotEmpty &&
+          isPublicHttpUrl(url, httpsOnly: true) &&
           length > 0 &&
           await _servesTheEnd(url, rescue.client.userAgent, length)) {
         print('${rescue.client.clientName}: gated past the start, but its '
@@ -739,7 +747,12 @@ class CatalogApiClient {
     // visitor id (see [_visitorStale]), so let the next response replace it rather
     // than carrying the same one into the same refusal again. Once, for one video,
     // it is that video (see [_chainRefusalsInARow]).
-    _chainRefusalsInARow++;
+    // Retrying the same unavailable video is still ONE track, not two tracks
+    // in a row — only a distinct video escalates to a session-wide refusal.
+    if (_lastChainRefusalVideoId != videoId) {
+      _lastChainRefusalVideoId = videoId;
+      _chainRefusalsInARow++;
+    }
     // A sign-in demand counts only from a client that doesn't demand one for
     // every video (judged before this video is counted).
     final signInIsNews = signInAskedBy
@@ -772,6 +785,7 @@ class CatalogApiClient {
   Map<String, String> _resolved(CatalogApiClientInfo client, Map<String, dynamic> raw,
       Map<String, dynamic> fmt, String url, String videoId) {
     _chainRefusalsInARow = 0;
+    _lastChainRefusalVideoId = null;
     _refusedAt.remove(videoId);
     _signInStreak.remove(client.clientName);
     // Opportunistic: if a stream client ever returns the publish date, keep it.
@@ -836,16 +850,26 @@ class CatalogApiClient {
   /// with a multi-MB body never buffers the whole file into memory.
   Future<int?> _probeRangeStatus(String url, Map<String, String> headers) async {
     try {
-      final req = http.Request('GET', Uri.parse(url));
-      req.headers.addAll(headers);
-      final resp = await _http.send(req).timeout(_probeTimeout);
-      final code = resp.statusCode;
-      // Close/cancel the body immediately without reading megabytes.
-      try {
-        final sub = resp.stream.listen((_) {});
-        await sub.cancel();
-      } catch (_) {}
-      return code;
+      var target = Uri.parse(url);
+      for (var hop = 0; hop < 4; hop++) {
+        if (!isPublicHttpUrl(target.toString(), httpsOnly: true)) return null;
+        final req = http.Request('GET', target)..followRedirects = false;
+        req.headers.addAll(headers);
+        final resp = await _http.send(req).timeout(_probeTimeout);
+        final code = resp.statusCode;
+        final location = resp.headers['location'];
+        // Close/cancel the body immediately without reading megabytes.
+        try {
+          final sub = resp.stream.listen((_) {});
+          await sub.cancel();
+        } catch (_) {}
+        if (code >= 300 && code < 400 && location != null && location.isNotEmpty) {
+          target = target.resolve(location);
+          continue;
+        }
+        return code;
+      }
+      return null;
     } catch (_) {
       return null;
     }
@@ -1071,6 +1095,7 @@ class CatalogApiClient {
   static final Map<String, int> _viewCountPending = {};
 
   static void _persistViewCount(String videoId, int views) {
+    if (ListeningPolicy.privateSession) return;
     _viewCountPending[videoId] = views;
     _viewCountSaveTimer?.cancel();
     _viewCountSaveTimer = Timer(const Duration(seconds: 5), _flushViewCounts);

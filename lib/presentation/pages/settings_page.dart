@@ -2870,9 +2870,9 @@ class _LibraryExportRowState extends ConsumerState<_LibraryExportRow> {
     try {
       if (chosen == _pickSentinel) {
         final picked = await LibraryExportService.instance.pickBackupFile();
+        pickedCopy = picked?.file;
         if (picked == null || !mounted) return;
         target = picked.file;
-        pickedCopy = picked.file;
         print('restore: picked "${picked.name}" '
             '(${await target.length()} bytes)');
       } else {

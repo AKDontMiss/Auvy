@@ -11,6 +11,7 @@ final activeSwipeIdProvider = StateProvider<String?>((ref) => null);
 final activeOverlayIdProvider = StateProvider<String?>((ref) => null);
 
 class SearchState {
+  final String query;
   final List<Song> tracks;
   final List<Song> albums;
   final List<Song> artists;
@@ -24,6 +25,7 @@ class SearchState {
   final String? error;
 
   SearchState({
+    this.query = '',
     this.tracks = const [],
     this.albums = const [],
     this.artists = const [],
@@ -39,6 +41,7 @@ class SearchState {
   List<String> get recentQueries => history;
 
   SearchState copyWith({
+    String? query,
     List<Song>? tracks,
     List<Song>? albums,
     List<Song>? artists,
@@ -52,6 +55,7 @@ class SearchState {
     bool clearError = false,
   }) {
     return SearchState(
+      query: query ?? this.query,
       tracks: tracks ?? this.tracks,
       albums: albums ?? this.albums,
       artists: artists ?? this.artists,
@@ -84,6 +88,7 @@ class SearchNotifier extends StateNotifier<SearchState> {
   void clearSearch() {
     _searchId++;
     state = state.copyWith(
+      query: '',
       tracks: const [],
       albums: const [],
       artists: const [],
@@ -101,7 +106,8 @@ class SearchNotifier extends StateNotifier<SearchState> {
       return;
     }
     final currentId = ++_searchId;
-    print('Search: starting global search #$currentId for "$trimmed"');
+    final logQuery = ListeningPolicy.searchPaused ? '<redacted>' : '"$trimmed"';
+    print('Search: starting global search #$currentId for $logQuery');
     state = state.copyWith(isLoading: true, clearError: true);
 
     try {
@@ -118,13 +124,14 @@ class SearchNotifier extends StateNotifier<SearchState> {
       }
       if (!mounted) return;
       state = state.copyWith(
+        query: trimmed,
         tracks: results[0].items,
         albums: results[1].items,
         artists: results[2].items,
         playlists: results[3].items,
         isLoading: false,
       );
-      print('Search: search #$currentId for "$trimmed" completed (${results[0].items.length} tracks, ${results[1].items.length} albums)');
+      print('Search: search #$currentId for $logQuery completed (${results[0].items.length} tracks, ${results[1].items.length} albums)');
       await loadHistory();
     } catch (e) {
       if (!mounted || currentId != _searchId) return;

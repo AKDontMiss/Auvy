@@ -5,6 +5,8 @@ import 'dart:math' as math;
 import 'package:auvy/core/desktop/hosted_channels.dart';
 import 'package:auvy/core/desktop/track_fetcher.dart';
 import 'package:auvy/core/desktop/fetch_server.dart';
+import 'package:auvy/core/utils/safe_network.dart';
+import 'package:auvy/services/catalog_api_client.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:media_kit/media_kit.dart';
@@ -35,6 +37,7 @@ class WindowsPlayerHost implements ChannelHost {
   String get name => channel;
 
   Player? _player;
+  Future<Player>? _playerInit;
   TrackFetcher? _fetcher;
 
   /// Hands mpv a song while it is fetched (see FetchServer).
@@ -67,10 +70,13 @@ class WindowsPlayerHost implements ChannelHost {
   /// A seek asked for before the opened file reported its duration.
   int? _pendingSeekMs;
   bool _itemReady = false;
+  bool _itemEnded = false;
 
-  /// Set while the player is being stopped or replaced, so its end-of-file
-  /// signal isn't read as the song ending.
-  bool _switching = false;
+  /// Ref-counted while the player is being stopped or replaced, so overlapping
+  /// calls never clear the guard prematurely and its end-of-file signal isn't
+  /// read as the song ending.
+  int _switchingCount = 0;
+  bool get _switching => _switchingCount > 0;
 
   bool _lastPlaying = false;
   bool _lastBuffering = false;
@@ -108,18 +114,32 @@ class WindowsPlayerHost implements ChannelHost {
   /// The current item's user agent, so a held item reopens as it was opened.
   String? _itemUserAgent;
 
+  /// Generation for which `onPlayerError` has already been emitted so
+  /// `TrackFetcher` failure and `mpv`'s `FetchServer` 404 cannot double-fire.
+  int _errorSentGeneration = -1;
+
   // ── Setup ────────────────────────────────────────────────────────────
 
-  Future<Player> _ensurePlayer() async {
+  Future<Player> _ensurePlayer() {
     final existing = _player;
-    if (existing != null) return existing;
+    if (existing != null) return Future.value(existing);
+    final inFlight = _playerInit;
+    if (inFlight != null) return inFlight;
+    final init = _initPlayer();
+    _playerInit = init;
+    return init.catchError((Object e, StackTrace st) {
+      if (identical(_playerInit, init)) _playerInit = null;
+      Error.throwWithStackTrace(e, st);
+    });
+  }
+
+  Future<Player> _initPlayer() async {
     final player = Player(
       configuration: const PlayerConfiguration(
         title: 'Auvy',
         logLevel: MPVLogLevel.warn,
       ),
     );
-    _player = player;
     final native = player.platform;
     if (native is NativePlayer) {
       // Audio only: never open a video window for a music video's stream.
@@ -153,6 +173,9 @@ class WindowsPlayerHost implements ChannelHost {
       // Room above 100 for the loudness trim's boost (see _applyVolume).
       await native.setProperty('volume-max', '200');
     }
+    // Publish _player only AFTER ytdl=no and tls-verify=yes are configured so
+    // no concurrent caller can open a stream before security properties apply.
+    _player = player;
     // A new player starts with no filters; the chain persists across songs.
     _effectsShape = '';
     await _applyEffects();
@@ -176,6 +199,8 @@ class WindowsPlayerHost implements ChannelHost {
       Directory('${tmp.path}${Platform.pathSeparator}auvy-tracks'),
       _resolve,
       log: _note,
+      protectedPath: () => _itemUri,
+      isVideoRefused: CatalogApiClient.recentlyRefused,
     )..sweepPartials();
     _fetcher = fetcher;
     return fetcher;
@@ -344,16 +369,24 @@ class WindowsPlayerHost implements ChannelHost {
     // A downloaded or cached file.
     if (localPath.isNotEmpty) {
       _sendBuffering(false);
-      await _start(localPath, videoId, autoPlay: autoPlay);
-      HostedChannels.send(channel, 'onFetched', {'videoId': videoId});
+      await _start(localPath, videoId, autoPlay: autoPlay, expectedGeneration: generation);
+      if (_generation == generation) {
+        HostedChannels.send(channel, 'onFetched', {'videoId': videoId});
+      }
       return;
     }
 
     // A podcast or radio stream: a direct http(s) URL id, no YouTube song to fetch first.
     if (videoId.startsWith('http')) {
+      final target = url.isNotEmpty ? url : videoId;
+      if (!isPublicHttpUrl(target)) {
+        _note('playVideo refused non-public stream URL');
+        HostedChannels.send(channel, 'onPlayerError', {'playWhenReady': autoPlay});
+        return;
+      }
       _sendBuffering(false);
-      await _start(url.isNotEmpty ? url : videoId, videoId,
-          autoPlay: autoPlay, userAgent: ua);
+      await _start(target, videoId,
+          autoPlay: autoPlay, userAgent: ua, expectedGeneration: generation);
       return;
     }
 
@@ -363,12 +396,15 @@ class WindowsPlayerHost implements ChannelHost {
     // download. If the fetch can't be read along, the song waits for its file
     // as before: the player holds the previous song (see _awaitingItem).
     final fetcher = await _fetcherReady();
+    if (_generation != generation) return;
     final ready = fetcher.take(videoId);
     if (ready != null) {
       _note('playVideo $videoId: on disk, starting from the file');
       _sendBuffering(false);
-      await _start(ready.path, videoId, autoPlay: autoPlay);
-      HostedChannels.send(channel, 'onFetched', {'videoId': videoId});
+      await _start(ready.path, videoId, autoPlay: autoPlay, expectedGeneration: generation);
+      if (_generation == generation) {
+        HostedChannels.send(channel, 'onFetched', {'videoId': videoId});
+      }
       return;
     }
     final seed = url.isNotEmpty
@@ -382,9 +418,31 @@ class WindowsPlayerHost implements ChannelHost {
       final server = _fetchServer ??= FetchServer(fetcher, log: _note);
       final address = await server.urlFor(videoId);
       if (_generation != generation) return;
+      // The fetch may have already completed or failed while `urlFor` yielded:
+      // never hand mpv a dead localhost URL (which caused HTTP 404 + double
+      // onPlayerError + fake 12ms tap-to-sound).
+      if (fetcher.progressOf(videoId) == null) {
+        final done = fetcher.take(videoId);
+        if (done != null) {
+          _note('playVideo $videoId: on disk, starting from the file');
+          _sendBuffering(false);
+          await _start(done.path, videoId, autoPlay: autoPlay, expectedGeneration: generation);
+          if (_generation == generation) {
+            HostedChannels.send(channel, 'onFetched', {'videoId': videoId});
+          }
+          return;
+        }
+        _note('playVideo $videoId: fetch failed before start');
+        _sendBuffering(false);
+        if (_errorSentGeneration != generation) {
+          _errorSentGeneration = generation;
+          HostedChannels.send(channel, 'onPlayerError', {'playWhenReady': _playWhenReady});
+        }
+        return;
+      }
       _note('playVideo $videoId: playing while it is fetched');
       _sendBuffering(false);
-      await _start(address, videoId, autoPlay: autoPlay);
+      await _start(address, videoId, autoPlay: autoPlay, expectedGeneration: generation);
       // Do NOT await `fetched` here (C6): handle('playVideo') returns as soon as
       // playback starts so Dart updates UI/cache/preload immediately while the
       // remainder of the file downloads in the background.
@@ -400,14 +458,18 @@ class WindowsPlayerHost implements ChannelHost {
           final at = _player?.state.position.inMilliseconds ?? 0;
           final src = seed ?? await _resolve(videoId, 0);
           if (_generation != generation) return;
-          if (src != null) {
+          if (src != null && isPublicHttpUrl(src.url)) {
             _note('playVideo $videoId: too long to fetch; streaming it from ${at}ms');
             _heldStartMs = at;
             await _start(src.url, videoId,
-                autoPlay: _playWhenReady, userAgent: src.userAgent);
+                autoPlay: _playWhenReady,
+                userAgent: src.userAgent,
+                expectedGeneration: generation);
             return;
           }
         }
+        if (_errorSentGeneration == generation) return;
+        _errorSentGeneration = generation;
         _note('playVideo $videoId: fetch failed while playing');
         HostedChannels.send(channel, 'onPlayerError', {'playWhenReady': _playWhenReady});
       }));
@@ -420,18 +482,23 @@ class WindowsPlayerHost implements ChannelHost {
       if (_generation != generation) return;
       if (file != null) {
         _sendBuffering(false);
-        await _start(file.path, videoId, autoPlay: _playWhenReady);
-        HostedChannels.send(channel, 'onFetched', {'videoId': videoId});
+        await _start(file.path, videoId,
+            autoPlay: _playWhenReady, expectedGeneration: generation);
+        if (_generation == generation) {
+          HostedChannels.send(channel, 'onFetched', {'videoId': videoId});
+        }
         return;
       }
       if (fetcher.isLong(videoId)) {
         // Too long to wait for whole (a mix, a long video): stream it.
         final src = seed ?? await _resolve(videoId, 0);
         if (_generation != generation) return;
-        if (src != null) {
+        if (src != null && isPublicHttpUrl(src.url)) {
           _sendBuffering(false);
           await _start(src.url, videoId,
-              autoPlay: _playWhenReady, userAgent: src.userAgent);
+              autoPlay: _playWhenReady,
+              userAgent: src.userAgent,
+              expectedGeneration: generation);
           return;
         }
       }
@@ -442,8 +509,9 @@ class WindowsPlayerHost implements ChannelHost {
   }
 
   Future<void> _start(String uri, String videoId,
-      {required bool autoPlay, String? userAgent}) async {
+      {required bool autoPlay, String? userAgent, int? expectedGeneration}) async {
     final player = await _ensurePlayer();
+    if (expectedGeneration != null && _generation != expectedGeneration) return;
     final startAt = _heldStartMs;
     _heldStartMs = 0;
     _awaitingItem = false;
@@ -454,8 +522,9 @@ class WindowsPlayerHost implements ChannelHost {
     _quietPause = false;
     _lastBuffering = false;
     _itemReady = false;
+    _itemEnded = false;
     _pendingSeekMs = null;
-    _switching = true;
+    _switchingCount++;
     _itemVideoId = videoId;
     _itemUri = uri;
     _mpvLogsThisItem = 0;
@@ -474,7 +543,12 @@ class WindowsPlayerHost implements ChannelHost {
       );
       if (_speed != 1.0) await player.setRate(_speed);
     } finally {
-      _switching = false;
+      _switchingCount = math.max(0, _switchingCount - 1);
+    }
+    // Fast local/cached files often emit duration while _switchingCount > 0,
+    // which _onDuration drops. Catch up now so seeks aren't swallowed forever.
+    if (!_switching && !_itemReady && player.state.duration > Duration.zero) {
+      _onDuration(player.state.duration);
     }
     if (autoPlay) _lastPlayAt = DateTime.now();
     if (startAt > 0) _note('held seek ${startAt}ms applied at the start');
@@ -515,6 +589,13 @@ class WindowsPlayerHost implements ChannelHost {
       _reassertState();
       return;
     }
+    if (_itemEnded) {
+      // libmpv closes the item on EOF; reopen from start/held position so
+      // Repeat One and manual replay restart cleanly.
+      await _start(_itemUri, _itemVideoId,
+          autoPlay: true, userAgent: _itemUserAgent);
+      return;
+    }
     _lastPlayAt = DateTime.now();
     await _player!.play();
     _reassertState();
@@ -523,16 +604,17 @@ class WindowsPlayerHost implements ChannelHost {
   Future<void> _stop() async {
     _playWhenReady = false;
     _awaitingItem = false;
+    _itemEnded = false;
     _heldStartMs = 0;
     _generation++;
     _currentVideoId = '';
     _itemVideoId = '';
     _itemUri = '';
-    _switching = true;
+    _switchingCount++;
     try {
       await _player?.stop();
     } finally {
-      _switching = false;
+      _switchingCount = math.max(0, _switchingCount - 1);
     }
     _syncPositionTimer();
     _sendBuffering(false);
@@ -546,10 +628,22 @@ class WindowsPlayerHost implements ChannelHost {
     }
     final player = _player;
     if (player == null) return;
-    if (!_itemReady) {
-      // A seek before the file has opened would be dropped by mpv.
-      _pendingSeekMs = ms;
+    if (_itemEnded && _itemUri.isNotEmpty) {
+      // After EOF mpv has already closed the media; reopen paused at `ms` so
+      // a following `resume()` (Repeat One) or paused scrub lands at `ms`.
+      _heldStartMs = ms;
+      await _start(_itemUri, _itemVideoId,
+          autoPlay: false, userAgent: _itemUserAgent);
       return;
+    }
+    if (!_itemReady) {
+      if (player.state.duration > Duration.zero) {
+        _onDuration(player.state.duration);
+      } else {
+        // A seek before the file has opened would be dropped by mpv.
+        _pendingSeekMs = ms;
+        return;
+      }
     }
     _lastSeekAt = DateTime.now();
     await player.seek(Duration(milliseconds: ms));
@@ -638,6 +732,7 @@ class WindowsPlayerHost implements ChannelHost {
 
   void _onCompleted(bool completed) {
     if (!completed || _switching || _itemUri.isEmpty || _awaitingItem) return;
+    _itemEnded = true;
     _note('item ended -> onTrackEnded');
     _syncPositionTimer();
     HostedChannels.send(channel, 'onTrackEnded');
@@ -706,6 +801,8 @@ class WindowsPlayerHost implements ChannelHost {
     if (fileFault && fetcher != null && fetcher.discard(_itemUri)) {
       _note('discarded the unreadable fetched file');
     }
+    if (_errorSentGeneration == _generation) return;
+    _errorSentGeneration = _generation;
     HostedChannels.send(channel, 'onPlayerError', {'playWhenReady': _playWhenReady});
   }
 
@@ -1070,8 +1167,10 @@ class WindowsPlayerHost implements ChannelHost {
     _subs.clear();
     await _fetchServer?.close();
     _fetchServer = null;
+    _fetcher?.sweepPartials();
     _fetcher?.close();
     _fetcher = null;
+    _playerInit = null;
     await _player?.dispose();
     _player = null;
   }

@@ -19,6 +19,7 @@ import 'package:auvy/data/dummy_data.dart';
 import 'package:auvy/presentation/widgets/explicit_badge.dart';
 import 'package:auvy/providers/library_provider.dart';
 import 'package:auvy/providers/player_provider.dart';
+import 'package:auvy/providers/listen_together_provider.dart';
 import 'package:auvy/providers/search_provider.dart'; 
 import 'package:auvy/core/app_navigation.dart';
 // For smoothRoute — the app's standard page transition, used by every other
@@ -854,56 +855,89 @@ class _AlbumPageState extends ConsumerState<AlbumPage> {
                   child: _layoutActions(
                     [
                       Expanded(
-                        child: StreamexTiltCard(
-                          borderRadius: const BorderRadius.horizontal(
-                              left: Radius.circular(26), right: Radius.circular(8)),
-                          maxTiltDeg: 5,
-                          hoverScale: 1.025,
-                          restBorderAlpha: 0.0,
-                          hoverBorderAlpha: 0.24,
-                          showRestShadow: false,
-                          child: GestureDetector(
-                            onTap: () {
-                              final tracks = _effective(tracksAsync.value ?? []);
-                              if (tracks.isNotEmpty) {
-                                HapticService.medium();
-                                _recordPlayFromAlbum(tracks.first);
-                                // Play the whole album as the queue, with the album as the playback context,
-                                // so it plays straight through and only adds recommendations after it ends.
-                                // This button is the only thing on the page that replaces the queue; tapping
-                                // a row plays just that track.
-                                ref.read(playerProvider.notifier).playSong(
-                                  tracks.first,
-                                  newQueue: tracks,
-                                  source: "Album",
-                                  locationName: resolvedTitle,
-                                  contextId: widget.album.id.isNotEmpty
-                                      ? widget.album.id
-                                      : resolvedTitle,
-                                  contextType: 'album',
-                                  contextTitle: resolvedTitle,
-                                );
-                              }
-                            },
-                            child: Container(
-                              height: 52,
-                              alignment: Alignment.center,
-                              decoration: BoxDecoration(
-                                  color: themeColor,
-                                  borderRadius: const BorderRadius.horizontal(
-                                          left: Radius.circular(26), right: Radius.circular(8))),
-                              child: const Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Icon(Icons.play_arrow_rounded, color: AppColors.matteBlack, size: 22),
-                                  SizedBox(width: 6),
-                                  Text("Play",
-                                      style: TextStyle(
-                                          color: AppColors.matteBlack, fontWeight: FontWeight.w600, fontSize: AuvyTokens.fontMd)),
-                                ],
+                        child: Consumer(
+                          builder: (context, ref, _) {
+                            final albumCtxId = widget.album.id.isNotEmpty
+                                ? widget.album.id
+                                : resolvedTitle;
+                            final isThisAlbumActive = ref.watch(
+                              playerProvider.select((s) =>
+                                  s.contextType == 'album' &&
+                                  (s.contextId == albumCtxId ||
+                                      s.contextTitle == resolvedTitle ||
+                                      s.locationName == resolvedTitle)),
+                            );
+                            final isPlaying = ref.watch(
+                                    playerProvider.select((s) => s.isPlaying)) &&
+                                isThisAlbumActive;
+                            return StreamexTiltCard(
+                              borderRadius: const BorderRadius.horizontal(
+                                  left: Radius.circular(26), right: Radius.circular(8)),
+                              maxTiltDeg: 5,
+                              hoverScale: 1.025,
+                              restBorderAlpha: 0.0,
+                              hoverBorderAlpha: 0.24,
+                              showRestShadow: false,
+                              child: GestureDetector(
+                                onTap: () {
+                                  final tracks = _effective(tracksAsync.value ?? []);
+                                  if (tracks.isEmpty) return;
+                                  final player = ref.read(playerProvider.notifier);
+                                  if (isThisAlbumActive) {
+                                    HapticService.light();
+                                    if (!ref
+                                        .read(listenTogetherProvider.notifier)
+                                        .scheduleToggle()) {
+                                      player.togglePlay();
+                                    }
+                                    return;
+                                  }
+                                  HapticService.medium();
+                                  _recordPlayFromAlbum(tracks.first);
+                                  // Play the whole album from track 1 in order, replacing
+                                  // whatever context was active before.
+                                  player.playSong(
+                                    tracks.first,
+                                    newQueue: tracks,
+                                    unshuffledQueue: tracks,
+                                    replaceContext: true,
+                                    shuffleOverride: false,
+                                    source: "Album",
+                                    locationName: resolvedTitle,
+                                    contextId: albumCtxId,
+                                    contextType: 'album',
+                                    contextTitle: resolvedTitle,
+                                  );
+                                },
+                                child: Container(
+                                  height: 52,
+                                  alignment: Alignment.center,
+                                  decoration: BoxDecoration(
+                                      color: themeColor,
+                                      borderRadius: const BorderRadius.horizontal(
+                                              left: Radius.circular(26), right: Radius.circular(8))),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(
+                                        isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                                        color: AppColors.matteBlack,
+                                        size: 22,
+                                      ),
+                                      const SizedBox(width: 6),
+                                      Text(
+                                        isPlaying ? "Pause" : "Play",
+                                        style: const TextStyle(
+                                            color: AppColors.matteBlack,
+                                            fontWeight: FontWeight.w600,
+                                            fontSize: AuvyTokens.fontMd),
+                                      ),
+                                    ],
+                                  ),
+                                ),
                               ),
-                            ),
-                          ),
+                            );
+                          },
                         ),
                       ),
                       const SizedBox(width: 10),
@@ -915,12 +949,21 @@ class _AlbumPageState extends ConsumerState<AlbumPage> {
                           if (tracks.isNotEmpty) {
                             HapticService.medium();
                             final shuffled = tracks.toList()..shuffle();
+                            final curId = ref.read(playerProvider).currentSong?.id;
+                            if (shuffled.length > 1 && shuffled.first.id == curId) {
+                              final tmp = shuffled[0];
+                              shuffled[0] = shuffled[1];
+                              shuffled[1] = tmp;
+                            }
                             _recordPlayFromAlbum(shuffled.first);
-                            // Same source and context as the Play button, so the player shows
-                            // "Playing from <album>".
+                            // Play shuffled immediately, turning Shuffle ON while
+                            // preserving the album's true track order for un-shuffle.
                             ref.read(playerProvider.notifier).playSong(
                               shuffled.first,
                               newQueue: shuffled,
+                              unshuffledQueue: tracks,
+                              replaceContext: true,
+                              shuffleOverride: true,
                               source: "Album",
                               locationName: resolvedTitle,
                               contextId: widget.album.id.isNotEmpty

@@ -34,7 +34,13 @@
     <!-- Encrypted-only, no exceptions. These carry auth, API keys or user data. -->
     <domain-config cleartextTrafficPermitted="false">
         <!-- The Auvy Worker: session auth, admin, lyrics, covers, directories. -->
+        <domain includeSubdomains="true">workers.dev</domain>
         <domain includeSubdomains="true">auvy.workers.dev</domain>
+        <!-- Apple iTunes / Shazam / LRCLib / Radio Browser metadata endpoints. -->
+        <domain includeSubdomains="true">itunes.apple.com</domain>
+        <domain includeSubdomains="true">shazam.com</domain>
+        <domain includeSubdomains="true">lrclib.net</domain>
+        <domain includeSubdomains="true">radio-browser.info</domain>
         <!-- YouTube / YouTube Music: cookies and the signed-in player requests. -->
         <domain includeSubdomains="true">youtube.com</domain>
         <domain includeSubdomains="true">youtubei.googleapis.com</domain>

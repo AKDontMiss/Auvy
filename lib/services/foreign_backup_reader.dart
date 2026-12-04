@@ -1,6 +1,8 @@
 import 'dart:io';
 
 import 'package:archive/archive.dart';
+import 'package:auvy/core/utils/safe_archive.dart';
+import 'package:auvy/core/utils/safe_network.dart';
 import 'package:auvy/data/dummy_data.dart';
 import 'package:auvy/logic/music_db_schema.dart';
 import 'package:path_provider/path_provider.dart';
@@ -107,14 +109,12 @@ class ForeignBackupReader {
         return null;
       }
 
-      // The header's claim, checked before the bytes are materialised.
-      // `dbEntry.content` decompresses on access, so testing the size afterwards
-      // would be testing it after the damage.
-      if (dbEntry.size > _maxDatabaseBytes) {
-        print('WARN: foreign backup: "${dbEntry.name}" claims '
-            '${dbEntry.size ~/ (1024 * 1024)}MB uncompressed (ceiling '
-            '${_maxDatabaseBytes ~/ (1024 * 1024)}MB) — refusing rather than '
-            'decompressing it');
+      // Decompress through a bounded stream so a crafted ZIP with a spoofed
+      // small header size cannot inflate unboundedly in memory.
+      final dbBytes = readArchiveFileBounded(dbEntry, maxBytes: _maxDatabaseBytes);
+      if (dbBytes == null) {
+        print('WARN: foreign backup: "${dbEntry.name}" exceeded '
+            '${_maxDatabaseBytes ~/ (1024 * 1024)}MB uncompressed — refusing');
         return null;
       }
 
@@ -126,7 +126,7 @@ class ForeignBackupReader {
       // handle from a previous import would be handed back for a different file.
       temp = File(
           '${cache.path}/import_${DateTime.now().millisecondsSinceEpoch}.db');
-      await temp.writeAsBytes(dbEntry.content as List<int>, flush: true);
+      await temp.writeAsBytes(dbBytes, flush: true);
 
       // Opened writable even though this only reads: the database is in WAL mode and
       // its `-wal`/`-shm` files aren't restored, and SQLite can't open such a file
@@ -220,7 +220,12 @@ class ForeignBackupReader {
         await db?.close();
       } catch (_) {}
       try {
-        if (temp != null && await temp.exists()) await temp.delete();
+        if (temp != null) {
+          for (final suffix in const ['', '-wal', '-shm', '-journal']) {
+            final f = File('${temp.path}$suffix');
+            if (await f.exists()) await f.delete();
+          }
+        }
       } catch (_) {}
     }
   }
@@ -274,6 +279,10 @@ class ForeignBackupReader {
     return out;
   }
 
+  static const int _maxTableRows = 50000;
+
+  static String _safeImg(String raw) => isPublicHttpUrl(raw) ? raw : '';
+
   /// Every track in the database, keyed by id — playlists and likes reference
   /// these rather than each carrying its own copy.
   static Future<Map<String, Song>> _songs(
@@ -282,7 +291,7 @@ class ForeignBackupReader {
     final t = map.tracks;
     final idCol = t['id'], titleCol = t['title'];
     if (idCol == null || titleCol == null) return out;
-    final rows = await db.query(t.name);
+    final rows = await db.query(t.name, limit: _maxTableRows);
     for (final r in rows) {
       final id = r[idCol];
       final title = r[titleCol];
@@ -304,7 +313,7 @@ class ForeignBackupReader {
         artist: joined.isNotEmpty
             ? joined
             : (ownArtist.isNotEmpty ? ownArtist : album),
-        image: _col(r, t['image']),
+        image: _safeImg(_col(r, t['image'])),
         albumId: _col(r, t['albumId']),
         albumTitle: album,
         releaseDate: t['year'] != null && r[t['year']!] is int
@@ -413,7 +422,7 @@ class ForeignBackupReader {
             ImportedAlbum(
               id: _str(r['id']),
               title: _str(r['title']),
-              image: _str(r['img']),
+              image: _safeImg(_str(r['img'])),
               year: r['yr'] is int ? r['yr'] as int : null,
             ),
       ];
@@ -443,7 +452,7 @@ class ForeignBackupReader {
             ImportedArtist(
               id: _str(r['id']),
               name: _str(r['name']),
-              image: _str(r['img']),
+              image: _safeImg(_str(r['img'])),
             ),
       ];
     } catch (_) {
@@ -518,7 +527,7 @@ class ForeignBackupReader {
     final stamps = <String, List<int>>{};
     try {
       for (final r in await db.rawQuery('SELECT "$songCol" AS id, '
-          '"$tsCol" AS ts FROM "${events.name}" ORDER BY "$tsCol" DESC')) {
+          '"$tsCol" AS ts FROM "${events.name}" ORDER BY "$tsCol" DESC LIMIT $_maxTableRows')) {
         final id = r['id'];
         var ts = _int(r['ts']);
         if (id is! String || id.isEmpty || ts <= 0) continue;
@@ -615,7 +624,7 @@ class ForeignBackupReader {
               ImportedRecognition(
                 title: _str(r['t']),
                 artist: _str(r['a']),
-                cover: _str(r['c']),
+                cover: _safeImg(_str(r['c'])),
                 atMs: _int(r['ms']),
               ),
         ];

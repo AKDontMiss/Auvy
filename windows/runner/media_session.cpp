@@ -197,22 +197,42 @@ void MediaSession::Update(const flutter::EncodableMap& args) {
     music.Artist(Wide(Text(args, "artist")));
     music.AlbumTitle(Wide(Text(args, "album")));
 
-    const std::string url = Text(args, "artUrl");
+    // Only local drive-letter artwork files (never UNC shares like \\host\share
+    // or remote URLs passed straight to WinRT CreateFromUri) may be loaded by
+    // SMTC, preventing Windows Net-NTLMv2 SMB credential leaks and WinRT SSRF.
     const std::string path = Text(args, "artPath");
-    const std::string art = !path.empty() ? path : url;
+    std::wstring safe_path;
+    if (!path.empty()) {
+      const winrt::hstring raw_wpath = Wide(path);
+      const std::wstring wpath(raw_wpath.c_str(), raw_wpath.size());
+      const bool is_unc_or_device =
+          wpath.size() >= 2 &&
+          ((wpath[0] == L'\\' && wpath[1] == L'\\') ||
+           (wpath[0] == L'/' && wpath[1] == L'/'));
+      const bool is_drive =
+          wpath.size() >= 3 &&
+          ((wpath[0] >= L'A' && wpath[0] <= L'Z') || (wpath[0] >= L'a' && wpath[0] <= L'z')) &&
+          wpath[1] == L':' && (wpath[2] == L'\\' || wpath[2] == L'/');
+      if (!is_unc_or_device && is_drive) {
+        wchar_t full[MAX_PATH * 4];
+        const DWORD n = ::GetFullPathNameW(wpath.c_str(), MAX_PATH * 4, full, nullptr);
+        if (n > 0 && n < MAX_PATH * 4 && !(full[0] == L'\\' && full[1] == L'\\')) {
+          safe_path.assign(full, n);
+        }
+      }
+    }
+    const std::string art = safe_path.empty() ? std::string() : path;
     if (art != state_->art) {
       state_->art = art;
       const uint64_t generation = ++state_->art_generation;
-      if (art.empty()) {
+      if (safe_path.empty()) {
         updater.Thumbnail(nullptr);
-      } else if (path.empty()) {
-        updater.Thumbnail(wss::RandomAccessStreamReference::CreateFromUri(wf::Uri(Wide(url))));
       } else {
         // A file needs an asynchronous lookup; its result applies only if no
         // newer artwork was set meanwhile. The controls are agile, so this may
         // run on the thread the lookup completes on.
         std::weak_ptr<State> weak = state_;
-        ws::StorageFile::GetFileFromPathAsync(Wide(path))
+        ws::StorageFile::GetFileFromPathAsync(winrt::hstring(safe_path))
             .Completed([weak, smtc, generation](const auto& op, wf::AsyncStatus status) {
               if (status != wf::AsyncStatus::Completed) return;
               const auto state = weak.lock();

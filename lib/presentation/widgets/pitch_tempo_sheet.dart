@@ -15,8 +15,10 @@ import 'package:auvy/services/haptic_service.dart';
 void showPitchTempoSheet(BuildContext context, PlayerNotifier notifier, Color themeColor) {
   showAdaptiveSheet(
     context: context,
+    useRootNavigator: true,
     backgroundColor: Colors.transparent,
     isScrollControlled: true,
+    anchored: true,
     builder: (context) => Consumer(
       builder: (context, ref, _) {
         final state = ref.watch(

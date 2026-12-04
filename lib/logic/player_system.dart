@@ -874,7 +874,14 @@ extension PlayerSystemController on PlayerNotifier {
           }
           _abandonedResolveId = null;
           _abandonedResolveCount = 0;
-          _noStreamStreak++;
+          // Retrying the same unavailable video is still one track, not three
+          // consecutive tracks refusing. Only count distinct video IDs toward
+          // the global resolve back-off so one deleted upload cannot suppress
+          // the next healthy songs in the queue.
+          if (_lastNoStreamVideoId != videoId) {
+            _lastNoStreamVideoId = videoId;
+            _noStreamStreak++;
+          }
           if (_noStreamStreak >= _maxNoStreamStreak) {
             final over = _noStreamStreak - _maxNoStreamStreak;
             final backoff = (_resolveCooldownBaseMs << over)
@@ -893,6 +900,7 @@ extension PlayerSystemController on PlayerNotifier {
           print('OK: streams are resolving again after $_noStreamStreak '
               'refusal(s)');
           _noStreamStreak = 0;
+          _lastNoStreamVideoId = null;
           _resolveCooldownUntilMs = 0;
         }
         // YouTube reports the track's measured loudness in the player response. Cache
@@ -1102,10 +1110,12 @@ extension PlayerSystemController on PlayerNotifier {
               //
               // `listened_at` is when the track started, not now, so listens aren't dated
               // ~30 s late or misordered.
-              unawaited(ScrobbleService.instance.submitListen(
-                cs,
-                startedAt: DateTime.now().subtract(position),
-              ));
+              if (!ref.read(connectivityProvider).isInOfflineMode) {
+                unawaited(ScrobbleService.instance.submitListen(
+                  cs,
+                  startedAt: DateTime.now().subtract(position),
+                ));
+              }
             }
           }
         }
@@ -1159,8 +1169,14 @@ extension PlayerSystemController on PlayerNotifier {
             ? livePos
             : (currentState.position > Duration.zero ? currentState.position : Duration.zero);
 
+        // If the native player reported a real container duration (>15s) and
+        // playback reached its true EOF, trust the container instead of
+        // treating an approximate RSS/catalogue duration estimate as a cut-off.
+        final reachedContainerEnd = dur > const Duration(seconds: 15) &&
+            effectivePos >= dur - const Duration(seconds: 4);
         final endedEarly = cs != null &&
             !_isLiveRadio(cs) &&
+            !reachedContainerEnd &&
             ((knownDur > const Duration(seconds: 15) &&
               effectivePos < knownDur - const Duration(seconds: 4)) ||
              (knownDur <= Duration.zero &&
@@ -1216,10 +1232,15 @@ extension PlayerSystemController on PlayerNotifier {
       onBuffering: (buffering) {
         _stallTimer?.cancel();
         if (!buffering) {
-          // Playback recovered from buffering: cancel any pending 12s stall reload
-          // so it cannot interrupt healthy audio later.
-          _recoveryTimer?.cancel();
-          _pendingNetworkRetry = null;
+          // Only cancel a stall-armed reload when buffering clears. Pausing
+          // during an error/heal outage hold also emits onBuffering(false),
+          // and wiping _recoveryTimer/_pendingNetworkRetry here would strand
+          // the hold silently forever.
+          if (_pendingRetryIsStall) {
+            _recoveryTimer?.cancel();
+            _pendingNetworkRetry = null;
+            _pendingRetryIsStall = false;
+          }
           if (currentState.isStalled) {
             currentState = currentState.copyWith(isStalled: false);
           }
@@ -1238,7 +1259,10 @@ extension PlayerSystemController on PlayerNotifier {
           // late fire after the user moved on does nothing.
           final stalledSong = currentState.currentSong;
           if (stalledSong == null) return;
-          final wasPlaying = currentState.isPlaying;
+          // A track paused/held for healing reads isPlaying=false while
+          // isLoading stays true; preserve playback intent so recovery retries
+          // resume audibly instead of loading silently paused.
+          final wasPlaying = currentState.isPlaying || currentState.isLoading;
 
           // A track already on disk doesn't need to wait for the network: heal from the
           // local copy right away (including downloaded podcasts and audiobooks).
@@ -1278,6 +1302,7 @@ extension PlayerSystemController on PlayerNotifier {
           }
 
           _pendingNetworkRetry = resumeAfterStall;
+          _pendingRetryIsStall = true;
           // Also a timer, because a stall isn't always a disconnect. connectivity_plus
           // reports the link, not whether packets flow; a captive portal or a dead CDN
           // edge stalls playback while the OS still says "connected", so no event fires.
@@ -1389,22 +1414,24 @@ extension PlayerSystemController on PlayerNotifier {
   }
   
 
-  // After 3 hours without playback, stop the player and release its resources.
-
+  // After 3 hours without playback, release the native player and media
+  // session while KEEPING Dart's currentSong/queue intact so returning to the
+  // app (including onto an open PlayerPage) never hangs on an empty-song
+  // spinner and pressing Play reloads cleanly from the saved position.
   void _resetInactivityTimer() {
     _inactivityTimer?.cancel();
     _inactivityTimer = Timer(const Duration(hours: 3), () async {
       if (!mounted) return;
       if (!currentState.isPlaying) {
-        print('3h inactivity — releasing background resources');
+        print('3h inactivity — releasing native player resources');
         await NativeAudioEngine.stop();
         if (!mounted) return;
         _nativeLoadedSongId = null;
-        currentState = currentState.copyWith(
-          clearCurrentSong: true,
-          queue: [],
-          miniPlayerVisible: false,
-        );
+        _preloadedSongId = null;
+        _preloadGen++;
+        try {
+          await _audioHandler?.stop();
+        } catch (_) {}
       }
     });
   }
@@ -1636,6 +1663,7 @@ extension PlayerSystemController on PlayerNotifier {
   /// Null with nothing loaded, or for live radio, which has no place to resume.
   Future<Map<String, dynamic>?> _handoffSnapshot() async {
     if (!mounted) return null;
+    if (ListeningPolicy.privateSession) return null;
     final song = currentState.currentSong;
     if (song == null || !song.hasSeekablePosition) return null;
     // Stamped with when this device last actually played, not with the push:
@@ -1832,6 +1860,39 @@ extension PlayerSystemController on PlayerNotifier {
       needSeek = (tick - expected()).abs() > const Duration(seconds: 2);
       if (needSeek) sentAt = DateTime.now();
     }
+  }
+
+  /// Removes a single song from the in-memory/persisted session history list.
+  void removeFromSessionHistory(String songId) {
+    if (!currentState.history.any((s) => s.id == songId)) return;
+    final next = currentState.history.where((s) => s.id != songId).toList();
+    _historyPlayedAt.remove(songId);
+    _historyPlayedDevice.remove(songId);
+    currentState = currentState.copyWith(
+      history: next,
+      historyPlayedAt: Map<String, int>.from(_historyPlayedAt),
+      historyPlayedDevice: Map<String, String>.from(_historyPlayedDevice),
+      historyCursor: currentState.historyCursor.clamp(0, next.length),
+    );
+    _saveSettings();
+  }
+
+  /// Restores a song into session history (Undo from History page).
+  void restoreSessionHistory(Song song, {int? playedAtMs, String? device}) {
+    if (currentState.history.any((s) => s.id == song.id)) return;
+    final next = [song, ...currentState.history];
+    if (playedAtMs != null && playedAtMs > 0) {
+      _historyPlayedAt[song.id] = playedAtMs;
+    }
+    if (device != null && device.isNotEmpty) {
+      _historyPlayedDevice[song.id] = device;
+    }
+    currentState = currentState.copyWith(
+      history: next,
+      historyPlayedAt: Map<String, int>.from(_historyPlayedAt),
+      historyPlayedDevice: Map<String, String>.from(_historyPlayedDevice),
+    );
+    _saveSettings();
   }
 
   Future<void> _saveSettings() async {
@@ -2054,6 +2115,8 @@ extension PlayerSystemController on PlayerNotifier {
         if (await AlarmService.storeFromFile(song, local)) return;
       }
 
+      if (ref.read(connectivityProvider).isOffline) return;
+
       final stream = await _audioService
           .getStreamWithFallback(song.id, song.title, song.artist, knownLength: song.duration)
           .timeout(const Duration(seconds: 25));
@@ -2139,6 +2202,10 @@ extension PlayerSystemController on PlayerNotifier {
     // would otherwise keep them from asking long after the cause is gone.
     void scheduleRetry(Duration delay, {bool oneRealTry = false}) {
       void retry() {
+        if (_pendingNetworkRetry == retry) {
+          _pendingNetworkRetry = null;
+          _pendingRetryIsStall = false;
+        }
         if (mounted && currentState.currentSong != null && currentState.currentSong?.id == failedId && !_isProcessingTransition) {
           print('Retrying "${currentState.currentSong?.title}" (attempt $_consecutiveErrors)');
           if (oneRealTry) _allowOneResolve();
@@ -2148,6 +2215,7 @@ extension PlayerSystemController on PlayerNotifier {
         }
       }
       _pendingNetworkRetry = retry;
+      _pendingRetryIsStall = false;
       _recoveryTimer?.cancel();
       _recoveryTimer = Timer(delay, retry);
     }
@@ -2307,9 +2375,7 @@ extension PlayerSystemController on PlayerNotifier {
       title:    displayTitle,
       artist:   displayArtist,
       duration: _mediaItemDuration(song, currentState.duration),
-      artUri: artPath.isNotEmpty
-          ? (artPath.startsWith('http') ? Uri.tryParse(artPath) : Uri.file(artPath))
-          : null,
+      artUri:   _safeArtUri(artPath),
     );
 
     final handler = _audioHandler as AuvyAudioHandler;
@@ -2320,9 +2386,7 @@ extension PlayerSystemController on PlayerNotifier {
         album:  s.albumTitle,
         title:  s.title,
         artist: s.artist,
-        artUri: s.image.isNotEmpty 
-            ? (s.image.startsWith('http') ? Uri.tryParse(s.image) : Uri.file(s.image))
-            : null,
+        artUri: _safeArtUri(s.image),
       )).toList();
 
     handler.updateQueue(systemQueue);
@@ -2410,12 +2474,22 @@ extension PlayerSystemController on PlayerNotifier {
       title: displayTitle,
       artist: displayArtist,
       duration: null,
-      artUri: resolvedArt.isNotEmpty
-          ? (resolvedArt.startsWith('http') ? Uri.tryParse(resolvedArt) : Uri.file(resolvedArt))
-          : null,
+      artUri: _safeArtUri(resolvedArt),
     );
 
     (_audioHandler as AuvyAudioHandler).setCurrentMediaItem(updated);
+  }
+
+  static Uri? _safeArtUri(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty || isUncOrDevicePath(trimmed)) return null;
+    if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+      return isPublicHttpUrl(trimmed) ? Uri.tryParse(trimmed) : null;
+    }
+    if (isLocalAbsolutePath(trimmed)) {
+      return Uri.file(trimmed);
+    }
+    return null;
   }
 
   // ==============================================================
@@ -2704,6 +2778,7 @@ extension PlayerSystemController on PlayerNotifier {
   // Global rather than per track: the refusal applies to the account or IP, not
   // to one video.
   static int _noStreamStreak = 0;
+  static String? _lastNoStreamVideoId;
 
   /// Consecutive resolves abandoned because the id wasn't wanted, per id.
   /// Diagnostic only; it makes a retry loop visible in the log (see the abandon
@@ -2758,6 +2833,7 @@ extension PlayerSystemController on PlayerNotifier {
     if (_resolveCooldownEpoch != CatalogApiClient.refusalEpoch) {
       _resolveCooldownEpoch = CatalogApiClient.refusalEpoch;
       _noStreamStreak = 0;
+      _lastNoStreamVideoId = null;
       _resolveCooldownUntilMs = 0;
       return false;
     }
@@ -2856,7 +2932,7 @@ extension PlayerSystemController on PlayerNotifier {
     print('…forcing a clean reload, since nothing else has claimed it');
     _silentTicks = 0;
     handleStreamLeaseExpiration(
-      intendedPlaying: currentState.isPlaying,
+      intendedPlaying: currentState.isPlaying || currentState.isLoading,
       resumeFrom: currentPositionProvider.value,
     );
   }
@@ -2932,6 +3008,7 @@ extension PlayerSystemController on PlayerNotifier {
         NativeAudioEngine.clearUpcoming();
       } catch (_) {}
       _preloadedSongId = null;
+      _preloadGen++;
     }
   }
 
@@ -2965,6 +3042,7 @@ extension PlayerSystemController on PlayerNotifier {
     _pinGiveUps = 0;
     _pinCooldownUntilMs = 0;
     _noStreamStreak = 0;
+    _lastNoStreamVideoId = null;
     _resolveCooldownUntilMs = 0;
     _historyPlayedAt.clear();
     _historyPlayedDevice.clear();

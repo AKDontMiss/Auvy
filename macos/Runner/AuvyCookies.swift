@@ -65,13 +65,21 @@ final class AuvyCookies: NSObject {
         }
     }
 
-    /// Every cookie the store holds for `urlString`, as "k=v; k=v".
+    /// Every non-expired cookie the store holds for `urlString` (HTTPS YouTube
+    /// hosts only), as "k=v; k=v".
     private func readCookies(urlString: String, result: @escaping FlutterResult) {
-        guard let url = URL(string: urlString), let host = url.host else {
+        guard let url = URL(string: urlString),
+              url.scheme?.lowercased() == "https",
+              let rawHost = url.host?.lowercased(),
+              rawHost == "youtube.com" || rawHost.hasSuffix(".youtube.com") else {
             result(""); return
         }
+        let now = Date()
         WKWebsiteDataStore.default().httpCookieStore.getAllCookies { cookies in
-            let matching = cookies.filter { AuvyCookies.cookie($0, appliesTo: host) }
+            let matching = cookies.filter { cookie in
+                if let exp = cookie.expiresDate, exp < now { return false }
+                return AuvyCookies.cookie(cookie, appliesTo: rawHost)
+            }
             result(matching.map { "\($0.name)=\($0.value)" }.joined(separator: "; "))
         }
     }
@@ -90,13 +98,18 @@ final class AuvyCookies: NSObject {
 
     private func clearCookies(result: @escaping FlutterResult) {
         let store = WKWebsiteDataStore.default()
-        store.httpCookieStore.getAllCookies { cookies in
-            let group = DispatchGroup()
-            for cookie in cookies {
-                group.enter()
-                store.httpCookieStore.delete(cookie) { group.leave() }
+        store.removeData(
+            ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(),
+            modifiedSince: .distantPast
+        ) {
+            store.httpCookieStore.getAllCookies { cookies in
+                let group = DispatchGroup()
+                for cookie in cookies {
+                    group.enter()
+                    store.httpCookieStore.delete(cookie) { group.leave() }
+                }
+                group.notify(queue: .main) { result(true) }
             }
-            group.notify(queue: .main) { result(true) }
         }
     }
 
@@ -172,19 +185,24 @@ final class AuvyLoginWindow: NSWindowController, WKNavigationDelegate {
     /// Google's cookies are cleared before a new attempt (a rejected one leaves
     /// flagged state that blocks later sign-ins), unless a Google session
     /// survives, which lets the account chooser finish in one click.
+    private static func matchesDomain(_ raw: String, _ base: String) -> Bool {
+        let d = raw.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        return d == base || d.hasSuffix(".\(base)")
+    }
+
     private func prepareJarThenLoad() {
         let store = WKWebsiteDataStore.default().httpCookieStore
         store.getAllCookies { [weak self] cookies in
             guard let self = self else { return }
             let googleSession = cookies.contains {
-                $0.domain.lowercased().hasSuffix("google.com")
+                Self.matchesDomain($0.domain, "google.com")
                     && AuvyCookies.sessionCookieNames.contains($0.name)
             }
             if googleSession { self.load(); return }
             let stale = cookies.filter { cookie in
-                let d = cookie.domain.lowercased()
-                return d.hasSuffix("google.com") || d.hasSuffix("youtube.com")
-                    || d.hasSuffix("googleusercontent.com")
+                return Self.matchesDomain(cookie.domain, "google.com")
+                    || Self.matchesDomain(cookie.domain, "youtube.com")
+                    || Self.matchesDomain(cookie.domain, "googleusercontent.com")
             }
             let group = DispatchGroup()
             for cookie in stale {
@@ -223,11 +241,14 @@ final class AuvyLoginWindow: NSWindowController, WKNavigationDelegate {
     }
 
     private func checkForSession(_ url: URL?) {
-        guard !finished, let host = url?.host, host.hasSuffix("youtube.com") else { return }
+        guard !finished,
+              url?.scheme?.lowercased() == "https",
+              let host = url?.host,
+              Self.matchesDomain(host, "youtube.com") else { return }
         WKWebsiteDataStore.default().httpCookieStore.getAllCookies { [weak self] cookies in
             guard let self = self, !self.finished else { return }
             let signedIn = cookies.contains {
-                $0.domain.lowercased().hasSuffix("youtube.com")
+                Self.matchesDomain($0.domain, "youtube.com")
                     && AuvyCookies.sessionCookieNames.contains($0.name)
             }
             if signedIn { self.finish(true) }

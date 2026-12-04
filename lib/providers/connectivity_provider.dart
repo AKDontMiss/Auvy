@@ -3,6 +3,8 @@ import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:auvy/services/device_presence_service.dart';
+import 'package:auvy/services/listening_policy.dart';
 
 /// Whether the network is usable, and what the app is allowed to spend on it.
 ///
@@ -97,7 +99,9 @@ class ConnectivityState {
   bool get shouldPrefetch {
     if (isOffline) return false;
     if (dataSaverMode == DataSaverMode.always) return false;
-    if (dataSaverMode == DataSaverMode.mobileOnly && !isWifi) return false;
+    if ((dataSaverMode == DataSaverMode.wifi || dataSaverMode == DataSaverMode.mobileOnly) && !isWifi) {
+      return false;
+    }
     return true;
   }
 
@@ -166,9 +170,12 @@ class ConnectivityNotifier extends StateNotifier<ConnectivityState> {
     // Started unawaited by the constructor, so the notifier may be disposed by now
     // (a rebuild on sign-in or restore); writing state would throw.
     if (!mounted) return;
+    final offline = prefs.getBool(kOfflineMode) ?? false;
+    DevicePresenceService.setOfflineMode(offline);
+    ListeningPolicy.offlineMode = offline;
     state = state.copyWith(
       dataSaverMode: DataSaverMode.values[savedMode],
-      isInOfflineMode: prefs.getBool(kOfflineMode) ?? false,
+      isInOfflineMode: offline,
     );
 
     // 2. Monitor connectivity changes. connectivity_plus v5+ emits a
@@ -251,6 +258,8 @@ class ConnectivityNotifier extends StateNotifier<ConnectivityState> {
   /// mustn't clear it. Settings → Data & Storage shows the state.
   Future<void> toggleOfflineMode() async {
     final next = !state.isInOfflineMode;
+    DevicePresenceService.setOfflineMode(next);
+    ListeningPolicy.offlineMode = next;
     state = state.copyWith(isInOfflineMode: next);
     print("Offline Mode: ${next ? 'ON' : 'OFF'}");
     final prefs = await SharedPreferences.getInstance();
@@ -271,9 +280,11 @@ class ConnectivityNotifier extends StateNotifier<ConnectivityState> {
     final prefs = await SharedPreferences.getInstance();
     if (!mounted) return;
     final mode = prefs.getInt('data_saver_mode') ?? 0;
+    final offline = prefs.getBool(kOfflineMode) ?? false;
+    DevicePresenceService.setOfflineMode(offline);
     state = state.copyWith(
       dataSaverMode: DataSaverMode.values[mode.clamp(0, DataSaverMode.values.length - 1)],
-      isInOfflineMode: prefs.getBool(kOfflineMode) ?? false,
+      isInOfflineMode: offline,
     );
   }
 }

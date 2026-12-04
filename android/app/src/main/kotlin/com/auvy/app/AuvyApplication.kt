@@ -68,13 +68,31 @@ class AuvyApplication : Application(), EngineHost {
         MethodChannel(binding.binaryMessenger, ENGINE_CHANNEL).setMethodCallHandler(null)
     }
 
+    private fun isTrustedCarProvider(): Boolean = try {
+        val info = packageManager.resolveContentProvider("androidx.car.app.connection", 0)
+            ?: return false
+        val pkg = info.packageName ?: return false
+        val appInfo = info.applicationInfo
+        val isSystem = appInfo != null &&
+            (appInfo.flags and (android.content.pm.ApplicationInfo.FLAG_SYSTEM or
+                android.content.pm.ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
+        if (isSystem) return true
+        // Non-system Android Auto update from Play Store: verify it is signed by
+        // the same Google certificate as Play Services.
+        packageManager.checkSignatures(pkg, "com.google.android.gms") ==
+            android.content.pm.PackageManager.SIGNATURE_MATCH
+    } catch (_: Exception) {
+        false
+    }
+
     /**
      * Whether Android Auto is projecting, read the way androidx.car.app's
      * CarConnection reads it: from the car host's provider (2 = projection).
      * The manifest's <queries> makes the provider visible on Android 11+.
      */
     private fun isCarConnected(): Boolean = try {
-        contentResolver.query(CAR_CONNECTION_URI, arrayOf(CAR_CONNECTION_STATE), null, null, null)
+        if (!isTrustedCarProvider()) false
+        else contentResolver.query(CAR_CONNECTION_URI, arrayOf(CAR_CONNECTION_STATE), null, null, null)
             ?.use { c -> c.moveToFirst() && c.getInt(c.getColumnIndexOrThrow(CAR_CONNECTION_STATE)) == 2 }
             ?: false
     } catch (e: Exception) {

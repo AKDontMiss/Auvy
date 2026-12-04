@@ -70,25 +70,23 @@ final class AuthKeychainStorageReal: AuthKeychainStorage, @unchecked Sendable {
   }
 
   private func save(_ list: [[String: Any]]) -> OSStatus {
-    guard let url = fileURL,
+    guard var url = fileURL,
           let data = try? PropertyListSerialization.data(
             fromPropertyList: list, format: .binary, options: 0
           ) else { return errSecIO }
     let fm = FileManager.default
     let folder = url.deletingLastPathComponent()
+    let tmp = folder.appendingPathComponent("firebase_auth_store.\(UUID().uuidString).tmp")
     do {
       try fm.createDirectory(
         at: folder, withIntermediateDirectories: true,
         attributes: [.posixPermissions: 0o700]
       )
       try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: folder.path)
-      // Created owner-only before the data goes in, then moved into place.
-      let tmp = folder.appendingPathComponent("firebase_auth_store.plist.tmp")
-      try? fm.removeItem(at: tmp)
-      guard fm.createFile(
-        atPath: tmp.path, contents: nil, attributes: [.posixPermissions: 0o600]
-      ) else { return errSecIO }
-      let handle = try FileHandle(forWritingTo: tmp)
+      // Atomically create an exclusive owner-only file without following symlinks.
+      let fd = Darwin.open(tmp.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+      guard fd >= 0 else { return errSecIO }
+      let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
       try handle.write(contentsOf: data)
       try handle.synchronize()
       try handle.close()
@@ -98,7 +96,11 @@ final class AuthKeychainStorageReal: AuthKeychainStorage, @unchecked Sendable {
         try fm.moveItem(at: tmp, to: url)
       }
       try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+      var rv = URLResourceValues()
+      rv.isExcludedFromBackup = true
+      try? url.setResourceValues(rv)
     } catch {
+      try? fm.removeItem(at: tmp)
       return errSecIO
     }
     items = list

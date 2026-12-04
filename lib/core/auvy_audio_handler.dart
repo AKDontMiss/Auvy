@@ -421,6 +421,9 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
   }
 
   Future<String> _openLinkInBackground(String text) async {
+    if (ListeningPolicy.offlineMode) {
+      return "Offline Mode is on — can't open links right now";
+    }
     final link = MusicLink.find(text);
     if (link == null) return "That isn't a Spotify, Apple Music or YouTube link";
     try {
@@ -1110,13 +1113,15 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
     }
     scored.sort((a, b) => b.$1.compareTo(a.$1));
     final found = [for (final e in scored.take(10)) e.$2];
-    try {
-      for (final song in await SearchService().search(query, 'song')) {
-        if (found.length >= 25) break;
-        if (seen.add(song.id)) found.add(song);
+    if (!ListeningPolicy.offlineMode) {
+      try {
+        for (final song in await SearchService().search(query, 'song')) {
+          if (found.length >= 25) break;
+          if (seen.add(song.id)) found.add(song);
+        }
+      } catch (_) {
+        // No signal: the library's matches are still shown.
       }
-    } catch (_) {
-      // No signal: the library's matches are still shown.
     }
     _lastSearch = found;
     return [for (var i = 0; i < found.length; i++) _songItem('$_searchPrefix/$i', found[i])];
@@ -1396,8 +1401,8 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
       return bestScore < 0.9 ? 'Playing ${best.artist}' : 'Playing ${best.title}';
     }
 
-    // Nothing in the library: search the catalogue. A failure here means the
-    // assistant reports it found nothing.
+    // Nothing in the library: search the catalogue unless Offline Mode is on.
+    if (ListeningPolicy.offlineMode) return null;
     try {
       final results = await SearchService().search(query, 'song');
       if (results.isEmpty) return null;
@@ -1502,24 +1507,33 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
     _lastBroadcastMoving = isPlaying && !state.isLoading;
 
     // Mirror into the home-screen widget (it has its own dedupe).
+    // During Private Session, keep track/artist/queue off the lock/home screen
+    // widgets (matching DevicePresenceService).
+    final hideWidgetDetails = ListeningPolicy.privateSession;
     WidgetService.push(
-      title: state.currentSong?.title ?? '',
-      artist: state.currentSong?.displayArtist ?? '',
+      title: hideWidgetDetails
+          ? (state.currentSong != null ? 'Private session' : '')
+          : (state.currentSong?.title ?? ''),
+      artist: hideWidgetDetails ? '' : (state.currentSong?.displayArtist ?? ''),
       // The widgets draw the cover at 200-300 px and fetch it themselves,
       // outside the image cache: the full-size original was ~250 KB per song,
       // whether or not a widget was on the home screen.
-      imageUrl: AuvyImage.sizedUrl(state.currentSong?.image ?? '', 360),
+      imageUrl: hideWidgetDetails
+          ? ''
+          : AuvyImage.sizedUrl(state.currentSong?.image ?? '', 360),
       isPlaying: isPlaying,
-      isLiked: isLiked,
+      isLiked: hideWidgetDetails ? false : isLiked,
       hasSong: state.currentSong != null,
       accent: _widgetAccent(),
-      context: _widgetContext(state),
+      context: hideWidgetDetails ? '' : _widgetContext(state),
       positionMs: state.position.inMilliseconds,
       durationMs: state.duration.inMilliseconds,
-      upNext: [
-        for (final s in state.upNext.take(3))
-          s.displayArtist.isEmpty ? s.title : '${s.title} — ${s.displayArtist}',
-      ],
+      upNext: hideWidgetDetails
+          ? const []
+          : [
+              for (final s in state.upNext.take(3))
+                s.displayArtist.isEmpty ? s.title : '${s.title} — ${s.displayArtist}',
+            ],
     );
 
     // Your other phones' output sheets (it has its own dedupe and throttle).

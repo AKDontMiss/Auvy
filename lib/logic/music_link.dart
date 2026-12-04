@@ -83,6 +83,20 @@ class MusicLink {
   }
 
   static MusicLink? fromUri(Uri uri) {
+    if (uri.scheme != 'https' && uri.scheme != 'http') return null;
+    if (uri.userInfo.isNotEmpty) return null;
+    if (uri.hasPort && uri.port != 443 && uri.port != 80) return null;
+    // Upgrade cleartext music links to HTTPS so resolvers never downgrade.
+    if (uri.scheme == 'http') {
+      uri = uri.replace(scheme: 'https', port: 443).removeFragment();
+      // Drop explicit default :443 so uri.toString() stays clean.
+      uri = Uri(
+        scheme: 'https',
+        host: uri.host,
+        path: uri.path,
+        query: uri.hasQuery ? uri.query : null,
+      );
+    }
     final host = uri.host.toLowerCase().replaceFirst(RegExp(r'^www\.'), '');
     final segs = uri.pathSegments.where((s) => s.isNotEmpty).toList();
 
@@ -151,7 +165,7 @@ class MusicLink {
               country: country,
               uri: uri);
         case 'playlist':
-          if (!id.startsWith('pl.')) return null;
+          if (!RegExp(r'^pl\.[A-Za-z0-9._-]{4,64}$').hasMatch(id) || id.contains('..')) return null;
           return MusicLink(
               source: MusicLinkSource.appleMusic, kind: MusicLinkKind.playlist, id: id, country: country, uri: uri);
         case 'artist':
@@ -169,6 +183,7 @@ class MusicLink {
 
     // ── YouTube and YouTube Music ──
     bool isVideoId(String s) => RegExp(r'^[A-Za-z0-9_-]{11}$').hasMatch(s);
+    bool isYoutubeId(String s) => RegExp(r'^[A-Za-z0-9_-]{8,80}$').hasMatch(s);
     if (host == 'youtu.be') {
       if (segs.isNotEmpty && isVideoId(segs.first)) {
         return MusicLink(source: MusicLinkSource.youtube, kind: MusicLinkKind.track, id: segs.first, uri: uri);
@@ -185,7 +200,7 @@ class MusicLink {
       if (segs.length >= 2 && const {'shorts', 'live', 'embed', 'v'}.contains(segs.first) && isVideoId(segs[1])) {
         return MusicLink(source: MusicLinkSource.youtube, kind: MusicLinkKind.track, id: segs[1], uri: uri);
       }
-      if (segs.isNotEmpty && segs.first == 'playlist' && list != null && list.isNotEmpty) {
+      if (segs.isNotEmpty && segs.first == 'playlist' && list != null && isYoutubeId(list)) {
         // Album "playlists" (OLAK5uy_…) play the same way as any other list.
         return MusicLink(
             source: MusicLinkSource.youtube,
@@ -193,7 +208,7 @@ class MusicLink {
             id: list,
             uri: uri);
       }
-      if (segs.length >= 2 && segs.first == 'browse') {
+      if (segs.length >= 2 && segs.first == 'browse' && isYoutubeId(segs[1])) {
         final id = segs[1];
         if (id.startsWith('MPREb_')) {
           return MusicLink(source: MusicLinkSource.youtube, kind: MusicLinkKind.album, id: id, uri: uri);
@@ -205,7 +220,7 @@ class MusicLink {
           return MusicLink(source: MusicLinkSource.youtube, kind: MusicLinkKind.artist, id: id, uri: uri);
         }
       }
-      if (segs.length >= 2 && segs.first == 'channel' && segs[1].startsWith('UC')) {
+      if (segs.length >= 2 && segs.first == 'channel' && segs[1].startsWith('UC') && isYoutubeId(segs[1])) {
         return MusicLink(source: MusicLinkSource.youtube, kind: MusicLinkKind.artist, id: segs[1], uri: uri);
       }
       return null;

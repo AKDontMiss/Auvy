@@ -1,10 +1,53 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:auvy/core/utils/safe_network.dart';
 import 'package:auvy/services/http_pool.dart';
+
+/// Wraps a [FileServiceResponse] stream so an oversized image response can
+/// never exhaust memory or disk space even when Content-Length is missing/lied.
+class _BoundedFileServiceResponse implements FileServiceResponse {
+  final FileServiceResponse _inner;
+  final int _maxBytes;
+  _BoundedFileServiceResponse(this._inner, this._maxBytes);
+
+  @override
+  Stream<List<int>> get content {
+    var total = 0;
+    return _inner.content.transform(
+      StreamTransformer<List<int>, List<int>>.fromHandlers(
+        handleData: (chunk, sink) {
+          total += chunk.length;
+          if (total > _maxBytes) {
+            sink.addError(HttpException('Image exceeds ${_maxBytes ~/ (1024 * 1024)} MB cap'));
+            sink.close();
+            return;
+          }
+          sink.add(chunk);
+        },
+      ),
+    );
+  }
+
+  @override
+  int? get contentLength => _inner.contentLength;
+
+  @override
+  String? get eTag => _inner.eTag;
+
+  @override
+  String get fileExtension => _inner.fileExtension;
+
+  @override
+  int get statusCode => _inner.statusCode;
+
+  @override
+  DateTime get validTill => _inner.validTill;
+}
 
 /// Counts image downloads for the diagnostics log.
 ///
@@ -23,14 +66,23 @@ class _CountingFileService extends FileService {
   // Bounded, so the diagnostic cannot grow without limit.
   static final Set<String> _seen = {};
 
+  static const int _maxImageBytes = 12 * 1024 * 1024;
+
   @override
   Future<FileServiceResponse> get(String url,
       {Map<String, String>? headers}) async {
+    if (!isPublicHttpUrl(url)) {
+      throw const HttpException('Blocked non-public image URL');
+    }
     final response = await _inner.get(url, headers: headers);
+    final declared = response.contentLength ?? 0;
+    if (declared > _maxImageBytes) {
+      throw const HttpException('Image exceeds 12 MB cap');
+    }
     fetches++;
     if (_seen.length > 4000) _seen.clear();
     if (!_seen.add(url)) repeats++;
-    if ((response.contentLength ?? 0) <= 0) unsized++;
+    if (declared <= 0) unsized++;
     // Logged every 25 fetches rather than per image. Byte totals come from the
     // data-usage tracker (these fetches go through the tracked client); this counter
     // reports fetch and repeat counts, which that tracker cannot see.
@@ -39,7 +91,7 @@ class _CountingFileService extends FileService {
           '${unsized > 0 ? ', $unsized unsized' : ''}'
           ' — bytes are on Storage & data (artwork)');
     }
-    return response;
+    return _BoundedFileServiceResponse(response, _maxImageBytes);
   }
 }
 
@@ -110,11 +162,11 @@ class CustomImageCacheManager extends CacheManager {
   }
 
   Future<void> preloadImage(String url) async {
-    if (url.isEmpty || !url.startsWith('http')) return;
+    if (!isPublicHttpUrl(url)) return;
     try {
       await downloadFile(url);
     } catch (e) {
-      print('WARN: Image preload failed: $url');
+      print('WARN: Image preload failed (${e.runtimeType})');
     }
   }
 

@@ -39,21 +39,27 @@ final class LiteralMediaKeys extends AudioService.MediaSessionCallback {
     @Override
     @SuppressWarnings("deprecation") // getParcelableExtra(String, Class) needs API 33
     public boolean onMediaButtonEvent(Intent mediaButtonEvent) {
-        KeyEvent event = mediaButtonEvent.getParcelableExtra(Intent.EXTRA_KEY_EVENT);
-        if (event != null) {
-            int code = event.getKeyCode();
-            if (code == KeyEvent.KEYCODE_MEDIA_PAUSE || code == KeyEvent.KEYCODE_MEDIA_PLAY) {
-                if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
-                    Log.i(TAG, (code == KeyEvent.KEYCODE_MEDIA_PAUSE ? "PAUSE" : "PLAY")
-                            + " key: answered as itself, not as a toggle");
-                    if (code == KeyEvent.KEYCODE_MEDIA_PAUSE) {
-                        onPause();
-                    } else {
-                        onPlay();
-                    }
+        if (mediaButtonEvent == null) return false;
+        KeyEvent event;
+        try {
+            event = mediaButtonEvent.getParcelableExtra(Intent.EXTRA_KEY_EVENT);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "ignored malformed media button intent");
+            return false;
+        }
+        if (event == null) return false;
+        int code = event.getKeyCode();
+        if (code == KeyEvent.KEYCODE_MEDIA_PAUSE || code == KeyEvent.KEYCODE_MEDIA_PLAY) {
+            if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                Log.i(TAG, (code == KeyEvent.KEYCODE_MEDIA_PAUSE ? "PAUSE" : "PLAY")
+                        + " key: answered as itself, not as a toggle");
+                if (code == KeyEvent.KEYCODE_MEDIA_PAUSE) {
+                    onPause();
+                } else {
+                    onPlay();
                 }
-                return true;
             }
+            return true;
         }
         return super.onMediaButtonEvent(mediaButtonEvent);
     }

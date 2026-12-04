@@ -3,12 +3,16 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:auvy/data/dummy_data.dart';
 import 'package:auvy/presentation/widgets/animated_toast.dart';
 import 'package:auvy/presentation/widgets/auvy_image.dart';
+import 'package:auvy/presentation/widgets/auvy_search_field.dart';
 import 'package:auvy/presentation/widgets/dynamic_background.dart';
+import 'package:auvy/presentation/widgets/flow_row_surface.dart';
+import 'package:auvy/presentation/widgets/swipe_action_tile.dart';
 import 'package:auvy/providers/intelligence_provider.dart';
 import 'package:auvy/providers/player_provider.dart';
 import 'package:auvy/providers/theme_provider.dart';
 import 'package:auvy/services/haptic_service.dart';
 import 'package:auvy/presentation/theme/accent_tones.dart';
+import 'package:auvy/presentation/theme/auvy_tokens.dart';
 import 'package:auvy/presentation/widgets/flow_menu.dart';
 import 'package:auvy/presentation/widgets/settings_kit.dart';
 
@@ -17,11 +21,25 @@ import 'package:auvy/presentation/widgets/settings_kit.dart';
 // through PlayerNotifier.unhideSong, which clears both layers and any active
 // failure block.
 
-class HiddenContentPage extends ConsumerWidget {
+class HiddenContentPage extends ConsumerStatefulWidget {
   const HiddenContentPage({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<HiddenContentPage> createState() => _HiddenContentPageState();
+}
+
+class _HiddenContentPageState extends ConsumerState<HiddenContentPage> {
+  String _query = '';
+  final TextEditingController _searchCtrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final theme = ref.watch(themeProvider);
     final blacklistedIds = ref.watch(intelligenceProvider.select((i) => i.blacklistedIds));
     final trackMetadata = ref.watch(intelligenceProvider.select((i) => i.trackMetadata));
@@ -29,11 +47,20 @@ class HiddenContentPage extends ConsumerWidget {
 
     // Union of both persisted dislike layers.
     final allIds = <String>{...blacklistedIds, ...playerBlacklist};
-    final hidden = allIds.map((id) {
+    final allHidden = allIds.map((id) {
       return trackMetadata[id] ??
           Song(id: id, title: 'Unknown track', artist: 'Not in your library', image: '');
     }).toList()
       ..sort((a, b) => a.title.toLowerCase().compareTo(b.title.toLowerCase()));
+
+    final q = _query.trim().toLowerCase();
+    final hidden = q.isEmpty
+        ? allHidden
+        : allHidden
+            .where((s) =>
+                s.title.toLowerCase().contains(q) ||
+                s.displayArtist.toLowerCase().contains(q))
+            .toList();
 
     final tones = AccentTones.of(theme);
 
@@ -46,7 +73,7 @@ class HiddenContentPage extends ConsumerWidget {
           children: [
             FlowMenuHeader(
                 title: 'Hidden songs',
-                subtitle: hidden.length == 1 ? '1 song' : '${hidden.length} songs'),
+                subtitle: allHidden.length == 1 ? '1 song' : '${allHidden.length} songs'),
             FlowMenuGroup(rows: [
               FlowMenuRow(
                 icon: Icons.restore_rounded,
@@ -60,8 +87,14 @@ class HiddenContentPage extends ConsumerWidget {
       });
       if (picked != 'all' || !context.mounted) return;
       HapticService.medium();
-      ref.read(playerProvider.notifier).unhideAll(hidden);
+      ref.read(playerProvider.notifier).unhideAll(allHidden);
       AnimatedToast.message('All songs restored');
+    }
+
+    void restoreSong(Song song) {
+      HapticService.selection();
+      ref.read(playerProvider.notifier).unhideSong(song);
+      AnimatedToast.message('${song.title} restored');
     }
 
     return DynamicBackground(
@@ -74,14 +107,51 @@ class HiddenContentPage extends ConsumerWidget {
               AuvyPageHeader(
                 title: 'Hidden songs',
                 actions: [
-                  if (hidden.isNotEmpty)
+                  if (allHidden.isNotEmpty) ...[
+                    Container(
+                      margin: const EdgeInsets.only(right: 4),
+                      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+                      decoration: BoxDecoration(
+                        color: theme.withValues(alpha: 0.14),
+                        borderRadius: BorderRadius.circular(999),
+                      ),
+                      child: Text(
+                        '${allHidden.length}',
+                        style: TextStyle(
+                          color: theme,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                        ),
+                      ),
+                    ),
                     IconButton(
                       tooltip: 'More options',
                       icon: const Icon(Icons.more_vert_rounded, color: Colors.white),
                       onPressed: pageMenu,
                     ),
+                  ],
                 ],
               ),
+              if (allHidden.length >= 6)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 6),
+                  child: AuvySearchField(
+                    controller: _searchCtrl,
+                    hint: 'Search hidden songs',
+                    onChanged: (v) => setState(() => _query = v),
+                    trailing: _query.isEmpty
+                        ? null
+                        : IconButton(
+                            tooltip: 'Clear search',
+                            icon: const Icon(Icons.close_rounded, color: Colors.white70, size: 18),
+                            onPressed: () {
+                              _searchCtrl.clear();
+                              setState(() => _query = '');
+                            },
+                          ),
+                  ),
+                ),
               Expanded(
                 child: hidden.isEmpty
                     ? Center(
@@ -91,21 +161,36 @@ class HiddenContentPage extends ConsumerWidget {
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               Container(
-                                width: 96,
-                                height: 96,
+                                width: 80,
+                                height: 80,
                                 alignment: Alignment.center,
                                 decoration: BoxDecoration(
-                                    color: tones.surfaceHigh, borderRadius: BorderRadius.circular(28)),
-                                child: Icon(Icons.visibility_off_outlined,
-                                    size: 44, color: Colors.white.withValues(alpha: 0.7)),
+                                  color: AuvyTokens.raised,
+                                  borderRadius: BorderRadius.circular(24),
+                                  border: Border.all(color: tones.primary.withValues(alpha: 0.16)),
+                                ),
+                                child: Icon(
+                                  q.isNotEmpty ? Icons.search_off_rounded : Icons.visibility_off_outlined,
+                                  size: 38,
+                                  color: tones.primary.withValues(alpha: 0.85),
+                                ),
                               ),
-                              const SizedBox(height: 12),
-                              Text('Nothing hidden',
-                                  style: TextStyle(color: Colors.white.withValues(alpha: 0.7), fontSize: 16)),
-                              const SizedBox(height: 12),
-                              Text("Songs you mark \"Don't play this again\" show up here.",
-                                  textAlign: TextAlign.center,
-                                  style: TextStyle(color: Colors.white.withValues(alpha: 0.7), fontSize: 14)),
+                              const SizedBox(height: 14),
+                              Text(
+                                q.isNotEmpty ? 'No matches for "$_query"' : 'Nothing hidden',
+                                textAlign: TextAlign.center,
+                                style: const TextStyle(
+                                    color: Colors.white, fontSize: 16, fontWeight: FontWeight.w600),
+                              ),
+                              const SizedBox(height: 8),
+                              Text(
+                                q.isNotEmpty
+                                    ? 'Try a different song title or artist name.'
+                                    : "Songs you mark \"Don't play this again\" show up here.",
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                    color: Colors.white.withValues(alpha: 0.6), fontSize: 13.5, height: 1.4),
+                              ),
                             ],
                           ),
                         ),
@@ -114,36 +199,40 @@ class HiddenContentPage extends ConsumerWidget {
                         physics: const BouncingScrollPhysics(),
                         padding: const EdgeInsets.only(bottom: 180),
                         children: [
-                          // What hiding does, as Flow's tonal note.
                           Container(
-                            margin: const EdgeInsets.fromLTRB(16, 4, 16, 12),
-                            padding: const EdgeInsets.fromLTRB(18, 14, 18, 14),
+                            margin: const EdgeInsets.fromLTRB(14, 4, 14, 10),
+                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
                             decoration: BoxDecoration(
-                                color: tones.surfaceHigh, borderRadius: BorderRadius.circular(24)),
+                              color: AuvyTokens.raised,
+                              borderRadius: BorderRadius.circular(16),
+                              border: Border.all(color: tones.primary.withValues(alpha: 0.14)),
+                            ),
                             child: Row(
                               children: [
-                                Icon(Icons.block_rounded, color: tones.primary, size: 22),
-                                const SizedBox(width: 14),
+                                Icon(Icons.visibility_off_rounded, color: tones.primary, size: 18),
+                                const SizedBox(width: 12),
                                 Expanded(
                                   child: Text(
-                                    'Hidden songs never play, never join your queue and are never '
-                                    'suggested, and their artist is suggested less, until you restore them.',
+                                    'Hidden songs are skipped in playback, queues and recommendations until restored.',
                                     style: TextStyle(
-                                        color: Colors.white.withValues(alpha: 0.8), fontSize: 14, height: 1.4),
+                                      color: Colors.white.withValues(alpha: 0.72),
+                                      fontSize: 12.5,
+                                      height: 1.35,
+                                    ),
                                   ),
                                 ),
                               ],
                             ),
                           ),
                           for (final song in hidden)
-                            _HiddenTile(
-                              song: song,
-                              tones: tones,
-                              onRestore: () {
-                                HapticService.selection();
-                                ref.read(playerProvider.notifier).unhideSong(song);
-                                AnimatedToast.message('${song.title} restored');
-                              },
+                            Padding(
+                              padding: const EdgeInsets.fromLTRB(14, 2, 14, 2),
+                              child: _HiddenTile(
+                                song: song,
+                                themeColor: theme,
+                                tones: tones,
+                                onRestore: () => restoreSong(song),
+                              ),
                             ),
                         ],
                       ),
@@ -156,71 +245,132 @@ class HiddenContentPage extends ConsumerWidget {
   }
 }
 
-/// Flow's list row (72 tall, a 56 cover, dimmed because the song is
-/// blocked), with a tonal Restore at the end.
+/// On-theme hidden track row inside [FlowRowSurface] + [SwipeActionTile]:
+/// dimmed artwork with badge, Restore pill button, and swipe-right to restore.
 class _HiddenTile extends StatelessWidget {
   final Song song;
+  final Color themeColor;
   final AccentTones tones;
   final VoidCallback onRestore;
 
-  const _HiddenTile({required this.song, required this.tones, required this.onRestore});
+  const _HiddenTile({
+    required this.song,
+    required this.themeColor,
+    required this.tones,
+    required this.onRestore,
+  });
 
   @override
   Widget build(BuildContext context) {
-    return SizedBox(
-      height: 72,
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-        child: Row(
-          children: [
-            ClipRRect(
-              borderRadius: BorderRadius.circular(8),
-              child: SizedBox.square(
-                dimension: 56,
-                child: song.image.isNotEmpty
-                    ? Opacity(
-                        opacity: 0.55,
-                        child: AuvyImage(path: song.image, width: 56, height: 56, fit: BoxFit.cover))
-                    : ColoredBox(
-                        color: tones.surfaceHigh,
-                        child: Icon(Icons.music_off_rounded, color: Colors.white.withValues(alpha: 0.5), size: 24),
-                      ),
-              ),
-            ),
-            const SizedBox(width: 16),
-            Expanded(
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                crossAxisAlignment: CrossAxisAlignment.start,
+    return FlowRowSurface(
+      enabled: true,
+      radius: 14,
+      child: Material(
+        color: AuvyTokens.raised,
+        child: SwipeActionTile(
+          swipeId: 'hidden_${song.id}',
+          leftAction: SwipeAction(
+            icon: Icons.restore_rounded,
+            label: 'Restore',
+            color: themeColor,
+            onTap: (_) => onRestore(),
+          ),
+          child: SizedBox(
+            height: 68,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              child: Row(
                 children: [
-                  Text(song.title,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(color: Colors.white, fontSize: 16, fontWeight: FontWeight.w500)),
-                  const SizedBox(height: 4),
-                  Text(song.displayArtist,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(color: Colors.white.withValues(alpha: 0.6), fontSize: 12)),
+                  Stack(
+                    clipBehavior: Clip.none,
+                    children: [
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(10),
+                        child: SizedBox.square(
+                          dimension: 50,
+                          child: song.image.isNotEmpty
+                              ? Opacity(
+                                  opacity: 0.52,
+                                  child: AuvyImage(
+                                      path: song.image, width: 50, height: 50, fit: BoxFit.cover),
+                                )
+                              : Container(
+                                  color: Colors.white.withValues(alpha: 0.06),
+                                  child: Icon(Icons.music_off_rounded,
+                                      color: Colors.white.withValues(alpha: 0.45), size: 22),
+                                ),
+                        ),
+                      ),
+                      Positioned(
+                        right: -3,
+                        bottom: -3,
+                        child: Container(
+                          padding: const EdgeInsets.all(2.5),
+                          decoration: const BoxDecoration(
+                            color: Color(0xFF141418),
+                            shape: BoxShape.circle,
+                          ),
+                          child: Icon(Icons.visibility_off_rounded,
+                              size: 12, color: Colors.white.withValues(alpha: 0.65)),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(width: 14),
+                  Expanded(
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          song.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: Colors.white,
+                            fontSize: 15,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(height: 3),
+                        Text(
+                          song.displayArtist,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: Colors.white.withValues(alpha: 0.56),
+                            fontSize: 12,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Material(
+                    color: themeColor.withValues(alpha: 0.14),
+                    shape: StadiumBorder(
+                      side: BorderSide(color: themeColor.withValues(alpha: 0.35)),
+                    ),
+                    clipBehavior: Clip.antiAlias,
+                    child: InkWell(
+                      onTap: onRestore,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                        child: Text(
+                          'Restore',
+                          style: TextStyle(
+                            color: tones.primary,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
                 ],
               ),
             ),
-            const SizedBox(width: 12),
-            Material(
-              color: tones.secondaryContainer,
-              shape: const StadiumBorder(),
-              clipBehavior: Clip.antiAlias,
-              child: InkWell(
-                onTap: onRestore,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 9),
-                  child: Text('Restore',
-                      style: TextStyle(
-                          color: tones.onSecondaryContainer, fontSize: 14, fontWeight: FontWeight.w600)),
-                ),
-              ),
-            ),
-          ],
+          ),
         ),
       ),
     );

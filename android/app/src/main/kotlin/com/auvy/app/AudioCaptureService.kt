@@ -252,6 +252,19 @@ class AudioCaptureService : Service() {
         }
     }
 
+    @Volatile private var cancelled = false
+
+    private fun clearPendingCaptureFile() {
+        try {
+            val f = File(cacheDir, PENDING_FILE)
+            if (f.exists()) f.delete()
+        } catch (_: Exception) {}
+        try {
+            getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+                .edit().remove(PREF_PENDING).apply()
+        } catch (_: Exception) {}
+    }
+
     private fun releaseProjection() {
         try { armedProjection?.stop() } catch (_: Exception) {}
         armedProjection = null
@@ -422,6 +435,7 @@ class AudioCaptureService : Service() {
                 if (headlessEngine != null && lastHeadlessPhase == PHASE_NONE) {
                     Log.w(TAG, "headless engine never reached Dart — entrypoint " +
                         "missing or tree-shaken? Giving up early.")
+                    clearPendingCaptureFile()
                     notifyResult("Could not identify", "Tap to try again in Auvy.")
                     tearDownHeadless()
                 }
@@ -431,12 +445,14 @@ class AudioCaptureService : Service() {
                 if (headlessEngine != null) {
                     Log.w(TAG, "headless recognition timed out " +
                         "(last phase: $lastHeadlessPhase)")
+                    clearPendingCaptureFile()
                     notifyResult("Could not identify", "Tap to try again in Auvy.")
                     tearDownHeadless()
                 }
             }, HEADLESS_TIMEOUT_MS)
         } catch (e: Exception) {
             Log.w(TAG, "headless engine failed: ${e.javaClass.simpleName} ${e.message}")
+            clearPendingCaptureFile()
             notifyResult("Audio captured", "Tap to identify it in Auvy.")
             tearDownHeadless()
         }
@@ -584,48 +600,58 @@ class AudioCaptureService : Service() {
             // Explicitly turn off AGC, noise suppression and echo cancellation: Android
             // may attach them regardless of the source, and they mangle music. All three
             // are optional; `create` returns null where unsupported.
+            var agc: android.media.audiofx.AutomaticGainControl? = null
+            var ns: android.media.audiofx.NoiseSuppressor? = null
+            var aec: android.media.audiofx.AcousticEchoCanceler? = null
             try {
                 val sid = rec.audioSessionId
-                android.media.audiofx.AutomaticGainControl.create(sid)?.apply {
+                agc = android.media.audiofx.AutomaticGainControl.create(sid)?.apply {
                     enabled = false
                 }
-                android.media.audiofx.NoiseSuppressor.create(sid)?.apply {
+                ns = android.media.audiofx.NoiseSuppressor.create(sid)?.apply {
                     enabled = false
                 }
-                android.media.audiofx.AcousticEchoCanceler.create(sid)?.apply {
+                aec = android.media.audiofx.AcousticEchoCanceler.create(sid)?.apply {
                     enabled = false
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "could not disable capture effects: ${e.javaClass.simpleName}")
             }
-            val wanted = (SAMPLE_RATE * 2 * seconds).toInt()
-            val out = java.io.ByteArrayOutputStream(wanted)
-            val chunk = ByteArray(minBuf)
-            rec.startRecording()
-            while (out.size() < wanted) {
-                val n = rec.read(chunk, 0, chunk.size)
-                if (n <= 0) break
-                out.write(chunk, 0, n)
-            }
-            val pcm = out.toByteArray()
+            try {
+                val wanted = (SAMPLE_RATE * 2 * seconds).toInt()
+                val out = java.io.ByteArrayOutputStream(wanted)
+                val chunk = ByteArray(minBuf)
+                rec.startRecording()
+                while (!cancelled && out.size() < wanted) {
+                    val n = rec.read(chunk, 0, chunk.size)
+                    if (n <= 0) break
+                    out.write(chunk, 0, n)
+                }
+                if (cancelled) return null
+                val pcm = out.toByteArray()
 
-            // Log peak and RMS so a "no match" can be diagnosed: silence vs a capture
-            // that failed to fingerprint (a byte count can't tell them apart). These are
-            // just loudness figures and carry no content. Roughly: peak under ~500 is a
-            // silent room; music from a speaker is in the thousands.
-            var peak = 0
-            var sumSq = 0.0
-            var i = 0
-            while (i + 1 < pcm.size) {
-                val s = ((pcm[i + 1].toInt() shl 8) or (pcm[i].toInt() and 0xFF)).toShort().toInt()
-                val a = if (s < 0) -s else s
-                if (a > peak) peak = a
-                sumSq += (s.toDouble() * s.toDouble())
-                i += 2
+                // Log peak and RMS so a "no match" can be diagnosed: silence vs a capture
+                // that failed to fingerprint (a byte count can't tell them apart). These are
+                // just loudness figures and carry no content. Roughly: peak under ~500 is a
+                // silent room; music from a speaker is in the thousands.
+                var peak = 0
+                var sumSq = 0.0
+                var i = 0
+                while (i + 1 < pcm.size) {
+                    val s = ((pcm[i + 1].toInt() shl 8) or (pcm[i].toInt() and 0xFF)).toShort().toInt()
+                    val a = if (s < 0) -s else s
+                    if (a > peak) peak = a
+                    sumSq += (s.toDouble() * s.toDouble())
+                    i += 2
+                }
+                val rms = if (pcm.size >= 2) Math.sqrt(sumSq / (pcm.size / 2)).toInt() else 0
+                Log.i(TAG, "mic level peak=$peak rms=$rms (${pcm.size} bytes, source=$chosen)")
+                return pcm
+            } finally {
+                try { agc?.release() } catch (_: Exception) {}
+                try { ns?.release() } catch (_: Exception) {}
+                try { aec?.release() } catch (_: Exception) {}
             }
-            val rms = if (pcm.size >= 2) Math.sqrt(sumSq / (pcm.size / 2)).toInt() else 0
-            Log.i(TAG, "mic level peak=$peak rms=$rms (${pcm.size} bytes, source=$chosen)")
-            return pcm
         } finally {
             try { record?.stop() } catch (_: Exception) {}
             try { record?.release() } catch (_: Exception) {}
@@ -815,6 +841,8 @@ class AudioCaptureService : Service() {
     }
 
     override fun onDestroy() {
+        cancelled = true
+        clearPendingCaptureFile()
         // Any waiting one-shot call must still be answered or the sheet hangs.
         onResult?.let { cb ->
             onResult = null

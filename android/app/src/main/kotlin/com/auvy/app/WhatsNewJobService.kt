@@ -88,13 +88,31 @@ class WhatsNewJobService : JobService() {
             return n.split(Regex("[^\\p{L}\\p{N}]+")).filter { it.isNotEmpty() }.joinToString(" ")
         }
 
+        private const val MAX_RESPONSE_BYTES = 2 * 1024 * 1024
+
         private fun get(path: String): JSONArray {
             val conn = URL("https://itunes.apple.com/$path").openConnection() as HttpURLConnection
             return try {
+                conn.instanceFollowRedirects = false
                 conn.connectTimeout = 15_000
                 conn.readTimeout = 15_000
-                if (conn.responseCode != 200) JSONArray()
-                else JSONObject(conn.inputStream.bufferedReader().readText()).optJSONArray("results")
+                if (conn.responseCode != 200) return JSONArray()
+                val cl = conn.contentLengthLong
+                if (cl > MAX_RESPONSE_BYTES.toLong()) return JSONArray()
+                val bytes = conn.inputStream.use { input ->
+                    val out = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(16_384)
+                    var total = 0
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > MAX_RESPONSE_BYTES) return JSONArray()
+                        out.write(buf, 0, n)
+                    }
+                    out.toByteArray()
+                }
+                JSONObject(bytes.toString(Charsets.UTF_8)).optJSONArray("results")
                     ?: JSONArray()
             } catch (_: Exception) {
                 JSONArray()
@@ -249,9 +267,12 @@ class WhatsNewJobService : JobService() {
             nm.createNotificationChannel(
                 NotificationChannel(CHANNEL, "New releases", NotificationManager.IMPORTANCE_DEFAULT)
                     .apply { description = "New music and episodes from what you follow" })
-            val tap = Intent(context, MainActivity::class.java)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                .putExtra(EXTRA_OPEN, true)
+            val tap = AuvyCommands.stamp(
+                context,
+                Intent(context, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    .putExtra(EXTRA_OPEN, true),
+            )
             val pending = PendingIntent.getActivity(
                 context, 4721, tap, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
             val note = Notification.Builder(context, CHANNEL)

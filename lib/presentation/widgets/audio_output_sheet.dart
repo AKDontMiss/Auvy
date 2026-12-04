@@ -30,8 +30,10 @@ import 'package:auvy/presentation/widgets/flow_sheet.dart';
 Future<void> showAudioOutputSheet(BuildContext context) {
   return showAdaptiveSheet<void>(
     context: context,
+    useRootNavigator: true,
     backgroundColor: Colors.transparent,
     isScrollControlled: true,
+    anchored: true,
     builder: (_) => const _AudioOutputSheet(),
   );
 }

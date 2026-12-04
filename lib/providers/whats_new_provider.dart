@@ -99,7 +99,14 @@ class WhatsNewNotifier extends StateNotifier<WhatsNewState> {
               for (final p in l.likedAlbums)
                 if (p.recordType == 'podcast') p.id,
             ].join('\n')), (prev, next) {
-      if (prev != next) unawaited(_ready.then((_) => _writeWatch()));
+      if (prev != next && !_signedOut) unawaited(_ready.then((_) => _writeWatch()));
+    });
+    // Sync Offline Mode and Data Saver toggles straight into watch.json and the
+    // native background scheduler so background checks stop immediately offline.
+    _ref.listen<String>(
+        connectivityProvider.select((c) => '${c.isInOfflineMode}|${c.dataSaverMode.index}'),
+        (prev, next) {
+      if (prev != next && !_signedOut) unawaited(_ready.then((_) => _writeWatch()));
     });
   }
 
@@ -151,6 +158,7 @@ class WhatsNewNotifier extends StateNotifier<WhatsNewState> {
 
   Future<int>? _running;
   Timer? _timer;
+  bool _signedOut = false;
 
   /// Set by MainLayout: opens the What's New page (a notification was tapped).
   static void Function()? onOpenRequested;
@@ -228,9 +236,9 @@ class WhatsNewNotifier extends StateNotifier<WhatsNewState> {
     // after launch; refused, they wait for the permission in the OS settings.
     // A computer asks nothing: its alerts come from the tray icon (Windows) or
     // the Notification Centre (the Mac).
-    if (mounted && state.notify != true) {
+    if (mounted && !_signedOut && state.notify != true) {
       unawaited(Future<void>.delayed(const Duration(seconds: 4), () async {
-        if (mounted && state.notify != true) await enableNotifications();
+        if (mounted && !_signedOut && state.notify != true) await enableNotifications();
       }));
     }
   }
@@ -268,8 +276,38 @@ class WhatsNewNotifier extends StateNotifier<WhatsNewState> {
   /// Re-reads everything after a restore or an account switch (which wipes the
   /// key), and rewrites the background list for the library now on the phone.
   Future<void> reload() async {
+    _signedOut = false;
     await _load();
-    await _writeWatch();
+    if (!_signedOut) await _writeWatch();
+  }
+
+  /// Stops timers, clears all in-memory What's New state, cancels native
+  /// background tasks via the real `'com.auvy.app/whatsnew'` channel, and
+  /// removes `whats_new/` disk files. Called on logout, device revocation,
+  /// account switch, and account deletion.
+  Future<void> stopAndReset() async {
+    _signedOut = true;
+    _timer?.cancel();
+    _timer = null;
+    _notified = {};
+    _artistIds = {};
+    _podcastIds = {};
+    _appVersion = '';
+    _pageSeen = {};
+    _pageCheckMs = 0;
+    _related = {};
+    _suggestCheckMs = 0;
+    if (mounted) state = WhatsNewState(permission: state.permission);
+    try {
+      await _channel.invokeMethod('setBackground', {'enabled': false, 'dataSaver': false});
+    } catch (_) {}
+    try {
+      final dir = await _dir();
+      for (final name in const ['watch.json', 'watch.json.tmp', 'bg.json']) {
+        final f = File('${dir.path}/$name');
+        if (f.existsSync()) await f.delete();
+      }
+    } catch (_) {}
   }
 
   // Checks
@@ -278,6 +316,7 @@ class WhatsNewNotifier extends StateNotifier<WhatsNewState> {
   /// has no screen and must not spend the network.
   void start() {
     if (!NativeAudioEngine.platformAvailable) return;
+    _signedOut = false;
     // Looks every hour whether a check is due; one runs every 3 hours while
     // Auvy is open or playing.
     _timer ??= Timer.periodic(const Duration(hours: 1), (_) => maybeCheck());
@@ -290,14 +329,14 @@ class WhatsNewNotifier extends StateNotifier<WhatsNewState> {
   /// Music pages and suggestions sooner than their own schedule. Returns how
   /// many items it added, or -1 when it didn't run (too soon, offline).
   Future<int> maybeCheck({Duration? minGap, bool force = false, bool manual = false}) {
-    if (!NativeAudioEngine.platformAvailable) return Future.value(-1);
+    if (!NativeAudioEngine.platformAvailable || _signedOut) return Future.value(-1);
     return _running ??= _check(minGap ?? _minGap, force || manual, manual)
         .whenComplete(() => _running = null);
   }
 
   Future<int> _check(Duration minGap, bool force, bool manual) async {
     await _ready;
-    if (!mounted) return -1;
+    if (!mounted || _signedOut) return -1;
     final now = DateTime.now();
     await _mergeBackground(now);
     if (now.millisecondsSinceEpoch - state.lastCheckMs < minGap.inMilliseconds) {
@@ -790,14 +829,19 @@ class WhatsNewNotifier extends StateNotifier<WhatsNewState> {
       _watchWrite = _watchWrite.then((_) => _writeWatchNow());
 
   Future<void> _writeWatchNow() async {
+    if (_signedOut || !mounted) return;
     try {
-      final on = state.notify == true && state.permission == 'granted';
+      final conn = _ref.read(connectivityProvider);
+      final on = state.notify == true &&
+          state.permission == 'granted' &&
+          !conn.isInOfflineMode &&
+          conn.dataSaverMode != DataSaverMode.always;
       final lib = _ref.read(libraryProvider);
       final followed = {for (final a in lib.subscribedArtists) normalizeArtistName(a.title): a};
       final feeds = {
         for (final p in lib.likedAlbums.where((a) => a.recordType == 'podcast')) p.id: p.title
       };
-      final saver = !_ref.read(connectivityProvider).shouldPreload;
+      final saver = !conn.shouldPreload;
       final watch = {
         'v': 1,
         'enabled': on,

@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'package:flutter/foundation.dart'; //  Needed for compute()
 import '../data/radio_station_model.dart';
+import 'package:auvy/core/net/app_token.dart';
+import 'package:auvy/core/utils/safe_network.dart';
 import 'package:auvy/services/updater_service.dart' show UpdaterService;
 import 'package:auvy/services/http_pool.dart';
 
@@ -37,14 +39,19 @@ class RadioService {
   /// edge: one Worker finds a healthy mirror and everyone gets the cached answer,
   /// instead of each phone walking the mirrors (up to 4 × 12 s on a bad day). The
   /// direct path stays so a broken route can't take radio down.
+  static const int _maxResponseBytes = 4 * 1024 * 1024;
+
   Future<String?> _get(String path) async {
     try {
-      final res = await HttpPool().getClient().get(
+      final bytes = await readHttpBytesBounded(
+        HttpPool().getClient(),
         Uri.parse('https://${UpdaterService.updateHost}/radio'
             '?path=${Uri.encodeQueryComponent(path)}'),
-        headers: const {'User-Agent': 'Auvy/1.0'},
-      ).timeout(const Duration(seconds: 10));
-      if (res.statusCode == 200 && res.body.isNotEmpty) return res.body;
+        headers: {'User-Agent': 'Auvy/1.0', ...AuvyAppToken.header},
+        timeout: const Duration(seconds: 10),
+        maxBytes: _maxResponseBytes,
+      );
+      if (bytes != null && bytes.isNotEmpty) return utf8.decode(bytes, allowMalformed: true);
     } catch (_) {
       // Fall through to the mirrors below.
     }
@@ -56,15 +63,18 @@ class RadioService {
     for (int i = 0; i < _mirrors.length; i++) {
       final idx = (_preferredMirror + i) % _mirrors.length;
       try {
-        final res = await HttpPool().getClient().get(
+        final bytes = await readHttpBytesBounded(
+          HttpPool().getClient(),
           Uri.parse('${_mirrors[idx]}$path'),
           // radio-browser asks for an identifying UA and rate-limits requests
           // that do not send one.
           headers: const {'User-Agent': 'Auvy/1.0'},
-        ).timeout(_timeout);
-        if (res.statusCode == 200) {
+          timeout: _timeout,
+          maxBytes: _maxResponseBytes,
+        );
+        if (bytes != null) {
           _preferredMirror = idx; // stick with whatever is healthy today
-          return res.body;
+          return utf8.decode(bytes, allowMalformed: true);
         }
       } catch (_) {
         // try the next mirror
@@ -84,8 +94,9 @@ class RadioService {
       final List data = jsonDecode(body);
       final out = <RadioCountry>[];
       for (final c in data) {
+        if (c is! Map) continue;
         final name = (c['name'] ?? '').toString().trim();
-        final count = (c['stationcount'] ?? 0) as int;
+        final count = (c['stationcount'] as num?)?.toInt() ?? 0;
         // Junk entries: radio-browser's country field is user-submitted, so it
         // carries blanks and one-off typos with a single station behind them.
         if (name.isEmpty || name.length < 2 || count < 1) continue;
