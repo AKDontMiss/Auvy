@@ -1,3 +1,4 @@
+import 'dart:async' show unawaited;
 import 'dart:convert';
 import 'dart:io' show Platform;
 import 'package:flutter/services.dart' show MethodChannel;
@@ -114,6 +115,7 @@ class SessionCookieManager {
 
   Map<String, String>? _cachedCookies;
   encrypt.Encrypter? _encrypter;
+  encrypt.Encrypter? _gcmEncrypter;
 
   /// Returns the device's 32-byte encryption key, creating it on first use.
   Future<encrypt.Encrypter> _getEncrypter() async {
@@ -138,7 +140,7 @@ class SessionCookieManager {
       // never be decrypted again, so say so in the log before creating a new key.
       final prefs = await SharedPreferences.getInstance();
       final orphan = prefs.getString(_cookieKey);
-      if (orphan != null && orphan.startsWith('v2:')) {
+      if (orphan != null && (orphan.startsWith('v2:') || orphan.startsWith('v3:'))) {
         print('ALERT: AES key missing from secure storage but an encrypted cookie '
             'blob exists — the old blob is unrecoverable. Generating a fresh '
             'key; session rehydrates from the WebView jar (sticky login kept).');
@@ -151,51 +153,46 @@ class SessionCookieManager {
 
     final key = encrypt.Key.fromBase64(base64Key);
     _encrypter = encrypt.Encrypter(encrypt.AES(key, mode: encrypt.AESMode.cbc));
+    _gcmEncrypter = encrypt.Encrypter(encrypt.AES(key, mode: encrypt.AESMode.gcm));
     return _encrypter!;
   }
 
-  // Format: "v2:<iv_b64>:<cipher_b64>", a fresh random IV per encryption stored
-  // with the ciphertext. The old format used `IV.fromLength(16)`, which is a new
-  // random IV per process, so blobs could not be decrypted after a restart and
-  // users were asked to sign in again every few days.
+  Future<encrypt.Encrypter> _getGcmEncrypter() async {
+    if (_gcmEncrypter != null) return _gcmEncrypter!;
+    await _getEncrypter();
+    return _gcmEncrypter!;
+  }
+
+  // Format: "v3:<iv12_b64>:<cipher_b64>" using authenticated AES-256-GCM
+  // (tamper-evident). Legacy "v2:<iv16_b64>:<cipher_b64>" AES-CBC payloads are
+  // still read seamlessly and transparently upgraded to v3 on load.
 
   Future<String> _encryptString(String plain) async {
-    final encrypter = await _getEncrypter();
-    final iv = encrypt.IV.fromSecureRandom(16);
+    final encrypter = await _getGcmEncrypter();
+    final iv = encrypt.IV.fromSecureRandom(12);
     final cipher = encrypter.encrypt(plain, iv: iv);
-    return 'v2:${iv.base64}:${cipher.base64}';
+    return 'v3:${iv.base64}:${cipher.base64}';
   }
 
-  /// Decrypts a v2 payload. Throws on anything else (callers handle legacy data).
+  /// Decrypts a v3 (AES-GCM) or legacy v2 (AES-CBC) payload.
   Future<String> _decryptString(String stored) async {
-    if (!stored.startsWith('v2:')) throw const FormatException('not v2');
-    final sep = stored.indexOf(':', 3);
-    if (sep < 0) throw const FormatException('bad v2 payload');
-    final iv = encrypt.IV.fromBase64(stored.substring(3, sep));
-    final cipher = encrypt.Encrypted.fromBase64(stored.substring(sep + 1));
-    final encrypter = await _getEncrypter();
-    return encrypter.decrypt(cipher, iv: iv);
-  }
-
-  /// Best-effort recovery of a legacy blob whose random IV was lost. In AES-CBC a
-  /// wrong IV only garbles the first 16-byte block, so everything is dropped up to
-  /// the first intact `","` boundary of the JSON map and re-open the object,
-  /// losing at most one cookie.
-  Future<Map<String, String>?> _salvageLegacyCipher(String stored) async {
-    try {
-      final encrypter = await _getEncrypter();
-      final cipher = encrypt.Encrypted.fromBase64(stored);
-      // Any IV works since only block 0 is affected; allowMalformed absorbs the
-      // garbage bytes.
-      final raw = encrypter.decrypt(cipher, iv: encrypt.IV.fromSecureRandom(16));
-      final cut = raw.indexOf('","');
-      if (cut < 0 || cut + 3 >= raw.length) return null;
-      final Map<String, dynamic> json = jsonDecode('{"${raw.substring(cut + 3)}');
-      final map = Map<String, String>.from(json);
-      return map.isEmpty ? null : map;
-    } catch (_) {
-      return null;
+    if (stored.startsWith('v3:')) {
+      final sep = stored.indexOf(':', 3);
+      if (sep < 0) throw const FormatException('bad v3 payload');
+      final iv = encrypt.IV.fromBase64(stored.substring(3, sep));
+      final cipher = encrypt.Encrypted.fromBase64(stored.substring(sep + 1));
+      final encrypter = await _getGcmEncrypter();
+      return encrypter.decrypt(cipher, iv: iv);
     }
+    if (stored.startsWith('v2:')) {
+      final sep = stored.indexOf(':', 3);
+      if (sep < 0) throw const FormatException('bad v2 payload');
+      final iv = encrypt.IV.fromBase64(stored.substring(3, sep));
+      final cipher = encrypt.Encrypted.fromBase64(stored.substring(sep + 1));
+      final encrypter = await _getEncrypter();
+      return encrypter.decrypt(cipher, iv: iv);
+    }
+    throw const FormatException('unsupported cookie envelope');
   }
 
   /// The value used to sign authenticated InnerTube requests (SAPISIDHASH).
@@ -362,33 +359,27 @@ class SessionCookieManager {
         return _cachedCookies;
       }
 
-      // Current v2 format first.
+      // Current v3 (AES-GCM) or legacy v2 (AES-CBC) format.
       try {
         final decrypted = await _decryptString(stored);
         final Map<String, dynamic> json = jsonDecode(decrypted);
         _cachedCookies = Map<String, String>.from(json);
+        if (stored.startsWith('v2:')) {
+          // Silently upgrade legacy unauthenticated CBC envelope to AES-GCM.
+          unawaited(saveCookies(_cachedCookies!));
+        }
       } catch (_) {
-        // Legacy 1: plaintext JSON from installs that predate encryption.
+        // Legacy plaintext JSON from installs that predate encryption.
         try {
           final Map<String, dynamic> json = jsonDecode(stored);
           _cachedCookies = Map<String, String>.from(json);
-          await saveCookies(_cachedCookies!); // migrate → v2
+          await saveCookies(_cachedCookies!); // migrate → v3
         } catch (_) {
-          // Legacy 2: old ciphertext with a lost IV; salvage everything after the first
-          // block (see _salvageLegacyCipher).
-          final salvaged = await _salvageLegacyCipher(stored);
-          if (salvaged != null) {
-            print("Recovered ${salvaged.length} cookies from legacy blob");
-            await saveCookies(salvaged); // migrate → v2
-            _cachedCookies = salvaged;
-          } else {
-            // Unreadable. Keep the blob rather than delete it, so a transient keystore
-            // failure doesn't become a permanent logout. The next successful import
-            // overwrites it.
-            print("WARN: Cookie blob unreadable this launch — keeping it and using defaults");
-            _cachedCookies = await _loadDefaultCookiesFromAsset();
-            return _cachedCookies;
-          }
+          // Unreadable or tampered envelope: keep the blob rather than delete
+          // it so a transient keystore failure doesn't cause a permanent logout.
+          print("WARN: Cookie blob unreadable this launch — keeping it and using defaults");
+          _cachedCookies = await _loadDefaultCookiesFromAsset();
+          return _cachedCookies;
         }
       }
 
@@ -464,14 +455,16 @@ class SessionCookieManager {
     try {
       if (Platform.isWindows) {
         await const MethodChannel('com.auvy.app/cookies').invokeMethod<bool>('clearCookies');
+      } else if (Platform.isMacOS) {
+        // macOS uses WKWebsiteDataStore directly via AuvyCookies.swift;
+        // webview_flutter has no macOS cookie manager.
+        await const MethodChannel('com.auvy.app/cookies').invokeMethod<bool>('clearCookies');
       } else {
         await WebViewCookieManager().clearCookies();
-        if (Platform.isAndroid) {
-          // Also wipe the cached native chooser email in MainActivity.
-          await const MethodChannel('com.auvy.app/cookies')
-              .invokeMethod<bool>('clearCookies')
-              .catchError((_) => false);
-        }
+        // Also wipe native WKWebsiteDataStore on iOS and cached chooser email on Android.
+        await const MethodChannel('com.auvy.app/cookies')
+            .invokeMethod<bool>('clearCookies')
+            .catchError((_) => false);
       }
     } catch (e) {
       print("WARN: WebView cookie jar clear failed: $e");

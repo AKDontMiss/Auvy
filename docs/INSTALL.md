@@ -82,7 +82,7 @@ SideStore has to renew Auvy's signature at least once every 7 days, with
 LocalDevVPN on and the phone on Wi-Fi. A Shortcuts automation can do it for
 you, for example each time you plug the phone in at home. Set it up once.
 
-Auvy walks you through this too: **Settings → Updates → SideStore refresh →
+Auvy walks you through this too: **Settings → Info → SideStore refresh →
 Refresh automatically**, with buttons into the Shortcuts app and a check that
 the first run reached Auvy.
 
@@ -124,7 +124,7 @@ Good to know:
 * If SideStore or Auvy is ever reinstalled with a different Apple ID, the
   shortcut shows their steps as unknown actions. Delete those steps and add
   them again.
-* Keep Auvy's reminders on as a safety net (**Settings → Updates → SideStore
+* Keep Auvy's reminders on as a safety net (**Settings → Info → SideStore
   refresh**). While the shortcut works, they never come. On iOS 15, which has
   no **Mark Auvy as Refreshed**, tap **I've refreshed** on the reminder, or
   **I refreshed by hand** on that page, after a refresh.
@@ -143,14 +143,12 @@ given instead.
 
 ## Updating
 
-Open Auvy → **Settings → Updates → Check for updates**.
+SideStore handles updates on iPhone through the source you added above: open
+SideStore → **My Apps** (or let your 7-day refresh shortcut run) to pull the
+latest version.
 
-If there's a new version, the button reads **Open in SideStore**. Tap it, then
-confirm the update in SideStore. (SideStore also shows available updates by
-itself under **My Apps**.)
-
-**Auvy can't install its own updates on iPhone.** No iOS app can. It's one tap
-in Auvy and one in SideStore.
+**Auvy doesn't install its own updates on iPhone.** No iOS app can, so iOS
+relies on SideStore directly.
 
 ---
 
@@ -166,7 +164,7 @@ To keep it from happening:
   or open SideStore with LocalDevVPN on and tap **Refresh All** at least once a
   week
 * let Auvy remind you: it offers on Home, or turn it on in **Settings →
-  Updates → SideStore refresh**. It sends a quiet notification a day before
+  Info → SideStore refresh**. It sends a quiet notification a day before
   the signature runs out and another 3 hours before, even when Auvy is
   closed.
 
@@ -198,7 +196,7 @@ Needs 64-bit Windows 10 or 11.
 ### Installing
 
 1. Open [Releases](https://github.com/AKDontMiss/Auvy/releases), and under
-   **Assets** of the newest release download `Auvy-Setup-<version>.exe`.
+   **Assets** of the newest release download `app-release.exe`.
 2. Run it. The installer isn't code-signed yet, so Windows SmartScreen may say
    **"Windows protected your PC"**. Click **More info**, check that the file is
    the one you downloaded, and click **Run anyway**. SmartScreen warns about
@@ -211,7 +209,7 @@ To confirm a download is exactly the published file, compare its SHA-256 with
 the digest GitHub shows beside it on the release page:
 
 ```powershell
-Get-FileHash .\Auvy-Setup-<version>.exe
+Get-FileHash .\app-release.exe
 ```
 
 ### First launch
@@ -228,9 +226,11 @@ arrive after signing in.
 
 ### Updating
 
-Auvy doesn't update itself on Windows. Download the newer setup from Releases
-and run it. If Auvy is open, the setup asks you to close it first; it then
-replaces the program and keeps your library, sign-in and settings.
+Auvy updates automatically on Windows: when a new release is out, it downloads
+and verifies the installer silently in the background, updates in place with no
+wizard prompts, and restarts with an "Auvy updated" banner. Your library,
+sign-in and settings stay. You can also run a newer `app-release.exe` manually
+at any time.
 
 ### Uninstalling
 
@@ -250,7 +250,7 @@ this PC as well:
 | Downloads | `Music\Auvy` | no: your files |
 | Backups and exports you saved | `Downloads\Auvy` | no: your files |
 
-To erase what Auvy's service holds about your account, use **Settings →
+To erase what Auvy's service holds about your account, use **Settings → Info →
 Privacy → Terms & data** before uninstalling.
 
 ### Troubleshooting
@@ -259,8 +259,9 @@ Privacy → Terms & data** before uninstalling.
 Install the WebView2 runtime (link above) and start Auvy again.
 
 **A setting I expected isn't there**
-Song recognition, the wake-up alarm, widgets and skip silence have no computer
-version yet (nor does key shift on the Mac), so Settings leaves them out.
+The wake-up alarm, widgets, system-audio recognition, and skip silence are
+phone-only (and key shift / reactive cover glow aren't available on Mac), so
+Settings leaves them out.
 
 ---
 
@@ -271,20 +272,19 @@ Needs macOS 12 or newer, on Apple silicon or Intel.
 ### Installing
 
 1. Open [Releases](https://github.com/AKDontMiss/Auvy/releases), and under
-   **Assets** of the newest release download `Auvy-<version>-mac.dmg`.
+   **Assets** of the newest release download `app-release.dmg`.
 2. Open it and drag **Auvy** onto **Applications**.
 3. Open Auvy from Applications. The first time, macOS says it can't check
    Auvy for malicious software and won't open it. That's because Auvy isn't
    notarized by Apple, which needs a paid developer account; it isn't a
    detection. Go to **System Settings → Privacy & Security**, scroll down to
-   the message about Auvy, click **Open Anyway** and confirm. macOS asks once
-   for each new version.
+   the message about Auvy, click **Open Anyway** and confirm.
 
 To confirm a download is exactly the published file, compare its SHA-256 with
 the digest GitHub shows beside it on the release page:
 
 ```sh
-shasum -a 256 ~/Downloads/Auvy-<version>-mac.dmg
+shasum -a 256 ~/Downloads/app-release.dmg
 ```
 
 Every release is signed with the same Auvy certificate, so macOS can tell a
@@ -306,10 +306,11 @@ window back, or quit it from the menu bar (**Auvy → Quit**, ⌘Q).
 
 ### Updating
 
-When there's a new version, Auvy says so and its **Download** button opens the
-new disk image in your browser. Quit Auvy, open the image and drag Auvy onto
-Applications again, choosing **Replace**. Your library, sign-in and settings
-stay. Then **Open Anyway** once more, as above.
+Auvy updates automatically on Mac: when a new release is out, it downloads the
+DMG silently in the background, verifies the bundle ID, version, code signature,
+and Auvy signing certificate, replaces `/Applications/Auvy.app` in place (with
+no duplicate copies), and restarts with an "Auvy updated" banner. Your library,
+sign-in and settings stay.
 
 ### Uninstalling
 
@@ -325,8 +326,8 @@ Quit Auvy and move it from Applications to the Bin. To remove your data too
 | Downloads | `~/Music/Auvy` (your files; keep them if you like) |
 
 In Finder, **Go → Go to Folder…** and paste a path to reach it. To erase what
-Auvy's service holds about your account, use **Settings → Privacy → Terms &
-data** before uninstalling.
+Auvy's service holds about your account, use **Settings → Info → Privacy →
+Terms & data** before uninstalling.
 
 ### Troubleshooting
 

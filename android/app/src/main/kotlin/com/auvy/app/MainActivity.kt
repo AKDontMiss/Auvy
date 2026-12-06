@@ -292,13 +292,13 @@ class MainActivity : AudioServiceActivity() {
     }
 
     /**
-     * Posts the "song found" receipt.
+     * Posts the "song found" (or failure) receipt.
      *
-     * Uses a DEFAULT-importance channel, not high: this is a confirmation of
-     * something the user just asked for, not an interruption — it should appear
-     * quietly and stay available, never buzz.
+     * Uses a LOW-importance channel: this is a confirmation of something the
+     * user just asked for, not an interruption — it should appear quietly in
+     * the shade without buzzing or putting a launcher badge dot on the icon.
      */
-    private fun showFoundNotification(title: String, artist: String) {
+    private fun showFoundNotification(title: String, artist: String, found: Boolean = true) {
         try {
             val nm = getSystemService(android.content.Context.NOTIFICATION_SERVICE)
                     as android.app.NotificationManager
@@ -307,16 +307,16 @@ class MainActivity : AudioServiceActivity() {
                     android.app.NotificationChannel(
                         FOUND_CHANNEL,
                         "Identified songs",
-                        android.app.NotificationManager.IMPORTANCE_DEFAULT,
-                    )
+                        android.app.NotificationManager.IMPORTANCE_LOW,
+                    ).apply { setShowBadge(false) }
                 )
             }
-            // Stamped: only Auvy's own "song found" tap may open and play a result.
-            val tapIntent = AuvyCommands.stamp(this, Intent(this, MainActivity::class.java)
+            val tapIntent = Intent(this, MainActivity::class.java)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                // Joined with a space: Dart passes this straight to search() as a query, so
-                // "title artist" is exactly what a track search wants.
-                .putExtra(EXTRA_FOUND, "$title $artist"))
+            if (found) {
+                // Stamped: only Auvy's own "song found" tap may open and play a result.
+                AuvyCommands.stamp(this, tapIntent.putExtra(EXTRA_FOUND, "$title $artist"))
+            }
             // Posts the answer on the capture service's notification id, so the
             // "Listening…" → "Identifying…" → result flow is one notification that
             // updates in place (same as the headless path).
@@ -326,17 +326,19 @@ class MainActivity : AudioServiceActivity() {
                 android.app.Notification.Builder(this, FOUND_CHANNEL)
                     .setContentTitle(title)
                     .setContentText(
-                        if (artist.isEmpty()) "Tap to open in Auvy"
-                        else "$artist · Tap to open the album"
+                        when {
+                            !found -> artist
+                            artist.isEmpty() -> "Tap to open in Auvy"
+                            else -> "$artist · Tap to open the album"
+                        }
                     )
-                    .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+                    .setSmallIcon(R.drawable.ic_notification)
                     .setAutoCancel(true)
                     .setContentIntent(
                         android.app.PendingIntent.getActivity(
                             this,
-                            // Distinct request code from the capture notification so
-                            // one can't overwrite the other's PendingIntent.
-                            1,
+                            // Distinct request code per payload so PendingIntent extras stay fresh.
+                            if (found) "$title $artist".hashCode() else 1,
                             tapIntent,
                             android.app.PendingIntent.FLAG_UPDATE_CURRENT or
                                 android.app.PendingIntent.FLAG_IMMUTABLE,
@@ -426,9 +428,14 @@ class MainActivity : AudioServiceActivity() {
         cookieChannel.setMethodCallHandler { call, result ->
             when (call.method) {
                 "getCookies" -> {
-                    val url = call.argument<String>("url") ?: "https://music.youtube.com"
-                    // "name=value; name2=value2" (all cookies, HttpOnly included), or null.
-                    result.success(CookieManager.getInstance().getCookie(url))
+                    val rawUrl = call.argument<String>("url") ?: "https://music.youtube.com"
+                    val parsed = android.net.Uri.parse(rawUrl)
+                    val host = parsed.host?.lowercase() ?: ""
+                    val allowed = parsed.scheme.equals("https", ignoreCase = true) &&
+                        parsed.userInfo.isNullOrEmpty() &&
+                        (host == "youtube.com" || host.endsWith(".youtube.com"))
+                    // "name=value; name2=value2" (all cookies, HttpOnly included), or empty if off-domain.
+                    result.success(if (allowed) CookieManager.getInstance().getCookie(rawUrl) else "")
                 }
                 // Opens the NATIVE sign-in screen (plain WebView — the setup
                 // Google's login actually accepts; see LoginActivity). Resolves
@@ -604,10 +611,11 @@ class MainActivity : AudioServiceActivity() {
                 "notifyFound" -> {
                     val title = call.argument<String>("title") ?: ""
                     val artist = call.argument<String>("artist") ?: ""
+                    val found = call.argument<Boolean>("found") ?: true
                     if (title.isEmpty()) {
                         result.success(false)
                     } else {
-                        showFoundNotification(title, artist)
+                        showFoundNotification(title, artist, found)
                         result.success(true)
                     }
                 }
@@ -1079,12 +1087,15 @@ class MainActivity : AudioServiceActivity() {
                         }
                         "notify" -> {
                             val items = call.argument<List<Map<String, Any?>>>("items") ?: emptyList()
+                            var posted = 0
                             for (item in items) {
                                 val id = item["id"] as? String ?: continue
                                 WhatsNewJobService.post(applicationContext, id,
                                     item["title"] as? String ?: continue, item["body"] as? String ?: "")
+                                posted++
                             }
-                            result.success(null)
+                            if (posted > 1) WhatsNewJobService.postGroupSummary(applicationContext, posted)
+                            result.success(posted > 0)
                         }
                         "setBackground" -> {
                             val on = call.argument<Boolean>("enabled") ?: false
@@ -1473,12 +1484,15 @@ class MainActivity : AudioServiceActivity() {
                 android.util.Log.w("AuvyAlarm", "ignored an alarm launch with no alarm ringing")
             }
         }
-        // Arrived by tapping a "song found" notification → Dart opens that album and
-        // plays the song, so only from Auvy's own notification (AuvyCommands.isOwn).
-        foundTapFrom(intent)?.let { pendingFoundTap = it }
-        if (intent?.getBooleanExtra(WhatsNewJobService.EXTRA_OPEN, false) == true &&
-            AuvyCommands.isOwn(this, intent)) {
-            pendingWhatsNewTap = true
+        // Arrived by tapping a "song found" or "What's New" notification → ignore
+        // replayed intents when Android relaunches the app from Recents.
+        val fromHistory = ((intent?.flags ?: 0) and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
+        if (!fromHistory) {
+            foundTapFrom(intent)?.let { pendingFoundTap = it }
+            if (intent?.getBooleanExtra(WhatsNewJobService.EXTRA_OPEN, false) == true &&
+                AuvyCommands.isOwn(this, intent)) {
+                pendingWhatsNewTap = true
+            }
         }
         // Sweep any orphaned picked_backup_* files from a prior interrupted import.
         try {

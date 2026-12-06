@@ -1,3 +1,4 @@
+import 'package:auvy/core/desktop/desktop_platform.dart';
 import 'package:auvy/providers/artist_image_provider.dart';
 import 'package:auvy/presentation/desktop/desktop_wide.dart';
 import 'package:auvy/presentation/widgets/item_transfer_overlay.dart';
@@ -1025,15 +1026,16 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                     onTap: () => showSleepTimerSheet(context, ref, themeColor),
                   );
                 }),
-                _MenuRow(
-                  icon: Icons.alarm_rounded,
-                  title: 'Wake up to music',
-                  subtitle: AlarmService.enabled ? 'At ${AlarmService.timeLabel}' : 'Off',
-                  onTap: () async {
-                    await Navigator.push(context, MainLayout.smoothRoute(const AlarmSettingsPage()));
-                    if (mounted) setState(() {});
-                  },
-                ),
+                if (!DesktopPlatform.isComputer)
+                  _MenuRow(
+                    icon: Icons.alarm_rounded,
+                    title: 'Wake up to music',
+                    subtitle: AlarmService.enabled ? 'At ${AlarmService.timeLabel}' : 'Off',
+                    onTap: () async {
+                      await Navigator.push(context, MainLayout.smoothRoute(const AlarmSettingsPage()));
+                      if (mounted) setState(() {});
+                    },
+                  ),
                 _MenuRow(
                   icon: Icons.graphic_eq_rounded,
                   title: 'Recognised songs',

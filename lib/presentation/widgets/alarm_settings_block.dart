@@ -561,12 +561,14 @@ class _AlarmSettingsBlockState extends ConsumerState<AlarmSettingsBlock> {
     ];
 
     if (!_supported) {
-      return const Padding(
-        padding: EdgeInsets.fromLTRB(16, 8, 16, 8),
+      return Padding(
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
         child: Text(
-          'The wake-up alarm needs iOS 26 or newer. Earlier versions of iOS '
-          "don't let an app ring an alarm.",
-          style: TextStyle(color: Colors.white70, fontSize: 13, height: 1.45),
+          Platform.isIOS
+              ? 'The wake-up alarm needs iOS 26 or newer. Earlier versions of iOS '
+                  "don't let an app ring an alarm."
+              : 'The wake-up alarm is available on phones (Android and iOS 26+).',
+          style: const TextStyle(color: Colors.white70, fontSize: 13, height: 1.45),
         ),
       );
     }

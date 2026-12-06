@@ -27,6 +27,23 @@ class UpdateState {
   /// User toggle: check automatically on launch.
   static const _kCheckOnLaunch = 'auvy_update_check_on_launch';
 
+  /// Version stamped right before a desktop auto-update restarts Auvy, so the
+  /// fresh process shows "Auvy updated!" once on startup.
+  static const _kJustUpdatedVersion = 'auvy_update_just_updated_version';
+
+  static Future<void> markJustUpdated(String version) async =>
+      (await SharedPreferences.getInstance())
+          .setString(_kJustUpdatedVersion, version.trim());
+
+  /// Returns and clears the version that just finished auto-updating, or null.
+  static Future<String?> consumeJustUpdated() async {
+    final prefs = await SharedPreferences.getInstance();
+    final v = prefs.getString(_kJustUpdatedVersion)?.trim() ?? '';
+    if (v.isEmpty) return null;
+    await prefs.remove(_kJustUpdatedVersion);
+    return v;
+  }
+
   /// User toggle: show the in-app banner when a check finds something.
 
   static Future<String> lastNotifiedTag() async =>

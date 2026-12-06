@@ -32,6 +32,21 @@ import 'package:path_provider/path_provider.dart';
 /// waveform with, so the slider shows its neutral shape.
 class WindowsPlayerHost implements ChannelHost {
   static const String channel = 'com.auvy.app/native_player';
+  static WindowsPlayerHost? _activeInstance;
+  static bool _watchingOutputs = false;
+
+  WindowsPlayerHost() {
+    _activeInstance = this;
+  }
+
+  static void setWatchingOutputs(bool enable) {
+    _watchingOutputs = enable;
+  }
+
+  /// Current active desktop output kind (`bluetooth`, `headphones`, `usb`,
+  /// `hdmi`, `speaker`, or `other`) for the player icon and Listen Together
+  /// Bluetooth latency compensation.
+  static String? currentRouteKind() => _activeInstance?._currentRouteKind();
 
   @override
   String get name => channel;
@@ -339,6 +354,7 @@ class WindowsPlayerHost implements ChannelHost {
       case 'setOutput':
         return _setOutput((args['id'] as num?)?.toInt() ?? -1);
       case 'watchOutputs':
+        _watchingOutputs = args['enable'] == true;
         return null;
     }
     return HostedChannels.notImplemented;
@@ -825,6 +841,9 @@ class WindowsPlayerHost implements ChannelHost {
   /// a real device), and plays only if it was playing.
   void _outputsChanged(List<AudioDevice> devices) {
     _devices = devices;
+    if (_watchingOutputs) {
+      HostedChannels.send('com.auvy.app/output', 'outputsChanged', null);
+    }
     final held = _waitingForOutput;
     if (held == null || !devices.any((d) => d.name != 'auto')) return;
     _waitingForOutput = null;
@@ -1121,16 +1140,44 @@ class WindowsPlayerHost implements ChannelHost {
   int _idForDevice(String name) =>
       _deviceIdsByName.putIfAbsent(name, () => _nextDeviceId++);
 
-  List<Map<String, Object?>> _listOutputs() {
+  String? _currentRouteKind() {
+    final active = _player?.state.audioDevice;
+    if (active != null && active.name != 'auto' && active.description.isNotEmpty) {
+      return _kindFor(active.description);
+    }
+    if (_preferredDevice != 'auto') {
+      for (final d in _devices) {
+        if (d.name == _preferredDevice) return _kindFor(d.description);
+      }
+    }
+    for (final d in _devices) {
+      if (d.name != 'auto') return _kindFor(d.description);
+    }
+    return null;
+  }
+
+  Future<List<Map<String, Object?>>> _listOutputs() async {
+    if (_devices.isEmpty) {
+      final player = await _ensurePlayer();
+      if (_devices.isEmpty && player.state.audioDevices.isNotEmpty) {
+        _devices = player.state.audioDevices;
+      }
+    }
+    final activeName = _player?.state.audioDevice.name ?? 'auto';
     final out = <Map<String, Object?>>[];
+    var markedDefault = false;
     for (final d in _devices) {
       if (d.name == 'auto') continue;
+      final isDefault = activeName != 'auto'
+          ? d.name == activeName
+          : !markedDefault;
+      if (isDefault) markedDefault = true;
       out.add({
         'id': _idForDevice(d.name),
         'name': d.description,
         'kind': _kindFor(d.description),
         'isPreferred': d.name == _preferredDevice,
-        'isDefault': false,
+        'isDefault': isDefault,
         'isCar': false,
       });
     }

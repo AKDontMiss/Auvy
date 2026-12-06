@@ -5,6 +5,7 @@ import 'package:path/path.dart' as p;
 
 import 'package:auvy/core/desktop/hosted_channels.dart';
 import 'package:auvy/core/desktop/computer_folders.dart';
+import 'package:auvy/core/desktop/windows_player.dart';
 import 'package:ffi/ffi.dart';
 import 'package:file_selector_platform_interface/file_selector_platform_interface.dart';
 import 'package:flutter/material.dart';
@@ -48,7 +49,10 @@ List<ChannelHost> windowsSystemChannels() => [
           case 'pickFile':
             final file = await FileSelectorPlatform.instance.openFile(
               acceptedTypeGroups: const [
-                XTypeGroup(label: 'Auvy backup', extensions: ['backup', 'json', 'zip']),
+                XTypeGroup(
+                  label: 'Auvy backup or playlist',
+                  extensions: ['backup', 'json', 'zip', 'csv', 'tsv', 'm3u', 'm3u8'],
+                ),
               ],
             );
             if (file == null) return null;
@@ -90,16 +94,26 @@ List<ChannelHost> windowsSystemChannels() => [
           case 'carMode':
             return false;
           case 'watchOutputs':
+            WindowsPlayerHost.setWatchingOutputs(args['enable'] == true);
             return null;
           case 'open':
             return launchUrl(Uri.parse(Platform.isWindows
                 ? 'ms-settings:sound'
                 : 'x-apple.systempreferences:com.apple.Sound-Settings.extension'));
           case 'route':
-            return null;
+            return WindowsPlayerHost.currentRouteKind();
         }
         return HostedChannels.notImplemented;
       }),
+      if (Platform.isWindows)
+        _Host('com.auvy.app/updater', (call, args) async {
+          if (call.method == 'verifyWindowsExe') {
+            final path = '${args['path'] ?? ''}';
+            if (path.isEmpty) return null;
+            return _Win32.readExeVersionInfo(path);
+          }
+          return HostedChannels.notImplemented;
+        }),
       // The window's icon is fixed; it can't follow the accent as the phones'
       // launcher icons do.
       _Host('com.auvy.app/icon', (call, args) async => false),
@@ -133,11 +147,19 @@ List<ChannelHost> windowsSystemChannels() => [
         _TrayAlerts.attach();
         switch (call.method) {
           case 'permission':
+            if (Platform.isMacOS) return _TrayAlerts.permission();
             // Windows' own switch (Settings > Notifications, Do Not Disturb)
             // holds an alert back without telling the app.
             return 'granted';
           case 'requestPermission':
+            if (Platform.isMacOS) return _TrayAlerts.requestPermission();
             return true;
+          case 'openSettings':
+            if (Platform.isMacOS) {
+              return launchUrl(Uri.parse(
+                  'x-apple.systempreferences:com.apple.Notifications-Settings.extension'));
+            }
+            return false;
           case 'notify':
             return _TrayAlerts.show(args['items']);
           case 'consumeOpen':
@@ -205,15 +227,52 @@ class _TrayAlerts {
     return open;
   }
 
-  /// One alert for the lot: a new one replaces the one showing, so several
-  /// in a row would leave only the last.
+  static Future<String> permission() async {
+    try {
+      return await _channel.invokeMethod<String>('permission') ?? 'undecided';
+    } on MissingPluginException {
+      return 'undecided';
+    }
+  }
+
+  static Future<bool> requestPermission() async {
+    try {
+      return await _channel.invokeMethod<bool>('requestPermission') ?? false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
+  /// One alert for the lot: a new one replaces the one showing, so when
+  /// multiple releases arrive together build a clean summary instead of
+  /// attributing other artists' tracks to the first alert's title.
   static Future<bool> show(Object? items) async {
     final notes = items is List ? items.whereType<Map>().toList() : const <Map>[];
     if (notes.isEmpty) return false;
-    final first = notes.first;
-    final title = '${first['title'] ?? ''}';
-    var body = '${first['body'] ?? ''}';
-    if (notes.length > 1) body = '$body, and ${notes.length - 1} more';
+    final String title;
+    final String body;
+    if (notes.length == 1) {
+      title = '${notes.first['title'] ?? ''}';
+      body = '${notes.first['body'] ?? ''}';
+    } else {
+      final hasEp = notes.any((n) => '${n['title'] ?? ''}'.toLowerCase().contains('episode'));
+      final allEp = notes.every((n) => '${n['title'] ?? ''}'.toLowerCase().contains('episode'));
+      final what = allEp
+          ? 'new episodes'
+          : (hasEp ? 'new releases and episodes' : 'new releases');
+      title = '${notes.length} $what';
+      final snippets = <String>[];
+      for (final n in notes.take(2)) {
+        final b = '${n['body'] ?? ''}'.trim();
+        if (b.isNotEmpty) snippets.add(b);
+      }
+      final extra = notes.length - snippets.length;
+      body = snippets.isEmpty
+          ? 'Open What\'s New in Auvy to listen'
+          : extra > 0
+              ? '${snippets.join(', ')} and $extra more'
+              : snippets.join(' and ');
+    }
     try {
       return await _channel.invokeMethod<bool>('notify', {'title': title, 'body': body}) ?? false;
     } on MissingPluginException {
@@ -296,14 +355,124 @@ class _Win32 {
     return _setWindowDisplayAffinity(hwnd, secure ? _wdaExcludeFromCapture : _wdaNone) != 0;
   }
 
-  /// The Flutter runner's top-level window (its class name is fixed in
-  /// windows/runner/win32_window.cpp).
+  /// The Flutter runner's top-level window (its class name and window title
+  /// are fixed in windows/runner/main.cpp & win32_window.cpp).
   static int _mainWindow() {
     final className = 'FLUTTER_RUNNER_WIN32_WINDOW'.toNativeUtf16();
+    final windowTitle = 'Auvy'.toNativeUtf16();
     try {
+      final exact = _findWindow(className, windowTitle);
+      if (exact != 0) return exact;
       return _findWindow(className, nullptr);
     } finally {
       calloc.free(className);
+      calloc.free(windowTitle);
+    }
+  }
+
+  static final DynamicLibrary _version = DynamicLibrary.open('version.dll');
+  static final int Function(Pointer<Utf16>, Pointer<Uint32>)
+      _getFileVersionInfoSize = _version.lookupFunction<
+          Uint32 Function(Pointer<Utf16>, Pointer<Uint32>),
+          int Function(Pointer<Utf16>, Pointer<Uint32>)>(
+      'GetFileVersionInfoSizeW');
+  static final int Function(Pointer<Utf16>, int, int, Pointer<Void>)
+      _getFileVersionInfo = _version.lookupFunction<
+          Int32 Function(Pointer<Utf16>, Uint32, Uint32, Pointer<Void>),
+          int Function(Pointer<Utf16>, int, int, Pointer<Void>)>(
+      'GetFileVersionInfoW');
+  static final int Function(
+          Pointer<Void>, Pointer<Utf16>, Pointer<Pointer<Void>>, Pointer<Uint32>)
+      _verQueryValue = _version.lookupFunction<
+          Int32 Function(Pointer<Void>, Pointer<Utf16>, Pointer<Pointer<Void>>,
+              Pointer<Uint32>),
+          int Function(Pointer<Void>, Pointer<Utf16>, Pointer<Pointer<Void>>,
+              Pointer<Uint32>)>('VerQueryValueW');
+
+  /// Reads PE `VS_FIXEDFILEINFO` version and `FileDescription`/`ProductName`
+  /// strings from a downloaded Windows installer via `version.dll`.
+  static Map<String, String>? readExeVersionInfo(String path) {
+    final pathPtr = path.toNativeUtf16();
+    final handlePtr = calloc<Uint32>();
+    Pointer<Uint8>? buf;
+    try {
+      final size = _getFileVersionInfoSize(pathPtr, handlePtr);
+      if (size <= 0) return null;
+      buf = calloc<Uint8>(size);
+      if (_getFileVersionInfo(pathPtr, 0, size, buf.cast()) == 0) return null;
+
+      String version = '';
+      String description = '';
+      String product = '';
+
+      final rootKey = r'\'.toNativeUtf16();
+      final valPtr = calloc<Pointer<Void>>();
+      final lenPtr = calloc<Uint32>();
+      try {
+        if (_verQueryValue(buf.cast(), rootKey, valPtr, lenPtr) != 0 &&
+            valPtr.value != nullptr &&
+            lenPtr.value >= 16) {
+          // VS_FIXEDFILEINFO: dwSignature (0), dwStrucVersion (4),
+          // dwFileVersionMS (8), dwFileVersionLS (12).
+          final fixed = valPtr.value.cast<Uint32>();
+          if (fixed[0] == 0xFEEF04BD) {
+            final ms = fixed[2];
+            final ls = fixed[3];
+            final major = (ms >> 16) & 0xFFFF;
+            final minor = ms & 0xFFFF;
+            final patch = (ls >> 16) & 0xFFFF;
+            version = '$major.$minor.$patch';
+          }
+        }
+      } finally {
+        calloc.free(rootKey);
+      }
+
+      // Read translation table to build StringFileInfo sub-block prefix.
+      var langCodepage = '040904B0';
+      final transKey = r'\VarFileInfo\Translation'.toNativeUtf16();
+      try {
+        if (_verQueryValue(buf.cast(), transKey, valPtr, lenPtr) != 0 &&
+            valPtr.value != nullptr &&
+            lenPtr.value >= 4) {
+          final pair = valPtr.value.cast<Uint16>();
+          final lang = pair[0].toRadixString(16).padLeft(4, '0');
+          final cp = pair[1].toRadixString(16).padLeft(4, '0');
+          langCodepage = '$lang$cp';
+        }
+      } finally {
+        calloc.free(transKey);
+      }
+
+      String readStr(String field) {
+        final q = '\\StringFileInfo\\$langCodepage\\$field'.toNativeUtf16();
+        try {
+          if (_verQueryValue(buf!.cast(), q, valPtr, lenPtr) != 0 &&
+              valPtr.value != nullptr &&
+              lenPtr.value > 0) {
+            return valPtr.value.cast<Utf16>().toDartString();
+          }
+        } finally {
+          calloc.free(q);
+        }
+        return '';
+      }
+
+      description = readStr('FileDescription');
+      product = readStr('ProductName');
+      calloc.free(valPtr);
+      calloc.free(lenPtr);
+      return {
+        'version': version,
+        'description': description,
+        'product': product,
+      };
+    } catch (_) {
+      return null;
+    } finally {
+      calloc.free(pathPtr);
+      calloc.free(handlePtr);
+      if (buf != null) calloc.free(buf);
     }
   }
 }

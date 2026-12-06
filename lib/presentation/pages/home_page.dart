@@ -1,3 +1,4 @@
+import 'dart:io' show Platform;
 import 'dart:math' show Random;
 import 'package:auvy/presentation/desktop/desktop_wide.dart';
 
@@ -88,17 +89,28 @@ class _HomePageState extends ConsumerState<HomePage> with TickerProviderStateMix
   @override
   void initState() {
     super.initState();
-    // Update checks NEVER auto-popup. If the user left "Update reminders" on
-    // (Settings), the app silently checks and shows a dismissible banner — not a
-    // blocking dialog. Otherwise nothing happens until they check manually.
-    Future.delayed(const Duration(seconds: 3), () async {
-      if (!mounted) return;
-      // Gated by Settings → Updates → "Check on launch". The banner is separately
-      // gated by "Announce new versions", and `UpdateState.shouldAnnounce` makes
-      // sure each release is announced only once.
-      if (!await UpdateState.checkOnLaunch()) return;
+    // If a desktop auto-update just restarted Auvy, tell the user why once
+    // the splash screen has cleared.
+    Future.delayed(const Duration(milliseconds: 1800), () async {
       if (!mounted) return;
       final themeColor = ref.read(themeProvider);
+      await UpdaterService.announceIfJustUpdated(context, themeColor);
+    });
+
+    // Startup update check:
+    //  • macOS & Windows: always checks on launch and auto-updates in place
+    //    (download → verify → atomic swap → relaunch with "Auvy updated!").
+    //  • Android: non-blocking dismissible banner gated by "Check on launch".
+    //  • iOS: skipped (SideStore handles updates alongside 7-day refreshes).
+    Future.delayed(const Duration(seconds: 2), () async {
+      if (!mounted || Platform.isIOS) return;
+      final themeColor = ref.read(themeProvider);
+      if (Platform.isMacOS || Platform.isWindows) {
+        UpdaterService.checkForUpdates(context, themeColor, autoInstall: true);
+        return;
+      }
+      if (!await UpdateState.checkOnLaunch()) return;
+      if (!mounted) return;
       UpdaterService.checkForUpdates(context, themeColor, reminderMode: true);
     });
     _scrollController.addListener(_onScroll);

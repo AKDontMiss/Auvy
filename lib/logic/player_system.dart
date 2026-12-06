@@ -138,7 +138,7 @@ extension PlayerSystemController on PlayerNotifier {
           androidNotificationChannelName: 'Auvy Playback',
           androidNotificationChannelDescription: 'Auvy Music Player',
           androidNotificationOngoing: false,
-          androidShowNotificationBadge: true,
+          androidShowNotificationBadge: false,
           androidNotificationIcon: 'drawable/ic_notification',
           // Leave foreground state while paused (the audio_service default). Staying
           // foreground while idle made Android show a persistent "Auvy is running in

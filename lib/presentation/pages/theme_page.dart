@@ -1,3 +1,4 @@
+import 'dart:io' show Platform;
 import 'package:auvy/core/desktop/desktop_platform.dart';
 import 'package:flutter/material.dart';
 import 'package:auvy/presentation/desktop/desktop_shell.dart';
@@ -1139,10 +1140,19 @@ class _ArtworkGlowBlock extends ConsumerWidget {
     final notifier = ref.read(artworkGlowModeProvider.notifier);
 
     // A light in the cover's colour behind the player's cover art. The names say
-    // what it does, not what it is called in the code.
+    // what it does, not what it is called in the code. macOS's bundled libmpv
+    // has no audio-level meter filter, so hide the music-reactive option there.
+    final isMac = Platform.isMacOS;
     final options = [
-      (mode: 'reactive', label: 'With the music', desc: 'Lights up and pulses only while sound plays'),
-      (mode: 'vibrant', label: 'Bright', desc: 'Always on, and swells with the music'),
+      if (!isMac)
+        (mode: 'reactive', label: 'With the music', desc: 'Lights up and pulses only while sound plays'),
+      (
+        mode: 'vibrant',
+        label: 'Bright',
+        desc: isMac
+            ? 'Always on, vivid glow around the cover'
+            : 'Always on, and swells with the music',
+      ),
       (mode: 'subtle', label: 'Soft', desc: 'A faint, steady glow that never moves'),
       (mode: 'off', label: 'Off', desc: 'Just a shadow, no colour'),
     ];

@@ -486,28 +486,38 @@ class PodcastService {
       final body = jsonDecode(utf8.decode(res.bodyBytes, allowMalformed: true)) as Map<String, dynamic>;
       final list = (body['episodes'] as List?) ?? const [];
       if (list.isEmpty) return null;
-      return list.map((e) {
-        final m = e as Map<String, dynamic>;
-        return PodcastEpisode(
+      final episodes = <PodcastEpisode>[];
+      for (final e in list) {
+        if (e is! Map) continue;
+        final m = Map<String, dynamic>.from(e);
+        // Unwrap tracking redirectors first, then enforce public HTTP(S) so a
+        // feed cannot smuggle loopback/LAN/file:// URLs inside a tracker URL.
+        final streamUrl = unwrapTracking((m['audio'] ?? '').toString());
+        if (!isPublicHttpUrl(streamUrl)) continue;
+        final rawImg = (m['image'] ?? '').toString();
+        final safeImg = rawImg.isNotEmpty && isPublicHttpUrl(rawImg)
+            ? rawImg
+            : show.artworkUrl;
+        final rawTranscript = (m['transcript'] ?? '').toString();
+        final rawChapters = (m['chapters'] ?? '').toString();
+        episodes.add(PodcastEpisode(
           // The Worker already stripped tags and decoded entities, so no
           // _cleanHtml pass is needed here.
           title: (m['title'] ?? 'Unknown Episode').toString(),
-          // Unwrap here too: feeds hand out redirector URLs, and the player wants the
-          // real file without the tracking hops.
-          streamUrl: unwrapTracking((m['audio'] ?? '').toString()),
+          streamUrl: streamUrl,
           pubDate:
               (m['date'] ?? '').toString().split('00:00:00').first.trim(),
           podcastName: show.collectionName,
-          imageUrl: (m['image'] ?? '').toString().isNotEmpty
-              ? m['image'].toString()
-              : show.artworkUrl,
+          imageUrl: safeImg,
           duration: (m['duration'] ?? '0:00').toString(),
           description: (m['notes'] ?? m['summary'] ?? '').toString(),
-          transcriptUrl: (m['transcript'] ?? '').toString(),
-          chaptersUrl: (m['chapters'] ?? '').toString(),
+          transcriptUrl:
+              isPublicHttpUrl(rawTranscript) ? rawTranscript : '',
+          chaptersUrl: isPublicHttpUrl(rawChapters) ? rawChapters : '',
           feedUrl: show.feedUrl,
-        );
-      }).toList();
+        ));
+      }
+      return episodes;
     } catch (_) {
       return null;
     }

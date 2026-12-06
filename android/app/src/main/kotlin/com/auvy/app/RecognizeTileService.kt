@@ -84,7 +84,7 @@ class RecognizeTileService : TileService() {
             val busy = listening || AudioCaptureService.isCapturing
             tile.state = if (busy) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
             tile.label = "Identify song"
-            tile.icon = Icon.createWithResource(this, android.R.drawable.ic_btn_speak_now)
+            tile.icon = Icon.createWithResource(this, R.drawable.ic_notification)
             if (android.os.Build.VERSION.SDK_INT >= 29) {
                 tile.subtitle = if (busy) "Listening…" else "Tap to identify"
             }

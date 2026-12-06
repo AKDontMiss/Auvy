@@ -242,6 +242,7 @@ class _RecapStoryState extends ConsumerState<_RecapStory>
         files: [XFile(file.path, mimeType: 'image/png')],
         text: 'My ${widget.periodLabel} on Auvy: '
             '${_StatsPageState._formatListeningTime(widget.data.totalMinutes)} of music',
+        sharePositionOrigin: shareOriginOf(context),
       ));
     } catch (_) {
       AnimatedToast.message("Couldn't share the recap");

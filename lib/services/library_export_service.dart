@@ -286,7 +286,7 @@ class LibraryExportService {
           if (entity is File) {
             if (interesting(entity.path)) found[entity.path] = entity;
           } else if (entity is Directory && recurse) {
-            final name = entity.path.split('/').last;
+            final name = entity.path.split(RegExp(r'[/\\]')).last;
             // Android/ is other apps' sandboxes: not Auvy's to read, and slow.
             if (name == 'Android' || name.startsWith('.')) continue;
             await scan(entity, recurse: false);
@@ -299,6 +299,15 @@ class LibraryExportService {
 
     for (final r in roots) {
       await scan(Directory(r), recurse: true);
+    }
+    if (Platform.isMacOS || Platform.isWindows) {
+      try {
+        final dl = await getDownloadsDirectory();
+        if (dl != null) {
+          await scan(Directory('${dl.path}${Platform.pathSeparator}Auvy'), recurse: false);
+          await scan(dl, recurse: false);
+        }
+      } catch (_) {}
     }
     try {
       final appDir = await getApplicationDocumentsDirectory();
@@ -340,7 +349,7 @@ class LibraryExportService {
       if (path == null || path.isEmpty) return null;
       final file = File(path);
       if (!await file.exists()) return null;
-      return (file: file, name: res?['name'] ?? path.split('/').last);
+      return (file: file, name: res?['name'] ?? path.split(RegExp(r'[/\\]')).last);
     } catch (e) {
       print('WARN: restore: file picker unavailable ($e)');
       return null;

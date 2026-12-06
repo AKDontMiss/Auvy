@@ -609,13 +609,19 @@ class AudioCacheManager {
           final sc = sidecarCandidates(path).firstWhere(
               (f) => f.existsSync(),
               orElse: () => File('$path.auvyid'));
-          if (sc.existsSync()) {
+          if (sc.existsSync() && sc.lengthSync() <= 16 * 1024) {
             final m = jsonDecode(sc.readAsStringSync()) as Map;
-            scId = (m['id'] ?? '').toString();
-            scImageUrl = (m['imageUrl'] ?? '').toString();
-            scAlbum = (m['album'] ?? '').toString();
-            scTitle = (m['title'] ?? '').toString();
-            scArtist = (m['artist'] ?? '').toString();
+            final rawScId = (m['id'] ?? '').toString().trim();
+            if (RegExp(r'^[A-Za-z0-9_-]{1,64}$').hasMatch(rawScId)) {
+              scId = rawScId;
+            }
+            final rawScImg = (m['imageUrl'] ?? '').toString().trim();
+            if (isPublicHttpUrl(rawScImg)) {
+              scImageUrl = rawScImg;
+            }
+            scAlbum = (m['album'] ?? '').toString().trim();
+            scTitle = (m['title'] ?? '').toString().trim();
+            scArtist = (m['artist'] ?? '').toString().trim();
           }
         } catch (_) {}
 
@@ -634,10 +640,14 @@ class AudioCacheManager {
           title = (meta.title ?? '').trim();
           artist = (meta.artist ?? '').trim();
           album = (meta.album ?? '').trim();
-          if (meta.picture != null && meta.picture!.data.isNotEmpty) {
+          final picBytes = meta.picture?.data;
+          if (picBytes != null &&
+              picBytes.isNotEmpty &&
+              picBytes.length <= 5 * 1024 * 1024 &&
+              isValidImageMagic(picBytes)) {
             try {
               final cover = File('${_cacheDir!.path}/cover_local_${id.hashCode}.jpg');
-              await cover.writeAsBytes(meta.picture!.data);
+              await cover.writeAsBytes(picBytes);
               localImagePath = cover.path;
             } catch (_) {}
           }
@@ -1143,7 +1153,7 @@ class AudioCacheManager {
     // `.m4a`, untaggable and mislabelled.
     final real = sniffed == 'webm' ? 'weba' : sniffed;
     final dot = path.lastIndexOf('.');
-    final slash = path.lastIndexOf('/');
+    final slash = path.lastIndexOf(RegExp(r'[/\\]'));
     final current = dot > slash ? path.substring(dot + 1).toLowerCase() : '';
     if (current == real) return path;
     final target = '${dot > slash ? path.substring(0, dot) : path}.$real';
@@ -1557,7 +1567,7 @@ class AudioCacheManager {
       if (fileSizeBytes > 0 && isExplicitDownload) {
         final retitled = await _retitleToRealContainer(filePath);
         if (retitled != filePath) {
-          print("Named by container: ${retitled.split('/').last}");
+          print("Named by container: ${retitled.split(RegExp(r'[/\\]')).last}");
           filePath = retitled;
         }
       }

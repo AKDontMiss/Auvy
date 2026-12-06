@@ -516,6 +516,17 @@ class ListeningPolicy {
     }
   }
 
+  /// Push the screenshot-blocking flag to the native window at startup
+  /// (Android also restores it in MainActivity.onCreate; Windows and macOS
+  /// rely on this call so the preference takes effect after a restart).
+  static Future<void> applyBlockScreenshots() async {
+    if (!blockScreenshots) return;
+    try {
+      await const MethodChannel('com.auvy.app/window')
+          .invokeMethod('setSecure', {'enabled': true});
+    } catch (_) {}
+  }
+
   /// Push the flag to the activity window. Also called at startup so the setting
   /// takes effect without opening Settings.
   static Future<void> applyKeepScreenOn() async {

@@ -100,8 +100,9 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     'Other apps': 'links link spotify apple music youtube share sheet copy paste shortcuts siri open',
     'Data & storage': 'cache size downloads storage offline data saver',
     'Account': 'sign out login backup sync cloud delete account profile',
-    'About': 'version licence license build info',
-    'Updates': 'update check announce release apk sidestore refresh signature reminder shortcut',
+    'Diagnostics': 'tutorial log activity export diagnostics bug report support',
+    'Updates': 'update check announce release apk',
+    'Info': 'privacy about version licence license build info credits changelog release notes whats new sidestore refresh signature reminder shortcut notifications alerts',
   };
 
   bool _matches(String label) {
@@ -208,22 +209,6 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   subtitle: "Accent colour, player, mini player, lyrics",
                   onTap: () => Navigator.push(context, MainLayout.smoothRoute(const ThemePage())),
                 ),
-                const _SectionDivider(),
-                _NavRow(
-                  icon: Icons.shield_outlined,
-                  tint: const Color(0xFF80CBC4),
-                  title: "Privacy",
-                  subtitle: "What Auvy sends and keeps",
-                  onTap: () => Navigator.push(context, MainLayout.smoothRoute(const PrivacyPage())),
-                ),
-                const _SectionDivider(),
-                _NavRow(
-                  icon: Icons.info_outline_rounded,
-                  tint: const Color(0xFF90CAF9),
-                  title: "About",
-                  subtitle: "Version, licences, credits",
-                  onTap: () => Navigator.push(context, MainLayout.smoothRoute(const AboutPage())),
-                ),
               ]),
   
               _section("Motion", [
@@ -314,7 +299,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                 // "Hidden Content" lives in the library side panel (Tools).
               ]),
   
-              _section("About", [
+              _section("Diagnostics", [
                 // The only way into the tutorial: it never starts by itself, and it's always
                 // here.
                 // The tour walks through the phone's tabs and gestures.
@@ -340,14 +325,10 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                 ),
                 const _SectionDivider(),
                 ],
-                // "About Auvy" lives in the library side panel. Export diagnostics stays here
-                // because it's something you do while troubleshooting, not a page to browse.
-  
-                // Export diagnostics (from HYDRV) sits under About, next to the version number a
-                // report is mostly about. The activity log is beside it: diagnostics is a
-                // snapshot of now, the log is how it got there. It has its own visible row,
-                // because it records what you listen to and should be as easy to turn off and
-                // delete as to turn on.
+                // Export diagnostics (from HYDRV) sits beside the activity log:
+                // diagnostics is a snapshot of now, the log is how it got there.
+                // It has its own visible row because it records what you listen to
+                // and should be as easy to turn off and delete as to turn on.
                 const _ActivityLogRow(),
                 _NavRow(
                   icon: Icons.bug_report_outlined,
@@ -357,13 +338,37 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   onTap: () => showDiagnosticsSheet(context),
                 ),
               ]),
-  
-              // Updates get their own section rather than one buried row. The
-              // single "Check for Updates" row gave no way to see WHEN it last
-              // checked, no way to stop the launch check, and no way to read what
-              // changed after installing.
-              _section("Updates", [
-                const _UpdateCheckRow(),
+
+              // Android installs updates through the OS APK installer so it keeps
+              // an explicit Updates section. Desktop (macOS/Windows) auto-updates
+              // silently in the background on launch, and iOS updates via SideStore.
+              if (Platform.isAndroid)
+                _section("Updates", const [
+                  _UpdateCheckRow(),
+                  _SectionDivider(),
+                  _UpdateTogglesBlock(),
+                ]),
+
+              // Info sits at the very bottom globally across all platforms so
+              // Privacy, About, and What's new live together cleanly.
+              _section("Info", [
+                _NavRow(
+                  icon: Icons.shield_outlined,
+                  tint: const Color(0xFF80CBC4),
+                  title: "Privacy",
+                  subtitle: "What Auvy sends and keeps",
+                  onTap: () => Navigator.push(
+                      context, MainLayout.smoothRoute(const PrivacyPage())),
+                ),
+                const _SectionDivider(),
+                _NavRow(
+                  icon: Icons.info_outline_rounded,
+                  tint: const Color(0xFF90CAF9),
+                  title: "About",
+                  subtitle: "Version, licences, credits",
+                  onTap: () => Navigator.push(
+                      context, MainLayout.smoothRoute(const AboutPage())),
+                ),
                 const _SectionDivider(),
                 _NavRow(
                   icon: Icons.article_outlined,
@@ -373,11 +378,6 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                   onTap: () => Navigator.push(
                       context, MainLayout.smoothRoute(const ChangelogPage())),
                 ),
-                // In-app updates install a phone build.
-                if (!DesktopPlatform.isComputer) ...[
-                  const _SectionDivider(),
-                  const _UpdateTogglesBlock(),
-                ],
                 // iOS: reminders before the SideStore signature runs out. Hidden
                 // everywhere else (see the row).
                 const _SigningReminderRow(),
@@ -2704,7 +2704,7 @@ class _LibraryExportRowState extends ConsumerState<_LibraryExportRow> {
 
   /// The folder part of a path, for telling the user where the file went.
   String _folderOf(String path) {
-    final parts = path.split('/');
+    final parts = path.split(RegExp(r'[/\\]')).where((p) => p.isNotEmpty).toList();
     return parts.length >= 2 ? parts[parts.length - 2] : path;
   }
 
@@ -2712,12 +2712,14 @@ class _LibraryExportRowState extends ConsumerState<_LibraryExportRow> {
     setState(() { _busy = true; _note = null; });
     final path = await LibraryExportService.instance.export();
     if (!mounted) return;
-    // Report where the file landed. A MediaStore save returns a display path
-    // ("Download/Auvy/…"), so only an absolute Android path means private storage. On
-    // iOS the file goes to Documents, which is visible in Files ("On My iPhone →
-    // Auvy"), so it's reported as visible.
+    // Report where the file landed. On desktop, saveToDownloads writes straight
+    // to ~/Downloads/Auvy (absolute path, visible in Finder/Explorer). On
+    // Android, a MediaStore save returns a relative display path ("Download/Auvy/…")
+    // while an absolute path means private storage. On iOS, Documents is visible
+    // in Files ("On My iPhone → Auvy").
     final bool saved = path != null;
-    final bool visible = saved && (Platform.isIOS || !path.startsWith('/'));
+    final bool isDesktop = Platform.isMacOS || Platform.isWindows;
+    final bool visible = saved && (Platform.isIOS || isDesktop || !path.startsWith('/'));
     setState(() {
       _busy = false;
       _note = !saved
@@ -2725,18 +2727,22 @@ class _LibraryExportRowState extends ConsumerState<_LibraryExportRow> {
           : Platform.isIOS
               ? 'Saved to Files, under "On My iPhone → Auvy". Copy it off the '
                   'phone to keep it beyond this install.'
-              : visible
-                  ? 'Saved to $path — visible in Files under Download/Auvy.'
-                  : 'Saved inside the app, where no file manager can show it. '
-                      'That copy also goes when Auvy is uninstalled.';
+              : isDesktop
+                  ? 'Saved to $path — visible in Downloads/Auvy.'
+                  : visible
+                      ? 'Saved to $path — visible in Files under Download/Auvy.'
+                      : 'Saved inside the app, where no file manager can show it. '
+                          'That copy also goes when Auvy is uninstalled.';
     });
     AnimatedToast.message(!saved
         ? 'Export failed'
         : Platform.isIOS
             ? 'Saved to Files → On My iPhone → Auvy'
-            : visible
-                ? 'Saved to Download/Auvy'
-                : 'Saved inside the app only');
+            : isDesktop
+                ? 'Saved to Downloads/Auvy'
+                : visible
+                    ? 'Saved to Download/Auvy'
+                    : 'Saved inside the app only');
   }
 
   /// Pick a backup file, then restore it — Auvy's own or another app's.
@@ -2815,7 +2821,7 @@ class _LibraryExportRowState extends ConsumerState<_LibraryExportRow> {
                 itemCount: files.length,
                 itemBuilder: (_, i) {
                   final f = files[i];
-                  final name = f.path.split('/').last;
+                  final name = f.path.split(RegExp(r'[/\\]')).last;
                   var size = '';
                   var when = '';
                   try {
@@ -2914,7 +2920,7 @@ class _LibraryExportRowState extends ConsumerState<_LibraryExportRow> {
   Future<void> _restoreOwn(File file, Map<String, int> summary) async {
     final ok = await _confirm(
       title: 'Restore this backup?',
-      body: '${file.path.split('/').last}\n\n'
+      body: '${file.path.split(RegExp(r'[/\\]')).last}\n\n'
           '${summary['playlists'] ?? 0} playlists · '
           '${summary['likedSongs'] ?? 0} liked songs\n\n'
           'Your current library will be replaced by this copy. Anything the '
@@ -2965,7 +2971,7 @@ class _LibraryExportRowState extends ConsumerState<_LibraryExportRow> {
     // told that before the import, not left wondering afterwards.
     final ok = await _confirm(
       title: 'Import from ${imported.sourceApp}?',
-      body: '${file.path.split('/').last}\n\n'
+      body: '${file.path.split(RegExp(r'[/\\]')).last}\n\n'
           '${imported.likedSongs.length} liked songs · '
           '${imported.playlists.length} playlists · '
           '${imported.librarySongs.length} in library · '
@@ -3114,7 +3120,7 @@ class _LibraryExportRowState extends ConsumerState<_LibraryExportRow> {
 
     final ok = await _confirm(
       title: 'Import from ${parsed.sourceApp}?',
-      body: '${file.path.split('/').last}\n\n'
+      body: '${file.path.split(RegExp(r'[/\\]')).last}\n\n'
           '${parsed.groups.length} list(s) · ${parsed.trackCount} tracks\n\n'
           'This file has no playable links in it — only song and artist names — '
           'so each track is matched against the catalogue first. That takes '
@@ -3432,9 +3438,6 @@ class _UpdateTogglesBlockState extends ConsumerState<_UpdateTogglesBlock> {
             setState(() => _onLaunch = v);
             await UpdateState.setCheckOnLaunch(v);
           },
-          // Updates come to the phones and the Mac (see UpdaterService); Windows
-          // has its own installer.
-          unavailableReason: DesktopPlatform.isWindows ? "In-app updates are for the phone and Mac apps" : null,
         ),
         // Only shown when there IS something skipped — otherwise it's a dead row
         // explaining a state you're not in.
@@ -3446,12 +3449,13 @@ class _UpdateTogglesBlockState extends ConsumerState<_UpdateTogglesBlock> {
             title: "Un-skip v$_skipped",
             subtitle: "You chose to skip this version — show it again",
             onTap: () async {
+              final wasSkipped = _skipped;
               await UpdateState.setSkippedTag('');
               await UpdateState.setLastNotifiedTag('');
               if (mounted) setState(() => _skipped = '');
               if (context.mounted) {
                 AnimatedToast.show(context,
-                    text: "v$_skipped will be offered again",
+                    text: "v$wasSkipped will be offered again",
                     icon: Icons.undo_rounded,
                     color: ref.read(themeProvider));
               }
@@ -3471,14 +3475,16 @@ class _WhatsNewAlertsRow extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final s = ref.watch(whatsNewProvider);
-    if (DesktopPlatform.isComputer || s.permission != 'denied') return const SizedBox.shrink();
+    if (Platform.isWindows || s.permission != 'denied') return const SizedBox.shrink();
     return Column(children: [
       const _SectionDivider(),
       _NavRow(
       icon: Icons.notifications_off_outlined,
       tint: const Color(0xFF90CAF9),
       title: "Release alerts are blocked",
-      subtitle: "Notifications are off for Auvy in your phone's settings. Tap to allow them.",
+      subtitle: Platform.isMacOS
+          ? "Notifications are off for Auvy in System Settings. Click to allow them."
+          : "Notifications are off for Auvy in your phone's settings. Tap to allow them.",
       onTap: () => ref.read(whatsNewProvider.notifier).enableNotifications(),
       ),
     ]);

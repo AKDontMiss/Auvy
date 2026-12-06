@@ -1,3 +1,4 @@
+import 'dart:io' show Platform;
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -172,32 +173,35 @@ class _PrivacyPageState extends ConsumerState<PrivacyPage> {
             onTap: _clearSearchHistory,
           ),
         ]),
-        Column(children: [
-          SettingsToggleRow(
-            icon: Icons.screenshot_monitor_rounded,
-            tint: const Color(0xFFB39DDB),
-            title: 'Block screenshots',
-            subtitle: 'Also blocks screen recording and the recents preview',
-            value: ListeningPolicy.blockScreenshots,
-            onChanged: (v) async {
-              await ListeningPolicy.setBlockScreenshots(v);
-              if (mounted) setState(() {});
-            },
-          ),
-          // The one consequence that surprises people: FLAG_SECURE hides the
-          // window from every non-secure display, so screen mirroring goes black
-          // too. Song recognition is NOT affected — that captures audio through
-          // AudioPlaybackCaptureConfiguration, which FLAG_SECURE doesn't govern.
-          if (ListeningPolicy.blockScreenshots)
-            const Padding(
-              padding: EdgeInsets.fromLTRB(60, 0, 16, 14),
-              child: Text(
-                'Screen mirroring and casting will show a black screen while this '
-                'is on. Playback, car displays and song recognition are unaffected.',
-                style: TextStyle(color: Colors.white60, fontSize: 11.5, height: 1.4),
-              ),
+        // iOS does not expose an OS-level FLAG_SECURE / window-capture block,
+        // so only show this toggle on Android, macOS, and Windows where it works.
+        if (!Platform.isIOS)
+          Column(children: [
+            SettingsToggleRow(
+              icon: Icons.screenshot_monitor_rounded,
+              tint: const Color(0xFFB39DDB),
+              title: 'Block screenshots',
+              subtitle: 'Also blocks screen recording and the recents preview',
+              value: ListeningPolicy.blockScreenshots,
+              onChanged: (v) async {
+                await ListeningPolicy.setBlockScreenshots(v);
+                if (mounted) setState(() {});
+              },
             ),
-        ]),
+            // The one consequence that surprises people: FLAG_SECURE hides the
+            // window from every non-secure display, so screen mirroring goes black
+            // too. Song recognition is NOT affected — that captures audio through
+            // AudioPlaybackCaptureConfiguration, which FLAG_SECURE doesn't govern.
+            if (ListeningPolicy.blockScreenshots)
+              const Padding(
+                padding: EdgeInsets.fromLTRB(60, 0, 16, 14),
+                child: Text(
+                  'Screen mirroring and casting will show a black screen while this '
+                  'is on. Playback, car displays and song recognition are unaffected.',
+                  style: TextStyle(color: Colors.white60, fontSize: 11.5, height: 1.4),
+                ),
+              ),
+          ]),
         // The controls above answer "what can I turn off"; the statement this opens
         // answers "what is being sent in the first place".
         SettingsNavRow(

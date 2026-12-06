@@ -370,8 +370,9 @@ Future<void> _initBackgroundServices() async {
     ListeningPolicy.reloadFrom(prefs);
     // The alarm may be what launched the app, so its config is needed up front.
     AlarmService.reloadFrom(prefs);
-    // Apply the keep-screen-on setting now.
+    // Apply the keep-screen-on and screenshot-blocking settings now.
     ListeningPolicy.applyKeepScreenOn();
+    ListeningPolicy.applyBlockScreenshots();
   } catch (e) { print("WARN: Haptics pref load failed: $e"); }
 
   // The audio cache scan, the session restore and Firebase start in parallel,

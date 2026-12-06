@@ -86,6 +86,13 @@ class _AudioOutputSheetState extends ConsumerState<_AudioOutputSheet>
 
   Future<void> _pick(AudioOutput d) async {
     HapticService.selection();
+    // On iOS the system route picker (AirPlay / Bluetooth) owns output switching;
+    // tapping the active route opens that picker instead of attempting an
+    // unsupported per-app unpin.
+    if (Platform.isIOS) {
+      await AudioOutputService.openSystemPicker();
+      return;
+    }
 
     // Only the pinned device unpins. The system default is selected like any other
     // device, so tapping the phone speaker while a headset is connected selects the

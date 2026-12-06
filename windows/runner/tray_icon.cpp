@@ -93,6 +93,10 @@ TrayIcon::TrayIcon(HWND window, Actions actions)
                                           MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
                                           ::GetSystemMetrics(SM_CXSMICON),
                                           ::GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
+  balloon_icon_ = static_cast<HICON>(::LoadImageW(::GetModuleHandleW(nullptr),
+                                                  MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+                                                  ::GetSystemMetrics(SM_CXICON),
+                                                  ::GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR));
   Add();
 }
 
@@ -103,6 +107,7 @@ TrayIcon::~TrayIcon() {
   data.uID = kIconId;
   ::Shell_NotifyIconW(NIM_DELETE, &data);
   if (icon_ != nullptr) ::DestroyIcon(icon_);
+  if (balloon_icon_ != nullptr) ::DestroyIcon(balloon_icon_);
 }
 
 void TrayIcon::Add() {
@@ -153,7 +158,9 @@ void TrayIcon::HintOnFirstHide() {
   data.hWnd = window_;
   data.uID = kIconId;
   data.uFlags = NIF_INFO;
-  data.dwInfoFlags = NIIF_NONE | NIIF_RESPECT_QUIET_TIME;
+  data.dwInfoFlags = (balloon_icon_ != nullptr ? (NIIF_USER | NIIF_LARGE_ICON) : NIIF_NONE) |
+                     NIIF_RESPECT_QUIET_TIME;
+  data.hBalloonIcon = balloon_icon_;
   alert_showing_ = false;
   wcsncpy_s(data.szInfoTitle, L"Auvy is still running", _TRUNCATE);
   wcsncpy_s(data.szInfo,
@@ -172,7 +179,9 @@ void TrayIcon::Notify(const std::string& title_utf8, const std::string& body_utf
   data.hWnd = window_;
   data.uID = kIconId;
   data.uFlags = NIF_INFO;
-  data.dwInfoFlags = NIIF_NONE | NIIF_RESPECT_QUIET_TIME;
+  data.dwInfoFlags = (balloon_icon_ != nullptr ? (NIIF_USER | NIIF_LARGE_ICON) : NIIF_NONE) |
+                     NIIF_RESPECT_QUIET_TIME;
+  data.hBalloonIcon = balloon_icon_;
   wcsncpy_s(data.szInfoTitle, title.c_str(), _TRUNCATE);
   wcsncpy_s(data.szInfo, body.c_str(), _TRUNCATE);
   alert_showing_ = ::Shell_NotifyIconW(NIM_MODIFY, &data) != FALSE;
@@ -199,7 +208,8 @@ bool TrayIcon::HandleMessage(UINT message, WPARAM wparam, LPARAM lparam) {
       }
       break;
     case NIN_BALLOONTIMEOUT:
-      alert_showing_ = false;
+      // Keep alert_showing_ true after the transient toast fades into Windows
+      // Notification Center so clicking it there still opens What's New.
       break;
     default:
       break;

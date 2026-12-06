@@ -758,12 +758,14 @@ class _MainLayoutState extends ConsumerState<MainLayout>
         // Say what happened. A silent failure looks identical to a tile that does
         // not work, which is how a feature gets abandoned.
         await AudioCaptureService.notifyFound(
-            'No match', outcome.message ?? 'Could not identify that audio.');
+            'No match', outcome.message ?? 'Could not identify that audio.',
+            found: false);
       }
     } catch (e) {
       print('WARN: tile capture identify failed: $e');
       await AudioCaptureService.notifyFound(
-          'Could not identify', 'Something went wrong listening.');
+          'Could not identify', 'Something went wrong listening.',
+          found: false);
     }
   }
 

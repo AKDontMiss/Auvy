@@ -275,9 +275,16 @@ class SigningReminderNotifier extends StateNotifier<SigningReminderState> {
           '${s.enabled == true ? ' (notifications not allowed)' : ''}');
       return;
     }
-    final plan = planSigningReminders(expiresAt, DateTime.now());
+    final now = DateTime.now();
+    final plan = planSigningReminders(expiresAt, now);
+    // Send the full unfiltered template (relative to an epoch before every
+    // offset) so iOS persists every reminder offset for future "I've refreshed"
+    // reschedules even if the 1-day mark had already passed on this cycle.
+    final fullTemplate =
+        planSigningReminders(expiresAt, expiresAt.subtract(const Duration(days: 7)));
     final added = await _channel.invokeMethod<int>('schedule', {
       'reminders': [for (final r in plan) r.toChannel()],
+      'plan': [for (final r in fullTemplate) r.toChannel()],
       'expiresMs': expiresAt.millisecondsSinceEpoch,
       'lengthMs': _length.inMilliseconds,
     });

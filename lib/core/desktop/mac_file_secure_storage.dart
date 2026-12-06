@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
 
+import 'package:flutter/services.dart' show MethodChannel, MissingPluginException;
 import 'package:flutter_secure_storage_platform_interface/flutter_secure_storage_platform_interface.dart';
 
 /// Set by tool/release_macos.sh: this Mac build is a public release, signed
@@ -73,11 +75,35 @@ class MacFileSecureStorage extends FlutterSecureStoragePlatform {
     return _cache = map;
   }
 
+  static const MethodChannel _windowChannel = MethodChannel('com.auvy.app/window');
+
   Future<void> _save(Map<String, String> map) async {
+    final encoded = jsonEncode(map);
+    // Prefer the native macOS runner helper: atomic O_CREAT|O_EXCL|O_NOFOLLOW
+    // mode 0600 write with random temp filename + Time Machine exclusion.
+    if (Platform.isMacOS) {
+      try {
+        final ok = await _windowChannel.invokeMethod<bool>('writeSecureStore', {
+          'folder': _folder,
+          'fileName': _fileName,
+          'content': encoded,
+        });
+        if (ok == true) {
+          _cache = map;
+          return;
+        }
+      } on MissingPluginException {
+        // Headless unit test without native runner — fall back below.
+      } catch (_) {
+        // ServicesBinding not initialized in pure Dart test — fall back below.
+      }
+    }
     final dir = Directory(_folder);
     if (!await dir.exists()) await dir.create(recursive: true);
     await _chmod('700', dir.path);
-    final tmp = File('${_file.path}.tmp');
+    final rng = Random.secure();
+    final nonce = List.generate(8, (_) => rng.nextInt(256).toRadixString(16).padLeft(2, '0')).join();
+    final tmp = File('${_file.path}.$nonce.tmp');
     // Unlink any pre-existing temp entry (including a symlink) before creating
     // a fresh owner-only file, and remove it on error so partial secrets never
     // remain on disk.
@@ -90,7 +116,7 @@ class MacFileSecureStorage extends FlutterSecureStoragePlatform {
       // never in a file anyone else could read, even for a moment.
       await tmp.writeAsString('', flush: true);
       await _chmod('600', tmp.path);
-      await tmp.writeAsString(jsonEncode(map), flush: true);
+      await tmp.writeAsString(encoded, flush: true);
       await tmp.rename(_file.path);
     } catch (_) {
       try {

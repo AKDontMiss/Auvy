@@ -257,6 +257,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
   /// The glow follows the music in "With the music" and "Bright"; only then is
   /// the music measured (see AudioLevelMeter).
   void _syncMeter(String glowMode) {
+    // macOS bundled libmpv has no astats meter filter, so avoid 20 Hz polling.
+    if (Platform.isMacOS) return;
     final follows = glowMode == 'reactive' || glowMode == 'vibrant';
     // Not while another page covers this one (see VisibleClockHold).
     final want = follows && _shown;
@@ -2445,7 +2447,9 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
                                 color: isRadioGlow
                                     ? Colors.redAccent.withValues(
                                         alpha: (0.22 + intensity * 0.5).clamp(0.0, 0.7))
-                                    : glowMode == 'subtle'
+                                    : (glowMode == 'subtle' ||
+                                            (Platform.isMacOS &&
+                                                glowMode == 'reactive'))
                                         ? themeColor.withValues(alpha: 0.22)
                                         : glowMode == 'vibrant'
                                             ? themeColor.withValues(

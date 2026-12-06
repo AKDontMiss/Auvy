@@ -297,7 +297,7 @@ class PlayerMenuSheet extends ConsumerWidget {
     if (r.error != null) {
       AnimatedToast.message(r.error!);
     } else {
-      AnimatedToast.message('Saved to Pictures/Auvy');
+      AnimatedToast.message(ArtworkExportService.savedLocationLabel(r.path));
     }
   }
 

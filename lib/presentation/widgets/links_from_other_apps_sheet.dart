@@ -48,6 +48,7 @@ class _LinksSheet extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final accent = ref.watch(themeProvider);
     final ios = Platform.isIOS;
+    final desktop = Platform.isMacOS || Platform.isWindows;
     return SafeArea(
       child: Padding(
         padding: const EdgeInsets.fromLTRB(16, 24, 16, 24),
@@ -64,14 +65,15 @@ class _LinksSheet extends ConsumerWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 // A dialog on a computer: nothing to drag.
-                Center(
-                  child: Container(
-                    width: 38,
-                    height: 4,
-                    decoration: BoxDecoration(
-                        color: Colors.white.withValues(alpha: 0.18), borderRadius: BorderRadius.circular(2)),
+                if (!desktop)
+                  Center(
+                    child: Container(
+                      width: 38,
+                      height: 4,
+                      decoration: BoxDecoration(
+                          color: Colors.white.withValues(alpha: 0.18), borderRadius: BorderRadius.circular(2)),
+                    ),
                   ),
-                ),
                 const SizedBox(height: 18),
                 const Text('Open links from other apps',
                     style: TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.w600)),
@@ -79,7 +81,12 @@ class _LinksSheet extends ConsumerWidget {
                 Text('Songs, albums and playlists from Spotify, Apple Music, YouTube and YouTube Music.',
                     style: TextStyle(color: Colors.white.withValues(alpha: 0.6), fontSize: 12.5, height: 1.35)),
                 const SizedBox(height: 18),
-                if (ios) ...[
+                if (desktop) ...[
+                  _step(accent, Icons.search_rounded, 'Paste a link into Search',
+                      'Copy any Spotify, Apple Music, YouTube or YouTube Music link and paste it into the Search box — Auvy opens it straight away.'),
+                  _step(accent, Icons.playlist_add_rounded, 'Import playlists too',
+                      'Pasting a public Spotify, Apple Music or YouTube playlist link lets you preview and save it to your library.'),
+                ] else if (ios) ...[
                   _step(accent, Icons.content_copy_rounded, 'Copy the link, then open Auvy',
                       'In the other app: Share → Copy Link. Open Auvy and it offers to play what you copied.'),
                   _step(

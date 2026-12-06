@@ -156,6 +156,8 @@ class WhatsNewJobService : JobService() {
                     byId[a.optLong("id")] = a.optString("name") to a.optString("appId")
                 }
             }
+            // Deduplicate clean & explicit editions of the same release (matching Dart).
+            val seenReleaseKeys = mutableSetOf<String>()
             for (chunk in byId.keys.chunked(15)) {
                 if (Thread.currentThread().isInterrupted) return
                 var current: Triple<Long, String, String>? = null
@@ -185,6 +187,11 @@ class WhatsNewJobService : JobService() {
                             title = title.dropLast(suffix.length).trim()
                             label = l
                         }
+                    }
+                    val dupe = "${normalize(artist.second)}|${normalize(title)}|$label"
+                    if (!seenReleaseKeys.add(dupe)) {
+                        notified.add("rel:$cid")
+                        continue
                     }
                     notified.add("rel:$cid")
                     due.add(Found("rel:$cid", "release", title,
@@ -225,6 +232,7 @@ class WhatsNewJobService : JobService() {
                 else "New ${f.label.lowercase()} from ${f.source}"
             if (due.size in 1..3) {
                 for (f in due) post(context, f.key, headline(f), f.title)
+                if (due.size > 1) postGroupSummary(context, due.size)
             } else if (due.size > 3) {
                 val sources = due.map { it.source }.distinct()
                 val episodes = due.count { it.kind == "episode" }
@@ -285,6 +293,30 @@ class WhatsNewJobService : JobService() {
                 .setGroup("auvy.whatsnew")
                 .build()
             nm.notify("whatsnew", id.hashCode(), note)
+        }
+
+        /** Posts the Android group summary so 2-3 alerts collapse cleanly under Auvy. */
+        fun postGroupSummary(context: Context, count: Int) {
+            val nm = context.getSystemService(NotificationManager::class.java) ?: return
+            if (!nm.areNotificationsEnabled()) return
+            val tap = AuvyCommands.stamp(
+                context,
+                Intent(context, MainActivity::class.java)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    .putExtra(EXTRA_OPEN, true),
+            )
+            val pending = PendingIntent.getActivity(
+                context, 4722, tap, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+            val summary = Notification.Builder(context, CHANNEL)
+                .setSmallIcon(R.drawable.ic_notification)
+                .setContentTitle("$count new in What's New")
+                .setContentText("Tap to see what's new")
+                .setContentIntent(pending)
+                .setAutoCancel(true)
+                .setGroup("auvy.whatsnew")
+                .setGroupSummary(true)
+                .build()
+            nm.notify("whatsnew", 4720, summary)
         }
     }
 }

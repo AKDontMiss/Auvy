@@ -78,6 +78,9 @@ Name: "{autodesktop}\Auvy"; Filename: "{app}\auvy.exe"; AppUserModelID: "Auvy.De
 
 [Run]
 Filename: "{app}\auvy.exe"; Description: "{cm:LaunchProgram,Auvy}"; Flags: nowait postinstall skipifsilent
+; Used by Auvy's silent in-place updater (/VERYSILENT /RESTARTAUVY) to relaunch
+; automatically with zero wizard prompts once files are replaced.
+Filename: "{app}\auvy.exe"; Flags: nowait postinstall; Check: WantsSilentRestart
 
 [Code]
 const
@@ -130,6 +133,11 @@ begin
       Result := False;
       Exit;
     end;
+end;
+
+function WantsSilentRestart(): Boolean;
+begin
+  Result := WizardSilent() and (Pos('/RESTARTAUVY', UpperCase(GetCmdTail())) > 0);
 end;
 
 function InitializeSetup(): Boolean;

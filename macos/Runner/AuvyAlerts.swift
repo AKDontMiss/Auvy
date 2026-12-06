@@ -20,17 +20,36 @@ final class AuvyAlerts: NSObject, UNUserNotificationCenterDelegate {
         center.delegate = self
         channel.setMethodCallHandler { [weak self] call, result in
             guard let self = self else { result(false); return }
-            guard call.method == "notify" else { result(FlutterMethodNotImplemented); return }
-            let args = call.arguments as? [String: Any] ?? [:]
-            self.show(title: args["title"] as? String ?? "",
-                      body: args["body"] as? String ?? "",
-                      result: result)
+            switch call.method {
+            case "permission":
+                self.center.getNotificationSettings { settings in
+                    let status: String
+                    switch settings.authorizationStatus {
+                    case .authorized, .provisional: status = "granted"
+                    case .denied: status = "denied"
+                    default: status = "undecided"
+                    }
+                    DispatchQueue.main.async { result(status) }
+                }
+            case "requestPermission":
+                self.center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+                    DispatchQueue.main.async { result(granted) }
+                }
+            case "notify":
+                let args = call.arguments as? [String: Any] ?? [:]
+                self.show(title: args["title"] as? String ?? "",
+                          body: args["body"] as? String ?? "",
+                          result: result)
+            default:
+                result(FlutterMethodNotImplemented)
+            }
         }
     }
 
     private func show(title: String, body: String, result: @escaping FlutterResult) {
-        center.requestAuthorization(options: [.alert, .sound]) { [weak self] granted, _ in
-            guard let self = self, granted else {
+        center.getNotificationSettings { [weak self] settings in
+            guard let self = self,
+                  settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional else {
                 DispatchQueue.main.async { result(false) }
                 return
             }
@@ -46,11 +65,16 @@ final class AuvyAlerts: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
-    // Shown even while Auvy is in front, as the tray's balloon is.
+    // Only present a banner when Auvy isn't the active foreground window (like
+    // every other macOS app; in-app badge covers it while Auvy is focused).
     func userNotificationCenter(_ center: UNUserNotificationCenter,
                                 willPresent notification: UNNotification,
                                 withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
-        completionHandler([.banner, .sound])
+        if NSApp.isActive {
+            completionHandler([])
+        } else {
+            completionHandler([.banner, .sound])
+        }
     }
 
     func userNotificationCenter(_ center: UNUserNotificationCenter,

@@ -7,6 +7,7 @@ class MainFlutterWindow: NSWindow {
   private var cookies: AuvyCookies?
   private var windowChannel: AuvyWindowChannel?
   private var alerts: AuvyAlerts?
+  private var updater: AuvyMacUpdater?
 
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
@@ -27,6 +28,7 @@ class MainFlutterWindow: NSWindow {
     cookies = AuvyCookies(messenger: messenger, window: self)
     windowChannel = AuvyWindowChannel(messenger: messenger, window: self)
     alerts = AuvyAlerts(messenger: messenger)
+    updater = AuvyMacUpdater(messenger: messenger)
 
     super.awakeFromNib()
   }

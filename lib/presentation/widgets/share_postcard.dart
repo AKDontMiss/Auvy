@@ -694,7 +694,7 @@ class _FlowShareSheetState extends State<_FlowShareSheet> {
       final r = await ArtworkExportService.savePng(
           bytes, 'Auvy - ${song.title}${song.displayArtist.isEmpty ? '' : ' - ${song.displayArtist}'}');
       AnimatedToast.message(r.path != null
-          ? (Platform.isAndroid ? 'Saved to Pictures/Auvy' : 'Saved to Files → Auvy')
+          ? ArtworkExportService.savedLocationLabel(r.path)
           : r.error ?? "Couldn't save the image");
     } finally {
       if (mounted) setState(() => _busy = false);

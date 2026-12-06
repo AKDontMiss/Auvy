@@ -385,6 +385,9 @@ List<WhatsNewItem> dueForNotification(
   return items
       .where((i) =>
           (i.kind == WhatsNewKind.release || i.kind == WhatsNewKind.episode) &&
+          // Undated YouTube Music page scrapes only know the release year, so
+          // keep them in the in-app feed without firing push alerts.
+          !i.key.startsWith('yt:') &&
           !notified.contains(i.key) &&
           i.dateMs <= nowMs &&
           i.dateMs >= from)

@@ -1,4 +1,4 @@
-# Build the published Windows installer.
+﻿# Build the published Windows installer.
 #
 #   .\tool\release_windows.ps1 1.4.2        # -> build\release\Auvy-Setup-1.4.2.exe
 #
@@ -243,6 +243,8 @@ try {
         throw 'REFUSING - the installer itself names a folder under this user'
     }
     $hash = (Get-FileHash $final -Algorithm SHA256).Hash.ToLower()
+    $shaFile = "$final.sha256"
+    Set-Content -Path $shaFile -Value "$hash  Auvy-Setup-$Version.exe" -NoNewline -Encoding Ascii
     Write-Host ''
     Write-Host "wrote $final" -ForegroundColor Green
     Write-Host "  version : $Version ($build)"

@@ -15,19 +15,66 @@ import 'package:auvy/data/dummy_data.dart';
 /// the download folder).
 class ArtworkExportService {
   static const MethodChannel _folder = MethodChannel('com.auvy.app/folder');
+  static const MethodChannel _backup = MethodChannel('com.auvy.app/backup');
 
   static const String _androidDir = '/storage/emulated/0/Pictures/Auvy';
 
-  /// Where a saved cover goes, which differs per platform.
-  ///
-  /// Android has a shared Pictures folder the gallery indexes. iOS has no
-  /// writable folder outside the app sandbox, so covers go to the app's own
-  /// Documents directory, which UIFileSharingEnabled shows in Files under
-  /// "On My iPhone → Auvy".
+  /// Human-readable save location toast matching the actual destination path
+  /// written by [saveCover] / [savePng] across Android (incl. MediaStore
+  /// Downloads fallback), iOS (`Files → Auvy → Covers`), macOS, and Windows.
+  static String savedLocationLabel(String? savedPath) {
+    if (Platform.isIOS) return 'Saved to Files → Auvy → Covers';
+    final normalized = (savedPath ?? '').toLowerCase();
+    if (Platform.isAndroid &&
+        (normalized.startsWith('content://') || normalized.contains('download'))) {
+      return 'Saved to Downloads/Auvy';
+    }
+    return 'Saved to Pictures/Auvy';
+  }
+
   static Future<String> _resolveDir() async {
     if (Platform.isAndroid) return _androidDir;
+    if (Platform.isMacOS || Platform.isWindows) {
+      final home = Platform.environment['HOME'] ?? Platform.environment['USERPROFILE'];
+      if (home != null && home.isNotEmpty) {
+        return '$home${Platform.pathSeparator}Pictures${Platform.pathSeparator}Auvy';
+      }
+    }
     final docs = await getApplicationDocumentsDirectory();
     return '${docs.path}/Covers';
+  }
+
+  /// Writes image bytes directly when permitted, falling back to Android's
+  /// MediaStore Downloads channel on Android 10+ Scoped Storage where raw
+  /// `/storage/emulated/0/Pictures/Auvy` writes fail with EACCES.
+  static Future<String?> _writeImageBytes(Uint8List bytes, String base, String ext) async {
+    try {
+      final dirPath = await _resolveDir();
+      final dir = Directory(dirPath);
+      if (!dir.existsSync()) dir.createSync(recursive: true);
+      var file = File('$dirPath${Platform.pathSeparator}$base$ext');
+      var n = 2;
+      while (file.existsSync()) {
+        file = File('$dirPath${Platform.pathSeparator}$base ($n)$ext');
+        n++;
+      }
+      await file.writeAsBytes(bytes);
+      try {
+        await _folder.invokeMethod('scanMedia', {'path': file.path});
+      } catch (_) {}
+      return file.path;
+    } catch (_) {
+      if (Platform.isAndroid) {
+        try {
+          final saved = await _backup.invokeMethod<String>(
+            'saveToDownloads',
+            {'name': '$base$ext', 'bytes': bytes},
+          );
+          if (saved != null && saved.isNotEmpty) return saved;
+        } catch (_) {}
+      }
+      return null;
+    }
   }
 
   /// Strip characters Android's filesystem rejects, and cap the length (some
@@ -44,25 +91,10 @@ class ArtworkExportService {
   /// Saves a PNG made in the app (a share card) beside the covers, named
   /// [name]. Returns the saved path, or null with a reason the caller can show.
   static Future<({String? path, String? error})> savePng(Uint8List bytes, String name) async {
-    try {
-      final dirPath = await _resolveDir();
-      final dir = Directory(dirPath);
-      if (!dir.existsSync()) dir.createSync(recursive: true);
-      final base = _safeName(name);
-      var file = File('$dirPath/$base.png');
-      var n = 2;
-      while (file.existsSync()) {
-        file = File('$dirPath/$base ($n).png');
-        n++;
-      }
-      await file.writeAsBytes(bytes);
-      try {
-        await _folder.invokeMethod('scanMedia', {'path': file.path});
-      } catch (_) {}
-      return (path: file.path, error: null);
-    } catch (_) {
-      return (path: null, error: "Couldn't save the image");
-    }
+    final base = _safeName(name);
+    final saved = await _writeImageBytes(bytes, base, '.png');
+    if (saved == null) return (path: null, error: "Couldn't save the image");
+    return (path: saved, error: null);
   }
 
   /// Returns the saved path, or null with a reason the caller can show.
@@ -103,10 +135,6 @@ class ArtworkExportService {
         return (path: null, error: "Couldn't download the cover");
       }
 
-      final dirPath = await _resolveDir();
-      final dir = Directory(dirPath);
-      if (!dir.existsSync()) dir.createSync(recursive: true);
-
       // Pick the extension from the bytes, not the URL: these CDNs serve WebP from
       // paths ending in .jpg, and some galleries won't open a mislabelled file.
       final b = bytes;
@@ -122,24 +150,9 @@ class ArtworkExportService {
       final artist = song.artist.isNotEmpty ? song.artist : song.displayArtist;
       final base = _safeName(
           artist.isEmpty ? song.title : '${song.title} - $artist');
-      var file = File('$dirPath/$base$ext');
-      // Never overwrite: saving the same cover twice gives two files.
-      var n = 2;
-      while (file.existsSync()) {
-        file = File('$dirPath/$base ($n)$ext');
-        n++;
-      }
-      await file.writeAsBytes(b);
-
-      // Tell the media store about the file so the gallery shows it (see the
-      // scanMedia handler in MainActivity).
-      try {
-        await _folder.invokeMethod('scanMedia', {'path': file.path});
-      } catch (_) {
-        // The file is saved either way; it may just take longer to appear.
-      }
-
-      return (path: file.path, error: null);
+      final saved = await _writeImageBytes(b, base, ext);
+      if (saved == null) return (path: null, error: "Couldn't save the cover");
+      return (path: saved, error: null);
     } catch (_) {
       return (path: null, error: "Couldn't save the cover");
     }

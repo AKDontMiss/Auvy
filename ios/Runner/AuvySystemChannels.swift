@@ -414,8 +414,20 @@ final class AuvySystemChannels: NSObject {
                     return Self.downsampledWidgetArt(fromData: data, maxPixelSize: 300)
                 }
                 let localPath = image.replacingOccurrences(of: "file://", with: "")
-                let localURL = URL(fileURLWithPath: localPath)
-                if let size = (try? localURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
+                let localURL = URL(fileURLWithPath: localPath).resolvingSymlinksInPath().standardizedFileURL
+                let fm = FileManager.default
+                let allowedRoots: [String] = [
+                    fm.urls(for: .cachesDirectory, in: .userDomainMask).first,
+                    fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first,
+                    fm.urls(for: .documentDirectory, in: .userDomainMask).first,
+                ].compactMap { $0?.resolvingSymlinksInPath().standardizedFileURL.path }
+                let canon = localURL.path
+                let isAllowed = allowedRoots.contains { root in
+                    let prefix = root.hasSuffix("/") ? root : root + "/"
+                    return canon.hasPrefix(prefix)
+                }
+                if isAllowed,
+                   let size = (try? localURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize,
                    size > 0 && size <= 15 * 1024 * 1024,
                    let data = try? Data(contentsOf: localURL),
                    data.count <= 15 * 1024 * 1024 {
@@ -898,14 +910,28 @@ final class AuvySystemChannels: NSObject {
                     title: title, body: body, quiet: $0["quiet"] as? Bool ?? false)
             }
             // Kept as offsets before the expiry, so the notification button can
-            // reschedule after a refresh with Auvy closed.
+            // reschedule after a refresh with Auvy closed. Use the full template
+            // (`plan`) when provided so scheduling with <24h left never truncates
+            // future cycles' 1-day or 3-hour reminders.
             if let expiresMs = (args["expiresMs"] as? NSNumber)?.doubleValue,
                let lengthMs = (args["lengthMs"] as? NSNumber)?.doubleValue {
-                let plan: [[String: Any]] = items.map {
+                let rawPlan = (args["plan"] as? [[String: Any]]) ?? raw
+                let planItems: [SigningReminderItem] = rawPlan.compactMap {
+                    guard let id = $0["id"] as? String,
+                          let atMs = ($0["atMs"] as? NSNumber)?.doubleValue,
+                          let title = $0["title"] as? String,
+                          let body = $0["body"] as? String else { return nil }
+                    return SigningReminderItem(
+                        id: id, at: Date(timeIntervalSince1970: atMs / 1000),
+                        title: title, body: body, quiet: $0["quiet"] as? Bool ?? false)
+                }
+                let plan: [[String: Any]] = planItems.map {
                     ["id": $0.id, "offsetMs": expiresMs - $0.at.timeIntervalSince1970 * 1000,
                      "title": $0.title, "body": $0.body, "quiet": $0.quiet]
                 }
-                UserDefaults.standard.set(plan, forKey: AuvySystemChannels.planKey)
+                if !plan.isEmpty {
+                    UserDefaults.standard.set(plan, forKey: AuvySystemChannels.planKey)
+                }
                 UserDefaults.standard.set(lengthMs, forKey: AuvySystemChannels.lengthKey)
             }
             AuvySystemChannels.replaceSigningReminders(items) { added in
@@ -945,7 +971,8 @@ final class AuvySystemChannels: NSObject {
             // session and nudged its tempo continuously trying to close it.
             result(AuvySystemChannels.routeKind(session.currentRoute.outputs.first?.portType))
         case "watchOutputs":
-            let on = (call.arguments as? [String: Any])?["enabled"] as? Bool ?? false
+            let args = call.arguments as? [String: Any]
+            let on = (args?["enable"] as? Bool) ?? (args?["enabled"] as? Bool) ?? false
             setWatchingOutputs(on)
             result(nil)
         case "open":
@@ -1120,7 +1147,12 @@ final class AuvyNotificationDelegate: NSObject, UNUserNotificationCenterDelegate
                                 willPresent notification: UNNotification,
                                 withCompletionHandler completionHandler:
                                     @escaping (UNNotificationPresentationOptions) -> Void) {
-        if notification.request.identifier.hasPrefix("auvy.") {
+        // Keep SideStore signing reminders visible while Auvy is open, but
+        // don't interrupt active listening with foreground What's New banners
+        // (the in-app bell badge handles them while foregrounded).
+        if notification.request.identifier.hasPrefix(AuvyWhatsNew.notePrefix) {
+            completionHandler([])
+        } else if notification.request.identifier.hasPrefix("auvy.") {
             completionHandler([.banner, .list, .sound])
         } else if let previous = previous,
                   previous.responds(to: #selector(UNUserNotificationCenterDelegate
@@ -1334,7 +1366,16 @@ enum AuvyWhatsNewBackground {
         let saver = watch["dataSaver"] as? Bool == true
         config.allowsExpensiveNetworkAccess = !saver
         config.allowsConstrainedNetworkAccess = !saver
-        let session = URLSession(configuration: config)
+        final class NoRedirectDelegate: NSObject, URLSessionTaskDelegate {
+            func urlSession(_ session: URLSession, task: URLSessionTask,
+                            willPerformHTTPRedirection response: HTTPURLResponse,
+                            newRequest request: URLRequest,
+                            completionHandler: @escaping (URLRequest?) -> Void) {
+                completionHandler(nil)
+            }
+        }
+        let noRedirect = NoRedirectDelegate()
+        let session = URLSession(configuration: config, delegate: noRedirect, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
 
         var notified = Set((watch["notified"] as? [String]) ?? [])
@@ -1345,10 +1386,21 @@ enum AuvyWhatsNewBackground {
 
         func get(_ path: String) async -> [[String: Any]] {
             guard let url = URL(string: "https://itunes.apple.com/" + path),
-                  let (data, response) = try? await session.data(from: url),
-                  (response as? HTTPURLResponse)?.statusCode == 200,
-                  data.count <= 2 * 1024 * 1024,
-                  let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                  let (bytes, response) = try? await session.bytes(from: url),
+                  let http = response as? HTTPURLResponse,
+                  http.statusCode == 200 else { return [] }
+            let maxBytes = 2 * 1024 * 1024
+            if http.expectedContentLength > Int64(maxBytes) { return [] }
+            var data = Data()
+            do {
+                for try await b in bytes {
+                    data.append(b)
+                    if data.count > maxBytes { return [] }
+                }
+            } catch {
+                return []
+            }
+            guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
             else { return [] }
             return json["results"] as? [[String: Any]] ?? []
         }
@@ -1369,6 +1421,7 @@ enum AuvyWhatsNewBackground {
             }
         }
         let ids = Array(byId.keys)
+        var seenReleaseKeys = Set<String>()
         for start in stride(from: 0, to: ids.count, by: 15) {
             if Task.isCancelled { return false }
             let chunk = ids[start..<min(start + 15, ids.count)].map(String.init).joined(separator: ",")
@@ -1395,7 +1448,9 @@ enum AuvyWhatsNewBackground {
                     title = String(title.dropLast(suffix.count)).trimmingCharacters(in: .whitespaces)
                     label = l
                 }
+                let dupe = "\(normalize(artist.name))|\(normalize(title))|\(label)"
                 notified.insert("rel:\(cid)")
+                if !seenReleaseKeys.insert(dupe).inserted { continue }
                 due.append(Found(key: "rel:\(cid)", kind: "release", title: title,
                                  source: artist.name, label: label,
                                  image: large(r["artworkUrl100"] as? String ?? ""), dateMs: date,

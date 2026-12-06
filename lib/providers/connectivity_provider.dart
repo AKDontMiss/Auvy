@@ -239,11 +239,13 @@ class ConnectivityNotifier extends StateNotifier<ConnectivityState> {
   static bool anyConnected(List<ConnectivityResult> results) =>
       results.any((r) => r != ConnectivityResult.none);
 
-  /// Wi-Fi if Wi-Fi is among them — it need not be the first entry. A VPN on
-  /// top of Wi-Fi is the ordinary case this gets wrong when it reads only one.
+  /// Unmetered (Wi-Fi or wired Ethernet) if either is among the active
+  /// interfaces — it need not be the first entry (e.g. a VPN on top of Wi-Fi
+  /// or a desktop PC/Mac on Ethernet).
   @visibleForTesting
   static bool anyWifi(List<ConnectivityResult> results) =>
-      results.contains(ConnectivityResult.wifi);
+      results.contains(ConnectivityResult.wifi) ||
+      results.contains(ConnectivityResult.ethernet);
 
   Future<void> setDataSaverMode(DataSaverMode mode) async {
     state = state.copyWith(dataSaverMode: mode);

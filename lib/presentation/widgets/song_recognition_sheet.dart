@@ -4,6 +4,7 @@
 // through the mic, fingerprints the audio and either shows the matched track
 // (with a one-tap "Play on Auvy") or a friendly no-match/error state with retry.
 
+import 'dart:io' show Platform;
 import 'dart:typed_data';
 
 import 'package:cached_network_image/cached_network_image.dart';
@@ -134,7 +135,7 @@ class _SongRecognitionSheetState extends ConsumerState<_SongRecognitionSheet>
       // A tile capture is already in hand — identify it straight away. Nothing to
       // prime, consent for, or listen to.
       _start();
-    } else if (widget.source == ListenSource.device) {
+    } else if (Platform.isAndroid && widget.source == ListenSource.device) {
       _awaitingCaptureStart = true;
     } else {
       _start();
@@ -174,6 +175,7 @@ class _SongRecognitionSheetState extends ConsumerState<_SongRecognitionSheet>
               (outcome.isError
                   ? 'Something went wrong listening.'
                   : 'Nothing recognisable in that audio.'),
+          found: false,
         );
       }
     }

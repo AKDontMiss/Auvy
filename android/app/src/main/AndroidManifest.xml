@@ -189,7 +189,7 @@
         <service
             android:name=".RecognizeTileService"
             android:label="Identify song"
-            android:icon="@android:drawable/ic_btn_speak_now"
+            android:icon="@drawable/ic_notification"
             android:permission="android.permission.BIND_QUICK_SETTINGS_TILE"
             android:exported="true">
             <intent-filter>

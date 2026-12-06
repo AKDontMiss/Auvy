@@ -90,10 +90,11 @@ class AudioCaptureService {
   ///
   /// Fire-and-forget: a failed receipt must never surface as a failed
   /// identification.
-  static Future<void> notifyFound(String title, String artist) async {
+  static Future<void> notifyFound(String title, String artist,
+      {bool found = true}) async {
     try {
-      await _channel
-          .invokeMethod('notifyFound', {'title': title, 'artist': artist});
+      await _channel.invokeMethod(
+          'notifyFound', {'title': title, 'artist': artist, 'found': found});
     } catch (_) {}
   }
 

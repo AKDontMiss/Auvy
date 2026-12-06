@@ -1,3 +1,5 @@
+import 'dart:io' show Platform;
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -56,7 +58,9 @@ class AudioOutput {
       case 'other':
         return 'Connected device';
       default:
-        return 'Phone speaker';
+        return (Platform.isMacOS || Platform.isWindows)
+            ? 'Computer speaker'
+            : 'Phone speaker';
     }
   }
 

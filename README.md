@@ -6,10 +6,10 @@
 
 ### Music, podcasts, radio and audiobooks for Android, iPhone, Windows and Mac
 
-**~137k lines of Dart** across 267 files &middot; **28 Kotlin** files on media3/ExoPlayer
-&middot; **14 Swift** files on AVFoundation, **7** more for the Mac &middot; **19 C++** files in the Windows runner
-&middot; a **4.4k-line Cloudflare Worker** in front of the third-party APIs
-&middot; **1,770 tests** in 185 files
+**~143k lines of Dart** across 270 files &middot; **26 Kotlin** files on media3/ExoPlayer
+&middot; **13 Swift** files on AVFoundation, **5** more for the Mac &middot; **19 C++** files in the Windows runner
+&middot; a **4.8k-line Cloudflare Worker** in front of the third-party APIs
+&middot; **1,814 tests** in 188 files
 
 <br/>
 
@@ -286,7 +286,7 @@ setting that had silently stopped syncing for weeks, a stream format refused
 because two code paths asked for it differently. None of them produced a crash
 or anything a user could have described.
 
-**Testing what a type cannot express.** There are about 1,770 tests. Some assert on the
+**Testing what a type cannot express.** There are over 1,800 tests. Some assert on the
 source text itself, because several rules here are conventions the compiler
 cannot check. A preference filed under the wrong type is silently skipped at
 backup time, so a test derives the correct grouping instead of trusting me to
@@ -345,7 +345,7 @@ instruction was wrong.
 | Keep fresh | A playlist that swaps in new suggested songs weekly or daily; yours never leave |
 | Downloads | Offline, in a folder your file manager can see |
 | Cache | Fills as you play, so replays cost no data |
-| Import | CSV, JSON, or a backup from another player |
+| Import | CSV, TSV, M3U/M3U8, JSON, or a backup from another player |
 | Cloud backup | Encrypted on the phone, opt-in. Two phones on one account stay in step |
 
 ### Discover
@@ -442,7 +442,7 @@ Step-by-step instructions, including the one-time SideStore setup, are in
 
 ### Windows
 
-Download `Auvy-Setup-<version>.exe` from [Releases](../../releases) and run it.
+Download `app-release.exe` from [Releases](../../releases) and run it.
 It installs for your user account only, with no administrator prompt.
 
 - Needs 64-bit Windows 10 or 11.
@@ -451,21 +451,24 @@ It installs for your user account only, with no administrator prompt.
   Protect's prompt, that is about novelty, not a detection.
 - Signing in uses Microsoft Edge WebView2, which Windows 11 includes. On a
   Windows 10 PC without it, the installer offers Microsoft's download page.
-- To update, run the newer setup over the installed copy; your library stays.
-  Details, and where Auvy keeps its data, are in
+- **Updates are automatic:** Auvy checks on launch, verifies the new installer,
+  updates silently in place, and restarts with an "Auvy updated" banner. Your
+  library stays. Details, and where Auvy keeps its data, are in
   [INSTALL.md](docs/INSTALL.md#windows).
 
 ### Mac
 
-Download `Auvy-<version>-mac.dmg` from [Releases](../../releases), open it and
+Download `app-release.dmg` from [Releases](../../releases), open it and
 drag Auvy into Applications.
 
 - Needs macOS 12 or newer, on Apple silicon or Intel.
 - Auvy isn't notarized by Apple (that takes a paid developer account), so the
   first time macOS says it can't check it. Go to **System Settings → Privacy &
-  Security** and click **Open Anyway**. You do this once per version.
-- Auvy tells you when there's a new version and opens the download; drag the
-  new one over the old. Your library and sign-in stay. Details are in
+  Security** and click **Open Anyway**.
+- **Updates are automatic:** Auvy checks on launch, verifies the bundle ID,
+  version, signature, and certificate against the running app, replaces
+  `/Applications/Auvy.app` in place with no duplicates, and restarts with an
+  "Auvy updated" banner. Your library and sign-in stay. Details are in
   [INSTALL.md](docs/INSTALL.md#mac).
 
 ---
@@ -477,12 +480,9 @@ drag Auvy into Applications.
   recognising another app's audio), and the wake-up alarm needs iOS 26. Siri,
   Shortcuts and the widgets need iOS 17 (the SideStore refresh action, iOS 16).
   See [ios/README.md](ios/README.md).
-- On a computer, song recognition, the wake-up alarm, widgets and skip silence
-  aren't available, and the Mac has no key shift (pitch). The equaliser works
-  on both.
-- Windows doesn't check for updates yet: install the newer setup from Releases.
-  The Mac tells you about a new version and opens its download, but you drag it
-  into Applications yourself.
+- On a computer, the wake-up alarm, widgets, system-audio recognition, and skip
+  silence aren't available (mic song recognition works), and the Mac has no key
+  shift (pitch) or audio-reactive cover glow. The equaliser works on both.
 - You need a signed-in Google account for the catalogue to work properly.
 - Two phones on one account share their library, history and settings through
   the encrypted backup, so changes reach the other phone when it next syncs
@@ -499,11 +499,12 @@ it's encrypted on the device before upload, so the store holds only ciphertext.
 It isn't end-to-end: Auvy's own service issues the key. Listen Together shares
 your name and what's playing with the people in the session while it lasts.
 Everything that leaves the phone, and how to have your data erased, is listed in
-the app under Settings → Privacy → Terms & data.
+the app under **Settings → Info → Privacy → Terms & data**.
 
-No analytics. No tracking. No ads. Session cookies are encrypted on disk and only
-ever go to the service they belong to. Diagnostic logging is off by default,
-strips anything token-shaped, and never leaves the device unless you export it.
+No analytics. No tracking. No ads. Session cookies are encrypted on disk
+(AES-256-GCM) and only ever go to the service they belong to. Diagnostic logging
+is off by default, strips anything token-shaped, and never leaves the device
+unless you export it.
 
 ---
 
@@ -570,7 +571,7 @@ nothing. What you do with it is on you.
 ## Licence
 
 GPL-3.0. Full text in [LICENSE](LICENSE), and it ships inside the app too
-(Settings, About, Open-source licences) so a copy travels with every build.
+(**Settings → Info → About → Open-source licences**) so a copy travels with every build.
 
 It has to be GPL-3.0: `lib/logic/recognition/audio_fingerprint.dart` derives from
 SongRec via Metrolist, both GPL-3.0, and that covers the whole work.

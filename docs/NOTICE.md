@@ -146,10 +146,10 @@ shares them.
 
 ## Bundled third-party libraries
 
-Auvy's 44 third-party direct dependencies are open-source packages under MIT, BSD and
+Auvy's third-party direct dependencies are open-source packages under MIT, BSD and
 Apache-2.0 licences (all permissive, none copyleft). Their notices, and those of
-the packages they depend on, are shown in the app under **About → Open-source
-licences**, generated from package metadata so the list can't go stale. The
+the packages they depend on, are shown in the app under **Settings → Info →
+About → Open-source licences**, generated from package metadata so the list can't go stale. The
 same page carries the native SDKs each platform links, which package metadata
 doesn't cover: Firebase everywhere; AndroidX, Media3 (ExoPlayer), Material
 Components, Guava and Kotlin on Android; gRPC, Abseil, BoringSSL, LevelDB,

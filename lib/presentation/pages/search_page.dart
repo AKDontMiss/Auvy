@@ -1,3 +1,4 @@
+import 'dart:io' show Platform;
 import 'package:auvy/logic/music_link.dart';
 import 'package:auvy/presentation/desktop/desktop_wide.dart';
 import 'package:auvy/presentation/widgets/open_link_sheet.dart';
@@ -925,12 +926,16 @@ return TweenAnimationBuilder<double>(
                 // long-press to the button's own tap recognizer.
                 : Semantics(
                     button: true,
-                    label: 'Identify song. Hold to capture this device\'s audio.',
+                    label: Platform.isAndroid
+                        ? "Identify song. Hold to capture this device's audio."
+                        : 'Identify song.',
                     child: InkWell(
                       customBorder: const CircleBorder(),
                       onTap: () => showSongRecognitionSheet(context),
-                      onLongPress: () => showSongRecognitionSheet(context,
-                          source: ListenSource.device),
+                      onLongPress: Platform.isAndroid
+                          ? () => showSongRecognitionSheet(context,
+                              source: ListenSource.device)
+                          : null,
                       child: Padding(
                         // Keeps the 48dp minimum touch target the IconButton gave
                         // for free.

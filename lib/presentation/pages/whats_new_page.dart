@@ -57,9 +57,13 @@ class _WhatsNewPageState extends ConsumerState<WhatsNewPage> {
     _notifier = ref.read(whatsNewProvider.notifier);
     _seenAtOpen = {...ref.read(whatsNewProvider).seen};
     // Opening the page looks again unless it just did, and so does staying on it.
-    _notifier.maybeCheck(minGap: const Duration(minutes: 15), force: true);
-    _autoRefresh = Timer.periodic(const Duration(minutes: 15),
-        (_) => _notifier.maybeCheck(minGap: const Duration(minutes: 15), force: true));
+    // Never fire OS push alerts while the user is actively viewing What's New.
+    _notifier.maybeCheck(
+        minGap: const Duration(minutes: 15), force: true, allowNotify: false);
+    _autoRefresh = Timer.periodic(
+        const Duration(minutes: 15),
+        (_) => _notifier.maybeCheck(
+            minGap: const Duration(minutes: 15), force: true, allowNotify: false));
     _notifier.refreshPermission();
   }
 
@@ -75,8 +79,8 @@ class _WhatsNewPageState extends ConsumerState<WhatsNewPage> {
     HapticService.selection();
     // Not more often than every 30 seconds: Apple's catalogue allows about 20
     // requests a minute, and a check is several.
-    final added =
-        await _notifier.maybeCheck(minGap: const Duration(seconds: 30), manual: true);
+    final added = await _notifier.maybeCheck(
+        minGap: const Duration(seconds: 30), manual: true, allowNotify: false);
     if (!mounted) return;
     final s = ref.read(whatsNewProvider);
     final recent = DateTime.now().millisecondsSinceEpoch - s.lastCheckMs < 30000;

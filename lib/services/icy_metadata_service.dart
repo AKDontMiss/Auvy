@@ -180,12 +180,25 @@ class IcyMetadataService {
 
     try {
       client = HttpClient()..connectionTimeout = const Duration(seconds: 3);
-      final uri = Uri.parse(cleanUrl);
-      final req = await client.getUrl(uri).timeout(const Duration(seconds: 3));
-      req.headers.set('Icy-MetaData', '1');
-      req.headers.set('User-Agent', 'Auvy/1.0');
-
-      final res = await req.close().timeout(const Duration(seconds: 4));
+      var currentUri = Uri.parse(cleanUrl);
+      late HttpClientResponse res;
+      for (var hop = 0; hop <= 5; hop++) {
+        if (!isPublicHttpUrl(currentUri.toString())) return null;
+        final req =
+            await client.getUrl(currentUri).timeout(const Duration(seconds: 3));
+        req.followRedirects = false;
+        req.headers.set('Icy-MetaData', '1');
+        req.headers.set('User-Agent', 'Auvy/1.0');
+        res = await req.close().timeout(const Duration(seconds: 4));
+        if (res.statusCode >= 300 && res.statusCode < 400) {
+          await res.drain<void>().catchError((_) {});
+          final loc = res.headers.value(HttpHeaders.locationHeader);
+          if (loc == null || loc.isEmpty || hop == 5) return null;
+          currentUri = currentUri.resolve(loc);
+          continue;
+        }
+        break;
+      }
 
       final stationName = res.headers.value('icy-name');
       final genre = res.headers.value('icy-genre');

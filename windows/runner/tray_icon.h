@@ -54,6 +54,7 @@ class TrayIcon {
   HWND window_;
   Actions actions_;
   HICON icon_ = nullptr;
+  HICON balloon_icon_ = nullptr;
   UINT taskbar_created_ = 0;
   NowPlaying now_;
   // The notification showing is an alert (Notify), not the first-hide hint,

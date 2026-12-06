@@ -20,6 +20,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart' show AppLifecycleState, WidgetsBinding;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path_provider/path_provider.dart';
@@ -231,14 +232,14 @@ class WhatsNewNotifier extends StateNotifier<WhatsNewState> {
     } catch (e) {
       print('WARN: whats new: stored state unreadable ($e)');
     }
-    // Release alerts are always on (there is no switch). A phone that has
-    // never had them on asks for the notification permission once, a moment
-    // after launch; refused, they wait for the permission in the OS settings.
-    // A computer asks nothing: its alerts come from the tray icon (Windows) or
-    // the Notification Centre (the Mac).
-    if (mounted && !_signedOut && state.notify != true) {
+    // Only request notification permission automatically once on first setup
+    // (when notify is still undecided/null), never overriding an explicit
+    // opt-out and never hijacking the user into OS Settings at launch.
+    if (mounted && !_signedOut && state.notify == null) {
       unawaited(Future<void>.delayed(const Duration(seconds: 4), () async {
-        if (mounted && !_signedOut && state.notify != true) await enableNotifications();
+        if (mounted && !_signedOut && state.notify == null) {
+          await enableNotifications(openSettingsIfDenied: false);
+        }
       }));
     }
   }
@@ -328,13 +329,14 @@ class WhatsNewNotifier extends StateNotifier<WhatsNewState> {
   /// asking (pull to refresh, the button), which also looks at the YouTube
   /// Music pages and suggestions sooner than their own schedule. Returns how
   /// many items it added, or -1 when it didn't run (too soon, offline).
-  Future<int> maybeCheck({Duration? minGap, bool force = false, bool manual = false}) {
+  Future<int> maybeCheck(
+      {Duration? minGap, bool force = false, bool manual = false, bool allowNotify = true}) {
     if (!NativeAudioEngine.platformAvailable || _signedOut) return Future.value(-1);
-    return _running ??= _check(minGap ?? _minGap, force || manual, manual)
+    return _running ??= _check(minGap ?? _minGap, force || manual, manual, allowNotify)
         .whenComplete(() => _running = null);
   }
 
-  Future<int> _check(Duration minGap, bool force, bool manual) async {
+  Future<int> _check(Duration minGap, bool force, bool manual, bool allowNotify) async {
     await _ready;
     if (!mounted || _signedOut) return -1;
     final now = DateTime.now();
@@ -427,7 +429,7 @@ class WhatsNewNotifier extends StateNotifier<WhatsNewState> {
           lastCheckMs: now.millisecondsSinceEpoch,
           artists: artists.length,
           podcasts: podcasts.length);
-      final posted = await _notifyDue(now);
+      final posted = allowNotify ? await _notifyDue(now) : 0;
       await _save();
       await _writeWatch();
       final added = items.where((i) => !before.contains(i.key)).length;
@@ -607,7 +609,10 @@ class WhatsNewNotifier extends StateNotifier<WhatsNewState> {
     ];
     if (exact.length <= 1) return exact.firstOrNull ?? 0;
     final known = _knownTitles(norm);
-    if (known.isEmpty) return exact.first;
+    // Multiple artists share this exact name: do not guess randomly when we
+    // have no songs by them to disambiguate, or we would lock in a stranger
+    // and push irrelevant release alerts.
+    if (known.isEmpty) return 0;
     final songs = await _get('lookup?id=${exact.take(5).join(',')}&entity=song&limit=25');
     await Future.delayed(const Duration(milliseconds: 600));
     final score = <int, int>{};
@@ -620,6 +625,7 @@ class WhatsNewNotifier extends StateNotifier<WhatsNewState> {
       }
     }
     final best = exact.reduce((a, b) => (score[b] ?? 0) > (score[a] ?? 0) ? b : a);
+    if ((score[best] ?? 0) == 0) return 0;
     print('whats new: "$name" is ${exact.length} artists in the catalogue; '
         'chose the one with ${score[best] ?? 0} of the songs you know');
     return best;
@@ -674,9 +680,13 @@ class WhatsNewNotifier extends StateNotifier<WhatsNewState> {
       final info = await PackageInfo.fromPlatform();
       final installed = info.version;
       final latest = await UpdateState.lastSeenTag();
-      if (latest.isNotEmpty && UpdaterService.isNewerThan(installed, latest)) {
+      // Only Android relies on manual APK installs; iOS updates via SideStore
+      // and macOS/Windows auto-update silently in the background.
+      if (Platform.isAndroid &&
+          latest.isNotEmpty &&
+          UpdaterService.isNewerThan(installed, latest)) {
         out.add(WhatsNewItem(
-            key: 'app:$latest', kind: WhatsNewKind.app, title: 'Auvy $latest is available',
+            key: 'app:$latest', kind: WhatsNewKind.app, title: 'Auvy ${UpdaterService.displayVersion(latest)} is available',
             source: 'Auvy', label: 'Update', image: '', dateMs: ms, foundMs: ms));
       }
       if (_appVersion.isNotEmpty && _appVersion != installed) {
@@ -724,15 +734,24 @@ class WhatsNewNotifier extends StateNotifier<WhatsNewState> {
 
   Future<int> _notifyDue(DateTime now) async {
     if (state.notify != true || state.permission != 'granted') return 0;
+    // On phones, never fire noisy OS push banners while the user is actively
+    // looking at Auvy — the bell badge dot shows unseen items in-app, and the
+    // background jobs (WhatsNewJobService / AuvyWhatsNewBackground) deliver OS
+    // notifications while Auvy is closed or backgrounded.
+    if (Platform.isAndroid || Platform.isIOS) {
+      final life = WidgetsBinding.instance.lifecycleState;
+      if (life == null || life == AppLifecycleState.resumed) return 0;
+    }
     final due = dueForNotification(state.items, {..._notified, ...state.seen}, now);
     if (due.isEmpty) return 0;
     final notes = notificationsFor(due);
     try {
-      await _channel.invokeMethod('notify', {
+      final res = await _channel.invokeMethod<Object?>('notify', {
         'items': [
           for (final n in notes) {'id': n.id, 'title': n.title, 'body': n.body}
         ]
       });
+      if (res == false) return 0;
       _notified.addAll(due.map((i) => i.key));
       return due.length;
     } catch (e) {
@@ -765,16 +784,16 @@ class WhatsNewNotifier extends StateNotifier<WhatsNewState> {
 
   /// Turns notifications on, asking the OS the first time. Returns false when
   /// the OS refuses (then the switch is in the OS settings).
-  Future<bool> enableNotifications() async {
+  Future<bool> enableNotifications({bool openSettingsIfDenied = true}) async {
     await _ready;
     var permission = state.permission;
     try {
       if (Platform.isAndroid) {
         final s = await Permission.notification.request();
         permission = s.isGranted ? 'granted' : 'denied';
-        if (s.isPermanentlyDenied) await openAppSettings();
+        if (s.isPermanentlyDenied && openSettingsIfDenied) await openAppSettings();
       } else if (permission == 'denied') {
-        await _channel.invokeMethod('openSettings');
+        if (openSettingsIfDenied) await _channel.invokeMethod('openSettings');
       } else if (permission != 'granted') {
         final ok = await _channel.invokeMethod<bool>('requestPermission') ?? false;
         permission = ok ? 'granted' : 'denied';

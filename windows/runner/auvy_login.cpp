@@ -284,6 +284,8 @@ void AuvyLogin::OpenLogin(Result result) {
   }
   const BOOL dark = TRUE;
   ::DwmSetWindowAttribute(window_, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof(dark));
+  // Protect Google password/2FA screens from screen capture, matching Android's FLAG_SECURE.
+  ::SetWindowDisplayAffinity(window_, 0x11 /* WDA_EXCLUDEFROMCAPTURE */);
   CreateWebView();
 }
 

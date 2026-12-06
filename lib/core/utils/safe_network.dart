@@ -24,10 +24,11 @@ bool isPublicHttpUrl(String raw, {bool httpsOnly = false}) {
 }
 
 bool _isPrivateOrLocalHost(String host) {
-  // Strip IPv6 brackets if present.
-  final clean = (host.startsWith('[') && host.endsWith(']'))
+  // Strip IPv6 brackets and trailing DNS root dots (e.g. `localhost.`, `foo.local.`).
+  var clean = (host.startsWith('[') && host.endsWith(']'))
       ? host.substring(1, host.length - 1)
       : host;
+  clean = clean.replaceAll(RegExp(r'\.+$'), '');
   if (clean.isEmpty) return true;
   if (clean == 'localhost' ||
       clean.endsWith('.localhost') ||
@@ -38,12 +39,20 @@ bool _isPrivateOrLocalHost(String host) {
     return true;
   }
 
-  final ip = InternetAddress.tryParse(clean);
-  if (ip == null) {
-    // Reject non-standard integer / octal IPv4 literals (e.g. 2130706433, 0x7f000001).
-    if (RegExp(r'^(0x[0-9a-f]+|\d+)$').hasMatch(clean)) return true;
-    return false;
+  // Reject non-standard integer, hex, octal (leading zero like `0177.0.0.1`),
+  // or shorthand dotted IPv4 literals (`127.1`) BEFORE InternetAddress.tryParse,
+  // because Dart's parser accepts leading zeros as decimal while OS resolvers
+  // treat them as octal.
+  final labels = clean.split('.');
+  if (labels.every((part) => RegExp(r'^(0x[0-9a-f]+|\d+)$').hasMatch(part))) {
+    final isStrictFourDecimal = labels.length == 4 &&
+        labels.every((part) =>
+            RegExp(r'^(0|[1-9]\d{0,2})$').hasMatch(part));
+    if (!isStrictFourDecimal) return true;
   }
+
+  final ip = InternetAddress.tryParse(clean);
+  if (ip == null) return false;
   return _isPrivateIp(ip);
 }
 
@@ -79,6 +88,8 @@ bool _isPrivateIp(InternetAddress ip) {
     if ((raw[0] & 0xfe) == 0xfc) return true;
     // Link-local fe80::/10
     if (raw[0] == 0xfe && (raw[1] & 0xc0) == 0x80) return true;
+    // Deprecated site-local fec0::/10
+    if (raw[0] == 0xfe && (raw[1] & 0xc0) == 0xc0) return true;
     // Multicast ff00::/8
     if (raw[0] == 0xff) return true;
   }
@@ -93,29 +104,45 @@ bool _isPrivateIpv4Bytes(int a, int b, int c, int d) {
   if (a == 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC 1918)
   if (a == 192 && b == 168) return true; // 192.168.0.0/16 (RFC 1918)
   if (a == 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT)
+  if (a == 198 && (b == 18 || b == 19)) return true; // 198.18.0.0/15 (benchmark)
   if (a >= 224) return true; // Multicast & reserved
   return false;
 }
 
 /// Fetches [uri] with [client] and reads up to [maxBytes] of response body.
-/// Returns `null` if status != 200 or the body exceeds [maxBytes] (aborting
-/// mid-stream without buffering the whole response).
+/// Validates the initial URL and every redirect hop with [isPublicHttpUrl] so
+/// a 3xx `Location` cannot pivot to loopback, RFC1918, or cloud metadata IPs.
+/// Returns `null` if status != 200 or the body exceeds [maxBytes].
 Future<Uint8List?> readHttpBytesBounded(
   http.Client client,
   Uri uri, {
   required int maxBytes,
   Map<String, String>? headers,
   Duration timeout = const Duration(seconds: 15),
+  int maxRedirects = 5,
 }) async {
-  final req = http.Request('GET', uri);
-  if (headers != null) req.headers.addAll(headers);
-  final streamed = await client.send(req).timeout(timeout);
-  if (streamed.statusCode != 200) {
-    // Drain/cancel quietly so the socket can be reused or closed cleanly.
-    await streamed.stream.drain<void>().catchError((_) {});
-    return null;
+  var current = uri;
+  for (var hop = 0; hop <= maxRedirects; hop++) {
+    if (!isPublicHttpUrl(current.toString())) return null;
+    final req = http.Request('GET', current)..followRedirects = false;
+    if (headers != null) req.headers.addAll(headers);
+    final streamed = await client.send(req).timeout(timeout);
+    if (streamed.statusCode >= 300 && streamed.statusCode < 400) {
+      await streamed.stream.drain<void>().catchError((_) {});
+      final location = streamed.headers['location'];
+      if (location == null || location.isEmpty || hop == maxRedirects) {
+        return null;
+      }
+      current = current.resolve(location);
+      continue;
+    }
+    if (streamed.statusCode != 200) {
+      await streamed.stream.drain<void>().catchError((_) {});
+      return null;
+    }
+    return readStreamedBytesBounded(streamed, maxBytes: maxBytes, timeout: timeout);
   }
-  return readStreamedBytesBounded(streamed, maxBytes: maxBytes, timeout: timeout);
+  return null;
 }
 
 /// Reads up to [maxBytes] from an already-opened [http.StreamedResponse],

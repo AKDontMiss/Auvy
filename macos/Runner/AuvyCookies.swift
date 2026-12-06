@@ -158,6 +158,9 @@ final class AuvyLoginWindow: NSWindowController, WKNavigationDelegate {
             styleMask: [.titled, .closable, .resizable],
             backing: .buffered, defer: false)
         window.title = "Sign in"
+        // Protect Google password/2FA screens from screen capture, matching
+        // Android's LoginActivity FLAG_SECURE.
+        window.sharingType = .none
         super.init(window: window)
 
         let content = NSView()

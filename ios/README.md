@@ -44,8 +44,9 @@ or reduced on iPhone:
   audio tap, AuvyAudioTap.swift).
 - **Choosing the audio output** goes through the system AirPlay / Bluetooth
   picker.
-- **Updates** can't be installed by the app itself; it opens SideStore instead
-  (see docs/INSTALL.md).
+- **Updates** are managed by SideStore directly through `source.json` alongside
+  7-day refreshes, so Auvy omits in-app update prompts on iPhone (see
+  `docs/INSTALL.md`).
 
 **What's New notifications** with Auvy closed use a background app refresh
 task (`com.auvy.app.whatsnew`, read back from Info.plist at run time because
@@ -95,8 +96,8 @@ free Apple ID, and Auvy stops opening if a renewal is missed. Auvy reads the
 expiry from its own provisioning profile and, once allowed, schedules two
 local notifications, a quiet one a day before it and a normal one 3 hours
 before; iOS delivers them whether Auvy is open, in the background or closed. A
-card on Home says the same once two days remain. Settings → Updates →
-SideStore refresh shows the date and how it was last refreshed, and holds the
+card on Home says the same once two days remain. **Settings → Info →
+SideStore refresh** shows the date and how it was last refreshed, and holds the
 reminders switch, "I refreshed by hand" and an in-app walk-through for the
 automation (the shortcut's actions by name, buttons into Shortcuts, and a
 check that the first run reached Auvy).
@@ -144,7 +145,7 @@ its backend.
 ## Packaging for SideStore
 
 ```sh
-./tool/release_ios.sh 1.4.2    # -> build/sideload/app-release.ipa + source.json
+./tool/release_ios.sh 1.5.2    # -> build/sideload/app-release.ipa + source.json
 ```
 
 It builds the committed code (commit first) in a neutral folder, because

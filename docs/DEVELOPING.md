@@ -21,7 +21,7 @@ part of it.
 | iOS widgets | Swift (WidgetKit) | `ios/AuvyWidget/`, `ios/Shared/` | Home-screen, lock-screen and Control Center widgets; the data they share with the app |
 | Computer platform layer | Dart (media_kit/libmpv, FFI) | `lib/core/desktop/` | Answers the phones' platform channels on Windows and the Mac, with the same methods: the player, the range fetcher, storage, window and system calls |
 | Windows runner | C++ (Win32, WebView2, C++/WinRT) | `windows/runner/` | The window, the sign-in window, Windows' media panel and media keys, crash reports |
-| Mac runner | Swift (AppKit, WKWebView) | `macos/Runner/` | The window, the sign-in sheet, keep-awake, notifications. Now Playing and media keys come from audio_service's own Mac support |
+| Mac runner | Swift (AppKit, WKWebView) | `macos/Runner/` | The window, the sign-in sheet, keep-awake, notifications, secure-file writes, and the in-place DMG updater (`AuvyMacUpdater`). Now Playing and media keys come from audio_service's own Mac support |
 | Computer layout | Dart (Flutter) | `lib/presentation/desktop/` | The shell used on a wide computer window, in Flow's wide layout: sidebar, now-playing bar, the Up next pane, track tables, menus. Pages marked `DesktopWidePage` take the window and lay their rows out in columns (`DesktopShell.rows`) |
 | Worker | JavaScript (Cloudflare Workers) | not in this repository | Verifies sign-ins, gates access, holds the API keys, proxies metadata |
 | Backup store | Firestore | your Firebase project | Encrypted, chunked library backups and Listen Together rooms |
@@ -167,12 +167,12 @@ Notes:
 - Tag GitHub releases with the version, e.g. `v1.4.0`, and raise the version
   for every release: the in-app updater compares versions, and a tag without a
   build reads as build 0, so a rebuild under the same version is not offered.
-- A release carries the Android `.apk`, for iPhone an `.ipa` signed only ad hoc
-  (no certificate, no team; just the App Group the widget shares with the app,
-  which SideStore reads) plus a `source.json` (see [ios/README.md](../ios/README.md)),
-  for Windows `Auvy-Setup-<version>.exe`, and for the Mac
-  `Auvy-<version>-mac.dmg`. Windows and the Mac take their version from
-  `pubspec.yaml`.
+- A release carries `app-release.apk` (Android), `app-release.ipa` (signed ad
+  hoc with the App Group SideStore reads) plus `source.json` (iPhone; see
+  [ios/README.md](../ios/README.md)), `app-release.exe` (Windows), and
+  `app-release.dmg` (Mac), along with optional `.sha256` sidecars. Windows and
+  Mac take their version from `pubspec.yaml` and auto-update silently in place
+  on launch.
 - Build published files with the release scripts, not the everyday ones:
   on a Mac, `./tool/release_ios.sh <version>` (the `.ipa` and `source.json`),
   `./tool/release_macos.sh <version>` (the `.dmg`) and
@@ -212,7 +212,7 @@ Notes:
 
 ## Tests
 
-The test suite (about 1,770 tests) lives in the private development
+The test suite (over 1,800 tests) lives in the private development
 repository and is not part of this source release; nothing here needs it to
 build, run or change the app. Run `flutter analyze` before building a change.
 
@@ -223,7 +223,7 @@ build, run or change the app. Run `flutter analyze` before building a change.
 Release builds don't write to the system log (it costs real frames on hot
 paths). Instead, the app can record its own activity:
 
-**Settings → About → Record activity log**, then export it. The export is a
+**Settings → Diagnostics → Record activity log**, then export it. The export is a
 redacted text file (tokens and cookie values are stripped) and it works on an
 ordinary release build, with no cable. Native events that matter (audio focus
 changes, refused streams, network outages) are forwarded to it with a `native:`
@@ -238,10 +238,11 @@ measure performance.
 On the Mac, crashes go to macOS's own reports (Console → Crash Reports, or
 `~/Library/Logs/DiagnosticReports/Auvy-*.ips`).
 
-On Windows, an unhandled native exception writes a report and a minidump to
-`%LOCALAPPDATA%\Auvy\crashes`. Starting Auvy with the environment variable
-`AUVY_HANG_REPORT=1` also samples the window thread's stack whenever one
-message takes longer than 300 ms, into `%LOCALAPPDATA%\Auvy\hangs.log`.
+On Windows, an unhandled native exception writes a redacted crash report to
+`%LOCALAPPDATA%\Auvy\crashes` (set `AUVY_CRASH_DUMP=1` to also capture a `.dmp`
+minidump). Starting Auvy with `AUVY_HANG_REPORT=1` also samples the window
+thread's stack whenever one message takes longer than 300 ms, into
+`%LOCALAPPDATA%\Auvy\hangs.log`.
 
 ---
 

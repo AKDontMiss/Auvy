@@ -1588,6 +1588,8 @@ class AccountNotifier extends StateNotifier<AccountState> {
     // The event log names tracks and playlists, so it is this account's too.
     // In memory only, so this is the only place it can be cleared from.
     EventLog.clear();
+    try { WidgetService.clear(); } catch (_) {}
+    try { await _ref.read(playerProvider.notifier).clearAllForAccountReset(); } catch (_) {}
     await _wipeBackgroundAndAuxFiles();
 
     // 3. The SQLite ledger (play history, playlists, search history, page
@@ -2440,6 +2442,8 @@ class AccountNotifier extends StateNotifier<AccountState> {
       await _forgetCloudCredential();
     } catch (_) {}
     EventLog.clear();
+    try { WidgetService.clear(); } catch (_) {}
+    try { await _ref.read(playerProvider.notifier).clearAllForAccountReset(); } catch (_) {}
     await _wipeBackgroundAndAuxFiles();
     try {
       await SessionCookieManager().clearCookies();
@@ -2584,38 +2588,32 @@ class AccountNotifier extends StateNotifier<AccountState> {
     }
     AuvyAppToken.set(null);
     EventLog.clear();
+    try { WidgetService.clear(); } catch (_) {}
+    try { await _ref.read(playerProvider.notifier).clearAllForAccountReset(); } catch (_) {}
     await _wipeBackgroundAndAuxFiles();
     CatalogApiClient.clearCaches();
     if (CloudSyncService.isAvailable) {
       try { await fb_auth.FirebaseAuth.instance.signOut(); } catch (_) {}
     }
 
-    // 3. Wipe on-device audio (auto-cache, downloads and files). A failure here would
-    // leave this account's downloads for the next account to find.
+    // 3-6. Explicit user-requested account deletion: wipe audio files + full
+    // local wipe (playback, SQLite, Home feed cache, artwork overrides, widget
+    // metadata, in-memory singletons SetLog/PlayTally/PlayDevices/AutoplayHeard/
+    // pinned podcasts/radio, and providers) followed by clearing all remaining
+    // prefs + secure storage so nothing leaks to a subsequent account.
     try {
       await AudioCacheManager().wipeEverything();
     } catch (e) {
-      print('ALERT: DELETE ACCOUNT: on-device audio was NOT wiped ($e) — the next '
-          'account on this device may inherit these files');
+      print('ALERT: DELETE ACCOUNT: on-device audio was NOT wiped ($e)');
     }
-
-    // 4. Reset in-memory playback state BEFORE clearing prefs so its debounced
-    //    save can't re-persist stale data.
     try {
-      await _ref.read(playerProvider.notifier).clearAllForAccountReset();
+      await _wipeLocalUserData(wipeAudio: false, newAccount: true);
     } catch (e) {
-      // The ordering note above says why this runs before the prefs clear: if
-      // it fails, a debounced save can still re-persist the outgoing account's
-      // state AFTER the wipe, undoing it.
-      print('ALERT: DELETE ACCOUNT: playback state was NOT reset ($e) — a debounced '
-          'save may re-persist the previous account over the wipe');
+      print('ALERT: DELETE ACCOUNT: _wipeLocalUserData failed ($e)');
+      try { await _ref.read(playerProvider.notifier).clearAllForAccountReset(); } catch (_) {}
+      try { await DatabaseService().wipeAllData(); } catch (_) {}
     }
-
-    // 5. Clear every local store → true new-user state (incl. onboarding/tutorial
-    //    flags, library, intelligence, settings, cache index). The SQLite ledger
-    //    (play history, playlists, search history, page caches) is a separate
-    //    store from prefs and must be wiped explicitly.
-    try { await DatabaseService().wipeAllData(); } catch (_) {}
+    try { WidgetService.clear(); } catch (_) {}
     try {
       await _secureStorage.deleteAll();
     } catch (_) {
@@ -2627,22 +2625,15 @@ class AccountNotifier extends StateNotifier<AccountState> {
     // cannot re-import cookies from an async platform cookie jar that hasn't finished flushing.
     await prefs.setBool('yt_signed_out', true);
 
-    // 6. Reload the data providers from the now-empty stores so nothing in memory
-    // (feed, search history, stats) leaks or gets re-saved by a later save.
     try { await _ref.read(intelligenceProvider.notifier).reloadFromStorage(); } catch (_) {}
     try { await _ref.read(libraryProvider.notifier).reloadFromStorage(); } catch (_) {}
     try { await _ref.read(whatsNewProvider.notifier).stopAndReset(); } catch (_) {}
     try { _ref.read(audiobookListedProvider.notifier).state = const {}; } catch (_) {}
     await _rebuildDerivedCollections();
-    // Home mosaic recents live in an in-memory StateNotifier — prefs.clear()
-    // doesn't touch them, so wipe explicitly or the deleted user's recently-played
-    // albums/playlists linger in the mosaic.
     try { _ref.read(recentPlaylistsProvider.notifier).clear(); } catch (_) {}
     try { await _ref.read(searchProvider.notifier).loadHistory(); } catch (_) {}
     try { _ref.read(dataUsageProvider.notifier).reset(); } catch (_) {}
     try { _ref.read(themeProvider.notifier).setThemeColor(const Color(0xFF53B1E1)); } catch (_) {}
-    // Rebuild the home feed from the (now empty) taste profile. Unawaited: it
-    // fetches over the network and must not block the reset.
     try { _ref.read(homeProvider.notifier).refreshHome(); } catch (_) {}
 
     // 7. Clear account sessions in memory.

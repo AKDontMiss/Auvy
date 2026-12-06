@@ -322,7 +322,7 @@ class AlarmAudioService : Service() {
         )
 
         return androidx.core.app.NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+            .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle(title)
             .setContentText(artist)
             .setPriority(androidx.core.app.NotificationCompat.PRIORITY_MAX)
@@ -481,7 +481,7 @@ class AlarmAudioService : Service() {
                 nm.notify(
                     SNOOZE_NOTIF_ID,
                     androidx.core.app.NotificationCompat.Builder(context, SNOOZE_CHANNEL_ID)
-                        .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+                        .setSmallIcon(R.drawable.ic_notification)
                         .setContentTitle("Alarm snoozed")
                         .setContentText("Rings again at $hh:$mm")
                         .setPriority(androidx.core.app.NotificationCompat.PRIORITY_LOW)

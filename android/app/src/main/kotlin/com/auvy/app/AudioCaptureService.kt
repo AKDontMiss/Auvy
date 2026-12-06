@@ -764,12 +764,10 @@ class AudioCaptureService : Service() {
         // would be removed with it. Every call site runs after recording has
         // finished, so no microphone obligation remains here.
         resultShowing = true
-        run {
-            // Drop foreground state before posting. A notification still flagged as the
-            // foreground service's is removed when the process goes away, and this
-            // service stops (and retires its process) seconds after identifying, so the
-            // answer would vanish. After this, notify() creates a plain notification that
-            // survives both, reusing the same id so it updates in place.
+        if (terminal) {
+            // Drop foreground state before posting the final answer so it survives
+            // service teardown. Non-terminal progress ("Identifying…") keeps
+            // foreground protection while headless recognition is still running.
             try { stopForeground(STOP_FOREGROUND_REMOVE) } catch (_: Exception) {}
         }
         try {
@@ -779,8 +777,9 @@ class AudioCaptureService : Service() {
                 Notification.Builder(this, CHANNEL_ID)
                     .setContentTitle(title)
                     .setContentText(text)
-                    .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-                    .setAutoCancel(true)
+                    .setSmallIcon(R.drawable.ic_notification)
+                    .setAutoCancel(terminal)
+                    .setOngoing(!terminal)
                     .setContentIntent(openAppIntent(if (found) "$title $text" else null))
                     .build()
             )
@@ -834,7 +833,7 @@ class AudioCaptureService : Service() {
                     else -> "Listening to this device's audio…"
                 }
             )
-            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setSmallIcon(R.drawable.ic_notification)
             .setOngoing(true)
             .setContentIntent(openAppIntent())
             .build()
