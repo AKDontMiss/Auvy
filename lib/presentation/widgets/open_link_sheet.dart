@@ -78,27 +78,36 @@ class _OpenLinkSheetState extends ConsumerState<OpenLinkSheet> {
     setState(() => _working = true);
     final player = MusicLinkPlayer(_resolver, ref.read(playerProvider.notifier), ref.read(libraryProvider.notifier));
     var closed = false;
-    final played = await player.play(r, shuffle: shuffle, onProgress: (done, total) {
-      if (mounted && !closed) {
+    try {
+      final played = await player.play(r, shuffle: shuffle, onProgress: (done, total) {
+        if (mounted && !closed) {
+          setState(() {
+            _done = done;
+            _total = total;
+          });
+        }
+      });
+      if (!mounted) return;
+      if (!played) {
         setState(() {
-          _done = done;
-          _total = total;
+          _working = false;
+          _error = "Couldn't find those songs on YouTube Music.";
+        });
+        return;
+      }
+      // Playing has started; the rest of a long list keeps matching after the
+      // sheet closes.
+      closed = true;
+      AnimatedToast.message(shuffle ? 'Shuffling ${r.title}' : 'Playing ${r.title}');
+      Navigator.of(context).maybePop();
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _working = false;
+          _error = "Couldn't start playback. Check your connection and try again.";
         });
       }
-    });
-    if (!mounted) return;
-    if (!played) {
-      setState(() {
-        _working = false;
-        _error = "Couldn't find those songs on YouTube Music.";
-      });
-      return;
     }
-    // Playing has started; the rest of a long list keeps matching after the
-    // sheet closes.
-    closed = true;
-    AnimatedToast.message(shuffle ? 'Shuffling ${r.title}' : 'Playing ${r.title}');
-    Navigator.of(context).maybePop();
   }
 
   void _playNext() {
@@ -136,18 +145,24 @@ class _OpenLinkSheetState extends ConsumerState<OpenLinkSheet> {
     var songs = r.songs;
     if (r.queries.isNotEmpty) {
       setState(() => _working = true);
-      final matched = await ref.read(libraryProvider.notifier).resolveQueriesToSongs(
-          r.queries, SearchService(), onProgress: (done, total) {
-        if (mounted) {
-          setState(() {
-            _done = done;
-            _total = total;
-          });
-        }
-      });
-      if (!mounted) return;
-      setState(() => _working = false);
-      songs = matched.songs;
+      try {
+        final matched = await ref.read(libraryProvider.notifier).resolveQueriesToSongs(
+            r.queries, SearchService(), onProgress: (done, total) {
+          if (mounted) {
+            setState(() {
+              _done = done;
+              _total = total;
+            });
+          }
+        });
+        if (!mounted) return;
+        setState(() => _working = false);
+        songs = matched.songs;
+      } catch (_) {
+        if (mounted) setState(() => _working = false);
+        AnimatedToast.message("Couldn't find those songs on YouTube Music");
+        return;
+      }
     }
     if (songs.isEmpty) {
       AnimatedToast.message("Couldn't find those songs on YouTube Music");
@@ -184,26 +199,31 @@ class _OpenLinkSheetState extends ConsumerState<OpenLinkSheet> {
       return;
     }
     setState(() => _working = true);
-    final matched = await library.resolveQueriesToSongs(r.queries, SearchService(),
-        onProgress: (done, total) {
-      if (mounted) {
-        setState(() {
-          _done = done;
-          _total = total;
-        });
-      }
-    });
-    if (!mounted) return;
-    final saved = matched.songs.isNotEmpty &&
-        library.savePlaylistFromSearch(
-            matched.songs.first.copyWith(id: 'apple_${r.link.id}', title: r.title, artist: 'Apple Music', image: r.image),
-            matched.songs);
-    AnimatedToast.message(saved
-        ? 'Saved ${r.title} (${matched.songs.length} songs)'
-        : matched.songs.isEmpty
-            ? "Couldn't find those songs on YouTube Music"
-            : 'A playlist with that name already exists');
-    Navigator.of(context).maybePop();
+    try {
+      final matched = await library.resolveQueriesToSongs(r.queries, SearchService(),
+          onProgress: (done, total) {
+        if (mounted) {
+          setState(() {
+            _done = done;
+            _total = total;
+          });
+        }
+      });
+      if (!mounted) return;
+      final saved = matched.songs.isNotEmpty &&
+          library.savePlaylistFromSearch(
+              matched.songs.first.copyWith(id: 'apple_${r.link.id}', title: r.title, artist: 'Apple Music', image: r.image),
+              matched.songs);
+      AnimatedToast.message(saved
+          ? 'Saved ${r.title} (${matched.songs.length} songs)'
+          : matched.songs.isEmpty
+              ? "Couldn't find those songs on YouTube Music"
+              : 'A playlist with that name already exists');
+      Navigator.of(context).maybePop();
+    } catch (_) {
+      if (mounted) setState(() => _working = false);
+      AnimatedToast.message("Couldn't save ${r.title}");
+    }
   }
 
   @override
@@ -256,7 +276,8 @@ class _OpenLinkSheetState extends ConsumerState<OpenLinkSheet> {
 
   Widget _header(Color accent) {
     final r = _resolved;
-    final kindLabel = switch (widget.link.kind) {
+    final link = r?.link ?? widget.link;
+    final kindLabel = switch (link.kind) {
       MusicLinkKind.track => 'Song',
       MusicLinkKind.album => 'Album',
       MusicLinkKind.playlist => 'Playlist',
@@ -270,7 +291,7 @@ class _OpenLinkSheetState extends ConsumerState<OpenLinkSheet> {
           height: 64,
           decoration: BoxDecoration(
             color: accent.withValues(alpha: 0.10),
-            borderRadius: BorderRadius.circular(widget.link.kind == MusicLinkKind.artist ? 32 : 14),
+            borderRadius: BorderRadius.circular(link.kind == MusicLinkKind.artist ? 32 : 14),
             border: Border.all(color: accent.withValues(alpha: 0.18)),
           ),
           clipBehavior: Clip.antiAlias,
@@ -285,7 +306,7 @@ class _OpenLinkSheetState extends ConsumerState<OpenLinkSheet> {
             mainAxisSize: MainAxisSize.min,
             children: [
               Text(
-                '$kindLabel from ${widget.link.sourceName}',
+                '$kindLabel from ${link.sourceName}',
                 style: TextStyle(
                     color: accent, fontSize: 10.5, fontWeight: FontWeight.w600),
               ),
@@ -350,8 +371,8 @@ class _OpenLinkSheetState extends ConsumerState<OpenLinkSheet> {
   }
 
   List<Widget> _actions(Color accent, ResolvedMusicLink r) {
-    final isTrack = widget.link.kind == MusicLinkKind.track;
-    final canSave = widget.link.kind == MusicLinkKind.album || widget.link.kind == MusicLinkKind.playlist;
+    final isTrack = r.link.kind == MusicLinkKind.track;
+    final canSave = r.link.kind == MusicLinkKind.album || r.link.kind == MusicLinkKind.playlist;
     return [
       Row(children: [
         Expanded(child: _button('Play', accent, () => _play(), icon: Icons.play_arrow_rounded)),

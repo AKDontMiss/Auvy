@@ -36,8 +36,6 @@ class HydrvMotion {
   // follow, keeping the exit/enter ratio. Change the two together.
   static Duration get enterDuration =>
       reduceMotion ? const Duration(milliseconds: 130) : const Duration(milliseconds: 200);
-  static Duration get exitDuration =>
-      reduceMotion ? const Duration(milliseconds: 112) : const Duration(milliseconds: 178);
 
   /// `@android:interpolator/fast_out_slow_in` — decelerate into place.
   static const Curve enterCurve = Curves.fastOutSlowIn;
@@ -122,13 +120,11 @@ class HydrvFaceSwap extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final enter =
-        CurvedAnimation(parent: animation, curve: HydrvMotion.enterCurve);
-    final exit = CurvedAnimation(
-      parent: animation,
+    final enter = animation.drive(CurveTween(curve: HydrvMotion.enterCurve));
+    final exit = animation.drive(CurveTween(
       curve: Interval(0.0, HydrvMotion.faceExitFraction,
           curve: HydrvMotion.exitCurve),
-    );
+    ));
 
     return Stack(
       alignment: Alignment.center,
@@ -201,7 +197,7 @@ class HydrvTransition extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final enterCurved =
-        CurvedAnimation(parent: animation, curve: HydrvMotion.enterCurve);
+        animation.drive(CurveTween(curve: HydrvMotion.enterCurve));
 
     Widget result = SlideTransition(
       position: Tween<Offset>(
@@ -215,7 +211,7 @@ class HydrvTransition extends StatelessWidget {
     final secondary = secondaryAnimation;
     if (secondary != null) {
       final exitCurved =
-          CurvedAnimation(parent: secondary, curve: HydrvMotion.exitCurve);
+          secondary.drive(CurveTween(curve: HydrvMotion.exitCurve));
       // Fading the covered page all the way to 0 is not just cosmetic here:
       // every page in this app has a transparent scaffold over the shared
       // DynamicBackground, so two fully-painted pages would show through each

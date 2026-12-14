@@ -26,7 +26,6 @@ class CircuitBreaker {
   bool _halfOpenInFlight = false;
 
   CircuitState get state => _state;
-  bool get isOpen => _state == CircuitState.open && !_cooldownElapsed;
 
   bool get _cooldownElapsed =>
       _openedAt != null && DateTime.now().difference(_openedAt!) >= cooldown;

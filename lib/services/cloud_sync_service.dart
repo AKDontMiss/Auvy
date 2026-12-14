@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:auvy/services/library_blob_gen.dart';
 import 'package:auvy/services/event_log.dart';
 import 'dart:convert';
 import 'dart:io' show gzip;
@@ -59,6 +60,28 @@ enum BackupUrgency {
 ///
 /// Guarded by [_firebaseReady]: without a configured Firebase project every
 /// method is a safe no-op.
+/// When this device's listening history was last cleared (ms). Travels in the
+/// history shard as `historyClearedAtMs`; plays at or before the newest clear on
+/// any device are dropped from the merge, so a cleared history stays cleared.
+const String kHistoryClearedAtKey = 'auvy_history_cleared_at_ms';
+
+/// [historyJson] without the plays at or before [clearedAtMs]; null when
+/// nothing is dropped.
+String? dropClearedHistory(String? historyJson, int clearedAtMs) {
+  if (historyJson == null || historyJson.isEmpty || clearedAtMs <= 0) return null;
+  try {
+    final list = jsonDecode(historyJson);
+    if (list is! List) return null;
+    final kept = [
+      for (final r in list)
+        if (r is Map && ((r['t'] as num?)?.toInt() ?? 0) > clearedAtMs) r,
+    ];
+    return kept.length == list.length ? null : jsonEncode(kept);
+  } catch (_) {
+    return null;
+  }
+}
+
 class CloudSyncService {
   CloudSyncService._();
   static final CloudSyncService instance = CloudSyncService._();
@@ -127,6 +150,9 @@ class CloudSyncService {
     // the copy in memory has to go with it, or this process keeps using an id
     // the next launch no longer knows, and the phone ends up with two.
     _shardId = null;
+    pendingMergedLibrarySets = null;
+    pendingMergedBlacklistSets = null;
+    pendingMergedPlayCounts = null;
     _debounce?.cancel();
     _debounce = null;
     logEvent('cloud: account reset window OPEN — local writes from here are the '
@@ -154,6 +180,62 @@ class CloudSyncService {
   /// then restored over it. A flag on disk lets the next launch settle the debt
   /// before anything else touches the data.
   static const String _pendingKey = 'cloud_pending_since_ms';
+
+  /// Persisted counterpart of [_onlyListeningPending]. False when any user edit
+  /// (like, playlist edit, setting) is waiting; true ONLY when every pending
+  /// write since the last push was disposable listening telemetry. Persisted so
+  /// a cold start never misclassifies unpushed user edits as disposable
+  /// telemetry and overwrites them with an older/different cloud snapshot.
+  static const String pendingListeningOnlyKey = 'cloud_pending_listening_only';
+
+  /// Shared hook set by AccountNotifier to re-mint a fresh Firebase custom
+  /// token from the Worker when the current Firebase refresh token itself is
+  /// rejected (`unauthenticated`/`permission-denied`).
+  static Future<bool> Function()? onAuthSessionExpired;
+
+  /// Refreshes the Firebase Auth ID token for long-lived Firestore listeners
+  /// (Listen Together, Device Presence, Cloud Sync). Falls back to
+  /// [onAuthSessionExpired] if Firebase refuses to refresh.
+  static Future<bool> refreshAuthToken() async {
+    if (!_firebaseReady) return false;
+    try {
+      final user = FirebaseAuth.instance.currentUser;
+      if (user != null) {
+        final token = await user.getIdToken(true);
+        if (token != null && token.isNotEmpty) return true;
+      }
+    } catch (e) {
+      logEvent('cloud: Firebase ID token force-refresh failed ($e)');
+    }
+    final remint = onAuthSessionExpired;
+    if (remint != null) {
+      try {
+        return await remint();
+      } catch (_) {}
+    }
+    return false;
+  }
+
+  /// True while a full snapshot restore is running and live provider hooks
+  /// (`onLibrarySetsMerged`, `onBlacklistMerged`, `onPlayCountsMerged`) still
+  /// hold pre-restore state in memory; merges are queued into the pending
+  /// static slots below so `reloadFromStorage()` applies them ON TOP of the
+  /// freshly restored snapshot instead of overwriting prefs with stale memory.
+  bool _deferLiveShardApply = false;
+
+  /// Held cross-device set-log / play-count merges when either a consumer
+  /// notifier has not mounted yet (cold start on SplashScreen) or a full
+  /// snapshot restore just wrote prefs and `reloadFromStorage()` is next.
+  static Map<String, Map<String, ({bool member, int atMs})>>?
+      pendingMergedLibrarySets;
+  static Map<String, Map<String, ({bool member, int atMs})>>?
+      pendingMergedBlacklistSets;
+  static Map<String, int>? pendingMergedPlayCounts;
+
+  /// Last error thrown by [activateAndRestore] (e.g. `unauthenticated` /
+  /// `permission-denied`), so callers on the remembered-session fast path can
+  /// tell an expired Firebase session apart from a clean "nothing newer".
+  static String? lastRestoreErrorCode;
 
   /// The library blob. Named because it gets special handling in three places:
   /// the incremental split, the restore reassembly, and the destructive-restore
@@ -1108,16 +1190,33 @@ class CloudSyncService {
         }
       }
 
-      final localDevice = DeviceInfoService.currentDeviceName;
-      ingest(localHistoryJson, foreign: false, fallbackDevice: localDevice);
+      // The newest "history cleared" across every device: nothing played at or
+      // before it comes back. A clear newer than this device's is taken as its own.
+      final prefs = await SharedPreferences.getInstance();
       final mine = await _deviceShardId();
+      var clearedAt = prefs.getInt(kHistoryClearedAtKey) ?? 0;
+      final localClearedAt = clearedAt;
+      for (final d in snap.docs) {
+        if (d.id == mine) continue;
+        final c = (_shardPayload(d.id, d.data())['historyClearedAtMs'] as num?)?.toInt() ?? 0;
+        if (c > clearedAt) clearedAt = c;
+      }
+      if (clearedAt > localClearedAt) await prefs.setInt(kHistoryClearedAtKey, clearedAt);
+      final localKept = dropClearedHistory(localHistoryJson, clearedAt);
+      // Plays dropped from this device's own history are a change to write back.
+      if (localKept != null) sawForeign = true;
+
+      final localDevice = DeviceInfoService.currentDeviceName;
+      ingest(localKept ?? localHistoryJson, foreign: false, fallbackDevice: localDevice);
       var foreignShards = 0;
       for (final d in snap.docs) {
         if (d.id == mine) continue; // our own contribution is already local
         foreignShards++;
         final p = _shardPayload(d.id, d.data());
         final foreignDevice = ((p['deviceName'] ?? p['deviceModel'] ?? '') as String).trim();
-        ingest(p['history'] as String?, foreign: true, fallbackDevice: foreignDevice);
+        final foreignHistory = p['history'] as String?;
+        ingest(dropClearedHistory(foreignHistory, clearedAt) ?? foreignHistory,
+            foreign: true, fallbackDevice: foreignDevice);
       }
       if (!sawForeign) {
         // Log the outcome even when nothing came from other devices, so "nothing to
@@ -1155,8 +1254,9 @@ class CloudSyncService {
       // Unchanged since this device last wrote it: no write. A new `atMs` would
       // otherwise send every other device into a full merge for nothing.
       final prefs = await SharedPreferences.getInstance();
+      final clearedAt = prefs.getInt(kHistoryClearedAtKey) ?? 0;
       final sigKey = '${_kShardSeenPrefix}pub_$_userId::$id';
-      final sig = _sig('${historyJson ?? ''}\u0000$deviceName\u0000$setLog\u0000$playTally'
+      final sig = _sig('${historyJson ?? ''}\u0000$deviceName\u0000$setLog\u0000$playTally\u0000$clearedAt'
           '\u0000${plays.length}\u0000${plays.isEmpty ? '' : plays.last}\u0000${_encrypter != null}');
       if (prefs.getInt(sigKey) == sig) return;
       final content = <String, Object>{
@@ -1173,6 +1273,9 @@ class CloudSyncService {
         // Which plays were on this device, for the other devices' history
         // pages. See PlayDevices.
         'plays': plays,
+        // When history was last cleared here, so the other devices stop
+        // merging the cleared plays back in.
+        if (clearedAt > 0) 'historyClearedAtMs': clearedAt,
       };
       // Sealed with the account's key, like the backup: this is listening
       // history, likes and play counts, so fail closed rather than downgrading
@@ -1339,6 +1442,11 @@ class CloudSyncService {
   /// publishes this device's own contribution. Merges first and then pushes
   /// the merged value, so all devices converge on the same history.
   Future<void> _mergeShardsIntoLocal() async {
+    // A sign-out during the merge wipes this device; nothing read for the old
+    // account may be written after it (see _resetEpoch). Checked after every
+    // await that precedes a write.
+    final epoch = _resetEpoch;
+    bool reset() => epoch != _resetEpoch;
     try {
       final prefs = await SharedPreferences.getInstance();
       final localHistory = prefs.getString('auvy_history_v2');
@@ -1381,7 +1489,9 @@ class CloudSyncService {
       } else {
         _shardSnap = await shards.get();
         try {
+          if (reset()) return;
           merged = await mergeHistoryShards(localHistory);
+          if (reset()) return;
           var changedPrefs = false;
           if (merged != null && merged != localHistory) {
             await prefs.setString('auvy_history_v2', merged);
@@ -1389,6 +1499,7 @@ class CloudSyncService {
           }
           // Pull merged data into live state before anything can save over it. Awaited
           // for the same reason.
+          if (reset()) return;
           if (changedPrefs) {
             final hook = onMergedIntoPrefs;
             if (hook != null) {
@@ -1404,8 +1515,11 @@ class CloudSyncService {
           // Each in its own try, inside their own methods: one of the three
           // failing must not cost the other two, and none of them may cost the
           // history merge that already succeeded above.
+          if (reset()) return;
           await _mergeSetsIntoLive();
+          if (reset()) return;
           await _mergeCountsIntoLive();
+          if (reset()) return;
 
           var newest = seenMax ?? 0;
           final othersPlays = <(String, List<String>)>[];
@@ -1421,10 +1535,20 @@ class CloudSyncService {
             }
           }
           // Which of the ledger's plays were on which other device (history page).
+          if (reset()) return;
           try {
             await PlayDevices.instance.absorbOthers(othersPlays);
           } catch (_) {}
-          await prefs.setString(seenKey, jsonEncode({'max': newest, 'full': nowMs}));
+          if (reset()) return;
+          // Only stamp `seenKey` when live consumers either applied the merge or
+          // were intentionally deferred until reloadFromStorage(); if no hook
+          // existed yet on a cold start, leave seenKey unstamped so the next
+          // activation re-checks too.
+          if (_deferLiveShardApply ||
+              onLibrarySetsMerged != null ||
+              onMergedIntoPrefs != null) {
+            await prefs.setString(seenKey, jsonEncode({'max': newest, 'full': nowMs}));
+          }
         } finally {
           _shardSnap = null;
         }
@@ -1467,13 +1591,31 @@ class CloudSyncService {
 
       final lib = onLibrarySetsMerged;
       final intel = onBlacklistMerged;
-      if (lib == null && intel == null) {
-        logEvent('WARN: set log merged but nothing is registered to apply it — '
-            'likes and hides will not cross-sync');
+      if (_deferLiveShardApply) {
+        // Snapshot just landed on disk; queue for reloadFromStorage() so live
+        // notifiers apply foreign decisions ON TOP of the restored snapshot.
+        pendingMergedLibrarySets = mergedLog;
+        pendingMergedBlacklistSets = mergedLog;
+        logEvent('cloud: deferred merged set log until post-restore reload');
         return;
       }
-      if (lib != null) await lib(mergedLog);
-      if (intel != null) await intel(mergedLog);
+      if (lib == null && intel == null) {
+        pendingMergedLibrarySets = mergedLog;
+        pendingMergedBlacklistSets = mergedLog;
+        logEvent('WARN: set log merged before listeners mounted — queued for '
+            'first library/intelligence load');
+        return;
+      }
+      if (lib != null) {
+        await lib(mergedLog);
+      } else {
+        pendingMergedLibrarySets = mergedLog;
+      }
+      if (intel != null) {
+        await intel(mergedLog);
+      } else {
+        pendingMergedBlacklistSets = mergedLog;
+      }
 
       final decisions =
           mergedLog.values.fold<int>(0, (s, m) => s + m.length);
@@ -1491,6 +1633,19 @@ class CloudSyncService {
   /// derived from an unmerged number. See PlayTally.baseline.
   Future<void> _mergeCountsIntoLive() async {
     try {
+      if (_deferLiveShardApply) {
+        // Snapshot just wrote `intel_play_counts` to prefs; compute the merged
+        // counts against the restored snapshot and queue for reloadFromStorage().
+        final prefs = await SharedPreferences.getInstance();
+        final restoredCounts = PlayTally.decode(prefs.getString('intel_play_counts'));
+        final merged = await mergePlayTallies(restoredCounts);
+        if (merged != null) {
+          pendingMergedPlayCounts = merged;
+          logEvent('cloud: deferred merged play counts (${merged.length} track(s)) '
+              'until post-restore reload');
+        }
+        return;
+      }
       final read = readPlayCounts;
       final apply = onPlayCountsMerged;
       if (read == null || apply == null) {
@@ -1548,6 +1703,139 @@ class CloudSyncService {
   @visibleForTesting
   static int signatureOf(Object value) =>
       _sig(value is String ? value : jsonEncode(value));
+
+  /// Unions a local split library with fetched cloud library parts during a
+  /// `mergeOnly` restore so edits made offline on this device AND playlists or
+  /// likes created on another device are BOTH preserved (never dropping another
+  /// device's new playlists or likes).
+  @visibleForTesting
+  static Map<String, String> mergeLibraryParts({
+    required Map<String, String> localParts,
+    required Map<String, String> cloudParts,
+    required Map<String, int> pushedSigs,
+  }) {
+    final out = Map<String, String>.from(localParts);
+
+    String mergeJsonListByKey(
+      String localRaw,
+      String cloudRaw,
+      String? Function(Map<dynamic, dynamic>) keyOf, {
+      bool Function(Map<dynamic, dynamic>)? deletedHere,
+    }) {
+      try {
+        final localList = jsonDecode(localRaw);
+        final cloudList = jsonDecode(cloudRaw);
+        if (localList is! List || cloudList is! List) return localRaw;
+        final seen = <String>{};
+        final merged = <dynamic>[];
+        for (final item in localList) {
+          merged.add(item);
+          if (item is Map) {
+            final k = keyOf(item);
+            if (k != null && k.isNotEmpty) seen.add(k);
+          }
+        }
+        for (final item in cloudList) {
+          if (item is Map) {
+            final k = keyOf(item);
+            if (k != null && k.isNotEmpty && !seen.add(k)) continue;
+            if (deletedHere != null && deletedHere(item)) continue;
+          }
+          merged.add(item);
+        }
+        return jsonEncode(merged);
+      } catch (_) {
+        return localRaw;
+      }
+    }
+
+    String mergePlaylistPart(String localRaw, String cloudRaw) {
+      try {
+        final localMap = jsonDecode(localRaw);
+        final cloudMap = jsonDecode(cloudRaw);
+        if (localMap is! Map || cloudMap is! Map) return localRaw;
+        final merged = <String, dynamic>{};
+        for (final e in localMap.entries) {
+          merged[e.key.toString()] = e.value;
+        }
+        for (final e in cloudMap.entries) {
+          final title = e.key.toString();
+          final cloudSongs = e.value;
+          if (!merged.containsKey(title)) {
+            merged[title] = cloudSongs;
+          } else if (merged[title] is List && cloudSongs is List) {
+            final seenIds = <String>{};
+            final combined = <dynamic>[];
+            for (final s in merged[title] as List) {
+              combined.add(s);
+              if (s is Map && s['id'] is String) seenIds.add(s['id'] as String);
+            }
+            for (final s in cloudSongs) {
+              if (s is Map && s['id'] is String && !seenIds.add(s['id'] as String)) {
+                continue;
+              }
+              combined.add(s);
+            }
+            merged[title] = combined;
+          }
+        }
+        return jsonEncode(merged);
+      } catch (_) {
+        return localRaw;
+      }
+    }
+
+    for (final entry in cloudParts.entries) {
+      final k = entry.key;
+      final cloudVal = entry.value;
+      final localVal = out[k];
+      if (localVal == null) {
+        // Brand-new playlist or section from another device: bring it in unless
+        // this device explicitly pushed it earlier and has since deleted it.
+        if (pushedSigs[k] == null) {
+          out[k] = cloudVal;
+        }
+        continue;
+      }
+      if (localVal == cloudVal) continue;
+      if (!localChangedSincePush(pushedSigs[k], localVal)) {
+        out[k] = cloudVal;
+        continue;
+      }
+      // Both sides changed this library part: union-merge by stable identity.
+      if (k == '${kLibraryPartPrefix}likedSongs') {
+        out[k] = mergeJsonListByKey(
+            localVal, cloudVal, (m) => m['id']?.toString());
+      } else if (k == '${kLibraryPartPrefix}subscribedArtists') {
+        out[k] = mergeJsonListByKey(localVal, cloudVal, (m) {
+          final id = m['id']?.toString() ?? '';
+          return id.isNotEmpty ? id : m['title']?.toString();
+        });
+      } else if (k == '${kLibraryPartPrefix}likedAlbums' ||
+          k == '${kLibraryPartPrefix}likedPlaylists') {
+        out[k] = mergeJsonListByKey(
+            localVal, cloudVal, (m) => m['title']?.toString());
+      } else if (k == '${kLibraryPartPrefix}allItems') {
+        out[k] = mergeJsonListByKey(localVal, cloudVal, (m) {
+          final cat = m['category']?.toString() ?? '';
+          final title = m['title']?.toString() ?? '';
+          return title.isEmpty ? null : '$cat::$title';
+        }, deletedHere: (m) {
+          // A playlist or album this device deleted: its track part was pushed
+          // from here and is gone locally (that part is left out above), so
+          // its row must not come back either, as an empty ghost. Deleting a
+          // created playlist records nothing in the set log to undo it later.
+          final title = m['title']?.toString() ?? '';
+          if (title.isEmpty) return false;
+          final part = '${kLibraryPartPrefix}pl.${playlistPartId(title)}';
+          return pushedSigs[part] != null && !localParts.containsKey(part);
+        });
+      } else if (k.startsWith('${kLibraryPartPrefix}pl.')) {
+        out[k] = mergePlaylistPart(localVal, cloudVal);
+      }
+    }
+    return out;
+  }
 
   /// Blobs where "the cloud says empty" is more likely a bug than a fact, and where
   /// being wrong costs the user something they can't rebuild. Kept short: most keys
@@ -1836,12 +2124,19 @@ class CloudSyncService {
     }
     // See _resetEpoch: checked before anything is written.
     final epoch = _resetEpoch;
+    lastRestoreErrorCode = null;
     // try/finally so the reset window closes on every exit (early returns, the
     // conflict branch, a throw). A window left open would silently suppress every
     // backup for the rest of the process.
     try {
       final snap = await _doc!.get();
-      if (!snap.exists) return false;
+      if (!snap.exists) {
+        // Brand-new account with no snapshot yet: still publish this device's
+        // initial shard so cross-device history/likes/tallies work immediately.
+        final prefs = await SharedPreferences.getInstance();
+        unawaited(pushHistoryShard(prefs.getString('auvy_history_v2')));
+        return false;
+      }
       final data = snap.data();
       if (data == null) return false;
 
@@ -1884,22 +2179,32 @@ class CloudSyncService {
       _cloudPartLayout = _layoutFrom(data['blob_layout']);
       _partCountsLoaded = true;
 
-      // Shards merge regardless of the watermark. Two devices that have both pushed
-      // can have equal watermarks and still hold different history, so the merge runs
-      // first, unconditionally. It's additive and idempotent and only ever writes this
-      // device's own shard.
-      await _mergeShardsIntoLocal();
+      // Read pending debt BEFORE any shard merge can trigger a local save, and
+      // restore the persisted listening-only flag so a cold start after an
+      // unpushed user edit never misclassifies it as disposable telemetry.
+      final unpushed = await pendingAgeMs();
+      if (unpushed > 0) {
+        final persistedListeningOnly = prefs.getBool(pendingListeningOnlyKey) ?? false;
+        _onlyListeningPending = _onlyListeningPending && persistedListeningOnly;
+      }
 
       // Only restore a strictly-newer backup. On a fresh install localMs is 0,
       // so any existing cloud backup is pulled down.
       if (cloudMs <= localMs) {
+        // Shards merge regardless of the watermark. Guarded with `_restoring`
+        // so applying foreign unlikes/hides never falsely arms `cloud_pending_since_ms`.
+        _restoring = true;
+        try {
+          await _mergeShardsIntoLocal();
+        } finally {
+          _restoring = false;
+        }
         // Nothing to pull, but this device may still OWE the cloud a push
         // that a previous run never got to issue. Settle it now, while the
         // data is certainly intact, rather than waiting for the next change
         // to start another debounce.
-        final owed = await pendingAgeMs();
-        if (owed > 0) {
-          print('${(owed / 60000).toStringAsFixed(1)} min of local '
+        if (unpushed > 0) {
+          print('${(unpushed / 60000).toStringAsFixed(1)} min of local '
               'changes were never pushed (the app closed before the timer '
               'fired) — uploading them now');
           unawaited(flushPendingNow(reason: 'startup backlog'));
@@ -1920,7 +2225,6 @@ class CloudSyncService {
       // reset window wins, so the incoming account's backup is restored rather than
       // overwritten. Signing back into the same account doesn't wipe, so real unpushed
       // work is still protected.
-      final unpushed = await pendingAgeMs();
       // The merge judges "changed here" against what the last push uploaded, so
       // that record must be loaded first; on a cold start nothing has read it yet,
       // and an empty one would make every local blob look changed.
@@ -1946,6 +2250,11 @@ class CloudSyncService {
       }
 
       _restoring = true;
+      if (mergeOnly) {
+        // Merge shards before selective restore so local SetLog/history/tallies
+        // absorb foreign devices first.
+        await _mergeShardsIntoLocal();
+      }
       // Tracks whether real user data was actually pulled (history/library/taste)
       // down. Its truth is what proves "this account has used Auvy before", so a
       // reinstall + same-account login can skip onboarding/tutorial even when an
@@ -1972,6 +2281,7 @@ class CloudSyncService {
         // valid once its parts are joined, and half a library in prefs is the
         // failure mode this whole design exists to prevent.
         final restoredParts = <String, String>{};
+        final mergeCloudLibrary = <String, String>{};
         final libraryFromCloud = <String>[];
 
         // v2: string blobs live in chunked part docs listed by the manifest.
@@ -1996,16 +2306,34 @@ class CloudSyncService {
           stringFetch.removeWhere(keptUnread.contains);
           keptLocal.addAll(keptUnread);
         }
-        // While merging, the library parts are not used (the sets were merged
-        // from every device's log above), so they aren't fetched either. Unless
-        // this phone has none of the user's library (a reset phone with one
-        // unpushed edit would otherwise never get it back): then they are taken.
+        // While merging, fetch any cloud library parts that changed on another
+        // device (new playlists, likes, or sections) so we can union-merge them
+        // with local edits instead of dropping another device's newly created
+        // playlists and likes.
         final libraryMerge =
             mergeOnly && libraryHasContentIn(prefs.getString(_kLibraryKey));
-        final localLibraryParts =
-            libraryMerge ? const <String, String>{} : splitLibrary(prefs.getString(_kLibraryKey));
+        final localLibraryParts = splitLibrary(prefs.getString(_kLibraryKey));
         final libraryPlan = libraryMerge
-            ? (fetch: const <String>[], fromLocal: const <String, String>{}, skip: true)
+            ? () {
+                final changedRemote = keysNeedingFetch(
+                  cloudLibraryKeys,
+                  _cloudPartGens,
+                  applied,
+                  (k) => localLibraryParts.containsKey(k),
+                );
+                final mergeFetch = <String>[
+                  for (final k in changedRemote)
+                    if (!localLibraryParts.containsKey(k))
+                      if (_pushedSig[k] == null) k
+                    else
+                      k,
+                ];
+                return (
+                  fetch: mergeFetch,
+                  fromLocal: localLibraryParts,
+                  skip: mergeFetch.isEmpty,
+                );
+              }()
             : planLibraryParts(cloudLibraryKeys, _cloudPartGens, applied, localLibraryParts);
         final keysToFetch = [...stringFetch, ...libraryPlan.fetch];
         final cloudKeyCount = cloudStringKeys.length + cloudLibraryKeys.length;
@@ -2239,9 +2567,13 @@ class CloudSyncService {
           }
 
           if (mergeOnly && k.startsWith(kLibraryPartPrefix)) {
-            // The library's sets were already merged from every device's log
-            // (_mergeShardsIntoLocal above), so the local library is kept whole,
-            // unless there is none of it here (see libraryMerge).
+            // During a merge, never replace the local library wholesale; stash
+            // the fetched cloud part for union-merge below so both devices' new
+            // playlists and likes survive alongside SetLog pruning.
+            if (libraryMerge) {
+              mergeCloudLibrary[k] = plain;
+              libraryFromCloud.add(k);
+            }
             if (libraryMerge) continue;
           } else if (mergeOnly) {
             final local = prefs.getString(k);
@@ -2280,6 +2612,7 @@ class CloudSyncService {
           }
 
           await prefs.setString(k, plain);
+          if (k == _kLibraryKey) LibraryBlobGen.bump();
           takenFromCloud.add(k);
           if (plain.isNotEmpty && plain != '{}' && plain != '[]') {
             restoredAnyData = true;
@@ -2303,9 +2636,21 @@ class CloudSyncService {
         // rather than dropping that playlist from the library. A part the cloud no
         // longer lists (deleted on another device) is left out, as before.
         if (libraryFromCloud.isNotEmpty) {
-          for (final k in cloudLibraryKeys) {
-            final local = libraryPlan.fromLocal[k] ?? localLibraryParts[k];
-            if (!restoredParts.containsKey(k) && local != null) restoredParts[k] = local;
+          if (!libraryMerge) {
+            for (final k in cloudLibraryKeys) {
+              final local = libraryPlan.fromLocal[k] ?? localLibraryParts[k];
+              if (!restoredParts.containsKey(k) && local != null) restoredParts[k] = local;
+            }
+          } else {
+            // Union-merge remote library parts with local parts so offline
+            // edits here AND new playlists/likes from another device both survive.
+            restoredParts
+              ..clear()
+              ..addAll(mergeLibraryParts(
+                localParts: localLibraryParts,
+                cloudParts: mergeCloudLibrary,
+                pushedSigs: _pushedSig,
+              ));
           }
         }
         if (restoredParts.isNotEmpty) {
@@ -2323,6 +2668,7 @@ class CloudSyncService {
                 'one is not. Keeping the local copy.');
           } else {
             await prefs.setString(_kLibraryKey, joined);
+            LibraryBlobGen.bump();
             takenFromCloud.addAll(libraryFromCloud);
             // Playlists counted separately from the section parts: "restored 12
             // parts" cannot distinguish a full library from one that got its
@@ -2397,6 +2743,25 @@ class CloudSyncService {
             'was reset while it ran');
         return false;
       }
+      // On a full restore, layer foreign devices' shards ON TOP of the restored
+      // snapshot now (after snapshot wrote auvy_history_v2 and auvy_library_data
+      // to prefs). Live set/count application is deferred until AccountNotifier
+      // reloads the providers from storage so stale pre-restore memory never
+      // overwrites the freshly restored snapshot.
+      if (!mergeOnly) {
+        _deferLiveShardApply = true;
+        try {
+          await _mergeShardsIntoLocal();
+        } finally {
+          _deferLiveShardApply = false;
+        }
+      }
+      if (epoch != _resetEpoch) {
+        _restoring = false;
+        logEvent('cloud: restore abandoned after shard merge — the account '
+            'was reset while it ran');
+        return false;
+      }
       await prefs.setInt(_localMarkerKey, cloudMs);
       // After the watermark, so a crash between the two leaves a record that
       // doesn't match it and is ignored (the next restore fetches everything).
@@ -2438,6 +2803,7 @@ class CloudSyncService {
       return true;
     } catch (e) {
       _restoring = false;
+      if (e is FirebaseException) lastRestoreErrorCode = e.code;
       // Logged, not swallowed: a locked Firestore, missing database or permission
       // error here is the usual reason a reinstall loses its data.
       print('ERROR: Cloud restore FAILED for $_userId: $e');
@@ -2507,8 +2873,15 @@ class CloudSyncService {
   Future<void> _markPending() async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      if ((prefs.getInt(_pendingKey) ?? 0) > 0) return;
-      await prefs.setInt(_pendingKey, DateTime.now().millisecondsSinceEpoch);
+      final existing = prefs.getInt(_pendingKey) ?? 0;
+      if (existing <= 0) {
+        await prefs.setInt(_pendingKey, DateTime.now().millisecondsSinceEpoch);
+        await prefs.setBool(pendingListeningOnlyKey, _onlyListeningPending);
+      } else if (!_onlyListeningPending &&
+          (prefs.getBool(pendingListeningOnlyKey) ?? false)) {
+        // Upgrade an existing listening-only debt to user-edit on disk.
+        await prefs.setBool(pendingListeningOnlyKey, false);
+      }
     } catch (_) {}
   }
 
@@ -2516,6 +2889,7 @@ class CloudSyncService {
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.remove(_pendingKey);
+      await prefs.remove(pendingListeningOnlyKey);
     } catch (_) {}
   }
 
@@ -2538,8 +2912,10 @@ class CloudSyncService {
   /// keeps an on-disk write queue (offline persistence is on by default on
   /// Android) and replays it on the next launch or reconnect.
   Future<void> flushPendingNow({String reason = 'background'}) async {
-    if (!_active || _restoring) return;
+    if (!_active || _restoring || _accountResetting) return;
+    final epoch = _resetEpoch;
     if (await pendingAgeMs() <= 0) return;
+    if (!_active || _restoring || _accountResetting || epoch != _resetEpoch) return;
     _debounce?.cancel();
     _debounce = null;
     print('flushing unpushed changes ($reason) rather than waiting out '
@@ -2608,7 +2984,8 @@ class CloudSyncService {
   Future<void>? _pushInFlight;
 
   Future<void> _pushBody({bool force = false}) async {
-    if (!_active) return;
+    if (!_active || _accountResetting) return;
+    final epoch = _resetEpoch;
     // Rate-limit automatic pushes so a long listening session doesn't upload
     // every few seconds. A manual "Back up now" (force) always goes through.
     if (!force && _lastPushAt != null) {
@@ -2946,6 +3323,10 @@ class CloudSyncService {
           pushedSig: _pushedSig,
           index: index,
           cloudCounts: _cloudPartCounts)) {
+        if (_accountResetting || epoch != _resetEpoch) return;
+        // Even when snapshot blobs match, this device's shard (play tally,
+        // set log, or history) may have new entries — publish if changed.
+        unawaited(pushHistoryShard(prefs.getString('auvy_history_v2')));
         await _clearPending();
         _lastPushAt = DateTime.now();
         _onlyListeningPending = true;
@@ -2954,6 +3335,11 @@ class CloudSyncService {
         print('backup: nothing new since the last push (every blob and setting '
             'matches the cloud copy) — not written, so the other devices are '
             'not sent to restore nothing');
+        return;
+      }
+
+      if (_accountResetting || epoch != _resetEpoch) {
+        logEvent('cloud: push abandoned before commit — account was reset');
         return;
       }
 
@@ -2972,7 +3358,12 @@ class CloudSyncService {
       // readable, so this order means a failure leaves unreferenced parts rather
       // than a manifest pointing at bytes that never arrived.
       for (final commit in commits) {
+        if (_accountResetting || epoch != _resetEpoch) return;
         await commit();
+      }
+      if (_accountResetting || epoch != _resetEpoch) {
+        logEvent('cloud: push abandoned before manifest write — account was reset');
+        return;
       }
 
       // The same precondition, re-checked atomically: the guard at the top of
@@ -3033,6 +3424,10 @@ class CloudSyncService {
             'parts just written are unreferenced and restore ignores them.');
         return;
       }
+      if (_accountResetting || epoch != _resetEpoch) {
+        logEvent('cloud: push post-commit bookkeeping skipped — account was reset');
+        return;
+      }
       _knownCloudMs = nowMs;
       final carriedNote = (List<String>.of(carriedUnknown)..sort()).join(', ');
       if (carriedNote != _carriedUnknownAnnounced) {
@@ -3075,6 +3470,9 @@ class CloudSyncService {
       // Cleared here and only here: after the manifest write, inside the try, so a
       // push that fails on the way up keeps the debt recorded.
       await _clearPending();
+      // Also publish this device's shard so cross-device history, SetLog, and
+      // PlayTally stay current during long sessions (not only at cold start).
+      unawaited(pushHistoryShard(prefs.getString('auvy_history_v2')));
       _lastPushAt = DateTime.now();
       // Which floor this push had been waiting behind, read BEFORE the reset
       // below so the log line describes the wait that just ended rather than

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:flutter/foundation.dart' show ValueNotifier;
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:auvy/services/catalog_api_clients.dart';
@@ -152,11 +153,24 @@ class ListeningPolicy {
   static double artworkRoundness = 1.0;
   static const String kArtworkRoundness = 'auvy_artwork_roundness';
 
+  /// Live signal for mounted artwork surfaces so sliding Cover corners updates
+  /// covers on already-open tabs and the mini-player immediately.
+  static final ValueNotifier<double> artworkRoundnessNotifier =
+      ValueNotifier<double>(1.0);
+
   /// Scale [base] by the user's roundness preference.
   static double roundArtwork(double base) => base * artworkRoundness;
 
+  /// Updates the in-memory value and notifies mounted artwork widgets while
+  /// dragging the Appearance slider (without hammering SharedPreferences).
+  static void previewArtworkRoundness(double v) {
+    artworkRoundness = v.clamp(0.0, 2.0);
+    artworkRoundnessNotifier.value = artworkRoundness;
+  }
+
   static Future<void> setArtworkRoundness(double v) async {
     artworkRoundness = v.clamp(0.0, 2.0);
+    artworkRoundnessNotifier.value = artworkRoundness;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setDouble(kArtworkRoundness, artworkRoundness);
     CloudSyncService.instance.scheduleBackup();
@@ -320,6 +334,7 @@ class ListeningPolicy {
     lyricsCentered = prefs.getBool(kLyricsCentered) ?? false;
     playerArtworkShape = (prefs.getInt(kPlayerArtworkShape) ?? 1).clamp(0, 4);
     artworkRoundness = (prefs.getDouble(kArtworkRoundness) ?? 1.0).clamp(0.0, 2.0);
+    artworkRoundnessNotifier.value = artworkRoundness;
     // Unknown names are DROPPED rather than throwing: a stored value could come
     // from a cloud restore written by a newer build that knows more scripts.
     final storedScripts = prefs.getStringList(kRomanizeScripts) ?? const [];

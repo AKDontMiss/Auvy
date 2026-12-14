@@ -269,11 +269,11 @@ class ForeignBackupReader {
           'FROM "${link.name}" m JOIN "${artists.name}" a '
           'ON a."$aId" = m."$artistCol"$order');
       for (final r in rows) {
-        final sid = r['sid'];
+        final sid = _id(r['sid']);
         final name = r['name'];
-        if (sid is! String || name is! String || name.isEmpty) continue;
+        if (sid.isEmpty || name is! String || name.isEmpty) continue;
         out.putIfAbsent(sid, () => []).add(
-            SongArtist(name: name, id: (r['aid'] as String?) ?? ''));
+            SongArtist(name: name, id: _id(r['aid'])));
       }
     } catch (_) {}
     return out;
@@ -293,9 +293,9 @@ class ForeignBackupReader {
     if (idCol == null || titleCol == null) return out;
     final rows = await db.query(t.name, limit: _maxTableRows);
     for (final r in rows) {
-      final id = r[idCol];
+      final id = _id(r[idCol]);
       final title = r[titleCol];
-      if (id is! String || id.isEmpty || title is! String || title.isEmpty) {
+      if (id.isEmpty || title is! String || title.isEmpty) {
         continue;
       }
       final artists = credits[id] ?? const <SongArtist>[];
@@ -386,15 +386,32 @@ class ForeignBackupReader {
       for (final p in playlists) {
         final pid = p['id'];
         final name = p['name'];
-        if (pid is! String || name is! String || name.trim().isEmpty) continue;
+        // Playlist IDs are integer primary keys in ViTune/ViMusic/RiMusic and
+        // string IDs in InnerTune/Metrolist — accept both!
+        if ((pid is! String && pid is! int) ||
+            (pid is String && pid.isEmpty) ||
+            name is! String ||
+            name.trim().isEmpty) {
+          continue;
+        }
         final rows = await db.rawQuery(
             'SELECT "$linkSong" AS songId FROM "${link.name}" '
             'WHERE "$linkPl" = ?$order',
             [pid]);
         final tracks = _resolve(rows, songs, 'songId');
         // An empty playlist is not worth creating a row for on import; the user
-        // asked for their music, not their scaffolding.
-        if (tracks.isNotEmpty) out[name.trim()] = tracks;
+        // asked for their music, not their scaffolding. Disambiguate duplicate
+        // playlist names instead of silently overwriting an earlier playlist.
+        if (tracks.isNotEmpty) {
+          final base = name.trim();
+          var key = base;
+          var dup = 2;
+          while (out.containsKey(key)) {
+            key = '$base ($dup)';
+            dup++;
+          }
+          out[key] = tracks;
+        }
       }
     } catch (_) {}
     return out;
@@ -469,8 +486,9 @@ class ForeignBackupReader {
   static Future<Map<String, int>> _playCounts(
       Database db, MusicDbMap map) async {
     final out = <String, int>{};
-    void bump(Object? id, int n) {
-      if (id is! String || id.isEmpty || n <= 0) return;
+    void bump(Object? rawId, int n) {
+      final id = _id(rawId);
+      if (id.isEmpty || n <= 0) return;
       if ((out[id] ?? 0) < n) out[id] = n;
     }
 
@@ -505,7 +523,8 @@ class ForeignBackupReader {
         for (final r in await db.rawQuery('SELECT "${t['id']}" AS id, '
             '"$playTime" AS ms, "${t['duration']}" AS secs '
             'FROM "${t.name}" WHERE "$playTime" > 0')) {
-          final secs = _int(r['secs']);
+          var secs = _int(r['secs']);
+          if (secs > 36000) secs = secs ~/ 1000; // milliseconds → seconds
           if (secs <= 0) continue;
           bump(r['id'], _int(r['ms']) ~/ (secs * 1000));
         }
@@ -528,9 +547,9 @@ class ForeignBackupReader {
     try {
       for (final r in await db.rawQuery('SELECT "$songCol" AS id, '
           '"$tsCol" AS ts FROM "${events.name}" ORDER BY "$tsCol" DESC LIMIT $_maxTableRows')) {
-        final id = r['id'];
+        final id = _id(r['id']);
         var ts = _int(r['ts']);
-        if (id is! String || id.isEmpty || ts <= 0) continue;
+        if (id.isEmpty || ts <= 0) continue;
         // Seconds or milliseconds, depending on the app. Anything below this
         // threshold cannot be a millisecond timestamp in this century.
         if (ts < 100000000000) ts *= 1000;
@@ -549,6 +568,27 @@ class ForeignBackupReader {
       first[id] = list.first;
       last[id] = list.last;
     });
+    // The stamps above are the newest per track (and only the newest rows
+    // overall), so their oldest is not the first play: a song played 500
+    // times since 2021 came in as discovered in 2025, and songs whose plays
+    // all predate the newest rows had none and were dated today. One grouped
+    // query gives the real bounds for every song.
+    try {
+      for (final r in await db.rawQuery('SELECT "$songCol" AS id, '
+          'MIN("$tsCol") AS f, MAX("$tsCol") AS l FROM "${events.name}" '
+          'GROUP BY "$songCol" LIMIT $_maxTableRows')) {
+        final id = _id(r['id']);
+        if (id.isEmpty) continue;
+        var f = _int(r['f']);
+        var l = _int(r['l']);
+        if (f > 0 && f < 100000000000) f *= 1000;
+        if (l > 0 && l < 100000000000) l *= 1000;
+        if (f > 0 && (first[id] == null || f < first[id]!)) first[id] = f;
+        if (l > 0 && (last[id] == null || l > last[id]!)) last[id] = l;
+      }
+    } catch (_) {
+      // Keep what the stamps gave.
+    }
     return ImportedPlayLog(stamps, first, last);
   }
 
@@ -625,7 +665,10 @@ class ForeignBackupReader {
                 title: _str(r['t']),
                 artist: _str(r['a']),
                 cover: _safeImg(_str(r['c'])),
-                atMs: _int(r['ms']),
+                atMs: () {
+                  final raw = _int(r['ms']);
+                  return (raw > 0 && raw < 10000000000) ? raw * 1000 : raw;
+                }(),
               ),
         ];
       } catch (_) {
@@ -639,14 +682,16 @@ class ForeignBackupReader {
       List<Map<String, Object?>> rows, Map<String, Song> songs, String key) {
     final out = <Song>[];
     for (final r in rows) {
-      final id = r[key];
-      if (id is! String) continue;
+      final id = _id(r[key]);
+      if (id.isEmpty) continue;
       final song = songs[id];
       if (song != null) out.add(song);
     }
     return out;
   }
 
+  static String _id(Object? v) =>
+      v is String ? v : (v is int ? v.toString() : '');
   static String _str(Object? v) => v is String ? v : '';
   static int _int(Object? v) => v is int ? v : (v is num ? v.toInt() : 0);
 
@@ -702,9 +747,6 @@ class ImportedLibrary {
     this.searchHistory = const [],
     this.tracksWithHistory = const {},
   });
-
-  int get playlistTrackCount =>
-      playlists.values.fold(0, (sum, list) => sum + list.length);
 
   /// Distinct tracks the import would bring in, for the confirmation line.
   int get trackCount {

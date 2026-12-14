@@ -34,6 +34,7 @@ import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 import io.flutter.embedding.android.FlutterActivity;
@@ -111,6 +112,21 @@ public class AudioServicePlugin implements FlutterPlugin, ActivityAware {
             FlutterEngineCache.getInstance().put(flutterEngineId, flutterEngine);
         }
         return flutterEngine;
+    }
+
+    static synchronized boolean hasLiveActivity() {
+        for (ClientInterface clientInterface : clientInterfaces) {
+            if (clientInterface.activity != null) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static synchronized void reattachListenerIfAlive() {
+        if (audioHandlerInterface != null) {
+            AudioService.init(audioHandlerInterface);
+        }
     }
 
     public static synchronized void disposeFlutterEngine() {
@@ -516,6 +532,11 @@ public class AudioServicePlugin implements FlutterPlugin, ActivityAware {
 
     private static class AudioHandlerInterface implements MethodCallHandler, AudioService.ServiceListener {
         private static final int SILENCE_SAMPLE_RATE = 44100;
+        private static final ExecutorService mediaExecutor = Executors.newSingleThreadExecutor(r -> {
+            Thread t = new Thread(r, "audio_service_media");
+            t.setDaemon(true);
+            return t;
+        });
         public BinaryMessenger messenger;
         public MethodChannel channel;
         private AudioTrack silenceAudioTrack;
@@ -835,7 +856,7 @@ public class AudioServicePlugin implements FlutterPlugin, ActivityAware {
                 Map<?, ?> args = (Map<?, ?>)call.arguments;
                 switch (call.method) {
                 case "setMediaItem": {
-                    Executors.newSingleThreadExecutor().execute(() -> {
+                    mediaExecutor.execute(() -> {
                         try {
                             Map<?, ?> rawMediaItem = (Map<?, ?>)args.get("mediaItem");
                             MediaMetadataCompat mediaMetadata = createMediaMetadata(rawMediaItem);
@@ -850,7 +871,7 @@ public class AudioServicePlugin implements FlutterPlugin, ActivityAware {
                     break;
                 }
                 case "setQueue": {
-                    Executors.newSingleThreadExecutor().execute(() -> {
+                    mediaExecutor.execute(() -> {
                         try {
                             @SuppressWarnings("unchecked") List<Map<?, ?>> rawQueue = (List<Map<?, ?>>) args.get("queue");
                             List<MediaSessionCompat.QueueItem> queue = raw2queue(rawQueue);

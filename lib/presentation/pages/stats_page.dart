@@ -1,4 +1,5 @@
 import 'package:auvy/services/listening_policy.dart';
+import 'package:auvy/logic/media_kind.dart';
 import 'package:flutter/material.dart';
 import 'package:auvy/presentation/theme/accent_tones.dart';
 import 'package:auvy/presentation/theme/auvy_tokens.dart';
@@ -66,6 +67,7 @@ class _StatsData {
   List<_RankedItem> podcasts = [];
   List<_RankedItem> radio = [];
   int streakDays = 0;
+  bool streakIsBest = false;
 
   /// Days in the period with at least one play.
   int activeDays = 0;
@@ -77,7 +79,7 @@ class _StatsData {
   int busiestDayPlays = 0;
   int get uniqueTracks => topTracks.length;
   int get uniqueArtists => topArtists.length;
-  bool get isEmpty => totalPlays == 0;
+  bool get isEmpty => totalPlays == 0 && podcasts.isEmpty && radio.isEmpty;
 }
 
 class StatsPage extends ConsumerStatefulWidget {
@@ -119,7 +121,10 @@ class _StatsPageState extends ConsumerState<StatsPage> {
   void _collectPeriods(IntelligenceState intel) {
     if (identical(_periodsFrom, intel)) return;
     final months = <DateTime>{};
-    intel.playHistory.forEach((_, timestamps) {
+    intel.playHistory.forEach((id, timestamps) {
+      // Only include periods that contain at least one real track/podcast/station
+      // so onboarding placeholders or metadata-less ghosts don't create empty chips.
+      if (!_matchesSource(intel.trackMetadata[id], 0)) return;
       for (final raw in timestamps) {
         var ts = raw;
         if (ts <= 0) continue;
@@ -136,8 +141,8 @@ class _StatsPageState extends ConsumerState<StatsPage> {
   /// The period on screen, for the story.
   DateTime? _storyPeriod, _storyFrom, _storyTo;
 
-  /// Opens the story: on a phone, Flow's recap story of the period on screen;
-  /// on the computer, Auvy Wrapped.
+  /// Opens the story: for a month or year, the period recap story; for all time,
+  /// Auvy Wrapped.
   void _openStory(_StatsData d) {
     HapticService.medium();
     final p = _storyPeriod;
@@ -151,7 +156,12 @@ class _StatsPageState extends ConsumerState<StatsPage> {
     AppNavigation.pushRoot(
         context,
         _RecapStory(
-            data: d, periodLabel: label, from: _storyFrom, to: _storyTo, month: _scope == 0 ? p : null),
+            data: d,
+            periodLabel: label,
+            from: _storyFrom,
+            to: _storyTo,
+            month: _scope == 0 ? p : null,
+            source: _source),
         opaque: true);
   }
 
@@ -181,27 +191,46 @@ class _StatsPageState extends ConsumerState<StatsPage> {
   /// sliding in (a pause on a still page is unseen; during the slide it is a
   /// dropped frame) and then takes one frame per period. A background isolate
   /// doesn't help: sending it the history costs more than the work.
-  _StatsData? _compute(IntelligenceState intel, DateTime? from, DateTime? to) {
+  _StatsData? _compute(
+      IntelligenceState intel, DateTime? from, DateTime? to, int source) {
     if (!identical(_statsFrom, intel)) {
+      // A play recorded while the page is open is a new state. Keep showing
+      // the last figures until the new ones are ready: returning null swapped
+      // the whole list for a spinner, which also lost the scroll position.
+      // Only replaced by finished figures: two plays in a row must not swap
+      // it for an empty set.
+      if (_statsMemo.isNotEmpty) {
+        _statsStale
+          ..clear()
+          ..addAll(_statsMemo);
+      }
       _statsMemo.clear();
       _statsPending.clear();
       _statsFrom = intel;
     }
-    final memoKey = '${from?.millisecondsSinceEpoch}-${to?.millisecondsSinceEpoch}';
+    final memoKey =
+        '$source:${from?.millisecondsSinceEpoch}-${to?.millisecondsSinceEpoch}';
     final memo = _statsMemo[memoKey];
     if (memo != null) return memo;
     if (_statsPending.add(memoKey)) {
       final history = intel.playHistory;
       final counts = intel.playCounts;
       final meta = intel.trackMetadata;
-      void done(_StatsData data) {
+      final firstPlays = intel.firstPlayTimestamps;
+      _whenStill(() {
+        // Superseded while queued: skip the work, not just its result.
+        if (!mounted || !identical(_statsFrom, intel)) return;
+        final data = _aggregate(
+            history, counts, meta, from, to, firstPlays, source);
         if (!mounted || !identical(_statsFrom, intel)) return;
         setState(() => _statsMemo[memoKey] = data);
-      }
-      _whenStill(() => done(_aggregate(history, counts, meta, from, to)));
+      });
     }
-    return null;
+    return _statsStale[memoKey];
   }
+
+  /// The previous state's figures, shown while the current ones are computed.
+  final Map<String, _StatsData> _statsStale = {};
 
   /// Runs [work] after the page's opening transition has finished, each call
   /// in a frame of its own.
@@ -235,24 +264,46 @@ class _StatsPageState extends ConsumerState<StatsPage> {
     Map<String, int> playCounts,
     Map<String, Song> trackMetadata,
     DateTime? from,
-    DateTime? to,
-  ) {
+    DateTime? to, [
+    Map<String, int> firstPlays = const {},
+    int source = 0,
+  ]) {
     final data = _StatsData();
     final now = DateTime.now();
     final Set<String> firstHeardIn = {};
 
+    int toMs(int t) => (t > 0 && t < 10000000000) ? t * 1000 : t;
+
+    /// When a track was first heard. The stamp ledger keeps only the newest
+    /// 120 per track, so its oldest stamp is not the first play: the recorded
+    /// first play wins when earlier. Plays counted before the ledger existed
+    /// (more plays than stamps, no first play kept) are older than all of it.
+    int earliestFor(String id) {
+      var earliest = 1 << 62;
+      for (final raw in playHistory[id] ?? const <int>[]) {
+        final e = toMs(raw);
+        if (e > 0 && e < earliest) earliest = e;
+      }
+      final fp = toMs(firstPlays[id] ?? 0);
+      if (fp > 0 && fp < earliest) earliest = fp;
+      if (fp <= 0 &&
+          (playCounts[id] ?? 0) > (playHistory[id]?.length ?? 0)) {
+        return 0;
+      }
+      return earliest;
+    }
+
     final Map<String, int> windowPlays = {};
-    final Map<String, int> playsPerDay = {}; // dayKey → plays (in range)
-    final Set<String> allDays = {}; // every day ever played (for streak)
+    final Set<String> newTrackSigs = {};
+    final Map<String, int> playsPerDay = {}; // dayKey → plays (in range, matching source)
+    final Set<String> allDays = {}; // every day played matching source (for active streak)
 
     playHistory.forEach((id, timestamps) {
       int plays = 0;
-      int earliest = 1 << 62;
-      for (final raw in timestamps) {
-        var e = raw;
-        if (e > 0 && e < 10000000000) e *= 1000;
-        if (e > 0 && e < earliest) earliest = e;
-      }
+      final earliest = earliestFor(id);
+      final song = trackMetadata[id];
+      final included = _matchesSource(song, source);
+      if (!included) return;
       if (from != null && earliest != 1 << 62) {
         final first = DateTime.fromMillisecondsSinceEpoch(earliest);
         if (!first.isBefore(from) && (to == null || first.isBefore(to))) firstHeardIn.add(id);
@@ -278,19 +329,47 @@ class _StatsPageState extends ConsumerState<StatsPage> {
     // lags/under-counts legacy plays) — take the larger of the two.
     if (from == null) {
       playCounts.forEach((id, count) {
+        if (!_matchesSource(trackMetadata[id], source)) return;
         if (count > (windowPlays[id] ?? 0)) windowPlays[id] = count;
       });
     }
 
-    // Streak: consecutive days with ≥1 play, ending today (or yesterday).
-    DateTime cursor = DateTime(now.year, now.month, now.day);
-    String key(DateTime d) => '${d.year}-${d.month}-${d.day}';
-    if (!allDays.contains(key(cursor))) {
-      cursor = cursor.subtract(const Duration(days: 1)); // allow "yesterday"
-    }
-    while (allDays.contains(key(cursor))) {
-      data.streakDays++;
-      cursor = cursor.subtract(const Duration(days: 1));
+    // Streak: for a completed past period (e.g. last month), compute the longest
+    // consecutive-day streak inside that period so November never displays
+    // December's current streak. For the active period or all time, compute the
+    // current consecutive-day streak ending today (or yesterday).
+    // Step by calendar day (`day - 1`) instead of `Duration(days: 1)` so DST
+    // spring-forward/fall-back transitions never skip or double a date.
+    final bool isPastPeriod = from != null && to != null && !now.isBefore(to);
+    data.streakIsBest = isPastPeriod;
+    if (isPastPeriod) {
+      final sortedDays = playsPerDay.keys.map((k) {
+        final p = k.split('-').map(int.parse).toList();
+        return DateTime(p[0], p[1], p[2]);
+      }).toList()
+        ..sort();
+      var best = 0;
+      var run = 0;
+      DateTime? prev;
+      for (final d in sortedDays) {
+        run = (prev != null &&
+                DateTime(prev.year, prev.month, prev.day + 1) == d)
+            ? run + 1
+            : 1;
+        if (run > best) best = run;
+        prev = d;
+      }
+      data.streakDays = best;
+    } else {
+      DateTime cursor = DateTime(now.year, now.month, now.day);
+      String key(DateTime d) => '${d.year}-${d.month}-${d.day}';
+      if (!allDays.contains(key(cursor))) {
+        cursor = DateTime(cursor.year, cursor.month, cursor.day - 1); // allow "yesterday"
+      }
+      while (allDays.contains(key(cursor))) {
+        data.streakDays++;
+        cursor = DateTime(cursor.year, cursor.month, cursor.day - 1);
+      }
     }
 
     data.activeDays = playsPerDay.length;
@@ -311,17 +390,25 @@ class _StatsPageState extends ConsumerState<StatsPage> {
     final Map<String, _RankedItem> albums = {};
     final Map<String, _RankedItem> podcasts = {};
     final Map<String, _RankedItem> radio = {};
+    int totalSeconds = 0;
 
     windowPlays.forEach((id, plays) {
       final song = trackMetadata[id];
       if (song == null || song.title.isEmpty) return;
       if (song.id.startsWith('onb_') || song.id.startsWith('dummy')) return;
 
-      final bool isPodcast = song.albumTitle == 'Podcast';
-      final bool isRadio = song.id.startsWith('http') && !isPodcast;
-      final minutes = _songMinutes(song) * plays;
+      final kind = song.mediaKind;
+      if (kind == MediaKind.audiobook) return;
+      final bool isPodcast = kind == MediaKind.podcast;
+      final bool isRadio = kind == MediaKind.liveStream;
+      if (!_matchesSource(song, source)) return;
+
+      final secs = _songEstimatedSeconds(song, isPodcast: isPodcast, isRadio: isRadio) * plays;
+      final minutes = (secs / 60).round();
 
       if (isPodcast) {
+        data.totalPlays += plays;
+        totalSeconds += secs;
         // Group episodes by show (artist = show name).
         final show = podcasts[song.artist];
         if (show == null) {
@@ -338,6 +425,8 @@ class _StatsPageState extends ConsumerState<StatsPage> {
         return;
       }
       if (isRadio) {
+        data.totalPlays += plays;
+        totalSeconds += secs;
         final st = radio[song.title];
         if (st == null) {
           radio[song.title] = _RankedItem(
@@ -353,8 +442,10 @@ class _StatsPageState extends ConsumerState<StatsPage> {
       }
 
       data.totalPlays += plays;
-      data.totalMinutes += minutes;
-      if (firstHeardIn.contains(id)) data.newTracks++;
+      totalSeconds += secs;
+      // Per recording, like the rows below: a song's video and audio ids
+      // first heard together are one new song.
+      if (firstHeardIn.contains(id)) newTrackSigs.add(_trackSig(song));
 
       // One row per recording, not per id. A song doesn't have one stable id (audio-only
       // mode swaps a music video for its audio version, and different rows can carry
@@ -378,9 +469,9 @@ class _StatsPageState extends ConsumerState<StatsPage> {
             source: existing.source);
       }
 
-      // Multi-artist credits ("A, B & C") are split so each artist gets the play,
-      // rather than ranking the combined string as one artist.
-      for (final name in ContentMenus.splitArtists(song.artist)) {
+      // Multi-artist credits ("A, B & C") are split (deduplicated per track) so
+      // each artist gets the play, rather than ranking the combined string as one artist.
+      for (final name in ContentMenus.splitArtists(song.artist).toSet()) {
         final a = artists[name];
         if (a == null) {
           // image is EMPTY on purpose. This row is an ARTIST; song.image is
@@ -425,28 +516,34 @@ class _StatsPageState extends ConsumerState<StatsPage> {
       }
     });
 
+    data.totalMinutes = (totalSeconds / 60).round();
+
     int byPlays(_RankedItem a, _RankedItem b) => b.plays.compareTo(a.plays);
     data.topTracks = trackMap.values.toList()..sort(byPlays);
     data.topArtists = artists.values.toList()..sort(byPlays);
     data.topAlbums = albums.values.toList()..sort(byPlays);
     data.podcasts = podcasts.values.toList()..sort(byPlays);
     data.radio = radio.values.toList()..sort(byPlays);
-    // An artist is new when every song of theirs heard in the period was a
-    // first hearing.
-    if (from != null) {
+    // An artist is new when none of their songs across all play history were
+    // heard before [from] (not just songs played in the current window).
+    if (from != null && source != 2) {
+      final fromMs = from.millisecondsSinceEpoch;
       final seenBefore = <String>{};
-      windowPlays.forEach((id, _) {
-        if (firstHeardIn.contains(id)) return;
-        final song = trackMetadata[id];
-        if (song == null) return;
-        seenBefore.addAll(ContentMenus.splitArtists(song.artist));
-      });
+      for (final id in {...playHistory.keys, ...playCounts.keys}) {
+        if (earliestFor(id) < fromMs) {
+          final song = trackMetadata[id];
+          if (song != null && _isMusicTrack(song)) {
+            seenBefore.addAll(ContentMenus.splitArtists(song.artist));
+          }
+        }
+      }
       data.newArtists =
           data.topArtists.where((a) => !seenBefore.contains(a.title)).length;
     }
+    data.newTracks = newTrackSigs.length;
     // Logs how much work a recompute is; its absence shows the page isn't
     // re-aggregating on every track event.
-    print('stats aggregated: ${data.topTracks.length} track(s), '
+    print('stats aggregated (source=$source): ${data.topTracks.length} track(s), '
         '${data.topArtists.length} artist(s), ${data.topAlbums.length} album(s), '
         '${data.podcasts.length} podcast(s), ${data.radio.length} station(s)');
     return data;
@@ -483,19 +580,38 @@ class _StatsPageState extends ConsumerState<StatsPage> {
     return a;
   }
 
-  static int _songMinutes(Song song) {
-    final str = song.duration;
+  /// Seconds a play of [song] counts for, accumulated before rounding to
+  /// minutes so per-track rounding error doesn't compound across repeat plays.
+  /// Live radio streams have no fixed length, so unknown radio duration counts
+  /// as 0 rather than inventing fake minutes; podcasts can run up to 6 hours.
+  static int _songEstimatedSeconds(
+    Song song, {
+    bool isPodcast = false,
+    bool isRadio = false,
+  }) {
+    final seconds = _songSeconds(song.duration.trim());
+    if (seconds == null || seconds <= 0) {
+      if (isRadio) return 0;
+      return isPodcast ? 1800 : 210; // 30m unknown podcast, 3:30 median music
+    }
+    return seconds.clamp(15, isPodcast ? 21600 : 5400);
+  }
+
+  static int? _songSeconds(String str) {
     if (str.contains(':')) {
-      final parts = str.split(':');
-      final m = int.tryParse(parts[0]) ?? 3;
-      return m.clamp(1, 90);
+      final parts = str.split(':').map((p) => int.tryParse(p.trim())).toList();
+      if (parts.any((p) => p == null)) return null;
+      var total = 0;
+      for (final p in parts) {
+        total = total * 60 + p!;
+      }
+      return total;
     }
     final v = int.tryParse(str);
-    if (v != null && v > 0) {
-      if (v > 10000) return (v / 60000).round().clamp(1, 90); // ms
-      return (v / 60).round().clamp(1, 90); // seconds
-    }
-    return 3; // sensible fallback
+    if (v == null) return null;
+    // Milliseconds only past 100000: no track runs 27 hours, and few under
+    // 100 s are given in ms.
+    return v >= 100000 ? v ~/ 1000 : v;
   }
 
   static String _formatDay(DateTime d) {
@@ -520,9 +636,30 @@ class _StatsPageState extends ConsumerState<StatsPage> {
 
   // Navigation
 
-  void _openTrack(Song song) {
+  void _openTrack(Song song, {List<Song>? queue, int index = 0}) {
     HapticService.light();
-    ref.read(playerProvider.notifier).playSong(song, newQueue: [song], source: 'Stats');
+    final q = (queue != null && queue.isNotEmpty) ? queue : [song];
+    ref.read(playerProvider.notifier).playSong(
+          song,
+          newQueue: q,
+          index: index.clamp(0, q.length - 1),
+          source: 'Stats',
+        );
+  }
+
+  Future<void> _openPodcastShow(Song episode) async {
+    HapticService.light();
+    if (await openSpokenWordSource(ref, episode)) return;
+    if (!mounted) return;
+    _openTrack(episode);
+  }
+
+  void _openRadioStation(Song station, List<_RankedItem> allStations) {
+    HapticService.light();
+    ref.read(playerProvider.notifier).playStation(
+          station,
+          [for (final s in allStations) s.source],
+        );
   }
 
   Future<void> _openArtist(String name, String image) async {
@@ -549,6 +686,7 @@ class _StatsPageState extends ConsumerState<StatsPage> {
     final song = item.source;
     // A show or a book, not an album.
     if (await openSpokenWordSource(ref, song)) return;
+    if (!mounted) return;
     final bool hasRealAlbum =
         song.albumId.isNotEmpty && song.albumId != 'null' && song.albumId != song.id;
     final album = Album(
@@ -576,13 +714,14 @@ class _StatsPageState extends ConsumerState<StatsPage> {
         ? null
         : (periods.contains(_period) ? _period : (periods.isEmpty ? null : periods.first));
     final (from, to) = _window(period);
-    final data = _compute(intel, from, to);
+    final data = _compute(intel, from, to, _source);
     _storyPeriod = period;
     _storyFrom = from;
     _storyTo = to;
     final prevPeriod = _previous(period);
     final (pFrom, pTo) = _window(prevPeriod);
-    final previous = prevPeriod == null ? null : _compute(intel, pFrom, pTo);
+    final previous =
+        prevPeriod == null ? null : _compute(intel, pFrom, pTo, _source);
     final music = _source != 2;
     final spoken = _source != 1;
 
@@ -634,12 +773,14 @@ class _StatsPageState extends ConsumerState<StatsPage> {
                 SliverList(
                   delegate: SliverChildListDelegate.fixed([
                     for (final card in <Widget Function()>[
-                      () => _overviewStrip(data, theme, previous),
+                      () => _overviewStrip(data, theme, previous, period, prevPeriod),
                       () => _insightsCard(data, theme),
-                      () => _clockCard(data, theme),
+                      if (data.hourly.any((h) => h > 0))
+                        () => _clockCard(data, theme),
                       if (_scope == 0 && period != null)
                         () => _calendarCard(intel, period, theme),
-                      () => _weekdayCard(data, theme),
+                      if (data.weekday.any((w) => w > 0))
+                        () => _weekdayCard(data, theme),
                       if (music) ...[
                         () => _topSection(
                               'Top artists', data.topArtists, _artistsExpanded,
@@ -658,13 +799,14 @@ class _StatsPageState extends ConsumerState<StatsPage> {
                             ),
                       ],
                       if (spoken && data.podcasts.isNotEmpty)
-                        () => _compactSection('Top podcasts', data.podcasts, theme, 'episodes'),
+                        () => _compactSection('Top podcasts', data.podcasts, theme,
+                            singular: 'episode', plural: 'episodes', isPodcast: true),
                       if (spoken && data.radio.isNotEmpty)
-                        () => _compactSection('Top stations', data.radio, theme, 'sessions'),
-                      if (_scope != 2) () => _discoveriesCard(data, theme),
-                      () => const _TasteProfileCard(),
-                      () => _funFacts(data, intel, theme),
-                      () => const _DayPartHeatmap(),
+                        () => _compactSection('Top stations', data.radio, theme,
+                            singular: 'session', plural: 'sessions', isPodcast: false),
+                      if (music) () => _discoveriesCard(data, theme),
+                      if (music) () => const _TasteProfileCard(),
+                      if (music) () => const _DayPartHeatmap(),
                       () => const SizedBox(height: 140),
                     ])
                       Builder(builder: (_) => card()),
@@ -684,7 +826,7 @@ class _StatsPageState extends ConsumerState<StatsPage> {
         children: [
           IconButton(
             tooltip: 'Back',
-            icon: const Icon(Icons.arrow_back, color: Colors.white),
+            icon: const Icon(Icons.arrow_back_rounded, color: Colors.white),
             onPressed: () => Navigator.of(context).pop(),
           ),
           const SizedBox(width: 4),
@@ -713,11 +855,21 @@ class _StatsPageState extends ConsumerState<StatsPage> {
 
   // Overview
 
-  /// The opening card (Flow's recap overview): the time listened as the large
-  /// figure, plays, tracks and artists beneath it, and Auvy Wrapped as its
-  /// button.
-  Widget _overviewStrip(_StatsData d, Color theme, _StatsData? previous) {
+  /// The opening card: listening time (or sessions for radio-only views) as the
+  /// hero figure, period-named comparison delta, plays, active days, streak,
+  /// and the Story / Wrapped launcher.
+  Widget _overviewStrip(
+    _StatsData d,
+    Color theme,
+    _StatsData? previous,
+    DateTime? period,
+    DateTime? prevPeriod,
+  ) {
     final tones = AccentTones.of(theme);
+    const months = [
+      'January', 'February', 'March', 'April', 'May', 'June',
+      'July', 'August', 'September', 'October', 'November', 'December',
+    ];
     Widget figure(String value, String label) => Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           mainAxisSize: MainAxisSize.min,
@@ -725,30 +877,61 @@ class _StatsPageState extends ConsumerState<StatsPage> {
             Text(value,
                 style: const TextStyle(
                     color: Colors.white,
-                    fontSize: 28,
+                    fontSize: 26,
                     fontWeight: FontWeight.w400,
                     fontFeatures: [FontFeature.tabularFigures()])),
             Text(label,
                 style: const TextStyle(
-                    color: AuvyTokens.textSecondary, fontSize: AuvyTokens.fontMd, fontWeight: FontWeight.w500)),
+                    color: AuvyTokens.textSecondary,
+                    fontSize: AuvyTokens.fontSm,
+                    fontWeight: FontWeight.w500)),
           ],
         );
-    // Flow's line under the figure: up, down or about the same as before.
+
+    final now = DateTime.now();
+    final isCurrentPeriod = period != null &&
+        (_scope == 0
+            ? (period.year == now.year && period.month == now.month)
+            : (period.year == now.year));
+    final prevName = prevPeriod == null
+        ? 'the period before'
+        : (_scope == 0 ? months[prevPeriod.month - 1] : '${prevPeriod.year}');
+    final bool radioOnlyNoDuration =
+        _source == 2 && d.totalMinutes == 0 && d.radio.isNotEmpty;
+
     String delta() {
+      if (radioOnlyNoDuration) {
+        return 'Live radio listening';
+      }
       final p = previous?.totalMinutes ?? 0;
-      if (previous == null || p <= 0) return 'Time listened';
+      if (previous == null || p <= 0) {
+        return _source == 1
+            ? 'Estimated music time'
+            : (_source == 2 ? 'Estimated podcast time' : 'Estimated listening time');
+      }
       final diff = d.totalMinutes - p;
-      if (diff.abs() <= p * 0.05) return 'About the same as the period before';
+      final suffix = isCurrentPeriod ? ' so far' : '';
+      if (diff.abs() <= p * 0.05) return 'About the same as $prevName$suffix';
       return diff > 0
-          ? '${_formatListeningTime(diff)} more than the period before'
-          : '${_formatListeningTime(-diff)} less than the period before';
+          ? '${_formatListeningTime(diff)} more than $prevName$suffix'
+          : '${_formatListeningTime(-diff)} less than $prevName$suffix';
     }
+
+    final heroValue = radioOnlyNoDuration
+        ? '${d.totalPlays} ${d.totalPlays == 1 ? 'session' : 'sessions'}'
+        : _formatListeningTime(d.totalMinutes);
+    final playsLabel = _source == 2 ? 'Listens' : 'Plays';
+    final streakLabel = d.streakIsBest ? 'Best streak' : 'Streak';
+    final canOpenStory = _scope != 2 ||
+        (_source != 2 && d.totalPlays >= 25 && d.uniqueTracks >= 5);
+
     return _sectionCard(
-      title: 'Total time',
+      theme: theme,
+      title: radioOnlyNoDuration ? 'Radio activity' : 'Total time',
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(_formatListeningTime(d.totalMinutes),
+          Text(heroValue,
               style: TextStyle(
                   color: tones.primary,
                   fontSize: 36,
@@ -756,29 +939,40 @@ class _StatsPageState extends ConsumerState<StatsPage> {
                   fontFeatures: const [FontFeature.tabularFigures()])),
           Text(delta(),
               style: const TextStyle(
-                  color: AuvyTokens.textSecondary, fontSize: AuvyTokens.fontMd, fontWeight: FontWeight.w500)),
+                  color: AuvyTokens.textSecondary,
+                  fontSize: AuvyTokens.fontMd,
+                  fontWeight: FontWeight.w500)),
           const SizedBox(height: 14),
           Row(
             children: [
-              Expanded(child: figure('${d.totalPlays}', 'Plays')),
+              Expanded(child: figure('${d.totalPlays}', playsLabel)),
               Expanded(child: figure('${d.activeDays}', 'Active days')),
-              Expanded(child: figure('${d.streakDays} ${d.streakDays == 1 ? 'day' : 'days'}', 'Streak')),
+              Expanded(
+                child: figure(
+                  d.streakDays > 0
+                      ? '${d.streakDays} ${d.streakDays == 1 ? 'day' : 'days'}'
+                      : '—',
+                  streakLabel,
+                ),
+              ),
             ],
           ),
-          if (_scope != 2) ...[
-          const SizedBox(height: 18),
-          // Wrapped, as Flow's "Play story" button.
-          FilledButton.icon(
-            style: FilledButton.styleFrom(
-              backgroundColor: tones.primary,
-              foregroundColor: tones.onPrimary,
-              minimumSize: const Size(0, 44),
+          if (canOpenStory) ...[
+            const SizedBox(height: 18),
+            FilledButton.icon(
+              style: FilledButton.styleFrom(
+                backgroundColor: tones.primary,
+                foregroundColor: tones.onPrimary,
+                minimumSize: const Size(0, 44),
+              ),
+              onPressed: () => _openStory(d),
+              icon: const Icon(Icons.auto_stories_outlined, size: 20),
+              label: Text(
+                _scope == 2 ? 'Play your Wrapped' : 'Play your story',
+                style: const TextStyle(
+                    fontWeight: FontWeight.w600, fontSize: AuvyTokens.fontMd),
+              ),
             ),
-            onPressed: () => _openStory(d),
-            icon: const Icon(Icons.auto_stories_outlined, size: 20),
-            label: const Text('Play your story',
-                style: TextStyle(fontWeight: FontWeight.w600, fontSize: AuvyTokens.fontMd)),
-          ),
           ],
         ],
       ),
@@ -904,38 +1098,63 @@ class _StatsPageState extends ConsumerState<StatsPage> {
   Widget _insightsCard(_StatsData d, Color theme) {
     final tones = AccentTones.of(theme);
     final insights = <(String, String)>[];
-    if (d.topArtists.isNotEmpty) {
+    if (_source == 2) {
+      if (d.podcasts.isNotEmpty) {
+        final p = d.podcasts.first;
+        insights.add((
+          '${p.title} led the way',
+          '${p.plays} ${p.plays == 1 ? 'episode' : 'episodes'}, your top podcast'
+        ));
+      } else if (d.radio.isNotEmpty) {
+        final r = d.radio.first;
+        insights.add((
+          '${r.title} led the way',
+          '${r.plays} ${r.plays == 1 ? 'session' : 'sessions'}, your top station'
+        ));
+      }
+    } else if (d.topArtists.isNotEmpty) {
       final a = d.topArtists.first;
-      insights.add(('${a.title} led the way', '${a.plays} plays, more than anyone else'));
+      insights.add((
+        '${a.title} led the way',
+        '${a.plays} ${a.plays == 1 ? 'play' : 'plays'}, more than anyone else'
+      ));
     }
     var peak = 0;
     for (var h = 1; h < 24; h++) {
       if (d.hourly[h] > d.hourly[peak]) peak = h;
     }
-    if (d.totalPlays > 0) {
+    if (d.hourly[peak] > 0) {
       insights.add(('Most at ${_hourLabel(peak)}', 'The hour you listened to the most'));
     }
     if (d.busiestDayPlays > 0) {
-      insights.add(('Busiest day: ${d.busiestDay}', '${d.busiestDayPlays} plays in one day'));
+      final unit = _source == 2
+          ? (d.busiestDayPlays == 1 ? 'listen' : 'listens')
+          : (d.busiestDayPlays == 1 ? 'play' : 'plays');
+      insights.add(('Busiest day: ${d.busiestDay}', '${d.busiestDayPlays} $unit in one day'));
     }
     if (insights.isEmpty) return const SizedBox.shrink();
     return _sectionCard(
+      theme: theme,
       title: 'Insights',
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          for (final (title, body) in insights)
+          for (var i = 0; i < insights.length; i++)
             Padding(
-              padding: const EdgeInsets.only(bottom: 12),
+              padding: EdgeInsets.only(bottom: i == insights.length - 1 ? 0 : 12),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Text(title,
+                  Text(insights[i].$1,
                       style: TextStyle(
-                          color: tones.primary, fontSize: AuvyTokens.fontLg, fontWeight: FontWeight.w500)),
+                          color: tones.primary,
+                          fontSize: AuvyTokens.fontLg,
+                          fontWeight: FontWeight.w500)),
                   const SizedBox(height: 2),
-                  Text(body,
-                      style: const TextStyle(color: AuvyTokens.textSecondary, fontSize: AuvyTokens.fontMd)),
+                  Text(insights[i].$2,
+                      style: const TextStyle(
+                          color: AuvyTokens.textSecondary,
+                          fontSize: AuvyTokens.fontMd)),
                 ],
               ),
             ),
@@ -989,6 +1208,7 @@ class _StatsPageState extends ConsumerState<StatsPage> {
   }
 
   Widget _clockCard(_StatsData d, Color theme) => _sectionCard(
+        theme: theme,
         title: 'When you listen',
         child: Column(
           children: [
@@ -1008,16 +1228,48 @@ class _StatsPageState extends ConsumerState<StatsPage> {
       );
 
   Widget _weekdayCard(_StatsData d, Color theme) => _sectionCard(
+        theme: theme,
         title: 'Days of the week',
         child: _bars(d.weekday, theme,
             labels: const ['M', 'T', 'W', 'T', 'F', 'S', 'S'], height: 90),
       );
 
-  /// The month's days, each tinted by how much was played that day.
-  Widget _calendarCard(IntelligenceState intel, DateTime month, Color theme) {
-    final tones = AccentTones.of(theme);
+  static bool _isMusicTrack(Song? song) =>
+      song != null &&
+      song.title.isNotEmpty &&
+      !song.id.startsWith('onb_') &&
+      !song.id.startsWith('dummy') &&
+      song.mediaKind == MediaKind.music;
+
+  /// Whether [song] belongs in the active source filter:
+  /// 0 = Everything (music + podcasts + radio), 1 = Music, 2 = Podcasts & radio.
+  static bool _matchesSource(Song? song, int source) {
+    if (song == null || song.title.isEmpty) return false;
+    if (song.id.startsWith('onb_') || song.id.startsWith('dummy')) return false;
+    final kind = song.mediaKind;
+    if (kind == MediaKind.audiobook) return false;
+    return switch (source) {
+      1 => kind == MediaKind.music,
+      2 => kind == MediaKind.podcast || kind == MediaKind.liveStream,
+      _ => kind == MediaKind.music ||
+          kind == MediaKind.podcast ||
+          kind == MediaKind.liveStream,
+    };
+  }
+
+  /// The month's days, each tinted by how much was played that day under [source].
+  static Map<int, int> _countPerDay(
+    IntelligenceState intel,
+    DateTime month, {
+    int source = 1,
+  }) {
     final perDay = <int, int>{};
-    intel.playHistory.forEach((_, timestamps) {
+    intel.playHistory.forEach((id, timestamps) {
+      if (source == 1) {
+        if (!_isMusicTrack(intel.trackMetadata[id])) return;
+      } else if (!_matchesSource(intel.trackMetadata[id], source)) {
+        return;
+      }
       for (final raw in timestamps) {
         var ts = raw;
         if (ts <= 0) continue;
@@ -1028,10 +1280,31 @@ class _StatsPageState extends ConsumerState<StatsPage> {
         }
       }
     });
+    return perDay;
+  }
+
+  /// The calendar's per-day counts, kept until the state, month, or source changes:
+  /// the card is rebuilt on every setState, and each rebuild walked every
+  /// stamp in the history.
+  IntelligenceState? _calFrom;
+  DateTime? _calMonth;
+  int _calSource = -1;
+  Map<int, int> _calPerDay = const {};
+
+  Widget _calendarCard(IntelligenceState intel, DateTime month, Color theme) {
+    final tones = AccentTones.of(theme);
+    if (!identical(_calFrom, intel) || _calMonth != month || _calSource != _source) {
+      _calFrom = intel;
+      _calMonth = month;
+      _calSource = _source;
+      _calPerDay = _countPerDay(intel, month, source: _source);
+    }
+    final perDay = _calPerDay;
     final days = DateTime(month.year, month.month + 1, 0).day;
     final lead = DateTime(month.year, month.month, 1).weekday - 1;
     final peak = perDay.values.fold<int>(1, (m, v) => v > m ? v : m);
     return _sectionCard(
+      theme: theme,
       title: 'Calendar',
       child: Column(
         children: [
@@ -1085,13 +1358,33 @@ class _StatsPageState extends ConsumerState<StatsPage> {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(value,
-                  style: TextStyle(color: tones.primary, fontSize: 28, fontWeight: FontWeight.w400)),
+                  style: TextStyle(
+                      color: tones.primary,
+                      fontSize: 28,
+                      fontWeight: FontWeight.w400,
+                      fontFeatures: const [FontFeature.tabularFigures()])),
               Text(label,
-                  style: const TextStyle(color: AuvyTokens.textSecondary, fontSize: AuvyTokens.fontMd)),
+                  style: const TextStyle(
+                      color: AuvyTokens.textSecondary,
+                      fontSize: AuvyTokens.fontMd)),
             ],
           ),
         );
+    if (_scope == 2) {
+      if (d.uniqueTracks == 0 && d.uniqueArtists == 0) {
+        return const SizedBox.shrink();
+      }
+      return _sectionCard(
+        theme: theme,
+        title: 'Library breadth',
+        child: Row(children: [
+          figure('${d.uniqueTracks}', d.uniqueTracks == 1 ? 'Unique song' : 'Unique songs'),
+          figure('${d.uniqueArtists}', d.uniqueArtists == 1 ? 'Unique artist' : 'Unique artists'),
+        ]),
+      );
+    }
     return _sectionCard(
+      theme: theme,
       title: 'Discoveries',
       child: Row(children: [
         figure('${d.newTracks}', d.newTracks == 1 ? 'New song' : 'New songs'),
@@ -1105,8 +1398,11 @@ class _StatsPageState extends ConsumerState<StatsPage> {
     if (items.isEmpty) return const SizedBox.shrink();
     final visible = items.take(expanded ? 15 : 5).toList();
     final maxPlays = items.first.plays;
+    final trackQueue =
+        kind == _TopKind.track ? [for (final it in items) it.source] : null;
 
     return _sectionCard(
+      theme: theme,
       title: title,
       trailing: items.length > 5
           ? GestureDetector(
@@ -1129,7 +1425,15 @@ class _StatsPageState extends ConsumerState<StatsPage> {
                 color: Colors.white.withValues(alpha: 0.06),
                 child: Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 10),
-                  child: _rankedRow(i + 1, visible[i], maxPlays, theme, kind),
+                  child: _rankedRow(
+                    i + 1,
+                    visible[i],
+                    maxPlays,
+                    theme,
+                    kind,
+                    trackQueue: trackQueue,
+                    trackIndex: i,
+                  ),
                 ),
               ),
             ],
@@ -1139,14 +1443,24 @@ class _StatsPageState extends ConsumerState<StatsPage> {
     );
   }
 
-  Widget _rankedRow(int rank, _RankedItem item, int maxPlays, Color theme, _TopKind kind) {
+  Widget _rankedRow(
+    int rank,
+    _RankedItem item,
+    int maxPlays,
+    Color theme,
+    _TopKind kind, {
+    List<Song>? trackQueue,
+    int trackIndex = 0,
+  }) {
     final isArtist = kind == _TopKind.artist;
+    final showSubtitle =
+        (kind == _TopKind.track || kind == _TopKind.album) && item.subtitle.isNotEmpty;
     return InkWell(
       borderRadius: BorderRadius.circular(12),
       onTap: () {
         switch (kind) {
           case _TopKind.track:
-            _openTrack(item.source);
+            _openTrack(item.source, queue: trackQueue, index: trackIndex);
             break;
           case _TopKind.artist:
             _openArtist(item.title, item.image);
@@ -1171,7 +1485,9 @@ class _StatsPageState extends ConsumerState<StatsPage> {
             ),
             Stack(children: [
             ClipRRect(
-              borderRadius: BorderRadius.circular(ListeningPolicy.roundArtwork(isArtist ? 24 : 9)),
+              // Artist avatars stay circular even when Cover corners is set to Square.
+              borderRadius: BorderRadius.circular(
+                  isArtist ? 24.0 : ListeningPolicy.roundArtwork(9)),
               // The artist's own picture (YouTube Music channel header) via artistImageProvider,
               // the same source as the artist page and "Your Artists". Resolved per visible row
               // (it's a network lookup), and cached for the session and on disk.
@@ -1215,6 +1531,17 @@ class _StatsPageState extends ConsumerState<StatsPage> {
                               color: Colors.white,
                               fontSize: 14.5,
                               fontWeight: FontWeight.w600)),
+                  if (showSubtitle) ...[
+                    const SizedBox(height: 1),
+                    Text(
+                      item.subtitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                          color: AuvyTokens.textSecondary,
+                          fontSize: AuvyTokens.fontXs),
+                    ),
+                  ],
                   const SizedBox(height: 5),
                   // Relative-share bar — makes rankings readable at a glance.
                   ClipRRect(
@@ -1245,7 +1572,7 @@ class _StatsPageState extends ConsumerState<StatsPage> {
                 Text('${item.plays}',
                     style: const TextStyle(
                         color: Colors.white, fontSize: 14, fontWeight: FontWeight.w600)),
-                Text('plays',
+                Text(item.plays == 1 ? 'play' : 'plays',
                     style: TextStyle(color: Colors.white.withOpacity(0.66), fontSize: 10)),
               ],
             ),
@@ -1255,14 +1582,24 @@ class _StatsPageState extends ConsumerState<StatsPage> {
     );
   }
 
-  Widget _compactSection(String title, List<_RankedItem> items, Color theme, String unit) {
+  Widget _compactSection(
+    String title,
+    List<_RankedItem> items,
+    Color theme, {
+    required String singular,
+    required String plural,
+    required bool isPodcast,
+  }) {
     return _sectionCard(
+      theme: theme,
       title: title,
       child: Column(
         children: items.take(5).map((item) {
           return InkWell(
             borderRadius: BorderRadius.circular(12),
-            onTap: () => _openTrack(item.source),
+            onTap: () => isPodcast
+                ? _openPodcastShow(item.source)
+                : _openRadioStation(item.source, items),
             child: Padding(
               padding: const EdgeInsets.symmetric(vertical: 7),
               child: Row(
@@ -1274,7 +1611,8 @@ class _StatsPageState extends ConsumerState<StatsPage> {
                         : Container(
                             width: 42, height: 42,
                             color: Colors.white.withOpacity(0.08),
-                            child: const Icon(Icons.podcasts_rounded,
+                            child: Icon(
+                                isPodcast ? Icons.podcasts_rounded : Icons.radio_rounded,
                                 color: Colors.white38, size: 20),
                           ),
                   ),
@@ -1286,7 +1624,7 @@ class _StatsPageState extends ConsumerState<StatsPage> {
                         style: const TextStyle(
                             color: Colors.white, fontSize: 14, fontWeight: FontWeight.w600)),
                   ),
-                  Text('${item.plays} $unit',
+                  Text('${item.plays} ${item.plays == 1 ? singular : plural}',
                       style: TextStyle(
                           color: theme, fontSize: 12, fontWeight: FontWeight.w600)),
                 ],
@@ -1298,60 +1636,20 @@ class _StatsPageState extends ConsumerState<StatsPage> {
     );
   }
 
-  // Fun facts
-
-  Widget _funFacts(_StatsData d, IntelligenceState intel, Color theme) {
-    final profile = ref.read(intelligenceProvider.notifier).getTasteProfile();
-    final discovery = (profile['discoveryScore'] as int?) ?? 0;
-
-    Widget fact(IconData icon, String value, String label) {
-      return Expanded(
-        child: Column(
-          children: [
-            Icon(icon, color: theme, size: 22),
-            const SizedBox(height: 8),
-            Text(value,
-                textAlign: TextAlign.center,
-                style: const TextStyle(
-                    color: Colors.white, fontSize: 15, fontWeight: FontWeight.w600)),
-            const SizedBox(height: 3),
-            Text(label,
-                textAlign: TextAlign.center,
-                style: TextStyle(color: Colors.white.withOpacity(0.66), fontSize: 10.5)),
-          ],
-        ),
-      );
-    }
-
-    return Container(
-      margin: const EdgeInsets.fromLTRB(16, 6, 16, 6),
-      padding: const EdgeInsets.symmetric(vertical: 20, horizontal: 8),
-      decoration: BoxDecoration(
-        color: AccentTones.of(theme).surfaceHigh,
-        borderRadius: BorderRadius.circular(28),
-      ),
-      child: Row(
-        children: [
-          fact(Icons.local_fire_department_rounded,
-              d.streakDays > 0 ? '${d.streakDays} day${d.streakDays == 1 ? '' : 's'}' : '—',
-              'Streak'),
-          fact(Icons.event_available_rounded, d.busiestDay, 'Busiest day'),
-          fact(Icons.explore_rounded, '$discovery%', 'Explorer'),
-        ],
-      ),
-    );
-  }
-
   // Shared section card
 
-  Widget _sectionCard({required String title, Widget? trailing, required Widget child}) {
-    // Flow's stat card: one surface step above the page in the accent's tone,
-    // large corners, the title at 16.
+  Widget _sectionCard({
+    required Color theme,
+    required String title,
+    Widget? trailing,
+    required Widget child,
+  }) {
+    // One surface step above the page in the accent's tone, large corners, title at 16.
     return Container(
       margin: const EdgeInsets.fromLTRB(16, 6, 16, 6),
       padding: const EdgeInsets.all(20),
       decoration: BoxDecoration(
-        color: AccentTones.of(ref.read(themeProvider)).surfaceHigh,
+        color: AccentTones.of(theme).surfaceHigh,
         borderRadius: BorderRadius.circular(28),
       ),
       child: Column(
@@ -1420,30 +1718,34 @@ class _TasteProfileCard extends ConsumerWidget {
     ];
 
     return Container(
-      margin: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-      padding: const EdgeInsets.all(16),
-      decoration: AuvyTokens.card(radius: 18),
+      margin: const EdgeInsets.fromLTRB(16, 6, 16, 6),
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+        color: AccentTones.of(theme).surfaceHigh,
+        borderRadius: BorderRadius.circular(28),
+      ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(children: [
-            Icon(Icons.psychology_alt_rounded, color: theme, size: 20),
+            Icon(Icons.psychology_alt_rounded, color: AccentTones.of(theme).primary, size: 20),
             const SizedBox(width: 8),
             Expanded(
-              child: Text('Your Taste · $personality',
-                  style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600, fontSize: 15),
+              child: Text('Your taste · $personality',
+                  style: const TextStyle(
+                      color: Colors.white, fontWeight: FontWeight.w500, fontSize: 16),
                   overflow: TextOverflow.ellipsis),
             ),
           ]),
-          const SizedBox(height: 3),
+          const SizedBox(height: 4),
           Text(
-            '$days days · $totalArtists artists'
+            '$days ${days == 1 ? 'day' : 'days'} · $totalArtists ${totalArtists == 1 ? 'artist' : 'artists'}'
             '${topGenres.isNotEmpty ? " · ${topGenres.take(3).join(" / ")}" : ""}',
-            style: TextStyle(color: Colors.white.withOpacity(0.78), fontSize: 11),
+            style: const TextStyle(color: AuvyTokens.textSecondary, fontSize: AuvyTokens.fontSm),
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
           ),
-          const SizedBox(height: 10),
+          const SizedBox(height: 12),
           SingleChildScrollView(
             scrollDirection: Axis.horizontal,
             child: Row(children: [
@@ -1528,31 +1830,29 @@ class _DayPartHeatmapState extends ConsumerState<_DayPartHeatmap> {
     final nowKey = _currentKey();
     final selKey = _selected ?? nowKey;
 
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 8, 20, 0),
-      child: Container(
-        padding: const EdgeInsets.all(16),
-        decoration: BoxDecoration(
-          color: Colors.white.withOpacity(0.04),
-          borderRadius: BorderRadius.circular(20),
-          border: Border.all(color: Colors.white.withOpacity(0.06)),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(children: [
-              Text('Your listening week',
-                  style: TextStyle(
-                      color: Colors.white.withOpacity(0.9),
-                      fontSize: 15,
-                      fontWeight: FontWeight.w600)),
-              const Spacer(),
-              Text('tap a slot',
-                  style: TextStyle(
-                      color: Colors.white.withOpacity(0.55),
-                      fontSize: 10.5,
-                      fontWeight: FontWeight.w600)),
-            ]),
+    return Container(
+      margin: const EdgeInsets.fromLTRB(16, 6, 16, 6),
+      padding: const EdgeInsets.all(20),
+      decoration: BoxDecoration(
+        color: AccentTones.of(theme).surfaceHigh,
+        borderRadius: BorderRadius.circular(28),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(children: [
+            const Text('Your listening week',
+                style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 16,
+                    fontWeight: FontWeight.w500)),
+            const Spacer(),
+            Text('Tap a slot',
+                style: TextStyle(
+                    color: Colors.white.withOpacity(0.55),
+                    fontSize: AuvyTokens.fontXs,
+                    fontWeight: FontWeight.w500)),
+          ]),
             const SizedBox(height: 14),
 
             // Column headers.
@@ -1601,7 +1901,6 @@ class _DayPartHeatmapState extends ConsumerState<_DayPartHeatmap> {
             _detail(selKey, buckets, theme, isNow: selKey == nowKey),
           ],
         ),
-      ),
     );
   }
 

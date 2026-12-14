@@ -122,7 +122,14 @@ class _GaplessArtState extends State<_GaplessArt> {
     final stream = up.resolve(ImageConfiguration.empty);
     final listener = ImageStreamListener(
       (info, sync) {
-        if (mounted && !_upgraded) setState(() => _upgraded = true);
+        if (!mounted || _upgraded) return;
+        // Cached images invoke the listener synchronously during initState /
+        // didUpdateWidget; mutating state directly avoids setState-during-build.
+        if (sync) {
+          _upgraded = true;
+        } else {
+          setState(() => _upgraded = true);
+        }
       },
       // Absent sharper variant → keep what is already showing. Swallowed on
       // purpose: this is an enhancement, and its failure is not an error.
@@ -221,18 +228,29 @@ class AuvyImage extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    return ClipRRect(
-      borderRadius: BorderRadius.circular(
-          // Scaled by the user's cover-art roundness. Applied HERE so every
-          // artwork surface inherits it from one place — see
-          // ListeningPolicy.artworkRoundness for why it is a multiplier.
-          ListeningPolicy.roundArtwork(borderRadius)),
-      // No LayoutBuilder here. Deriving the decode size from the layout saves memory,
-      // but wrapping every dimensionless AuvyImage in one adds an element level and made
-      // artwork flash the placeholder whenever a list rebuilt. If retried, the Image
-      // element must survive rebuilds; passing explicit width/height at the call sites
-      // that matter (starting with the player cover) gets the same saving safely.
-      child: _buildImage(context, ref),
+    final image = _buildImage(context, ref);
+    if (borderRadius <= 0) {
+      return ClipRRect(
+        borderRadius: BorderRadius.zero,
+        child: image,
+      );
+    }
+    return ValueListenableBuilder<double>(
+      valueListenable: ListeningPolicy.artworkRoundnessNotifier,
+      builder: (_, __, child) => ClipRRect(
+        borderRadius: BorderRadius.circular(
+            // Scaled by the user's cover-art roundness. Applied HERE so every
+            // artwork surface inherits it from one place — see
+            // ListeningPolicy.artworkRoundness for why it is a multiplier.
+            ListeningPolicy.roundArtwork(borderRadius)),
+        // No LayoutBuilder here. Deriving the decode size from the layout saves memory,
+        // but wrapping every dimensionless AuvyImage in one adds an element level and made
+        // artwork flash the placeholder whenever a list rebuilt. If retried, the Image
+        // element must survive rebuilds; passing explicit width/height at the call sites
+        // that matter (starting with the player cover) gets the same saving safely.
+        child: child,
+      ),
+      child: image,
     );
   }
 

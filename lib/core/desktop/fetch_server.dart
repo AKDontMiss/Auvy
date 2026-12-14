@@ -54,10 +54,15 @@ class FetchServer {
   }
 
   Future<HttpServer> _bind() async {
-    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
-    _server = server;
-    server.listen((req) => unawaited(_serve(req)), onError: (_) {});
-    return server;
+    try {
+      final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+      _server = server;
+      server.listen((req) => unawaited(_serve(req)), onError: (_) {});
+      return server;
+    } catch (_) {
+      _binding = null;
+      rethrow;
+    }
   }
 
   Future<void> close() async {
@@ -162,6 +167,12 @@ class FetchServer {
       try {
         var at = start;
         while (at <= end) {
+          // If TrackFetcher restarted in a different format AND already
+          // finished (`progress.whole == true`) while we were yielded, abort
+          // instead of splicing Format B's bytes into Format A's HTTP stream.
+          if (progress != null && progress.generation != generation) {
+            throw const FileSystemException('the fetch started over in another format');
+          }
           final want = math.min(_piece, end - at + 1);
           Uint8List? bytes;
           if (progress != null && !progress.whole) {

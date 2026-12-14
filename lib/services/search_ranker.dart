@@ -55,7 +55,7 @@ class SearchRanker {
   static final RegExp _multiSpace = RegExp(r'\s+');
   static final RegExp _leadingThe = RegExp(r'^the\s+');
   static final RegExp _artistSplit = RegExp(
-    r'\s*(?:,|;|&|\+|/|feat\.?|ft\.?|featuring|with|x|×)\s*',
+    r'\s*(?:,|;|&|\+|/|×)\s*|\s+(?:feat\.?|ft\.?|featuring|with|x)\s+',
     caseSensitive: false,
   );
   static final RegExp _featParen = RegExp(

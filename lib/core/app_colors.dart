@@ -19,7 +19,6 @@ class AppColors {
   static const Color modalPanel = Color(0xFF17171C);
 
   // Faded overlays (withValues rather than the deprecated withOpacity).
-  static final Color whiteFaded10 = Colors.white.withValues(alpha: 0.1);
   static final Color whiteFaded08 = Colors.white.withValues(alpha: 0.08);
   static final Color whiteFaded04 = Colors.white.withValues(alpha: 0.04);
 }

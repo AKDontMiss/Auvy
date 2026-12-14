@@ -28,12 +28,19 @@ class _StoryFacts {
   const _StoryFacts(this.perDay, this.longestStreak, this.busiestDay, this.busiestPlays,
       this.nightArtist, this.nightPlays);
 
-  static _StoryFacts of(IntelligenceState intel, DateTime? from, DateTime? to) {
+  static _StoryFacts of(
+    IntelligenceState intel,
+    DateTime? from,
+    DateTime? to, {
+    int source = 0,
+  }) {
     final perDay = <DateTime, int>{};
     final artistAll = <String, int>{};
     final artistNight = <String, int>{};
     intel.playHistory.forEach((id, stamps) {
       final song = intel.trackMetadata[id];
+      if (!_StatsPageState._matchesSource(song, source)) return;
+      final isMusic = _StatsPageState._isMusicTrack(song);
       for (final raw in stamps) {
         var ts = raw;
         if (ts <= 0) continue;
@@ -43,8 +50,8 @@ class _StoryFacts {
         if (to != null && !d.isBefore(to)) continue;
         final day = DateTime(d.year, d.month, d.day);
         perDay[day] = (perDay[day] ?? 0) + 1;
-        if (song == null || song.albumTitle == 'Podcast' || song.id.startsWith('http')) continue;
-        for (final a in ContentMenus.splitArtists(song.artist)) {
+        if (!isMusic || song == null) continue;
+        for (final a in ContentMenus.splitArtists(song.artist).toSet()) {
           artistAll[a] = (artistAll[a] ?? 0) + 1;
           if (d.hour < 5) artistNight[a] = (artistNight[a] ?? 0) + 1;
         }
@@ -100,6 +107,7 @@ class _RecapStory extends ConsumerStatefulWidget {
     required this.from,
     required this.to,
     required this.month,
+    this.source = 0,
   });
 
   final _StatsData data;
@@ -110,6 +118,7 @@ class _RecapStory extends ConsumerStatefulWidget {
 
   /// The month shown, for its calendar; null for a year.
   final DateTime? month;
+  final int source;
 
   @override
   ConsumerState<_RecapStory> createState() => _RecapStoryState();
@@ -145,18 +154,22 @@ class _RecapStoryState extends ConsumerState<_RecapStory>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _facts = _StoryFacts.of(ref.read(intelligenceProvider), widget.from, widget.to);
+    _facts = _StoryFacts.of(
+        ref.read(intelligenceProvider), widget.from, widget.to,
+        source: widget.source);
     final d = widget.data;
+    final music = widget.source != 2;
+    final spoken = widget.source != 1;
     _pages = [
       _StoryKind.intro,
-      if (d.topArtists.isNotEmpty) _StoryKind.topArtist,
-      if (d.topTracks.isNotEmpty && d.topTracks.first.plays >= 2) _StoryKind.onRepeat,
-      if (d.topTracks.length >= 2) _StoryKind.songs,
+      if (music && d.topArtists.isNotEmpty) _StoryKind.topArtist,
+      if (music && d.topTracks.isNotEmpty && d.topTracks.first.plays >= 2) _StoryKind.onRepeat,
+      if (music && d.topTracks.length >= 2) _StoryKind.songs,
       if (d.hourly.any((h) => h > 0)) _StoryKind.clock,
       if (_facts.longestStreak >= 2) _StoryKind.streak,
-      if (_facts.nightArtist.isNotEmpty) _StoryKind.afterDark,
-      if (d.newArtists > 0 || d.newTracks > 0) _StoryKind.newToYou,
-      if (d.podcasts.isNotEmpty || d.radio.isNotEmpty) _StoryKind.spoken,
+      if (music && _facts.nightArtist.isNotEmpty) _StoryKind.afterDark,
+      if (music && (d.newArtists > 0 || d.newTracks > 0)) _StoryKind.newToYou,
+      if (spoken && (d.podcasts.isNotEmpty || d.radio.isNotEmpty)) _StoryKind.spoken,
       _StoryKind.summary,
     ];
     _pop.forward();
@@ -238,10 +251,14 @@ class _RecapStoryState extends ConsumerState<_RecapStory>
       final dir = await getTemporaryDirectory();
       final file = File('${dir.path}/auvy_recap_${DateTime.now().millisecondsSinceEpoch}.png');
       await file.writeAsBytes(bytes.buffer.asUint8List());
+      if (!mounted) return;
+      final kindNoun = widget.source == 1
+          ? 'of music'
+          : (widget.source == 2 ? 'of podcasts & radio' : 'of listening');
       await SharePlus.instance.share(ShareParams(
         files: [XFile(file.path, mimeType: 'image/png')],
         text: 'My ${widget.periodLabel} on Auvy: '
-            '${_StatsPageState._formatListeningTime(widget.data.totalMinutes)} of music',
+            '${_StatsPageState._formatListeningTime(widget.data.totalMinutes)} $kindNoun',
         sharePositionOrigin: shareOriginOf(context),
       ));
     } catch (_) {
@@ -488,13 +505,15 @@ class _RecapStoryState extends ConsumerState<_RecapStory>
   Widget _popIn(int order, Widget child, {bool active = true}) {
     if (!active) return child;
     final start = (order * 0.09).clamp(0.0, 0.6);
-    final curve = CurvedAnimation(
-        parent: _pop, curve: Interval(start, (start + 0.55).clamp(0.0, 1.0), curve: Curves.easeOutBack));
-    final fade = CurvedAnimation(
-        parent: _pop, curve: Interval(start, (start + 0.3).clamp(0.0, 1.0), curve: Curves.easeOut));
+    // drive() rather than CurvedAnimation: each build made two new
+    // CurvedAnimations on _pop, each adding a status listener never removed.
+    final fade = _pop.drive(CurveTween(
+        curve: Interval(start, (start + 0.3).clamp(0.0, 1.0), curve: Curves.easeOut)));
+    final scale = _pop.drive(Tween(begin: 0.82, end: 1.0).chain(CurveTween(
+        curve: Interval(start, (start + 0.55).clamp(0.0, 1.0), curve: Curves.easeOutBack))));
     return FadeTransition(
       opacity: fade,
-      child: ScaleTransition(scale: Tween(begin: 0.82, end: 1.0).animate(curve), child: child),
+      child: ScaleTransition(scale: scale, child: child),
     );
   }
 
@@ -582,7 +601,7 @@ class _RecapStoryState extends ConsumerState<_RecapStory>
         ];
       case _StoryKind.topArtist:
         final a = d.topArtists.first;
-        final share = d.totalPlays > 0 ? (a.plays * 100 / d.totalPlays).round() : 0;
+        final share = d.totalPlays > 0 ? (a.plays * 100 / d.totalPlays).round().clamp(0, 100) : 0;
         final rest = d.topArtists.skip(1).take(4).toList();
         children = [
           _popIn(0, _StoryPortrait(name: a.title, size: 176, accent: t.accent, shape: ExpressiveShape.cookie12),
@@ -592,7 +611,7 @@ class _RecapStoryState extends ConsumerState<_RecapStory>
           _gap(),
           _headline(a.title, t),
           _gap(),
-          _body('${a.plays} plays, $share% of everything you played', t),
+          _body('${a.plays} ${a.plays == 1 ? 'play' : 'plays'}, $share% of everything you played', t),
           if (rest.isNotEmpty) ...[
             _gap(),
             Row(
@@ -634,7 +653,7 @@ class _RecapStoryState extends ConsumerState<_RecapStory>
                   clipBehavior: Clip.none,
                   children: [
                     ClipRRect(
-                      borderRadius: BorderRadius.circular(28),
+                      borderRadius: BorderRadius.circular(ListeningPolicy.roundArtwork(28)),
                       child: AuvyImage(path: top.image, width: 260, height: 260, fit: BoxFit.cover),
                     ),
                     Positioned(
@@ -669,7 +688,10 @@ class _RecapStoryState extends ConsumerState<_RecapStory>
           for (final (i, s) in d.topTracks.take(5).indexed)
             Padding(
               padding: const EdgeInsets.only(bottom: 10),
-              child: _popIn(i, _rankRow(i + 1, s.image, s.title, s.subtitle, '${s.plays} plays', t),
+              child: _popIn(
+                  i,
+                  _rankRow(i + 1, s.image, s.title, s.subtitle,
+                      '${s.plays} ${s.plays == 1 ? 'play' : 'plays'}', t),
                   active: active),
             ),
         ];
@@ -769,7 +791,7 @@ class _RecapStoryState extends ConsumerState<_RecapStory>
           ),
           const SizedBox(width: 10),
           ClipRRect(
-            borderRadius: BorderRadius.circular(12),
+            borderRadius: BorderRadius.circular(ListeningPolicy.roundArtwork(12)),
             child: AuvyImage(path: image, width: 52, height: 52, fit: BoxFit.cover),
           ),
           const SizedBox(width: 10),

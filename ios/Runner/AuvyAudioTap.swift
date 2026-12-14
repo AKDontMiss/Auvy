@@ -392,13 +392,16 @@ extension AuvyTapContext {
     func measure(_ buffers: UnsafeMutableAudioBufferListPointer, frames: Int) {
         guard let first = buffers.first, let raw = first.mData else { return }
         let stride = max(1, Int(first.mNumberChannels))
-        let n = min(frames, Int(first.mDataByteSize) / (MemoryLayout<Float>.size * stride))
-        guard n > 1 else { return }
-        let data = raw.assumingMemoryBound(to: Float.self)
+        var n = min(frames, Int(first.mDataByteSize) / (MemoryLayout<Float>.size * stride))
         // Average stereo L+R channels when available (either interleaved or 2 planar buffers).
         let secondData: UnsafeMutablePointer<Float>? = (stride == 1 && buffers.count >= 2)
             ? buffers[1].mData?.assumingMemoryBound(to: Float.self)
             : nil
+        if secondData != nil {
+            n = min(n, Int(buffers[1].mDataByteSize) / MemoryLayout<Float>.size)
+        }
+        guard n > 1 else { return }
+        let data = raw.assumingMemoryBound(to: Float.self)
         var sum: Float = 0
         var count = 0
         var i = 0

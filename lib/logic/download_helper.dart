@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:auvy/services/audio_service.dart';
+import 'package:auvy/services/search_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:auvy/logic/audio_cache_manager.dart';
 import 'package:auvy/data/dummy_data.dart'; // Song model
@@ -21,7 +22,6 @@ class DownloadResult {
   });
 
   bool get allFailed => downloaded == 0 && failures.isNotEmpty;
-  bool get anyFailed => failures.isNotEmpty;
 
   /// One line fit for a toast, describing what actually happened.
   String get summary {
@@ -56,6 +56,16 @@ class DownloadHelper {
   /// [downloadType] / [collectionName] place files under `Albums/<name>` or
   /// `Playlists/<name>` with numbered filenames; the defaults put tracks in
   /// `Singles/` unnumbered.
+  /// Set by the library: whether the user deleted the `Album`/`Playlist`
+  /// named so since its download started. Used when a caller passes no
+  /// [isCancelled] (the playlist page and the launch resume passed none, so
+  /// deleting a playlist mid-download carried on and recreated its folder).
+  static bool Function(String type, String name)? collectionCancelled;
+
+  /// Set by the library: a new download of this collection starts, so an
+  /// earlier delete no longer cancels it.
+  static void Function(String type, String name)? collectionStarted;
+
   static Future<DownloadResult> downloadCollection(
     List<Song> songs, {
     bool isExplicit = true,
@@ -64,7 +74,14 @@ class DownloadHelper {
     /// Called after each track with how many of [songs] are finished, so a long
     /// download shows progress.
     void Function(int done, int total)? onProgress,
+    /// Optional cancellation predicate (e.g. collection deleted mid-download).
+    bool Function()? isCancelled,
   }) async {
+    final name = collectionName;
+    if (isCancelled == null && name != null && downloadType != 'Single') {
+      collectionStarted?.call(downloadType, name);
+      isCancelled = () => collectionCancelled?.call(downloadType, name) ?? false;
+    }
     final cache = AudioCacheManager();
     final audio = AudioService();
     int downloaded = 0, skipped = 0;
@@ -88,22 +105,80 @@ class DownloadHelper {
         collectionName != null && songs.length > 1 && downloadType != 'Single';
 
     for (var i = 0; i < songs.length; i++) {
-      final song = songs[i];
+      if (isCancelled?.call() == true) break;
+      final rawSong = songs[i];
+      // When Audio-Only mode is active and a track looks like a music video,
+      // prefer its conformed audio twin so playback offline finds the cached
+      // audio id without re-downloading.
+      Song song = rawSong;
+      final knownTwin = SearchService.peekConformedAudio(rawSong.id);
+      if (knownTwin != null) {
+        song = Song(
+          id: knownTwin.id,
+          title: knownTwin.title.isNotEmpty ? knownTwin.title : rawSong.title,
+          artist: knownTwin.artist.isNotEmpty ? knownTwin.artist : rawSong.artist,
+          image: rawSong.image.isNotEmpty ? rawSong.image : knownTwin.image,
+          albumTitle: rawSong.albumTitle.isNotEmpty ? rawSong.albumTitle : knownTwin.albumTitle,
+          albumId: rawSong.albumId.isNotEmpty ? rawSong.albumId : knownTwin.albumId,
+          duration: knownTwin.duration.isNotEmpty ? knownTwin.duration : rawSong.duration,
+          releaseDate: rawSong.releaseDate.isNotEmpty ? rawSong.releaseDate : knownTwin.releaseDate,
+        );
+      }
+      // A music video downloaded before the audio-only swap existed: download
+      // its audio version and drop the video's file, instead of skipping it as
+      // already saved (re-downloading the album otherwise kept the video cut).
+      final rawOnDisk = cache.isExplicitlyDownloaded(rawSong.id) &&
+          cache.downloadedFileExists(rawSong.id);
+      final replaceVideo = isExplicit &&
+          rawOnDisk &&
+          !SearchService.processVideos &&
+          (rawSong.isMusicVideo || SearchService.isKnownMusicVideo(rawSong.id));
       // Check the file, not just the index: an index entry whose file is gone must
       // be downloaded again.
-      if (cache.isExplicitlyDownloaded(song.id) &&
-          cache.downloadedFileExists(song.id)) {
+      if ((rawOnDisk && !replaceVideo) ||
+          (song.id != rawSong.id &&
+              cache.isExplicitlyDownloaded(song.id) &&
+              cache.downloadedFileExists(song.id))) {
         skipped++;
-        onProgress?.call(i + 1, songs.length);
+        onProgress?.call(downloaded + skipped, songs.length);
         continue;
       }
       // Auto-cache: skip anything already cached.
-      if (!isExplicit && cache.isCached(song.id)) {
+      if (!isExplicit && (cache.isCached(rawSong.id) || cache.isCached(song.id))) {
         skipped++;
-        onProgress?.call(i + 1, songs.length);
+        onProgress?.call(downloaded + skipped, songs.length);
         continue;
       }
       try {
+        if (!SearchService.processVideos &&
+            (rawSong.looksLikeVideo || SearchService.isKnownMusicVideo(rawSong.id)) &&
+            knownTwin == null) {
+          final conformed = await SearchService()
+              .conformToAudioCached(rawSong)
+              .timeout(const Duration(seconds: 6), onTimeout: () => null);
+          if (conformed != null) {
+            song = Song(
+              id: conformed.id,
+              title: conformed.title.isNotEmpty ? conformed.title : rawSong.title,
+              artist: conformed.artist.isNotEmpty ? conformed.artist : rawSong.artist,
+              image: rawSong.image.isNotEmpty ? rawSong.image : conformed.image,
+              albumTitle: rawSong.albumTitle.isNotEmpty ? rawSong.albumTitle : conformed.albumTitle,
+              albumId: rawSong.albumId.isNotEmpty ? rawSong.albumId : conformed.albumId,
+              duration: conformed.duration.isNotEmpty ? conformed.duration : rawSong.duration,
+              releaseDate: rawSong.releaseDate.isNotEmpty ? rawSong.releaseDate : conformed.releaseDate,
+            );
+            if (cache.isExplicitlyDownloaded(song.id) &&
+                cache.downloadedFileExists(song.id)) {
+              skipped++;
+              continue;
+            }
+          }
+        }
+        // No audio version found for a video already on disk: keep that copy.
+        if (replaceVideo && song.id == rawSong.id) {
+          skipped++;
+          continue;
+        }
         // Resolve a playable URL plus the user agent the download must send.
         //
         // User downloads request AAC-in-MP4, which can carry title, artist and cover
@@ -117,6 +192,7 @@ class DownloadHelper {
           failures.add('${song.title} — no playable stream');
           continue;
         }
+        final fullBefore = AudioCacheManager.storageFullAt;
         final ok = await cache.cacheTrack(
           song,
           url,
@@ -126,9 +202,30 @@ class DownloadHelper {
           collectionName: collectionName,
           trackNumber: numbered ? i + 1 : null,
         );
+        // Deleted while this track was downloading: the delete has already
+        // cleaned the folder, so this file would come back as a loose
+        // download. Anything another collection needed was skipped above.
+        if (ok && isCancelled?.call() == true) {
+          cache.removeFromCache(song.id);
+          break;
+        }
         if (ok) {
           downloaded++;
+          // The audio version is saved: the video's own file goes, unless the
+          // new file took its very path (same name in the same folder).
+          if (replaceVideo && song.id != rawSong.id) {
+            final oldPath = cache.getTrackInfo(rawSong.id)?.filePath;
+            final newPath = cache.getTrackInfo(song.id)?.filePath;
+            if (oldPath != null && oldPath != newPath) {
+              cache.removeFromCache(rawSong.id);
+            }
+          }
         } else {
+          // Out of space: the rest would fail the same way.
+          if (AudioCacheManager.storageFullAt != fullBefore) {
+            failures.add('Storage full — free some space and try again');
+            break;
+          }
           failures.add('${song.title} — could not be saved');
         }
       } catch (e) {
@@ -136,9 +233,8 @@ class DownloadHelper {
         // and these strings may be shown on screen.
         failures.add('${song.title} — ${e.runtimeType}');
       } finally {
-        // In a finally so progress is reported on every exit path, including skips and
-        // errors.
-        onProgress?.call(i + 1, songs.length);
+        // Report honest saved count (downloaded + skipped) on every exit path.
+        onProgress?.call(downloaded + skipped, songs.length);
       }
     }
 

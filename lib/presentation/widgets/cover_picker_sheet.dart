@@ -33,7 +33,9 @@ final coverLibraryProvider = FutureProvider<List<CoverArt>>((ref) async {
         headers: AuvyAppToken.header,
       )
       .timeout(const Duration(seconds: 15));
-  if (res.statusCode != 200) return const [];
+  if (res.statusCode != 200) {
+    throw Exception('Cover library returned HTTP ${res.statusCode}');
+  }
   final body = jsonDecode(res.body) as Map<String, dynamic>;
   final list = (body['covers'] as List?) ?? const [];
   return list
@@ -177,6 +179,9 @@ class _CoverPickerSheetState extends ConsumerState<_CoverPickerSheet> {
                   Icons.cloud_off_rounded,
                   "Couldn't load covers",
                   'Check your connection and try again.',
+                  actionLabel: 'Retry',
+                  onAction: () => ref.invalidate(coverLibraryProvider),
+                  accent: themeColor,
                 ),
                 data: (covers) {
                   final shown =
@@ -262,7 +267,15 @@ class _CoverPickerSheetState extends ConsumerState<_CoverPickerSheet> {
     );
   }
 
-  Widget _empty(IconData icon, String title, String subtitle) => Center(
+  Widget _empty(
+    IconData icon,
+    String title,
+    String subtitle, {
+    String? actionLabel,
+    VoidCallback? onAction,
+    Color? accent,
+  }) =>
+      Center(
         child: Padding(
           padding: const EdgeInsets.all(32),
           child: Column(
@@ -281,6 +294,17 @@ class _CoverPickerSheetState extends ConsumerState<_CoverPickerSheet> {
                   textAlign: TextAlign.center,
                   style: TextStyle(
                       color: Colors.white.withOpacity(0.66), fontSize: 12.5)),
+              if (actionLabel != null && onAction != null) ...[
+                const SizedBox(height: 16),
+                TextButton(
+                  onPressed: onAction,
+                  style: TextButton.styleFrom(
+                    foregroundColor: accent ?? Colors.white,
+                  ),
+                  child: Text(actionLabel,
+                      style: const TextStyle(fontWeight: FontWeight.w600)),
+                ),
+              ],
             ],
           ),
         ),

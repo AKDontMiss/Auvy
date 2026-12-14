@@ -135,6 +135,8 @@ class WindowsPlayerHost implements ChannelHost {
 
   // ── Setup ────────────────────────────────────────────────────────────
 
+  bool _disposed = false;
+
   Future<Player> _ensurePlayer() {
     final existing = _player;
     if (existing != null) return Future.value(existing);
@@ -214,7 +216,9 @@ class WindowsPlayerHost implements ChannelHost {
       Directory('${tmp.path}${Platform.pathSeparator}auvy-tracks'),
       _resolve,
       log: _note,
-      protectedPath: () => _itemUri,
+      protectedPath: () => _itemUri.startsWith('http')
+          ? (_fetcher?.fileFor(_itemVideoId)?.path ?? '')
+          : _itemUri,
       isVideoRefused: CatalogApiClient.recentlyRefused,
     )..sweepPartials();
     _fetcher = fetcher;
@@ -247,6 +251,9 @@ class WindowsPlayerHost implements ChannelHost {
 
   @override
   Future<Object?> handle(MethodCall call) async {
+    // Quitting: a media key pressed during the exit flush created a new
+    // libmpv player and played again until the process ended.
+    if (_disposed) return null;
     final args = (call.arguments as Map?) ?? const {};
     switch (call.method) {
       case 'playVideo':
@@ -400,8 +407,17 @@ class WindowsPlayerHost implements ChannelHost {
         HostedChannels.send(channel, 'onPlayerError', {'playWhenReady': autoPlay});
         return;
       }
+      // mpv follows redirects unchecked: walk them here first (every hop
+      // public by DNS, no https to http), as Android's radio client does.
+      final resolved = await resolvePublicStreamUrl(target, userAgent: ua);
+      if (_generation != generation) return;
+      if (resolved == null) {
+        _note('playVideo refused a stream redirecting to a non-public address');
+        HostedChannels.send(channel, 'onPlayerError', {'playWhenReady': autoPlay});
+        return;
+      }
       _sendBuffering(false);
-      await _start(target, videoId,
+      await _start(resolved, videoId,
           autoPlay: autoPlay, userAgent: ua, expectedGeneration: generation);
       return;
     }
@@ -578,12 +594,17 @@ class WindowsPlayerHost implements ChannelHost {
     _reassertState();
   }
 
+  /// Guard against infinite reopen loops if an audio output is listed by the OS
+  /// yet persistently refuses to open.
+  int _outputReopenAttempts = 0;
+
   Future<void> _resume() async {
     final held = _waitingForOutput;
     if (held != null) {
       // No output to play on: remember that the listener wants it playing, and
       // reopen now if Windows lists an output after all. Otherwise it stays
       // paused rather than claiming to play into nothing.
+      _outputReopenAttempts = 0;
       _waitingForOutput = (
         uri: held.uri,
         videoId: held.videoId,
@@ -599,10 +620,18 @@ class WindowsPlayerHost implements ChannelHost {
       return;
     }
     _playWhenReady = true;
-    if (_awaitingItem || _player == null || _itemUri.isEmpty) {
+    if (_awaitingItem) {
       // Played once the new song is in (see _start); playing now would
       // restart the previous one.
       _reassertState();
+      return;
+    }
+    if (_player == null || _itemUri.isEmpty) {
+      // Nothing loaded in libmpv (e.g. after failed cold load or stop): tell
+      // Dart to reload instead of faking a playing state with zero audio.
+      _playWhenReady = false;
+      _reassertState();
+      HostedChannels.send(channel, 'onPlayerError', {'playWhenReady': true});
       return;
     }
     if (_itemEnded) {
@@ -637,6 +666,19 @@ class WindowsPlayerHost implements ChannelHost {
   }
 
   Future<void> _seek(int ms) async {
+    final held = _waitingForOutput;
+    if (held != null) {
+      _waitingForOutput = (
+        uri: held.uri,
+        videoId: held.videoId,
+        userAgent: held.userAgent,
+        positionMs: ms,
+        play: held.play,
+      );
+      _lastPositionMs = ms;
+      _note('seek ${ms}ms saved while waiting for audio output');
+      return;
+    }
     if (_awaitingItem) {
       _heldStartMs = ms;
       _note('seek ${ms}ms held until the song is ready');
@@ -791,20 +833,46 @@ class WindowsPlayerHost implements ChannelHost {
     if (RegExp('audio device|playback devices', caseSensitive: false).hasMatch(error) &&
         _itemUri.isNotEmpty) {
       final held = _waitingForOutput;
+      final savedUri = _itemUri;
+      final savedVideoId = _itemVideoId;
+      final savedUserAgent = _itemUserAgent;
+      final savedPos = held != null && held.uri == _itemUri ? held.positionMs : _lastPositionMs;
+      final savedPlay = held != null && held.uri == _itemUri ? held.play : _playWhenReady;
+      // If a pinned device vanished, release the pin back to system default so
+      // reopening doesn't loop forever against the dead device name.
+      if (_preferredDevice != 'auto' && !_devices.any((d) => d.name == _preferredDevice)) {
+        _preferredDevice = 'auto';
+        unawaited(_player?.setAudioDevice(AudioDevice.auto()));
+      }
       _waitingForOutput = (
-        uri: _itemUri,
-        videoId: _itemVideoId,
-        userAgent: _itemUserAgent,
-        positionMs: held != null && held.uri == _itemUri ? held.positionMs : _lastPositionMs,
-        play: held != null && held.uri == _itemUri ? held.play : _playWhenReady,
+        uri: savedUri,
+        videoId: savedVideoId,
+        userAgent: savedUserAgent,
+        positionMs: savedPos,
+        play: savedPlay,
       );
       _playWhenReady = false;
       _lastPlaying = false;
-      _syncPositionTimer();
+      _positionTimer?.cancel();
+      _positionTimer = null;
+      // Pause libmpv explicitly so it never continues advancing silently to EOF
+      // and flipping Dart back to playing on the next position tick.
+      unawaited(_player?.pause());
       HostedChannels.send(channel, 'onIsPlayingChanged',
           {'isPlaying': false, 'playWhenReady': false});
       _note('no audio output — holding "$_itemVideoId" at '
           '${_waitingForOutput!.positionMs}ms until one appears (not a stream fault)');
+      // On sleep/wake, the OS often emits the new device list BEFORE libmpv
+      // surfaces the stale-handle error. Retry once after a short settle if an
+      // output is already present.
+      if (_devices.any((d) => d.name != 'auto') && _outputReopenAttempts < 2) {
+        _outputReopenAttempts++;
+        final gen = _generation;
+        Future<void>.delayed(const Duration(milliseconds: 600), () {
+          if (_generation != gen || _waitingForOutput == null) return;
+          _outputsChanged(_devices);
+        });
+      }
       return;
     }
     // A fetched file mpv can't read is deleted, so the app's heal fetches it
@@ -816,6 +884,9 @@ class WindowsPlayerHost implements ChannelHost {
         RegExp('format|demux|corrupt|truncat|read', caseSensitive: false).hasMatch(error);
     if (fileFault && fetcher != null && fetcher.discard(_itemUri)) {
       _note('discarded the unreadable fetched file');
+    }
+    if (_itemUri.startsWith('http')) {
+      invalidateResolvedStreamUrl(_itemUri);
     }
     if (_errorSentGeneration == _generation) return;
     _errorSentGeneration = _generation;
@@ -841,6 +912,12 @@ class WindowsPlayerHost implements ChannelHost {
   /// a real device), and plays only if it was playing.
   void _outputsChanged(List<AudioDevice> devices) {
     _devices = devices;
+    // Release a detached pin back to system default (matching Android's
+    // releasePinOnDetach) so playback never wedges on a vanished device name.
+    if (_preferredDevice != 'auto' && !devices.any((d) => d.name == _preferredDevice)) {
+      _preferredDevice = 'auto';
+      unawaited(_player?.setAudioDevice(AudioDevice.auto()));
+    }
     if (_watchingOutputs) {
       HostedChannels.send('com.auvy.app/output', 'outputsChanged', null);
     }
@@ -857,12 +934,16 @@ class WindowsPlayerHost implements ChannelHost {
   void _emitPosition() {
     final state = _player?.state;
     if (state == null || _itemUri.isEmpty) return;
-    if (state.position > Duration.zero) _lastPositionMs = state.position.inMilliseconds;
+    if (state.position > Duration.zero) {
+      _lastPositionMs = state.position.inMilliseconds;
+      _outputReopenAttempts = 0;
+    }
     _prefetchIfDue(state.position, state.duration, state.playing);
     HostedChannels.send(channel, 'onPosition', {
       'positionMs': state.position.inMilliseconds,
       'durationMs': state.duration.inMilliseconds,
       'isPlaying': state.playing,
+      'playWhenReady': _playWhenReady,
       'videoId': _itemVideoId,
     });
   }
@@ -1206,6 +1287,7 @@ class WindowsPlayerHost implements ChannelHost {
 
   /// Releases libmpv, the loopback FetchServer, HTTP pool and timers on app exit.
   Future<void> dispose() async {
+    _disposed = true;
     _positionTimer?.cancel();
     _positionTimer = null;
     for (final s in _subs.toList()) {

@@ -1,4 +1,5 @@
 import 'package:auvy/services/listening_policy.dart';
+import 'package:auvy/logic/media_kind.dart';
 import 'package:auvy/logic/track_identity.dart' show primaryArtistOf;
 import 'package:auvy/services/event_log.dart';
 import 'dart:convert';
@@ -234,13 +235,21 @@ class GenreBoost {
   };
   
   factory GenreBoost.fromJson(Map<String, dynamic> json) => GenreBoost(
-    multiplier: json['multiplier'] ?? 1.0,
-    expiresAt: DateTime.fromMillisecondsSinceEpoch(json['expiresAt'] ?? 0),
-    reason: json['reason'] ?? 'unknown',
+    multiplier: (json['multiplier'] as num?)?.toDouble() ?? 1.0,
+    expiresAt: DateTime.fromMillisecondsSinceEpoch(
+      (json['expiresAt'] as num?)?.toInt() ?? 0,
+    ),
+    reason: json['reason']?.toString() ?? 'unknown',
   );
 }
 
 class IntelligenceNotifier extends StateNotifier<IntelligenceState> {
+  /// "From" artists kept in the transition map (least recently used drop).
+  static const int _maxTransitionArtists = 800;
+
+  /// Entries kept per day-part bucket (its strongest artists and genres).
+  static const int _maxDayPartEntries = 300;
+
   Timer? _saveTimer;
 
   // Hard cap on how many Song objects trackMetadata keeps. Without this it
@@ -288,6 +297,7 @@ class IntelligenceNotifier extends StateNotifier<IntelligenceState> {
     CloudSyncService.onBlacklistMerged = applyMergedBlacklist;
     CloudSyncService.readPlayCounts = () async {
       await _loadReady;
+      if (!mounted) return const {};
       return state.playCounts;
     };
     CloudSyncService.onPlayCountsMerged = applyMergedPlayCounts;
@@ -302,11 +312,9 @@ class IntelligenceNotifier extends StateNotifier<IntelligenceState> {
   /// safeguard.
   late final Future<void> _loadReady;
 
-  // Caps trackMetadata at [_maxMetadataEntries], dropping the oldest-inserted
-  // entries first.
-
   /// Returns a copy of [metadata] trimmed to [_maxMetadataEntries] by dropping
-  /// the oldest-inserted entries (Dart maps preserve insertion order).
+  /// from the front (Dart maps preserve insertion order). [recordPlay] moves a
+  /// played track to the end, so the front is the least recently played.
   Map<String, Song> _capMetadata(Map<String, Song> metadata) {
     if (metadata.length <= _maxMetadataEntries) return metadata;
     final trimmed = Map<String, Song>.from(metadata);
@@ -328,6 +336,16 @@ class IntelligenceNotifier extends StateNotifier<IntelligenceState> {
 
   /// True while a debounced save is armed but has not written yet.
   bool _pendingSave = false;
+
+  /// Cancels any pending debounced save and clears in-memory taste state at the
+  /// start of an account wipe so a timer armed before the wipe cannot write the
+  /// old account's affinities/play-counts back over the cleared prefs.
+  void beginAccountReset() {
+    _saveTimer?.cancel();
+    _saveTimer = null;
+    _pendingSave = false;
+    if (mounted) state = IntelligenceState();
+  }
 
   /// Writes a pending save now instead of waiting out the debounce. Taste changes
   /// are saved on a 5-second debounce, so closing the app right after a play, skip
@@ -479,10 +497,35 @@ class IntelligenceNotifier extends StateNotifier<IntelligenceState> {
   /// Cheap enough per candidate: scale denominators are cached per map generation,
   /// genre patterns are compiled once, and [_extractSongGenres] memoises per song.
   /// Nothing here awaits, so it's safe inside a ranking loop.
+  /// Hidden by id, or as the same title and artist: a song hidden under its
+  /// audio id came back from radio and charts as its video id, or a Deezer
+  /// `track_` id.
+  bool isHidden(Song song) {
+    final ids = state.blacklistedIds;
+    if (ids.contains(song.id)) return true;
+    if (ids.isEmpty) return false;
+    if (!identical(_hiddenSigsFor, ids) ||
+        !identical(_hiddenSigsMeta, state.trackMetadata)) {
+      _hiddenSigsFor = ids;
+      _hiddenSigsMeta = state.trackMetadata;
+      _hiddenSigs = {
+        for (final id in ids)
+          if (state.trackMetadata[id] case final Song m) _hiddenSig(m),
+      }..remove('|');
+    }
+    return _hiddenSigs.contains(_hiddenSig(song));
+  }
+
+  static String _hiddenSig(Song s) =>
+      '${s.title.toLowerCase().trim()}|${s.artist.toLowerCase().trim()}';
+  Set<String>? _hiddenSigsFor;
+  Map<String, Song>? _hiddenSigsMeta;
+  Set<String> _hiddenSigs = const {};
+
   double getSongScore(Song song, {String? currentContext}) {
     // First, because nothing below can rescue a banned track and the caller
     // only needs to know that it is banned.
-    if (state.blacklistedIds.contains(song.id)) return -1000.0;
+    if (isHidden(song)) return -1000.0;
 
     _refreshScales();
     final artistName = artistKeyOf(song.artist);
@@ -739,10 +782,17 @@ class IntelligenceNotifier extends StateNotifier<IntelligenceState> {
   Map<String, dynamic> wrappedStats({int? sinceMs}) {
     bool inWindow(int ms) => sinceMs == null || ms >= sinceMs;
 
-    // Plays in the window, from the exact per-track stamp ledger
+    // Plays in the window, from the exact per-track stamp ledger (music only).
+    bool isWrappedMusic(String id) {
+      if (id.startsWith('onb_') || id.startsWith('dummy')) return false;
+      final meta = state.trackMetadata[id];
+      return meta == null || meta.mediaKind == MediaKind.music;
+    }
+
     final playsPerTrack = <String, int>{};
     var totalPlays = 0;
     state.playHistory.forEach((id, stamps) {
+      if (!isWrappedMusic(id)) return;
       var n = 0;
       for (final raw in stamps) {
         if (raw <= 0) continue;
@@ -755,12 +805,21 @@ class IntelligenceNotifier extends StateNotifier<IntelligenceState> {
       }
     });
     // Fall back to lifetime counts when the stamp ledger is thin (older installs
-    // only kept aggregate counts), so a long-time user still gets a recap.
+    // only kept aggregate counts), only if lifetime counts actually have more plays.
     if (totalPlays < 10 && sinceMs == null) {
-      playsPerTrack
-        ..clear()
-        ..addAll(state.playCounts);
-      totalPlays = state.playCounts.values.fold(0, (s, v) => s + v);
+      final fallback = <String, int>{};
+      var fallbackTotal = 0;
+      state.playCounts.forEach((id, count) {
+        if (!isWrappedMusic(id) || count <= 0) return;
+        fallback[id] = count;
+        fallbackTotal += count;
+      });
+      if (fallbackTotal > totalPlays) {
+        playsPerTrack
+          ..clear()
+          ..addAll(fallback);
+        totalPlays = fallbackTotal;
+      }
     }
 
     // Estimated minutes: plays × parsed track duration
@@ -821,15 +880,22 @@ class IntelligenceNotifier extends StateNotifier<IntelligenceState> {
     }
     final nightSignature = _signatureForPart('night');
 
-    // Discovery: artists heard for the FIRST time inside the window
-    var newArtists = 0;
-    final seenFirst = <String>{};
-    state.firstPlayTimestamps.forEach((id, ms) {
-      if (!inWindow(ms)) return;
+    // Discovery: artists heard for the FIRST time inside the window. Compute
+    // each artist's earliest timestamp across ALL tracks so a veteran artist
+    // with a newly-heard track isn't miscounted as a newly discovered artist.
+    final artistEarliest = <String, int>{};
+    state.firstPlayTimestamps.forEach((id, rawMs) {
+      if (rawMs <= 0) return;
+      final ms = rawMs < 10000000000 ? rawMs * 1000 : rawMs;
       final a = state.trackMetadata[id]?.artist.trim().toLowerCase() ?? '';
-      if (a.isEmpty || !seenFirst.add(a)) return;
-      newArtists++;
+      if (a.isEmpty) return;
+      final prev = artistEarliest[a];
+      if (prev == null || ms < prev) artistEarliest[a] = ms;
     });
+    var newArtists = 0;
+    for (final earliest in artistEarliest.values) {
+      if (inWindow(earliest)) newArtists++;
+    }
 
     return {
       'totalPlays': totalPlays,
@@ -1044,11 +1110,11 @@ class IntelligenceNotifier extends StateNotifier<IntelligenceState> {
     // Skip when the "artist" is a placeholder ("General"/"Unknown"/...) — seeding
     // a search with it returns literal junk tracks.
     final currentArtistCount = max(1, (count * 0.2).ceil());
-    if (!isJunkMusicTerm(currentArtist)) {
-      for (int i = 0; i < currentArtistCount && seeds.length < count; i++) {
-        seeds.add(currentArtist);
-        seenArtists.add(normalizedCurrent);
-      }
+    // Once: each seed is a search plus a top-tracks fetch, and a second copy
+    // ran the same requests again. Its share goes to complementary artists.
+    if (!isJunkMusicTerm(currentArtist) && count > 0) {
+      seeds.add(currentArtist);
+      seenArtists.add(normalizedCurrent);
     }
     
     // 2. Add complementary artists (40% of seeds)
@@ -1068,8 +1134,10 @@ class IntelligenceNotifier extends StateNotifier<IntelligenceState> {
     final timeContext = state.timeOfDayAffinities[hour] ?? {};
     // ARTISTS ONLY. This bucket holds genres as well, so taking its keys wholesale
     // would seed the catalogue search with genre names as though they were bands.
+    // Liked artists only, here and below: hiding songs drives an artist's
+    // affinity negative, and those still seeded the radio.
     final timeArtists = timeContext.keys
-        .where((k) => state.artistAffinities.containsKey(k))
+        .where((k) => (state.artistAffinities[k] ?? 0) > 0)
         .toList()
       ..sort((a, b) => (timeContext[b] ?? 0.0).compareTo(timeContext[a] ?? 0.0));
     
@@ -1084,7 +1152,9 @@ class IntelligenceNotifier extends StateNotifier<IntelligenceState> {
     }
     
     // 4. Fill remaining with top global affinities (20% of seeds)
-    final topArtists = state.artistAffinities.keys.toList()
+    final topArtists = state.artistAffinities.keys
+        .where((a) => (state.artistAffinities[a] ?? 0) > 0)
+        .toList()
       ..sort((a, b) => (state.artistAffinities[b] ?? 0.0).compareTo(state.artistAffinities[a] ?? 0.0));
     
     for (final artist in topArtists) {
@@ -1554,6 +1624,12 @@ class IntelligenceNotifier extends StateNotifier<IntelligenceState> {
     if (stamps.length > 120) stamps.removeRange(0, stamps.length - 120);
     newPlayHistory[song.id] = stamps;
 
+    // Re-inserted, not overwritten: assigning an existing key keeps its place,
+    // and [_capMetadata] drops from the front, so a song first heard long ago
+    // and played every day since was the first one dropped (with its counts
+    // and stamps, see alignToMeta). Moving it to the end makes the cap drop
+    // the least recently played instead.
+    newMetadata.remove(song.id);
     newMetadata[song.id] = song;
     newFirstTs.putIfAbsent(song.id, () => now);
     newLastTs[song.id] = now;
@@ -1574,28 +1650,42 @@ class IntelligenceNotifier extends StateNotifier<IntelligenceState> {
     var txToSave = state.artistTransitions;
     final prev = _lastRecordedArtist;
     if (prev != null && prev.isNotEmpty && artistOk && prev != artist && !isJunkMusicTerm(prev)) {
-      final tx = <String, Map<String, int>>{
-        for (final e in state.artistTransitions.entries) e.key: Map<String, int>.from(e.value)
-      };
-      final row = tx.putIfAbsent(prev, () => <String, int>{});
+      // Only the changed row is copied (the others are shared, never mutated),
+      // and the row moves to the end, so the map runs oldest-used first and is
+      // capped by dropping those: it grew without limit and the whole thing was
+      // deep-copied on every song.
+      final tx = Map<String, Map<String, int>>.from(state.artistTransitions);
+      final row = Map<String, int>.from(tx.remove(prev) ?? const <String, int>{});
       row[artist] = (row[artist] ?? 0) + 1;
       if (row.length > 40) {
         final top = (row.entries.toList()..sort((a, b) => b.value.compareTo(a.value))).take(40);
         tx[prev] = {for (final e in top) e.key: e.value};
+      } else {
+        tx[prev] = row;
+      }
+      while (tx.length > _maxTransitionArtists) {
+        tx.remove(tx.keys.first);
       }
       txToSave = tx;
     }
 
     // Day-part context: reinforce this artist and its genres for this slice of the
     // week.
-    final newDayPart = <String, Map<String, double>>{
-      for (final e in state.dayPartAffinities.entries) e.key: Map<String, double>.from(e.value)
-    };
-    final bucket = newDayPart.putIfAbsent(_dayPartKey(), () => <String, double>{});
+    // Only this slice's bucket is copied; each is capped to its strongest
+    // entries (it gained one per new artist and genre, forever).
+    final newDayPart = Map<String, Map<String, double>>.from(state.dayPartAffinities);
+    final slice = _dayPartKey();
+    var bucket = Map<String, double>.from(newDayPart[slice] ?? const <String, double>{});
     if (artistOk) bucket[artist] = (bucket[artist] ?? 0.0) + 1.0;
     for (final g in _extractSongGenres(song)) {
       bucket[g] = (bucket[g] ?? 0.0) + 0.5;
     }
+    if (bucket.length > _maxDayPartEntries + 50) {
+      final top = (bucket.entries.toList()..sort((a, b) => b.value.compareTo(a.value)))
+          .take(_maxDayPartEntries);
+      bucket = {for (final e in top) e.key: e.value};
+    }
+    newDayPart[slice] = bucket;
 
     // Bound the id-keyed intelligence maps to the (already-capped) metadata.
     // playCounts / first- & last-play timestamps were UNBOUNDED — growing for
@@ -1673,15 +1763,20 @@ class IntelligenceNotifier extends StateNotifier<IntelligenceState> {
         changed = true;
       }
     });
+    final credited = <String, int>{};
     counts.forEach((id, n) {
       if (id.isEmpty || n <= 0) return;
       // Only for tracks that can actually be rendered — a count with no metadata is a
       // ghost that nothing can show or recommend (see the cap in recordPlay).
       if (!newMeta.containsKey(id)) return;
-      if ((newCounts[id] ?? 0) >= n) return;
+      final had = newCounts[id] ?? 0;
+      if (had >= n) return;
       newCounts[id] = n;
+      credited[id] = n - had;
       changed = true;
     });
+    // Kept through the next cross-device merge (see PlayTally.credit).
+    unawaited(PlayTally.instance.credit(credited));
     if (!changed) return;
 
     // Use real dates when the backup has them (from its event log); only tracks
@@ -1727,7 +1822,12 @@ class IntelligenceNotifier extends StateNotifier<IntelligenceState> {
       if (n <= 0) return;
       final song = newMeta[id];
       if (song == null) return;
-      final w = n * 0.5;
+      // Only the plays this import added: counts merge by maximum, so a newer
+      // backup of the same library (one more play) added every track's whole
+      // weight a second time.
+      final added = n - (state.playCounts[id] ?? 0);
+      if (added <= 0) return;
+      final w = added * 0.5;
       final artist = song.artist.split(',').first.trim();
       if (artist.isNotEmpty && !isJunkMusicTerm(artist)) {
         newArtists[artist] = (newArtists[artist] ?? 0) + w;
@@ -1803,8 +1903,9 @@ class IntelligenceNotifier extends StateNotifier<IntelligenceState> {
     final hour = DateTime.now().hour;
     final previousMood = detectCurrentMood();
     
-    final bool isRadio = song.id.startsWith('http') && song.albumTitle != 'Podcast';
-    final bool isPodcast = song.albumTitle == 'Podcast';
+    final kind = song.mediaKind;
+    final bool isRadio = kind == MediaKind.liveStream;
+    final bool isPodcast = kind == MediaKind.podcast || kind == MediaKind.audiobook;
 
     bool isHardSkip;
     bool isBoredomSkip;
@@ -1844,9 +1945,10 @@ class IntelligenceNotifier extends StateNotifier<IntelligenceState> {
     // `lastPlayTimestamps` can't be used: recordPlay updates it mid-track, so by now
     // it says "seconds ago".
     double decayFrom(List<int>? stamps, int fallbackMs) {
-      final previous = (stamps != null && stamps.length >= 2)
+      var previous = (stamps != null && stamps.length >= 2)
           ? stamps[stamps.length - 2]
           : fallbackMs;
+      if (previous > 0 && previous < 10000000000) previous *= 1000;
       final days = ((nowMs - previous) / 86400000.0).clamp(0, 365).toDouble();
       return pow(0.995, days).toDouble();
     }
@@ -1996,6 +2098,7 @@ class IntelligenceNotifier extends StateNotifier<IntelligenceState> {
   Future<void> applyMergedBlacklist(
       Map<String, Map<String, ({bool member, int atMs})>> mergedLog) async {
     await _loadReady; // empty is "not loaded yet", see _loadReady
+    if (!mounted) return;
     final r = SetLog.resolve(
       mergedLog: mergedLog,
       collection: SetLog.blacklist,
@@ -2017,6 +2120,7 @@ class IntelligenceNotifier extends StateNotifier<IntelligenceState> {
   /// synced as a number.
   Future<void> applyMergedPlayCounts(Map<String, int> merged) async {
     await _loadReady; // empty is "not loaded yet", see _loadReady
+    if (!mounted) return;
     // Same pruning rule as recordPlay: counts are only read for tracks the app can
     // describe (trackMetadata, which is capped). Under the cap everything is kept;
     // over it, ids without metadata go first.
@@ -2062,6 +2166,11 @@ class IntelligenceNotifier extends StateNotifier<IntelligenceState> {
   }
 
   Future<void> _loadState() async {
+    // Drop any pre-reload debounced save timer so it cannot write stale memory
+    // over freshly restored or wiped preferences.
+    _saveTimer?.cancel();
+    _saveTimer = null;
+    _pendingSave = false;
     final prefs = await SharedPreferences.getInstance();
 
     // --- Safe Parsing Helpers (Prevents the Null Type Error) ---
@@ -2268,6 +2377,20 @@ class IntelligenceNotifier extends StateNotifier<IntelligenceState> {
       // release the waiters or the home feed would hang instead of falling back.
       if (!_hydration.isCompleted) _hydration.complete();
     }
+    // Drain any deferred cross-device blacklist or play-count merge queued
+    // before IntelligenceNotifier mounted or during a full snapshot restore.
+    if (mounted) {
+      final pendingBl = CloudSyncService.pendingMergedBlacklistSets;
+      if (pendingBl != null) {
+        CloudSyncService.pendingMergedBlacklistSets = null;
+        await applyMergedBlacklist(pendingBl);
+      }
+      final pendingCounts = CloudSyncService.pendingMergedPlayCounts;
+      if (pendingCounts != null) {
+        CloudSyncService.pendingMergedPlayCounts = null;
+        await applyMergedPlayCounts(pendingCounts);
+      }
+    }
   }
 
   /// Completes the first time [_loadState] finishes, successfully or not.
@@ -2318,7 +2441,11 @@ class IntelligenceNotifier extends StateNotifier<IntelligenceState> {
         newListening.removeWhere((s) => s.id == songId);
       } else {
         newPlayHistory[songId] = list;
-        final latest = list.reduce((a, b) => a > b ? a : b);
+        int latest = 0;
+        for (final raw in list) {
+          final ms = (raw > 0 && raw < 10000000000) ? raw * 1000 : raw;
+          if (ms > latest) latest = ms;
+        }
         newLastTs[songId] = latest;
       }
       final nextCount = (newCounts[songId] ?? 1) - 1;
@@ -2627,11 +2754,13 @@ class IntelligenceNotifier extends StateNotifier<IntelligenceState> {
     print('onboarding: seeded ${picks.length} picked artist(s) at '
         '$_kPickedArtistWeight — ${picks.join(", ")}');
 
-    // Phase 2: genres and a set of similar artists.
+    // Phase 2: genres and a set of similar artists. Collect deltas locally so
+    // any plays/affinity writes that land during the network awaits are merged
+    // into the LIVE state instead of being overwritten by a stale snapshot.
     final svc = ArtistMetadataService();
-    final genres = Map<String, double>.from(state.genreAffinities);
-    final learnedGenres = Map<String, List<String>>.from(state.artistGenres);
-    final halo = Map<String, double>.from(state.artistAffinities);
+    final genreDeltas = <String, double>{};
+    final learnedDeltas = <String, List<String>>{};
+    final haloDeltas = <String, double>{};
     var similarAdded = 0;
     var genresAdded = 0;
 
@@ -2654,9 +2783,9 @@ class IntelligenceNotifier extends StateNotifier<IntelligenceState> {
             .take(4)
             .toList();
         if (tags.isNotEmpty) {
-          learnedGenres[a.toLowerCase()] = tags;
+          learnedDeltas[a.toLowerCase()] = tags;
           for (final t in tags) {
-            genres[t] = (genres[t] ?? 0.0) + _kSeededGenreWeight;
+            genreDeltas[t] = (genreDeltas[t] ?? 0.0) + _kSeededGenreWeight;
             genresAdded++;
           }
         }
@@ -2673,7 +2802,7 @@ class IntelligenceNotifier extends StateNotifier<IntelligenceState> {
             // Never let the halo overwrite a pick's own, higher weight.
             if (picks.contains(name)) continue;
             if (similarAdded >= _kSimilarTotal) break;
-            halo[name] = (halo[name] ?? 0.0) + _kSimilarArtistWeight;
+            haloDeltas[name] = (haloDeltas[name] ?? 0.0) + _kSimilarArtistWeight;
             similarAdded++;
           }
         } catch (_) {}
@@ -2681,16 +2810,23 @@ class IntelligenceNotifier extends StateNotifier<IntelligenceState> {
     }
 
     if (!mounted) return;
+    final liveGenres = Map<String, double>.from(state.genreAffinities);
+    genreDeltas.forEach((g, w) => liveGenres[g] = (liveGenres[g] ?? 0.0) + w);
+    final liveLearned = Map<String, List<String>>.from(state.artistGenres)
+      ..addAll(learnedDeltas);
+    final liveArtists = Map<String, double>.from(state.artistAffinities);
+    haloDeltas.forEach((a, w) => liveArtists[a] = (liveArtists[a] ?? 0.0) + w);
+
     state = state.copyWith(
-      genreAffinities: genres,
-      artistGenres: _cappedGenres(learnedGenres),
-      artistAffinities: halo,
+      genreAffinities: _capAffinities(liveGenres, _maxGenreAffinities),
+      artistGenres: _cappedGenres(liveLearned),
+      artistAffinities: _capAffinities(liveArtists, _maxArtistAffinities),
     );
     _songGenreMemo.clear(); // new artist→genre entries change past answers
     _saveStateDebounced();
     print('onboarding: seeded $genresAdded genre signal(s) and $similarAdded '
         'similar artist(s) at $_kSimilarArtistWeight — the first mix now has '
-        '${halo.length} artist(s) to draw on instead of a chart fallback');
+        '${liveArtists.length} artist(s) to draw on instead of a chart fallback');
   }
 
   void pruneOnboardingData() {
@@ -2767,16 +2903,22 @@ class IntelligenceNotifier extends StateNotifier<IntelligenceState> {
   /// stale recommendations reset without losing stats. They rebuild from real
   /// listening within a session.
   Future<void> resetTasteModel() async {
+    _lastRecordedArtist = null;
+    _songGenreMemo.clear();
     state = state.copyWith(
       artistAffinities: {},
       genreAffinities: {},
       sessionAffinities: {},
       trackAffinities: {},
       timeOfDayAffinities: {},
+      dayPartAffinities: {},
+      artistTransitions: {},
+      artistPlayTimestamps: {},
+      recentTopics: [],
       genreBoosts: {},
       genreStreakTracker: {},
     );
-    _saveState();
+    await _saveState();
   }
 
   void trackGenreBoost(String genre, Song song, {required double listenPercent}) {
@@ -2807,10 +2949,12 @@ class IntelligenceNotifier extends StateNotifier<IntelligenceState> {
     }
     
     // Time-based boost for genres consistently played at this hour.
+    // Never downgrade a stronger active boost (e.g. a 1.5x–2.5x streak boost).
     final hour = now.hour;
     final timeContext = state.timeOfDayAffinities[hour] ?? {};
     if ((timeContext[genre] ?? 0.0) > 10.0) { // Strong time association
-      if (!newBoosts.containsKey(genre) || newBoosts[genre]!.reason != 'time_preference') {
+      final existing = newBoosts[genre];
+      if (existing == null || existing.multiplier < 1.3) {
         newBoosts[genre] = GenreBoost(
           multiplier: 1.3,
           expiresAt: now.add(const Duration(hours: 3)),

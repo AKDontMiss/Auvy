@@ -10,6 +10,7 @@ import 'package:auvy/services/haptic_service.dart';
 import 'package:auvy/core/app_colors.dart';
 import 'package:auvy/presentation/desktop/desktop_popup.dart';
 import 'package:auvy/presentation/theme/accent_tones.dart';
+import 'package:auvy/presentation/theme/auvy_tokens.dart';
 
 /// "Add to playlist": one implementation for the whole app (track menu, player
 /// menu, and the swipe action on search, album and artist pages).
@@ -169,16 +170,16 @@ class _AddToPlaylistSheetState extends ConsumerState<_AddToPlaylistSheet> {
         content: TextField(
           controller: controller,
           autofocus: true,
-          style: const TextStyle(color: Colors.white),
+          style: AuvyTokens.field(const TextStyle(color: Colors.white)),
           cursorColor: widget.themeColor,
           textCapitalization: TextCapitalization.sentences,
           // The action key already creates the playlist; declaring `done` is
           // what makes the key SAY so instead of offering a newline.
           textInputAction: TextInputAction.done,
           onSubmitted: (v) => Navigator.pop(dctx, v),
-          decoration: const InputDecoration(
+          decoration: InputDecoration(
             hintText: 'Playlist name',
-            hintStyle: TextStyle(color: Colors.white60),
+            hintStyle: AuvyTokens.field(const TextStyle(color: Colors.white60)),
           ),
         ),
         actions: [
@@ -249,6 +250,7 @@ extension on _AddToPlaylistSheetState {
     final media = MediaQuery.of(context);
     final ceiling = media.size.height * 0.65;
     final usable = media.size.height - keyboard - 24;
+    final capped = (ceiling < usable ? ceiling : usable).clamp(0.0, ceiling);
 
     final create = Padding(
       padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
@@ -279,8 +281,8 @@ extension on _AddToPlaylistSheetState {
 
     return Container(
       margin: EdgeInsets.only(bottom: keyboard),
-      height: showFilter ? (ceiling < usable ? ceiling : usable) : null,
-      constraints: BoxConstraints(maxHeight: ceiling < usable ? ceiling : usable),
+      height: showFilter ? capped : null,
+      constraints: BoxConstraints(maxHeight: capped),
       decoration: const BoxDecoration(
         color: AppColors.modalPanel,
         borderRadius: BorderRadius.vertical(top: Radius.circular(28)),

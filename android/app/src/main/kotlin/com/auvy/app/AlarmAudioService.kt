@@ -266,26 +266,8 @@ class AlarmAudioService : Service() {
             snoozeMinutes = prefs
                 .getLong("flutter.$PREF_SNOOZE_MIN", SNOOZE_MINUTES_DEFAULT.toLong()).toInt()
                 .coerceIn(1, 60)
-            val am = getSystemService(Context.ALARM_SERVICE) as AlarmManager
             val at = System.currentTimeMillis() + snoozeMinutes * 60_000L
-            val pi = snoozePendingIntent(this, create = true)!!
-            val canExact = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                am.canScheduleExactAlarms()
-            } else true
-            if (canExact) {
-                try {
-                    am.setAlarmClock(AlarmManager.AlarmClockInfo(at, pi), pi)
-                } catch (_: SecurityException) {
-                    am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
-                }
-            } else {
-                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
-            }
-            // Record the snooze time: AlarmManager can't be asked what is pending, so
-            // without this the app wouldn't know a snooze is coming and couldn't offer
-            // to cancel it. Stored as a Long because that's how a Dart int arrives here.
-            prefs.edit().putLong("flutter.$PREF_SNOOZE_AT", at).apply()
-            postSnoozeNotice(this, at)
+            armSnoozeAt(this, at)
             Log.i(TAG, "snoozed $snoozeMinutes min (until $at)")
         } catch (e: Exception) {
             Log.w(TAG, "snooze failed: ${e.message}")
@@ -420,6 +402,36 @@ class AlarmAudioService : Service() {
          * the phone rebooted and dropped every alarm) can never claim a snooze that
          * is not actually armed — and clears the stale value while it is here.
          */
+        /**
+         * Arms the snooze one-shot for [at] (epoch ms), records it and shows the
+         * "snoozed" notice. Used by snooze and after a reboot, which drops every
+         * alarm, a pending snooze included.
+         */
+        fun armSnoozeAt(context: Context, at: Long) {
+            val prefs = context.getSharedPreferences(
+                "FlutterSharedPreferences", Context.MODE_PRIVATE)
+            val am = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+            val pi = snoozePendingIntent(context, create = true)!!
+            val canExact = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                am.canScheduleExactAlarms()
+            } else true
+            if (canExact) {
+                try {
+                    val showPi = AlarmScheduler.showPendingIntent(context)
+                    am.setAlarmClock(AlarmManager.AlarmClockInfo(at, showPi), pi)
+                } catch (_: SecurityException) {
+                    am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
+                }
+            } else {
+                am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, pi)
+            }
+            // Record the snooze time: AlarmManager can't be asked what is pending, so
+            // without this the app wouldn't know a snooze is coming and couldn't offer
+            // to cancel it. Stored as a Long because that's how a Dart int arrives here.
+            prefs.edit().putLong("flutter.$PREF_SNOOZE_AT", at).apply()
+            postSnoozeNotice(context, at)
+        }
+
         fun snoozeAt(context: Context): Long {
             val prefs = context.getSharedPreferences(
                 "FlutterSharedPreferences", Context.MODE_PRIVATE)

@@ -302,44 +302,49 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
     if (_seeding) return; // the CTA is a network call now; one at a time
     HapticService.light();
     setState(() => _seeding = true);
-    final intel = ref.read(intelligenceProvider.notifier);
+    try {
+      final intel = ref.read(intelligenceProvider.notifier);
 
-    // The picks go straight into the affinity maps via seedTasteFromPickedArtists,
-    // which writes them by name, derives their genres and adds a bounded set of
-    // similar artists, so the first mix is drawn from these names. It creates no
-    // track row, so nothing appears as a play. Awaited, because the model should be
-    // populated before the first recommendation is requested; the button says it's
-    // working meanwhile.
-    await intel.seedTasteFromPickedArtists(_picked);
+      // The picks go straight into the affinity maps via seedTasteFromPickedArtists,
+      // which writes them by name, derives their genres and adds a bounded set of
+      // similar artists, so the first mix is drawn from these names. It creates no
+      // track row, so nothing appears as a play. Awaited, because the model should be
+      // populated before the first recommendation is requested; the button says it's
+      // working meanwhile.
+      await intel.seedTasteFromPickedArtists(_picked);
+      if (!mounted) return;
 
-    // Legacy cleanup, not part of the new path: builds that predate the `onb_`
-    // guard could have real placeholder rows on disk, and this is the only
-    // thing that removes them. Cheap, and it never has anything to do now.
-    intel.pruneOnboardingData();
+      // Legacy cleanup, not part of the new path: builds that predate the `onb_`
+      // guard could have real placeholder rows on disk, and this is the only
+      // thing that removes them. Cheap, and it never has anything to do now.
+      intel.pruneOnboardingData();
 
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool('has_onboarded', true);
-    print('DIAG: Onboarding _finishOnboarding: set has_onboarded to true');
-    // Push the flag (plus the freshly-seeded taste data) to the cloud now, so a
-    // future reinstall + same-account login restores "already onboarded" and
-    // skips this flow. Safe no-op when cloud sync isn't active.
-    CloudSyncService.instance.scheduleBackup();
-    // Home skipped its load before sign-in, and only a restored backup starts
-    // it again: an account with no backup would sit on Home's placeholders.
-    // Started here, after the picks are seeded, so the first mixes use them.
-    ref.read(homeProvider.notifier).refreshHome();
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('has_onboarded', true);
+      print('DIAG: Onboarding _finishOnboarding: set has_onboarded to true');
+      // Push the flag (plus the freshly-seeded taste data) to the cloud now, so a
+      // future reinstall + same-account login restores "already onboarded" and
+      // skips this flow. Safe no-op when cloud sync isn't active.
+      CloudSyncService.instance.scheduleBackup();
+      if (!mounted) return;
+      // Home skipped its load before sign-in, and only a restored backup starts
+      // it again: an account with no backup would sit on Home's placeholders.
+      // Started here, after the picks are seeded, so the first mixes use them.
+      ref.read(homeProvider.notifier).refreshHome();
 
-    if (!mounted) return;
-    // NO TUTORIAL HERE either — same reason as the skip path above.
-    Navigator.of(context).pushReplacement(
-      PageRouteBuilder(
-        pageBuilder: (context, animation, secondaryAnimation) => const MainLayout(),
-        transitionsBuilder: (context, animation, secondaryAnimation, child) {
-          return FadeTransition(opacity: animation, child: child);
-        },
-        transitionDuration: const Duration(milliseconds: 700),
-      ),
-    );
+      // NO TUTORIAL HERE either — same reason as the skip path above.
+      Navigator.of(context).pushReplacement(
+        PageRouteBuilder(
+          pageBuilder: (context, animation, secondaryAnimation) => const MainLayout(),
+          transitionsBuilder: (context, animation, secondaryAnimation, child) {
+            return FadeTransition(opacity: animation, child: child);
+          },
+          transitionDuration: const Duration(milliseconds: 700),
+        ),
+      );
+    } catch (_) {
+      if (mounted) setState(() => _seeding = false);
+    }
   }
 
   // Step metadata
@@ -720,11 +725,11 @@ class _OnboardingPageState extends ConsumerState<OnboardingPage>
           _searchArtists(text);
         },
         textInputAction: TextInputAction.search,
-        style: const TextStyle(color: AuvyTokens.textPrimary, fontSize: AuvyTokens.fontLg),
+        style: AuvyTokens.field(const TextStyle(color: AuvyTokens.textPrimary, fontSize: AuvyTokens.fontLg)),
         cursorColor: colors.primary,
         decoration: InputDecoration(
           hintText: 'Search for an artist…',
-          hintStyle: const TextStyle(color: AuvyTokens.textMuted, fontSize: AuvyTokens.fontLg),
+          hintStyle: AuvyTokens.field(const TextStyle(color: AuvyTokens.textMuted, fontSize: AuvyTokens.fontLg)),
           prefixIcon: _artistSearching
               ? Padding(
                   padding: const EdgeInsets.all(15),

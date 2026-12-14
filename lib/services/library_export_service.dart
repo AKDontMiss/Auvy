@@ -1,9 +1,12 @@
+import 'dart:isolate';
 import 'dart:convert';
+import 'package:auvy/services/library_blob_gen.dart';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:archive/archive.dart';
 import 'package:auvy/core/utils/safe_archive.dart';
+import 'package:auvy/logic/library_integrity.dart' show isFreshReserveKey;
 import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -156,6 +159,7 @@ class LibraryExportService {
     'auvy_podcast_positions',
     'auvy_audiobooks_v1',
     'auvy_lyric_offsets',
+    'auvy_keep_fresh_v1',
     'intel_play_counts',
     'intel_play_history',
     'intel_first_timestamps',
@@ -165,6 +169,23 @@ class LibraryExportService {
     'intel_artists',
     'intel_genres',
     'intel_history',
+    // The rest of the taste profile the cloud backup carries: without them a
+    // restored profile had counts but no momentum, day-part or transitions.
+    'intel_artist_genres',
+    'intel_artist_transitions',
+    'intel_artist_ts',
+    'intel_daypart',
+    'intel_genre_boosts',
+    'intel_genre_streaks',
+    'intel_time_context',
+  ];
+
+  /// String-list prefs, carried as a JSON array: the songs marked Not
+  /// Interested. Left out, a restore brought them back into radio and
+  /// autoplay.
+  static const List<String> _exportListKeys = [
+    'intel_blacklist',
+    'auvy_blacklist',
   ];
 
   /// Write the export and return the file path, or null when it could not be
@@ -176,6 +197,10 @@ class LibraryExportService {
       for (final k in _exportKeys) {
         final v = prefs.getString(k);
         if (v != null && v.isNotEmpty) data[k] = v;
+      }
+      for (final k in _exportListKeys) {
+        final v = prefs.getStringList(k);
+        if (v != null && v.isNotEmpty) data[k] = jsonEncode(v);
       }
       // Nothing to save is not a failure, but it must not produce a file that
       // could later be imported OVER a real library. See the guard in import().
@@ -222,8 +247,22 @@ class LibraryExportService {
       if (raw != null && raw.isNotEmpty) {
         final j = jsonDecode(raw);
         if (j is Map) {
+          final podcastTitles = <String>{};
+          final la = j['likedAlbums'];
+          if (la is List) {
+            for (final a in la) {
+              if (a is Map && a['recordType'] == 'podcast' && a['title'] is String) {
+                podcastTitles.add(a['title'] as String);
+              }
+            }
+          }
           final pl = j['playlistSongs'];
-          if (pl is Map) playlists = pl.length;
+          if (pl is Map) {
+            playlists = pl.keys
+                .whereType<String>()
+                .where((k) => !isFreshReserveKey(k) && !podcastTitles.contains(k))
+                .length;
+          }
           final ls = j['likedSongs'];
           if (ls is List) likedSongs = ls.length;
           final ai = j['allItems'];
@@ -378,6 +417,26 @@ class LibraryExportService {
         return null;
       }
       final bytes = await file.readAsBytes();
+      final stamp = '${file.path}|$onDisk|${(await file.lastModified()).millisecondsSinceEpoch}';
+      // Peek and import open the same file moments apart: parsed once.
+      if (_openedStamp == stamp && _opened != null) return _opened;
+      // Off the UI isolate: a backup with many custom covers is megabytes of
+      // JSON, and unzipping and parsing it froze the screen right after the
+      // file was picked.
+      final backup = await Isolate.run(() => _decodeBackup(bytes));
+      _openedStamp = stamp;
+      _opened = backup;
+      return backup;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  String? _openedStamp;
+  _AuvyBackup? _opened;
+
+  static _AuvyBackup? _decodeBackup(Uint8List bytes) {
+    try {
       // A zip starts "PK\x03\x04". Sniffing the CONTENT rather than the
       // extension means a renamed file still restores, and a `.backup` that is
       // actually someone else's format is rejected here rather than half-read.
@@ -477,10 +536,27 @@ class LibraryExportService {
       var restored = 0;
       for (final entry in data.entries) {
         final key = entry.key.toString();
+        final incoming = entry.value;
+        if (_exportListKeys.contains(key)) {
+          // Merged with what is here: hiding is a decision, and a restore
+          // shouldn't unhide a song hidden since the file was made.
+          if (incoming is! String) continue;
+          try {
+            final list = jsonDecode(incoming);
+            if (list is! List) continue;
+            final merged = <String>{
+              ...?prefs.getStringList(key),
+              for (final v in list)
+                if (v is String && v.isNotEmpty) v,
+            };
+            await prefs.setStringList(key, merged.toList());
+            restored++;
+          } catch (_) {}
+          continue;
+        }
         // Only keys this version knows about. An unexpected key in a
         // hand-edited file must not become a pref write.
         if (!_exportKeys.contains(key)) continue;
-        final incoming = entry.value;
         if (incoming is! String || incoming.isEmpty) continue;
         // Every exported key is a JSON object or array. Reject malformed
         // payloads so a corrupt/tampered backup can never overwrite valid
@@ -492,11 +568,27 @@ class LibraryExportService {
           continue;
         }
         if (parsed is! Map && parsed is! List) continue;
+        // The library must have the library's shape: a map whose lists are
+        // lists. A damaged one that still parsed replaced the good library,
+        // failed to load, and left it empty on every launch.
+        if (key == 'auvy_library_data') {
+          final lib = parsed;
+          if (lib is! Map) continue;
+          const lists = ['allItems', 'likedSongs', 'likedAlbums',
+              'likedPlaylists', 'subscribedArtists'];
+          if (lists.any((l) => lib[l] != null && lib[l] is! List) ||
+              (lib['playlistSongs'] != null && lib['playlistSongs'] is! Map)) {
+            print('WARN: backup library section is damaged — keeping the '
+                'current library');
+            continue;
+          }
+        }
         if (_isEmptyPayload(incoming) &&
             !_isEmptyPayload(prefs.getString(key) ?? '')) {
           continue; // would trade content for nothing
         }
         await prefs.setString(key, incoming);
+        if (key == 'auvy_library_data') LibraryBlobGen.bump();
         restored++;
       }
       return restored;

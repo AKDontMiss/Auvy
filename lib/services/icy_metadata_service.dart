@@ -36,13 +36,13 @@ class IcyMetadata {
 ///   subscription in a `finally` block to prevent lingering sockets or CPU/battery leaks.
 /// - In-memory cache with 45-second TTL per URL to avoid redundant network hits.
 class IcyMetadataService {
-  static final Map<String, (DateTime timestamp, IcyMetadata data)> _cache = {};
+  static final Map<String, (DateTime timestamp, IcyMetadata data, bool live)> _cache = {};
   static const int _maxCacheEntries = 100;
   static final Set<String> _inFlight = {};
 
-  static void _putCache(String key, DateTime ts, IcyMetadata data) {
+  static void _putCache(String key, DateTime ts, IcyMetadata data, {bool live = false}) {
     _cache.remove(key);
-    _cache[key] = (ts, data);
+    _cache[key] = (ts, data, live);
     while (_cache.length > _maxCacheEntries) {
       _cache.remove(_cache.keys.first);
     }
@@ -143,7 +143,7 @@ class IcyMetadataService {
       bitrate: (bitrate != null && bitrate.isNotEmpty) ? bitrate : prev?.bitrate,
       description: (description != null && description.isNotEmpty) ? description : prev?.description,
     );
-    _putCache(cleanUrl, DateTime.now(), updated);
+    _putCache(cleanUrl, DateTime.now(), updated, live: true);
   }
 
   static Future<IcyMetadata?> fetchMetadata(
@@ -274,9 +274,16 @@ class IcyMetadataService {
   }
 
   /// Get cached metadata immediately if available.
+  ///
+  /// Live metadata pushed directly from the active player stream (via
+  /// [updateLiveMetadata]) stays valid for 15 minutes because tracks on radio
+  /// commonly last 3–8 minutes without another ICY frame; HTTP-probed metadata
+  /// uses a 60-second TTL.
   static IcyMetadata? getCached(String streamUrl) {
     final cached = _cache[streamUrl.trim()];
-    if (cached != null && DateTime.now().difference(cached.$1).inSeconds < 60) {
+    if (cached == null) return null;
+    final ttlSeconds = cached.$3 ? 900 : 60;
+    if (DateTime.now().difference(cached.$1).inSeconds < ttlSeconds) {
       return cached.$2;
     }
     return null;

@@ -83,9 +83,12 @@ class DownloadNotifier extends StateNotifier<DownloadState> {
     );
   }
 
-  void updateProgress(int completed) {
+  void updateProgress(int completed, {int? total}) {
     if (!state.isDownloading) return;
-    state = state.copyWith(downloadedTracks: completed);
+    state = state.copyWith(
+      downloadedTracks: completed,
+      totalTracks: total ?? state.totalTracks,
+    );
   }
 
   /// Hides the banner. Called by the owner of the work from a `finally`, so every

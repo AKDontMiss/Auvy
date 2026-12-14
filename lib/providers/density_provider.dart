@@ -28,19 +28,19 @@ extension AppDensityValues on AppDensity {
   String get blurb => switch (this) {
         AppDensity.compact => 'Shorter rows, more songs on screen',
         AppDensity.comfortable => 'The default',
-        AppDensity.spacious => 'Taller rows and bigger covers, easier to tap',
+        AppDensity.spacious => 'A little more room, easier to tap',
       };
 
   /// Fed to `ThemeData.visualDensity`, vertical axis only (horizontal squeezing
   /// misaligns artwork with section headers). Flutter clamps it to ±4, each unit 4
-  /// logical pixels. ±3 plus [minVerticalPadding] below gives roughly 52 px to
-  /// 104 px per row (about 13 songs on screen at Compact vs 6–7 at Spacious), a
-  /// clearly visible difference. Safe at the compact end because the two text lines
-  /// set a minimum height, so rows stop shrinking instead of clipping.
+  /// logical pixels. Even steps of -3 / -1.5 / 0: the wider ±3 range with
+  /// 14 px padding made Comfortable and Spacious feel loose next to Compact.
+  /// Safe at the compact end because the two text lines set a minimum height,
+  /// so rows stop shrinking instead of clipping.
   VisualDensity get visual => switch (this) {
         AppDensity.compact => const VisualDensity(vertical: -3.0),
-        AppDensity.comfortable => VisualDensity.standard,
-        AppDensity.spacious => const VisualDensity(vertical: 3.0),
+        AppDensity.comfortable => const VisualDensity(vertical: -1.5),
+        AppDensity.spacious => VisualDensity.standard,
       };
 
   /// ListTile's own vertical breathing room, which `visualDensity` alone does not
@@ -48,8 +48,8 @@ extension AppDensityValues on AppDensity {
   /// is what actually tightens a title+artist song row.
   double get minVerticalPadding => switch (this) {
         AppDensity.compact => 0.0,
-        AppDensity.comfortable => 4.0,
-        AppDensity.spacious => 14.0,
+        AppDensity.comfortable => 2.0,
+        AppDensity.spacious => 6.0,
       };
 
   /// Vertical padding for a row that sets its OWN `contentPadding`, or builds
@@ -60,8 +60,8 @@ extension AppDensityValues on AppDensity {
   /// Those call sites now pass this instead of a literal.
   double get rowVerticalPadding => switch (this) {
         AppDensity.compact => 0.0,
-        AppDensity.comfortable => 4.0,
-        AppDensity.spacious => 12.0,
+        AppDensity.comfortable => 2.0,
+        AppDensity.spacious => 6.0,
       };
 
   /// Scales a row's leading cover. The cover sets a floor on row height (a 56 px
@@ -70,7 +70,7 @@ extension AppDensityValues on AppDensity {
   double artwork(double base) => switch (this) {
         AppDensity.compact => (base * 0.82).roundToDouble(),
         AppDensity.comfortable => base,
-        AppDensity.spacious => (base * 1.12).roundToDouble(),
+        AppDensity.spacious => (base * 1.06).roundToDouble(),
       };
 
   /// The gap between a title and the line under it, for hand-built rows.
@@ -78,8 +78,8 @@ extension AppDensityValues on AppDensity {
   /// tight and airy.
   double get lineGap => switch (this) {
         AppDensity.compact => 1.0,
-        AppDensity.comfortable => 3.0,
-        AppDensity.spacious => 5.0,
+        AppDensity.comfortable => 2.0,
+        AppDensity.spacious => 3.0,
       };
 }
 

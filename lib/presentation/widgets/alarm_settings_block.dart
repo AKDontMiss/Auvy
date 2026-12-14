@@ -17,6 +17,7 @@ import 'package:auvy/providers/player_provider.dart';
 import 'package:auvy/providers/library_provider.dart';
 import 'package:auvy/providers/intelligence_provider.dart';
 import 'package:auvy/data/dummy_data.dart';
+import 'package:auvy/presentation/theme/auvy_tokens.dart';
 
 /// Bottom sheet for choosing the one track the alarm plays. A filter over songs
 /// Auvy already has metadata for, not a live search: no network, instant, and
@@ -76,14 +77,14 @@ class _SongPickerSheetState extends State<_SongPickerSheet> {
               padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
               child: TextField(
                 autofocus: false,
-                style: const TextStyle(color: Colors.white, fontSize: 14),
+                style: AuvyTokens.field(const TextStyle(color: Colors.white, fontSize: 14)),
                 onChanged: (v) => setState(() => _query = v),
                 // Filters as you type; the action key just dismisses.
                 textInputAction: TextInputAction.search,
                 onSubmitted: (_) => FocusScope.of(context).unfocus(),
                 decoration: InputDecoration(
                   hintText: 'Search your music',
-                  hintStyle: const TextStyle(color: Colors.white60, fontSize: 14),
+                  hintStyle: AuvyTokens.field(const TextStyle(color: Colors.white60, fontSize: 14)),
                   prefixIcon:
                       const Icon(Icons.search_rounded, color: Colors.white38, size: 20),
                   filled: true,
@@ -300,7 +301,7 @@ class _AlarmSettingsBlockState extends ConsumerState<AlarmSettingsBlock> {
   /// Fire-and-forget: the settings screen must never sit there waiting on a
   /// download, and the alarm falls back to the system tone if this never lands.
   void _refreshPreparedTrack() {
-    if (!AlarmService.enabled) return;
+    if (!mounted || !AlarmService.enabled) return;
     final picked = AlarmService.pickedSong;
     final lib = ref.read(libraryProvider);
     final coll = AlarmService.pickedCollection;

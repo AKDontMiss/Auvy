@@ -112,15 +112,21 @@ class NativeAudioEngine {
         case 'onPosition':
           final a = (call.arguments as Map?) ?? const {};
           if (isStaleTick(a['videoId'] as String?, _expectedVideoId)) break;
-          final playing = a['isPlaying'] as bool? ?? false;
+          final rawPlaying = a['isPlaying'] as bool? ?? false;
+          final playWhenReady = a['playWhenReady'] as bool?;
+          // While buffering mid-track, native emits isPlaying=false with
+          // playWhenReady=true. Preserve the play intent (matching
+          // onIsPlayingChanged) so a position tick never clears isPlaying and
+          // disarms stall recovery, the silent-playback watchdog, or FGS.
+          final effectivePlaying = (playWhenReady == true) ? true : rawPlaying;
           // An update while paused carries no new position. A few are normal (a seek or
           // a duration resolving while paused); a steadily climbing count means the feed
           // did not stop.
-          if (!playing) positionUpdatesWhilePaused++;
+          if (!effectivePlaying) positionUpdatesWhilePaused++;
           _onPosition?.call(
             Duration(milliseconds: (a['positionMs'] as num?)?.toInt() ?? 0),
             Duration(milliseconds: (a['durationMs'] as num?)?.toInt() ?? 0),
-            tickPlaying(playing,
+            tickPlaying(effectivePlaying,
                 requested: _requested,
                 requestedAgoMs:
                     DateTime.now().millisecondsSinceEpoch - _requestedAtMs,
@@ -489,6 +495,21 @@ class NativeAudioEngine {
     if (!Platform.isAndroid) return false;
     try {
       return await const MethodChannel('auvy/engine').invokeMethod<bool>('carConnected') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Android: one-shot check whether the MediaSession onPlay() currently being
+  /// handled came from an on-screen UI controller (notification shade, lock
+  /// screen player, launcher widget) rather than a Bluetooth/hardware key.
+  /// False on other platforms or when unknown.
+  static Future<bool> consumeRecentPlayFromUi() async {
+    if (!Platform.isAndroid) return false;
+    try {
+      return await const MethodChannel('auvy/engine')
+              .invokeMethod<bool>('consumeRecentPlayFromUi') ??
+          false;
     } catch (_) {
       return false;
     }

@@ -80,6 +80,11 @@ class MainActivity : AudioServiceActivity() {
 
         /** Dart-side key, without Flutter's "flutter." SharedPreferences prefix. */
         private const val SECURE_PREF_KEY = "auvy_block_screenshots"
+
+        /** Shared daemon executor for image encoding so Activity recreations never leak threads. */
+        private val imageEncodeExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(r, "auvy-image-encode").apply { isDaemon = true }
+        }
     }
 
     private lateinit var outputChannel: MethodChannel
@@ -1284,8 +1289,6 @@ class MainActivity : AudioServiceActivity() {
         ).invokeMethod("activityAttached", null)
     }
 
-    private val imageEncodeExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
-
     /**
      * Installs a verified Auvy update APK from `cacheDir/updates/` using Auvy's
      * own scoped FileProvider (`${applicationId}.updater`), replacing `open_filex`.
@@ -1460,6 +1463,8 @@ class MainActivity : AudioServiceActivity() {
     }
 
     override fun onCreate(savedInstanceState: android.os.Bundle?) {
+        // Capture the launching component alias once before anything can mutate intent.
+        launchedAlias = intent?.component?.className
         dropUnreadableExtras(intent)
         super.onCreate(savedInstanceState)
         // Counted from onCreate, which runs the instant the Activity is created —
@@ -1508,10 +1513,10 @@ class MainActivity : AudioServiceActivity() {
 
     /**
      * The component this task was launched from — the one alias that must NOT be
-     * disabled while the task is alive. See AlternateIconManager.apply.
+     * disabled while the task is alive. Captured once in onCreate so a later
+     * setIntent() cannot overwrite it. See AlternateIconManager.apply.
      */
-    private val launchedAlias: String?
-        get() = intent?.component?.className
+    private var launchedAlias: String? = null
 
     /**
      * Deliberately does not swap the launcher icon; see the note in the body.
@@ -1553,6 +1558,14 @@ class MainActivity : AudioServiceActivity() {
         toastDismiss = null
         lastToast?.cancel()
         lastToast = null
+        outputWatcher?.let { cb ->
+            try {
+                val am = getSystemService(android.content.Context.AUDIO_SERVICE)
+                    as? android.media.AudioManager
+                am?.unregisterAudioDeviceCallback(cb)
+            } catch (_: Exception) {}
+        }
+        outputWatcher = null
         super.onDestroy()
     }
 

@@ -13,6 +13,13 @@ inline UINT AuvyShowMessage() {
   return message;
 }
 
+// What the show message answers while Auvy is quitting (saving before it
+// ends): the window is not brought back, and the second launch waits for
+// this Auvy to end and then starts in its place, so a launch during a quit is
+// neither lost nor a second Auvy beside the one still saving. An Auvy too old
+// to know this answers 0, as for a show.
+constexpr LRESULT kAuvyShowRefusedQuitting = 0x41555654;  // "AUVT"
+
 inline UINT AuvyQuitMessage() {
   static const UINT message = ::RegisterWindowMessageW(L"Auvy.Desktop.Quit");
   return message;

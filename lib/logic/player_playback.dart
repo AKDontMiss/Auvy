@@ -34,6 +34,11 @@ int _fadeGeneration = 0;
 /// lose every bookmark already saved on a device.
 const String _podcastPositionsKey = 'auvy_podcast_positions';
 
+/// Optional callback notified whenever [PlayerNotifier.seek] runs (used by
+/// Listen Together on Android to clear its [PlayheadEstimator] immediately on
+/// user scrub so the scrub isn't masked by pre-seek samples).
+void Function()? onPlayerSeek;
+
 extension PlayerPlaybackController on PlayerNotifier {
 
   /// [haptic] is false for automatic play/pause (headphone unplug, interruptions,
@@ -41,21 +46,35 @@ extension PlayerPlaybackController on PlayerNotifier {
   /// user tapped.
   void togglePlay({bool haptic = true}) {
     if (!mounted) return;
-    _validateSyncState();
 
     final now = DateTime.now();
     if (haptic) {
       // Only a deliberate tap passes haptic: true, so it also means the user took
-      // manual control. That cancels any pending "resume when the headset comes back":
-      // if you pause yourself, reconnecting headphones must not start music again.
-      // (See _pausedByDeviceLoss in _initAudioSession.)
+      // manual control. That cancels any pending "resume when the headset comes
+      // back" or post-interruption auto-resume.
       _pausedByDeviceLoss = null;
+      _playInterrupted = false;
+      _interruptionGeneration++;
       if (_lastPlayPauseHapticAt == null ||
           now.difference(_lastPlayPauseHapticAt!) >
               const Duration(milliseconds: 300)) {
         _lastPlayPauseHapticAt = now;
         HapticService.medium();
       }
+    }
+
+    // While a track is still loading/resolving, do NOT re-enter cold-start
+    // _loadAndPlay (which would abort and restart resolution from scratch).
+    // A deliberate user tap cancels the pending load; automated resumes wait.
+    if (!currentState.isPlaying && currentState.isLoading) {
+      if (haptic) {
+        _playSeq++;
+        _isProcessingTransition = false;
+        _deliberatePauseAt = now;
+        NativeAudioEngine.pause();
+        currentState = currentState.copyWith(isLoading: false, isPlaying: false);
+      }
+      return;
     }
 
     // Cold start: session restore rebuilds `currentSong` and the mini-player but
@@ -68,7 +87,9 @@ extension PlayerPlaybackController on PlayerNotifier {
         _nativeLoadedSongId != cold.id) {
       _inactivityTimer?.cancel();
       _startCacheTimer(cold);
-      unawaited(_loadAndPlay(cold, startFrom: currentState.position));
+      final livePos = currentPositionProvider.value;
+      final startFrom = livePos > Duration.zero ? livePos : currentState.position;
+      unawaited(_loadAndPlay(cold, startFrom: startFrom));
       // _loadAndPlay manages isLoading/isPlaying from here.
       currentState = currentState.copyWith(miniPlayerVisible: true);
       return;
@@ -125,8 +146,10 @@ extension PlayerPlaybackController on PlayerNotifier {
   }
 
   void seek(dynamic val) {
-    // The precise playhead (lyrics) starts over from where this lands.
+    // The precise playhead (lyrics) and Listen Together's Android estimator
+    // start over from where this lands.
     PrecisePlayhead.instance.reset();
+    onPlayerSeek?.call();
     Duration target;
     if (val is double) {
       // A percentage seek before the duration is known would snap to the start, so
@@ -328,6 +351,28 @@ extension PlayerPlaybackController on PlayerNotifier {
     }
   }
 
+  /// Whether tapping [tapped] (the song already playing) on the page of
+  /// [contextId] means another release of it: a different collection AND a
+  /// different cover or album. Same page, or the same cover from somewhere else
+  /// (Home, Search), stays a play/pause toggle.
+  bool _tapSwitchesEdition(Song tapped, String? contextId) {
+    final cur = currentState.currentSong;
+    if (cur == null || cur.id != tapped.id) return false;
+    // The video itself is what's loaded (a copy played before its label was
+    // known): a tap plays it again through the audio-only swap rather than
+    // toggling the video on.
+    if (!currentState.processVideosEnabled &&
+        (tapped.isMusicVideo || SearchService.isKnownMusicVideo(tapped.id))) {
+      return true;
+    }
+    if (contextId == null || contextId.isEmpty) return false;
+    if (contextId == currentState.contextId) return false;
+    final otherCover = tapped.image.isNotEmpty && tapped.image != cur.image;
+    final otherAlbum =
+        tapped.albumId.isNotEmpty && cur.albumId.isNotEmpty && tapped.albumId != cur.albumId;
+    return otherCover || otherAlbum;
+  }
+
   Future<void> playSong(Song inputSong, { 
     List<Song>? newQueue,
     int? index,
@@ -362,10 +407,33 @@ extension PlayerPlaybackController on PlayerNotifier {
     // Diagnostic: time from a tap to sound (see PlayTiming).
     if (isManual && !alreadyPlayingNatively) PlayTiming.tapped(inputSong.id);
     if (!mounted) return;
-    // Duplicate-tap loading guard and Listen Together listenerPick must run
-    // BEFORE bumping _playSeq, otherwise they abort an in-flight playSong and
-    // skip its finally block, stranding _isProcessingTransition = true.
-    if (currentState.isLoading && _currentFetchId == inputSong.id) return;
+    // Duplicate-tap loading guard, same-song toggle, and Listen Together
+    // listenerPick must run BEFORE bumping _playSeq, otherwise they abort an
+    // in-flight playSong and skip its finally block, stranding
+    // _isProcessingTransition = true and isLoading = true.
+    if (conformChain == null &&
+        currentState.isLoading &&
+        (_currentFetchId == inputSong.id || currentState.currentSong?.id == inputSong.id) &&
+        !isNextOrPrev &&
+        !viaQueueAdvance &&
+        !replaceContext) {
+      return;
+    }
+    // The playing song, tapped on ANOTHER release's page (a deluxe beside the
+    // standard, an instrumental edition): editions share video ids, so this is
+    // the same audio with another cover and album. Toggling would keep the old
+    // edition's cover, album and "Playing from" under a page that shows the new
+    // one, so it plays from this page instead, like any other row.
+    final bool switchesEdition = _tapSwitchesEdition(inputSong, contextId);
+    if (conformChain == null &&
+        !isNextOrPrev &&
+        !viaQueueAdvance &&
+        !replaceContext &&
+        !switchesEdition &&
+        currentState.currentSong?.id == inputSong.id) {
+      togglePlay();
+      return;
+    }
     // A listener in Listen Together opening something: it changes what everyone
     // hears, so the host plays it. Not the session's own switches, nor this
     // device's queue moving on, nor the second half of an audio-only swap.
@@ -396,7 +464,13 @@ extension PlayerPlaybackController on PlayerNotifier {
     // rows with an empty musicVideoType, so an untagged track inside a collection
     // is treated as a possible video too, but only when it isn't stored locally,
     // and only with a strict title match so a real audio track is never replaced.
-    final bool confirmedVideo = inputSong.isMusicVideo;
+    // Tagged, or already matched to an audio twin: a copy saved before its tag
+    // was kept (an old queue, a library snapshot) has lost the tag, but the
+    // learned match still says it is a video.
+    final learnedTwin = SearchService.peekConformedAudio(inputSong.id);
+    final bool confirmedVideo = inputSong.isMusicVideo ||
+        SearchService.isKnownMusicVideo(inputSong.id) ||
+        (learnedTwin != null && learnedTwin.id != inputSong.id);
     // A 16:9 `i.ytimg.com/vi/...` thumbnail reliably marks a video even when
     // musicVideoType is empty (audio tracks have square art). This catches
     // untagged videos from any source: search, home feed, autoplay, mixes.
@@ -420,15 +494,27 @@ extension PlayerPlaybackController on PlayerNotifier {
             'if this is a video, the detector needs to learn this shape');
       }
     }
+    final bool explicitlyDownloaded =
+        _cacheManager.isExplicitlyDownloaded(inputSong.id) &&
+        _cacheManager.isCached(inputSong.id);
+    // A downloaded copy is kept as it is, except a confirmed music video while
+    // online: albums downloaded before the swap existed saved the video's audio,
+    // and that copy would otherwise play the video cut forever. Offline it still
+    // plays (offlineUncachedSwap below keeps it when the audio isn't on disk).
+    final bool downloadedVideoOnline = explicitlyDownloaded &&
+        confirmedVideo &&
+        !ref.read(connectivityProvider).isOffline;
     if (!currentState.processVideosEnabled &&
         isVideo &&
+        (!explicitlyDownloaded || downloadedVideoOnline) &&
         !inputSong.id.startsWith('http')) {
-      // Cached: if the list overlay (conform_provider) already resolved this video
-      // while the user was scrolling, this returns immediately. Strict matching only
-      // for the weak signal; for a tagged video or a 16:9 still it would reject good
-      // matches that differ by a suffix like "(Official Audio)".
-      final rawAudio = await _searchService.conformToAudioCached(
-          inputSong, strict: !(confirmedVideo || videoThumb));
+      // Offline: never hit the network for video→audio conform; only use an
+      // already-learned audio twin if it is cached locally.
+      final isOfflineNow = ref.read(connectivityProvider).isOffline;
+      final Song? rawAudio = isOfflineNow
+          ? SearchService.peekConformedAudio(inputSong.id)
+          : await _searchService.conformToAudioCached(
+              inputSong, strict: !(confirmedVideo || videoThumb));
       if (!mounted || _playSeq != playSeq) return;
       // Take the audio but keep the edition: use the matched audio's id and stream
       // but the original cover and album, so a deluxe track's artwork doesn't switch
@@ -442,10 +528,17 @@ extension PlayerPlaybackController on PlayerNotifier {
       // repeat; the track already held is a fine answer, since the same lookup nominated
       // it.
       final chain = {...?conformChain, inputSong.id};
+      final offlineUncachedSwap = audio != null &&
+          audio.id != inputSong.id &&
+          !_cacheManager.isCached(audio.id) &&
+          ref.read(connectivityProvider).isOffline;
       if (audio != null && chain.contains(audio.id)) {
         print('WARN: conform loop refused: "${inputSong.title}" and ${audio.id} '
             'each conform to the other — playing this one as-is '
             '(chain: ${chain.length})');
+      } else if (offlineUncachedSwap) {
+        print('Audio-only: offline and "${inputSong.title}" is cached locally '
+            'while conformed ${audio.id} is not — keeping local copy');
       } else if (audio != null && audio.id != inputSong.id) {
         print('Audio-only: swapped video "${inputSong.title}" → audio "${audio.title}" (${audio.id})');
         // Swap video → audio everywhere in the live queue before recursing. The audio
@@ -540,6 +633,13 @@ extension PlayerPlaybackController on PlayerNotifier {
         );
         if (isManual || viaQueueAdvance) {
           await playNext(autoAdvance: viaQueueAdvance);
+        } else {
+          // We already bumped _playSeq above, so clear any superseded loading
+          // / transition lock before returning early.
+          _isProcessingTransition = false;
+          if (currentState.isLoading) {
+            currentState = currentState.copyWith(isLoading: false);
+          }
         }
         return;
       }
@@ -551,7 +651,12 @@ extension PlayerPlaybackController on PlayerNotifier {
       _currentFetchId = null;
     });
 
-    if (!isNextOrPrev && !viaQueueAdvance && !replaceContext && currentState.currentSong?.id == song.id) {
+    if (!isNextOrPrev && !viaQueueAdvance && !replaceContext && !switchesEdition &&
+        currentState.currentSong?.id == song.id) {
+       _isProcessingTransition = false;
+       if (currentState.isLoading) {
+         currentState = currentState.copyWith(isLoading: false);
+       }
        togglePlay();
        return;
     }
@@ -900,6 +1005,16 @@ extension PlayerPlaybackController on PlayerNotifier {
               localPath: cachedPath,
               autoPlay: playImmediately,
             );
+          } else if (ref.read(connectivityProvider).isOffline) {
+            // Respect both Manual Offline Mode and real disconnection: never
+            // hit the network for an uncached track while offline.
+            print('Offline: refused uncached playback for "${song.title}"');
+            _nativeLoadedSongId = null;
+            if (mounted && mySeq == _playSeq) {
+              currentState = currentState.copyWith(isLoading: false, isPlaying: false);
+            }
+            AnimatedToast.message('Offline mode — only downloaded or cached tracks can play');
+            return;
           } else if (song.id.startsWith('http')) {
             // Radio / podcast: a direct URL; resolve it.
             print('Resolving direct stream for: ${song.title}');
@@ -1108,6 +1223,14 @@ extension PlayerPlaybackController on PlayerNotifier {
           localPath: cachedPath,
           autoPlay: playImmediately,
         );
+      } else if (ref.read(connectivityProvider).isOffline) {
+        print('Offline: refused uncached _loadAndPlay for "${song.title}"');
+        _nativeLoadedSongId = null;
+        if (mounted && mySeq == _playSeq) {
+          currentState = currentState.copyWith(isLoading: false, isPlaying: false);
+        }
+        AnimatedToast.message('Offline mode — only downloaded or cached tracks can play');
+        return;
       } else if (song.id.startsWith('http')) {
         // Radio / podcast direct stream: resolve the playable URL.
         final stream = await _audioService
@@ -1168,11 +1291,6 @@ extension PlayerPlaybackController on PlayerNotifier {
   /// Fade in after a resume, using the same ramp as every other fade.
   Future<void> _fadeInAudio() =>
       _rampVolume(from: 0.0, to: currentState.volume, over: _kStartFade);
-
-
-  void _validateSyncState() {
-    // Queue sync with the native side is handled there; Dart owns the queue.
-  }
 
   void _startCacheTimer(Song song) {
     if (song.id.startsWith('http')) return; // live radio — never cached
@@ -1309,10 +1427,10 @@ extension PlayerPlaybackController on PlayerNotifier {
   }
 
   void applyEqBands(List<double> bands, {bool persist = true}) {
-    if (bands.length != 5) return;
+    if (!mounted || bands.length != 5) return;
     final clamped = bands.map((v) => v.clamp(-12.0, 12.0)).toList();
 
-    if (persist && mounted) {
+    if (persist) {
       currentState = currentState.copyWith(eqBands: clamped);
       _saveSettingsDebounced();
     }
@@ -1400,8 +1518,37 @@ extension PlayerPlaybackController on PlayerNotifier {
       final raw = prefs.getString(_podcastPositionsKey);
       final Map<String, dynamic> map =
           raw != null ? Map<String, dynamic>.from(jsonDecode(raw)) : {};
-      final key = episode.id.hashCode.toString();
-      if (position.inSeconds > 5) {
+      // Filed under the most stable key the episode offers, and read from any
+      // key it may have been filed under before (see bookmark_keys.dart): a feed
+      // that rotates or re-signs its enclosure URL no longer loses your place.
+      final keys = bookmarkKeysForSong(episode);
+      final key = keys.first;
+      final prevEntry = findBookmark(map, keys);
+      // The bookmark now lives under [key] alone. Dropping the older spellings
+      // (the legacy id-hash among them) migrates it, and keeps one episode from
+      // costing two of the 200 slots below.
+      for (final k in keys.skip(1)) {
+        map.remove(k);
+      }
+      // Within the last 15 s counts as finished. A queue advance clears the
+      // finished item's bookmark and then the "leaving mid-episode" save
+      // wrote it again at its end position (still the live position): every
+      // finished chapter of a book read as in progress at ~99%, and "Continue
+      // listening" offered the episode just finished.
+      final measured = (currentState.currentSong?.id == episode.id &&
+              currentState.duration.inMilliseconds > 0) ||
+          (prevEntry is Map && prevEntry['d'] is int);
+      final int knownMs = (currentState.currentSong?.id == episode.id &&
+              currentState.duration.inMilliseconds > 0)
+          ? currentState.duration.inMilliseconds
+          : (prevEntry is Map && prevEntry['d'] is int)
+              ? prevEntry['d'] as int
+              : LyricsService.durationMsFromDisplay(episode.duration);
+      // The feed's listed length is approximate (inserted ads), so only the
+      // last 5 s of it count.
+      final atEnd = knownMs > 60000 &&
+          position.inMilliseconds >= knownMs - (measured ? 15000 : 5000);
+      if (position.inSeconds > 5 && !atEnd) {
         // Store the real episode length next to the position. The feed's
         // <itunes:duration> is often missing or approximate (inserted ads change the
         // file length), while the player knows the true duration once playing.
@@ -1412,8 +1559,8 @@ extension PlayerPlaybackController on PlayerNotifier {
         final int liveMs = (currentState.currentSong?.id == episode.id)
             ? currentState.duration.inMilliseconds
             : 0;
-        final prev = map[key];
-        final int prevMs = (prev is Map && prev['d'] is int) ? prev['d'] as int : 0;
+        final int prevMs =
+            (prevEntry is Map && prevEntry['d'] is int) ? prevEntry['d'] as int : 0;
         final int totalMs = liveMs > 0 ? liveMs : prevMs;
         map[key] = {
           'p': position.inMilliseconds,
@@ -1429,7 +1576,7 @@ extension PlayerPlaybackController on PlayerNotifier {
               '(${episode.mediaKind.name}) from ${position.inSeconds}s');
         }
       } else {
-        if (map.containsKey(key)) {
+        if (prevEntry != null) {
           print('bookmark cleared for "${episode.title}" — '
               'back at the start or finished');
         }
@@ -1583,7 +1730,10 @@ extension PlayerPlaybackController on PlayerNotifier {
       final raw = prefs.getString(_podcastPositionsKey);
       if (raw == null) return null;
       final map = jsonDecode(raw);
-      final entry = map[episode.id.hashCode.toString()];
+      // Every key the bookmark may sit under, legacy id-hash included, so a
+      // bookmark saved before stable keys existed still resumes.
+      final entry =
+          (map is Map) ? findBookmark(map, bookmarkKeysForSong(episode)) : null;
       // Two formats: a bare int is a bookmark saved before durations were stored and
       // must keep working.
       final ms = (entry is Map) ? entry['p'] : entry;

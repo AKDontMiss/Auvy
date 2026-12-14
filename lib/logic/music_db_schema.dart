@@ -103,7 +103,10 @@ String? resolveTable(Iterable<String> existing, List<String> candidates) {
     if (hit != null) return hit;
   }
   // A fork may prefix or suffix the name ("music_songs", "songs_v2").
+  // Short aliases (< 3 chars) only match exact names above so they can never
+  // accidentally match unrelated tables by substring.
   for (final c in candidates) {
+    if (c.length < 3) continue;
     for (final entry in byLower.entries) {
       if (entry.key.contains(c)) return entry.value;
     }
@@ -123,7 +126,11 @@ String? resolveColumn(Iterable<String> columns, List<String> candidates) {
     final hit = byLower[c];
     if (hit != null) return hit;
   }
+  // Only allow substring fallback for aliases of length >= 3; single- or
+  // two-letter aliases like 'n', 'q', or 'ts' must only match exact names so
+  // e.g. 'n' never matches 'songId'.
   for (final c in candidates) {
+    if (c.length < 3) continue;
     for (final entry in byLower.entries) {
       if (entry.key.contains(c)) return entry.value;
     }

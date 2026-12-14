@@ -3,6 +3,7 @@
 import 'dart:convert';
 import 'package:http/http.dart' as http;
 import 'package:auvy/services/http_pool.dart';
+import 'package:auvy/services/listening_policy.dart';
 
 class LyricsTranslationService {
   // Singleton Pattern
@@ -61,6 +62,11 @@ class LyricsTranslationService {
   /// (never null on a real attempt, so the UI still updates).
   Future<List<String>?> translateLyricsBatch(List<String> lyrics, String targetLang) async {
     if (lyrics.isEmpty || targetLang == 'original') return lyrics;
+    // Offline mode: no request goes out (a cached translation still shows).
+    if (ListeningPolicy.offlineMode) {
+      return _translationCache['${lyrics.join('\n').hashCode}_$targetLang'] ??
+          lyrics;
+    }
 
     final openUntil = _circuitOpenUntil;
     if (openUntil != null) {
@@ -95,7 +101,13 @@ class LyricsTranslationService {
       // Translate in small concurrent batches: fast enough for a song (~40 lines)
       // without hammering the endpoint into a rate limit.
       const concurrency = 8;
+      var cutShort = false;
       for (var start = 0; start < lyrics.length; start += concurrency) {
+        // Rate-limited: the rest would only be refused too.
+        if (_circuitOpenUntil != null) {
+          cutShort = true;
+          break;
+        }
         final end = (start + concurrency) > lyrics.length ? lyrics.length : start + concurrency;
         await Future.wait([
           for (var i = start; i < end; i++)
@@ -112,7 +124,10 @@ class LyricsTranslationService {
           break;
         }
       }
-      if (anyTranslated) {
+      // A song cut short by a rate limit isn't kept half translated: picking
+      // the language again later tries the whole song.
+      if (_circuitOpenUntil != null) cutShort = true;
+      if (anyTranslated && !cutShort) {
         _translationCache[cacheKey] = result;
         while (_translationCache.length > _maxCachedSongs) {
           _translationCache.remove(_translationCache.keys.first);

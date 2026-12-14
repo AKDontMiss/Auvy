@@ -1,9 +1,11 @@
 import 'package:auvy/logic/play_timing.dart';
+import 'package:auvy/logic/podcast_ids.dart';
 import 'package:auvy/logic/precise_playhead.dart';
 import 'dart:async';
 // cos/sin/pi are for the equal-power volume ramp. See _rampVolume.
 import 'dart:math' show Random, min, max, pow, cos, sin, pi, log, ln2;
 import 'dart:convert';
+import 'package:auvy/logic/bookmark_keys.dart';
 import 'package:auvy/logic/media_kind.dart';
 import 'package:auvy/logic/autoplay_heard.dart';
 import 'package:auvy/logic/station_planner.dart';
@@ -32,6 +34,7 @@ import 'package:auvy/providers/search_provider.dart';
 import 'package:auvy/providers/podcast_extras_provider.dart';
 import 'package:auvy/logic/playback_error_handler.dart';
 import 'package:auvy/logic/audio_cache_manager.dart';
+import 'package:auvy/logic/offline_autoplay.dart';
 import 'package:auvy/logic/media_artwork_cache.dart';
 import 'package:auvy/core/auvy_audio_handler.dart';
 import 'package:auvy/providers/library_provider.dart';
@@ -697,6 +700,7 @@ class PlayerNotifier extends StateNotifier<PlayerState> {
       // Normal → smart shuffle
       ref.read(smartShuffleModeProvider.notifier).state = true;
       if (state.contextQueue.isNotEmpty || state.autoplayQueue.isNotEmpty) {
+        final prevNext = _upNextId();
         final smartCtx  = _smartShuffle(List.from(state.contextQueue));
         final smartAuto = _smartShuffle(List.from(state.autoplayQueue));
         final newFull = [
@@ -706,6 +710,7 @@ class PlayerNotifier extends StateNotifier<PlayerState> {
         currentState = state.copyWith(
           contextQueue: smartCtx, autoplayQueue: smartAuto, queue: newFull,
         );
+        resyncUpcomingIfChanged(prevNext);
         Future.microtask(() => _updateAudioPlayerQueue(newFull, 0, updateCurrentTrack: false));
         // Part 2 of what makes it SMART: weave in fresh recommendations
         // (normal shuffle only reorders; smart shuffle also ADDS tracks).
@@ -778,6 +783,7 @@ class PlayerNotifier extends StateNotifier<PlayerState> {
         woven.add(picks[pi++]);
       }
 
+      final prevNext = _upNextId();
       final newCtx = useCtx ? woven : state.contextQueue;
       final newAuto = useCtx ? state.autoplayQueue : woven;
       final newFull = [
@@ -787,6 +793,7 @@ class PlayerNotifier extends StateNotifier<PlayerState> {
       currentState = state.copyWith(
         contextQueue: newCtx, autoplayQueue: newAuto, queue: newFull,
       );
+      resyncUpcomingIfChanged(prevNext);
       // Remember WHICH tracks were suggestions, so the queue can label them.
       ref.read(smartShuffleInjectedProvider.notifier).state = {
         ...ref.read(smartShuffleInjectedProvider),

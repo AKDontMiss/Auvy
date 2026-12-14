@@ -11,6 +11,7 @@ import 'package:auvy/data/lyrics_model.dart';
 import 'package:auvy/logic/audio_cache_manager.dart';
 import 'package:auvy/services/updater_service.dart' show UpdaterService;
 import 'package:auvy/services/http_pool.dart';
+import 'package:auvy/services/listening_policy.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// One lyrics source (lrclib, NetEase, …). [fetchLyrics] returns null when the
@@ -36,6 +37,10 @@ class _LyricsEdge {
   static DateTime? _downAt;
   static const Duration _retryAfter = Duration(minutes: 5);
   static const Duration _timeout = Duration(seconds: 3);
+  /// Count of genuine HTTP responses (200/404) received from edge or direct
+  /// providers — lets LyricsService distinguish "every source answered 404/empty"
+  /// from an offline or timed-out scan so outages never poison the 30-day cache.
+  static int httpResponses = 0;
 
   static bool get _usable {
     if (!_down) return true;
@@ -71,15 +76,27 @@ class _LyricsEdge {
         // caller's own parse handles it. Only reaching for the upstream on a
         // TRANSPORT failure keeps a negative answer cached instead of doubling
         // every miss into two requests.
-        if (res.statusCode == 200 && res.body.isNotEmpty) return res.body;
-        if (res.statusCode == 404) return null;
+        if (res.statusCode == 200 && res.body.isNotEmpty) {
+          httpResponses++;
+          return res.body;
+        }
+        if (res.statusCode == 404) {
+          httpResponses++;
+          return null;
+        }
       } catch (_) {
         _markDown();
       }
     }
     try {
       final res = await HttpPool().getClient().get(direct, headers: directHeaders).timeout(directTimeout);
-      if (res.statusCode == 200) return res.body;
+      if (res.statusCode == 200) {
+        httpResponses++;
+        return res.body;
+      }
+      if (res.statusCode == 404) {
+        httpResponses++;
+      }
     } catch (_) {}
     return null;
   }
@@ -415,11 +432,7 @@ class LyricsService {
     } catch (_) {}
   }
 
-  void _rememberAbsent(String cacheKey) {
-    _absent[cacheKey] = DateTime.now().millisecondsSinceEpoch;
-    while (_absent.length > _absentCap) {
-      _absent.remove(_absent.keys.first);
-    }
+  void _persistAbsent() {
     _absentSave?.cancel();
     _absentSave = Timer(const Duration(seconds: 5), () async {
       try {
@@ -427,6 +440,20 @@ class LyricsService {
         await prefs.setString(_kNoLyricsKey, jsonEncode(_absent));
       } catch (_) {}
     });
+  }
+
+  void _rememberAbsent(String cacheKey) {
+    _absent[cacheKey] = DateTime.now().millisecondsSinceEpoch;
+    while (_absent.length > _absentCap) {
+      _absent.remove(_absent.keys.first);
+    }
+    _persistAbsent();
+  }
+
+  void _forgetAbsent(String cacheKey) {
+    if (_absent.remove(cacheKey) != null) {
+      _persistAbsent();
+    }
   }
 
   bool _knownAbsent(String cacheKey) {
@@ -456,34 +483,60 @@ class LyricsService {
       {String? title, String? artist, bool keepSourceRotation = false}) async {
     print("Clearing lyrics cache for song: $songId"
         "${keepSourceRotation ? ' (keeping source rotation)' : ''}");
-    // Match only this song's entries, by song id or title. (Every key contains ':',
-    // so matching on ':' would clear every song's cache.)
-    final String? t = title?.trim().toLowerCase();
+    await _loadAbsent();
+    // Prefer the exact normalized cache key when title + artist are known so
+    // "(feat. …)" suffixes match and short titles like "Go" never evict other songs.
+    final String? exactKey = (title != null && artist != null)
+        ? _cacheKeyFor(title, artist).toLowerCase()
+        : null;
+    final String? cleanTitle = title != null
+        ? title
+            .toLowerCase()
+            .replaceAll(RegExp(r'\s*[(\[]\s*(feat|ft|with)\b[^)\]]*[)\]]'), '')
+            .trim()
+        : null;
+    final idLower = songId.toLowerCase();
     bool matches(String key) {
       final k = key.toLowerCase();
-      return k.contains(songId.toLowerCase()) || (t != null && t.isNotEmpty && k.contains(t));
+      if (exactKey != null && k == exactKey) return true;
+      if (idLower.isNotEmpty && k.contains(idLower)) return true;
+      if (exactKey == null && cleanTitle != null && cleanTitle.isNotEmpty) {
+        return k.startsWith('$cleanTitle:');
+      }
+      return false;
     }
     _cache.removeWhere((key, value) => matches(key));
     _failedLookups.removeWhere(matches);
-    // Also drop the remembered miss, or refetching a song recorded as having no
-    // lyrics would return nothing instantly.
+    // Also drop the remembered miss and persist the removal so a restart does
+    // not resurrect the old 30-day absence entry.
+    final absentBefore = _absent.length;
     _absent.removeWhere((k, _) => matches(k));
+    if (_absent.length != absentBefore) _persistAbsent();
     _pendingRequests.removeWhere((key, value) => matches(key)); // drop this song's in-flight/settled miss so refetch truly re-hits the network
     // Kept for a refetch, cleared for a re-open — see keepSourceRotation.
     if (!keepSourceRotation) {
       _rejectedSources.removeWhere((key, value) => matches(key));
     }
 
-    try {
-      await AudioCacheManager().clearLyricsCache(songId);
-    } catch (e) {
-      print("WARN: Failed to clear disk lyrics cache: $e");
-    }
+    // The saved copy stays on disk until a replacement is found: deleted
+    // here, a refetch offline or on a bad network lost the lyrics for good.
+    // The next fetch skips it and falls back to it if nothing turns up.
+    _diskStale.add(songId);
+    if (_diskStale.length > 200) _diskStale.remove(_diskStale.first);
   }
+
+  /// Songs whose saved lyrics a refetch asked to replace (see clearCacheForSong).
+  final Set<String> _diskStale = {};
+
+  /// Bumped by a forced fetch, so a scan it superseded doesn't save its pick
+  /// over the refetch's when it finishes later.
+  final Map<String, int> _fetchGen = {};
 
   void clearAllCache() {
     _cache.clear();
     _failedLookups.clear();
+    _absent.clear();
+    _persistAbsent();
     _rejectedSources.clear();
     print("Cleared all lyrics cache");
   }
@@ -1021,33 +1074,39 @@ class LyricsService {
 
     if (forceRefresh) {
       // A manual refetch bypasses every shortcut (failure memo, RAM cache, disk cache,
-      // pending request) so it really hits the network. _rejectedSources is kept on
-      // purpose so a different source is chosen.
+      // absent memo, pending request) so it really hits the network. _rejectedSources
+      // is kept on purpose so a different source is chosen.
+      await _loadAbsent();
       _failedLookups.remove(cacheKey);
+      _forgetAbsent(cacheKey);
       _cache.remove(cacheKey);
       _pendingRequests.remove(cacheKey);
-      if (songId != null && !songId.startsWith('http')) {
-        try { await AudioCacheManager().clearLyricsCache(songId); } catch (_) {}
-      }
+      _fetchGen[cacheKey] = (_fetchGen[cacheKey] ?? 0) + 1;
+      if (_fetchGen.length > 200) _fetchGen.remove(_fetchGen.keys.first);
+      // The saved copy is kept: it is overwritten only by what this finds.
+      if (songId != null) _diskStale.add(songId);
     } else {
-      if (_failedLookups.contains(cacheKey)) return null;
-      // The long-lived version of the same answer.
-      await _loadAbsent();
-      if (_knownAbsent(cacheKey)) return null;
-
       if (_cache.containsKey(cacheKey)) {
         final cached = _cache[cacheKey]!;
         // A choice made without a track length (usually the preload's) isn't served
         // to a caller that has one: it goes on to the disk entry below, which
         // re-scores it once. Served from here, it would last the whole session.
         final canVerify = trackDurationMs != null && trackDurationMs > 0;
-        if (!cached.isExpired && (cached.verified || !canVerify)) {
+        // Keyed by title and artist, so it can hold another recording of
+        // the same name (a video with a long intro, another album's "Intro"):
+        // served only when it was checked against a length close to this one.
+        final sameLength = !canVerify ||
+            !cached.verified ||
+            (cached.verifiedMs - trackDurationMs).abs() <= _versionMismatchMs;
+        if (!cached.isExpired && (cached.verified || !canVerify) && sameLength) {
           return cached.data;
         }
         if (cached.isExpired) _cache.remove(cacheKey);
       }
 
-      if (songId != null && !songId.startsWith('http')) {
+      if (songId != null &&
+          !songId.startsWith('http') &&
+          !_diskStale.contains(songId)) {
         try {
           final diskLyricsJson = await AudioCacheManager().getLyrics(songId);
           if (diskLyricsJson != null) {
@@ -1072,7 +1131,7 @@ class LyricsService {
                   '${(trackDurationMs / 1000).toStringAsFixed(0)}s');
             } else {
               final lyricsData = LyricsData.fromJson(diskLyricsJson);
-              _cacheResult(cacheKey, lyricsData, verified: verifiedAgainst > 0);
+              _cacheResult(cacheKey, lyricsData, verifiedMs: verifiedAgainst);
               return lyricsData;
             }
           }
@@ -1080,33 +1139,70 @@ class LyricsService {
           print("WARN: Disk lyrics read error: $e");
         }
       }
+
+      if (_failedLookups.contains(cacheKey)) return null;
+      // Checked AFTER RAM/disk cache so previously fetched lyrics are never
+      // hidden by a stale negative entry.
+      await _loadAbsent();
+      if (_knownAbsent(cacheKey)) return null;
     }
 
-    if (_pendingRequests.containsKey(cacheKey)) return await _pendingRequests[cacheKey]!;
+    LyricsData? found;
+    // Offline mode: nothing goes out (up to ten sources, 12 s of waiting).
+    if (!ListeningPolicy.offlineMode) {
+      final pending = _pendingRequests[cacheKey];
+      if (pending != null) return await pending;
 
-    final fetchFuture = _fetchLyricsInternal(track, artist, album, cacheKey, songId,
-        rotate: forceRefresh, trackDurationMs: trackDurationMs);
-    _pendingRequests[cacheKey] = fetchFuture;
-
-    try {
-      return await fetchFuture;
-    } finally {
-      _pendingRequests.remove(cacheKey);
+      final fetchFuture = _fetchLyricsInternal(track, artist, album, cacheKey, songId,
+          rotate: forceRefresh, trackDurationMs: trackDurationMs);
+      _pendingRequests[cacheKey] = fetchFuture;
+      try {
+        found = await fetchFuture;
+      } finally {
+        // Only its own entry: a forced fetch may have replaced it meanwhile.
+        if (identical(_pendingRequests[cacheKey], fetchFuture)) {
+          _pendingRequests.remove(cacheKey);
+        }
+      }
     }
+    if (songId != null && _diskStale.remove(songId) && found == null &&
+        !songId.startsWith('http')) {
+      // A refetch that found nothing keeps what was there.
+      try {
+        final saved = await AudioCacheManager().getLyrics(songId);
+        if (saved != null) {
+          final data = LyricsData.fromJson(saved);
+          _cacheResult(cacheKey, data,
+              verifiedMs:
+                  (saved['auvyVerifiedAgainstMs'] as num?)?.toInt() ?? 0);
+          return data;
+        }
+      } catch (e) {
+        print("WARN: Disk lyrics read error: $e");
+      }
+    }
+    return found;
   }
 
   Future<LyricsData?> _fetchLyricsInternal(
       String track, String artist, String? album, String cacheKey, String? songId,
       {bool rotate = false, int? trackDurationMs}) async {
+    final gen = _fetchGen[cacheKey] ?? 0;
+    bool superseded() => (_fetchGen[cacheKey] ?? 0) != gen;
     try {
       final durStr = (trackDurationMs != null && trackDurationMs > 0) ? trackDurationMs.toString() : null;
       print("Scanning all lyric sources for: $track by $artist${rotate ? ' (refetch → rotating source)' : ''}");
 
       // On a refetch, exclude sources already chosen so a DIFFERENT one surfaces.
       final excluded = rotate ? (_rejectedSources[cacheKey] ?? <String>{}) : <String>{};
+      final responsesBefore = _LyricsEdge.httpResponses;
+      var scanTimedOut = false;
 
       _ScoredLyrics? best = await _scanAllSources(track, artist, durationMs: durStr, exclude: excluded)
-          .timeout(const Duration(seconds: 12), onTimeout: () => null);
+          .timeout(const Duration(seconds: 12), onTimeout: () {
+        scanTimedOut = true;
+        return null;
+      });
 
       // Rotation exhausted (every source already tried, or the remaining ones
       // returned nothing) → reset and take the best available overall so the
@@ -1114,7 +1210,10 @@ class LyricsService {
       if (best == null && excluded.isNotEmpty) {
         _rejectedSources.remove(cacheKey);
         best = await _scanAllSources(track, artist, durationMs: durStr)
-            .timeout(const Duration(seconds: 12), onTimeout: () => null);
+            .timeout(const Duration(seconds: 12), onTimeout: () {
+          scanTimedOut = true;
+          return null;
+        });
       }
 
       // Manual refetch still empty-handed → rotate the QUERY, not just the
@@ -1123,13 +1222,19 @@ class LyricsService {
       // 10 s to every no-result song and made the lyrics view look stuck.)
       if (best == null && rotate) {
         best = await _relaxedScan(track, artist, targetMs: trackDurationMs)
-            .timeout(const Duration(seconds: 10), onTimeout: () => null);
+            .timeout(const Duration(seconds: 10), onTimeout: () {
+          scanTimedOut = true;
+          return null;
+        });
         if (best != null) {
           print("Relaxed refetch matched '${best.data.trackName}' for '$track'");
         }
       }
 
+      if (best != null && superseded()) return best.data;
+      if (best == null && superseded()) return null;
       if (best != null) {
+        _forgetAbsent(cacheKey);
         // Remember the winner so the NEXT refetch rotates to a different source.
         final rejected = _rejectedSources.putIfAbsent(cacheKey, () => <String>{});
         rejected.add(best.source);
@@ -1140,8 +1245,7 @@ class LyricsService {
           _rejectedSources.remove(_rejectedSources.keys.first);
         }
 
-        _cacheResult(cacheKey, best.data,
-            verified: trackDurationMs != null && trackDurationMs > 0);
+        _cacheResult(cacheKey, best.data, verifiedMs: trackDurationMs ?? 0);
         if (songId != null && !songId.startsWith('http')) {
           // Record whether this choice was version-checked, so a later request with a
           // real length can re-score an unverified one.
@@ -1170,15 +1274,18 @@ class LyricsService {
       // being stuck "not found" for minutes.
       _failedLookups.add(cacheKey);
       Future.delayed(const Duration(seconds: 45), () => _failedLookups.remove(cacheKey));
-      // Every source was consulted and none had it. Kept across launches — see
-      // _kNoLyricsKey, so this scan is not repeated for a month.
-      _rememberAbsent(cacheKey);
-      // The memo expires, and a manual refresh drops it, so the message doesn't claim
-      // the track will never be scanned again (see _rememberAbsent and
-      // clearCacheForSong).
-      print('no lyrics for "$track" from any source — remembered, so it is not '
-          'rescanned on its own until the memo expires (a refresh still '
-          'retries, and rotates sources)');
+      // Only persist the 30-day "no lyrics" memo when online, the scan did not
+      // time out, and at least one lyrics provider actually answered over HTTP
+      // — never poison the 30-day cache during offline/network outages.
+      final gotRealHttpAnswer = _LyricsEdge.httpResponses > responsesBefore;
+      if (!ListeningPolicy.offlineMode && !scanTimedOut && gotRealHttpAnswer) {
+        _rememberAbsent(cacheKey);
+        print('no lyrics for "$track" from any source — remembered, so it is not '
+            'rescanned on its own until the memo expires (a refresh still '
+            'retries, and rotates sources)');
+      } else {
+        print('no lyrics for "$track" (offline/timeout/unreachable) — retrying later');
+      }
       return null;
     } catch (e) {
       print("ERROR: Lyrics scan exception: $e");
@@ -1186,8 +1293,9 @@ class LyricsService {
     }
   }
 
-  void _cacheResult(String key, LyricsData data, {required bool verified}) {
-    _cache[key] = _CachedLyrics(data, DateTime.now(), verified: verified);
+  void _cacheResult(String key, LyricsData data, {required int verifiedMs}) {
+    _cache[key] = _CachedLyrics(data, DateTime.now(),
+        verifiedMs: verifiedMs > 0 ? verifiedMs : 0);
     if (_cache.length > 50) {
       final sortedKeys = _cache.entries
           .map((e) => MapEntry(e.key, e.value.timestamp))
@@ -1221,11 +1329,17 @@ class LyricsService {
   /// Numeric similarity (0..1) between two strings — max of Jaccard word overlap
   /// and Levenshtein fuzzy ratio, with a containment boost.
   double _similarity(String a, String b) {
-    final cleanA = a.toLowerCase().replaceAll(RegExp(r'[^\w\s]'), '').trim();
-    final cleanB = b.toLowerCase().replaceAll(RegExp(r'[^\w\s]'), '').trim();
+    final cleanA = a
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^\p{L}\p{N}\s]', unicode: true), '')
+        .trim();
+    final cleanB = b
+        .toLowerCase()
+        .replaceAll(RegExp(r'[^\p{L}\p{N}\s]', unicode: true), '')
+        .trim();
 
-    if (cleanA == cleanB) return 1.0;
     if (cleanA.isEmpty || cleanB.isEmpty) return 0.0;
+    if (cleanA == cleanB) return 1.0;
 
     final wordsA = cleanA.split(' ').where((w) => w.length > 1).toSet();
     final wordsB = cleanB.split(' ').where((w) => w.length > 1).toSet();
@@ -1256,8 +1370,9 @@ class _CachedLyrics {
   final LyricsData data;
   final DateTime timestamp;
 
-  /// Whether this choice was checked against the track's length.
-  final bool verified;
-  _CachedLyrics(this.data, this.timestamp, {required this.verified});
+  /// The track length this choice was checked against; 0 when it wasn't.
+  final int verifiedMs;
+  bool get verified => verifiedMs > 0;
+  _CachedLyrics(this.data, this.timestamp, {required this.verifiedMs});
   bool get isExpired => DateTime.now().difference(timestamp) > const Duration(hours: 24);
 }

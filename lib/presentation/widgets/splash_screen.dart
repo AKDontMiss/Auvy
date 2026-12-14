@@ -295,7 +295,7 @@ class _SplashScreenState extends ConsumerState<SplashScreen>
             )
           : (_hasOnboarded ? const MainLayout() : const OnboardingPage()),
       transitionsBuilder: (_, anim, __, child) => FadeTransition(
-          opacity: CurvedAnimation(parent: anim, curve: Curves.easeOut),
+          opacity: anim.drive(CurveTween(curve: Curves.easeOut)),
           child: child),
       // Slightly longer for the animated path: this fade IS step 5 of the
       // sequence (the dashboard rising out of the filled screen), not just a

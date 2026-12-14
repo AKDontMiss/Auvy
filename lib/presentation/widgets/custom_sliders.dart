@@ -203,46 +203,6 @@ class _MaterialThumbPainter extends CustomPainter {
 }
 
 // ==========================================
-// GRADIENT SLIDER (glossy theme-color fill with a soft under-glow)
-// ==========================================
-class GradientSlider extends StatelessWidget {
-  final double progress; final Color themeColor; final ValueChanged<double> onChanged;
-  const GradientSlider({super.key, required this.progress, required this.themeColor, required this.onChanged});
-  @override Widget build(BuildContext context) {
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onHorizontalDragUpdate: (details) => onChanged((details.localPosition.dx / (context.findRenderObject() as RenderBox).size.width).clamp(0.0, 1.0)),
-      onTapDown: (details) => onChanged((details.localPosition.dx / (context.findRenderObject() as RenderBox).size.width).clamp(0.0, 1.0)),
-      child: SizedBox(height: 44, width: double.infinity, child: CustomPaint(painter: _GradientPainter(progress: progress, themeColor: themeColor))),
-    );
-  }
-}
-class _GradientPainter extends CustomPainter {
-  final double progress; final Color themeColor;
-  _GradientPainter({required this.progress, required this.themeColor});
-  @override void paint(Canvas canvas, Size size) {
-    final centerY = size.height / 2, currentX = size.width * progress;
-    const trackH = 6.0;
-    final radius = const Radius.circular(3);
-    // Background rail.
-    canvas.drawRRect(RRect.fromRectAndRadius(Rect.fromLTWH(0, centerY - trackH / 2, size.width, trackH), radius), Paint()..color = Colors.white.withOpacity(0.10));
-    if (currentX > 1) {
-      // Soft bloom beneath the fill for depth.
-      canvas.drawRRect(RRect.fromRectAndRadius(Rect.fromLTWH(0, centerY - trackH / 2, currentX, trackH), radius),
-          Paint()..color = themeColor.withOpacity(0.5)..maskFilter = const MaskFilter.blur(BlurStyle.normal, 6));
-      // Glossy gradient fill (deeper on the left → full on the right).
-      final fillRect = Rect.fromLTWH(0, centerY - trackH / 2, currentX, trackH);
-      canvas.drawRRect(RRect.fromRectAndRadius(fillRect, radius), Paint()
-        ..shader = LinearGradient(colors: [themeColor.withOpacity(0.5), themeColor]).createShader(fillRect));
-    }
-    // Head: theme halo + white core.
-    canvas.drawCircle(Offset(currentX, centerY), 6, Paint()..color = themeColor.withOpacity(0.35));
-    canvas.drawCircle(Offset(currentX, centerY), 3.5, Paint()..color = Colors.white);
-  }
-  @override bool shouldRepaint(covariant _GradientPainter old) => old.progress != progress || old.themeColor != themeColor;
-}
-
-// ==========================================
 // TIMELINE SLIDER (ruler of ticks — every 5th taller — with a playhead)
 // ==========================================
 class TimelineSlider extends StatelessWidget {

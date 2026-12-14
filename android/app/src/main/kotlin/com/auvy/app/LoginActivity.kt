@@ -9,6 +9,7 @@ import android.util.Log
 import android.webkit.CookieManager
 import android.webkit.WebSettings
 import android.webkit.WebView
+import android.webkit.WebResourceRequest
 import android.webkit.WebViewClient
 import android.widget.Toast
 
@@ -32,6 +33,20 @@ import android.widget.Toast
  * the process-wide CookieManager (HttpOnly included).
  */
 class LoginActivity : Activity() {
+
+    /** Google's and YouTube's own hosts, over https: where sign-in happens. */
+    private fun isSignInHost(uri: android.net.Uri): Boolean {
+        if (!uri.scheme.equals("https", ignoreCase = true)) return false
+        val host = (uri.host ?: return false).lowercase()
+        val suffixes = listOf(
+            "youtube.com", "gstatic.com", "googleusercontent.com", "googleapis.com",
+            "ggpht.com", "google.com", "withgoogle.com", "googlesource.com",
+        )
+        if (suffixes.any { host == it || host.endsWith(".$it") }) return true
+        // Country sites (accounts.google.co.uk, google.de …).
+        return Regex("(^|\\.)google\\.[a-z]{2,3}(\\.[a-z]{2})?$").containsMatchIn(host)
+    }
+
     companion object {
         private const val TAG = "AuvyLogin"
         // Email of the device account the user picked in the NATIVE Google
@@ -130,6 +145,25 @@ class LoginActivity : Activity() {
         setContentView(webView)
 
         webView.webViewClient = object : WebViewClient() {
+            // The sign-in page holds a live Google session: it stays on Google's
+            // own sites. Any other link (help, ads, "learn more") opens in the
+            // phone's browser instead of inside this trusted-looking screen.
+            override fun shouldOverrideUrlLoading(
+                view: WebView, request: WebResourceRequest,
+            ): Boolean {
+                if (!request.isForMainFrame) return false
+                val uri = request.url
+                if (isSignInHost(uri)) return false
+                if (uri.scheme == "https" || uri.scheme == "http") {
+                    try {
+                        startActivity(Intent(Intent.ACTION_VIEW, uri)
+                            .addCategory(Intent.CATEGORY_BROWSABLE))
+                    } catch (_: Exception) {}
+                }
+                Log.i(TAG, "kept out of the sign-in view: ${uri.scheme}://${uri.host}")
+                return true
+            }
+
             override fun doUpdateVisitedHistory(view: WebView, url: String, isReload: Boolean) {
                 // SECURITY: log path only — the query string carries `Email=<user
                 // email>` on the sign-in URLs (PII). Native Log.* is NOT stripped

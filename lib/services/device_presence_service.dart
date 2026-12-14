@@ -349,7 +349,11 @@ class DevicePresenceService {
   static void setOfflineMode(bool offline) {
     if (_offlineMode == offline) return;
     _offlineMode = offline;
-    if (offline) instance.stop();
+    if (offline) {
+      instance.stop();
+    } else {
+      instance._ensureControl();
+    }
   }
 
   /// Synchronously stops all Firestore listeners, timers, and cached presence
@@ -503,20 +507,29 @@ class DevicePresenceService {
       _retryLater();
       return false;
     }
-    _retries = 0;
     if (_controlPath == control.path && _controlSub != null) return true;
-    _stopAll();
+    // Preserve `_latest` and `_retries` across internal reconnects: `publish()`
+    // just wrote `_latest` before calling `_ensureControl()`, and resetting
+    // `_retries = 0` here would turn an error retry loop into an infinite loop
+    // (only a valid snapshot in `_onControl` proves the listener recovered).
+    _stopAll(preserveLatest: true, resetRetries: false);
     _controlPath = control.path;
     _controlBaseline = true;
     _controlSub = control.snapshots().listen(_onControl, onError: (Object e) {
       print('connect: lost the control document ($e)');
       _controlSub = null;
+      if (e is FirebaseException &&
+          (e.code == 'unauthenticated' || e.code == 'permission-denied')) {
+        unawaited(CloudSyncService.refreshAuthToken());
+      }
+      _retryLater();
     });
     return true;
   }
 
   Future<void> _onControl(DocumentSnapshot<Map<String, dynamic>> snap) async {
     if (_offlineMode) return;
+    _retries = 0;
     final path = _controlPath;
     if (!snap.metadata.isFromCache && !snap.metadata.hasPendingWrites) _reads++;
     final me = await _deviceId();
@@ -643,6 +656,19 @@ class DevicePresenceService {
       _relist();
     }, onError: (Object e) {
       print('connect: lost the device list ($e)');
+      _devicesSub = null;
+      if (e is FirebaseException &&
+          (e.code == 'unauthenticated' || e.code == 'permission-denied')) {
+        unawaited(CloudSyncService.refreshAuthToken());
+      }
+      if (_watching && !_offlineMode && _retries < 20) {
+        _retries++;
+        Timer(const Duration(seconds: 5), () {
+          if (_watching && !_offlineMode && _devicesSub == null) {
+            unawaited(startWatching());
+          }
+        });
+      }
     });
   }
 
@@ -704,13 +730,13 @@ class DevicePresenceService {
     others.value = newestPerPhone(list).take(maxListed).toList();
   }
 
-  void _stopAll() {
+  void _stopAll({bool preserveLatest = false, bool resetRetries = true}) {
     _controlSub?.cancel();
     _controlSub = null;
     _controlPath = null;
     _retryTimer?.cancel();
     _retryTimer = null;
-    _retries = 0;
+    if (resetRetries) _retries = 0;
     _watchSeen.clear();
     _watchedUntilMs = 0;
     _watchEndTimer?.cancel();
@@ -718,7 +744,7 @@ class DevicePresenceService {
     _flushTimer?.cancel();
     _flushTimer = null;
     _published = null;
-    _latest = null;
+    if (!preserveLatest) _latest = null;
     _handled.clear();
     _recentCommandMs.clear();
     _dropping.clear();

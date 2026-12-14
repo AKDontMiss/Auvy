@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show Platform;
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/widgets.dart'
     show WidgetsBinding, AppLifecycleState;
@@ -8,10 +9,12 @@ import 'package:audio_service/audio_service.dart';
 import 'package:rxdart/rxdart.dart' show BehaviorSubject, ValueStream;
 import 'package:auvy/providers/player_provider.dart';
 import 'package:auvy/core/native_audio_engine.dart';
+import 'package:auvy/core/desktop/desktop_platform.dart';
+import 'package:auvy/providers/home_provider.dart';
 import 'package:auvy/providers/library_provider.dart';
 import 'package:auvy/providers/theme_provider.dart';
 import 'package:auvy/core/app_colors.dart' show themedArtSuffix;
-import 'package:auvy/data/dummy_data.dart' show Song;
+import 'package:auvy/data/dummy_data.dart' show LibraryCategory, Song;
 import 'package:auvy/services/widget_service.dart';
 import 'package:auvy/presentation/widgets/auvy_image.dart';
 import 'package:auvy/services/app_commands.dart';
@@ -54,6 +57,10 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
       BehaviorSubject.seeded(const {});
   Timer? _browseRefresh;
   int _historyLength = -1;
+  String? _historyNewest;
+
+  /// The queue as the car's Queue tab last saw it (length, position, song).
+  String _queueSeen = '';
 
   /// The last car search's results, for playing one with the rest queued.
   List<Song> _lastSearch = const [];
@@ -111,10 +118,20 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
   /// list (one tap instead of scrolling a long list while driving).
   static const String _shufflePrefix = 'shuffle';
 
-  /// The car's tabs: Android Auto shows up to four top-level folders as tabs.
-  /// Home, Playlists ([_folderPlaylists]), Library and Recent ([_folderRecent]).
+  /// The car's tabs, Flow's (`AutoBrowseTree`): For You, Library, Playlists
+  /// ([_folderPlaylists]) and Queue. Android Auto shows up to four top-level
+  /// folders as tabs. 'home' is For You's id from before, still answered for a
+  /// car that remembers it.
+  static const String _tabForYou = 'for-you';
   static const String _tabHome = 'home';
   static const String _tabLibrary = 'tab-library';
+  static const String _folderQueue = 'queue';
+
+  /// For You's lists from the app's home, in the phone's order (Flow's):
+  /// Speed dial, Rediscover, Quick picks.
+  static const String _homeSpeedDial = 'home/speed-dial';
+  static const String _homeRediscover = 'home/rediscover';
+  static const String _homeQuickPicks = 'home/quick-picks';
 
   /// Home's tiles: 'mix/<collection>' plays a collection in order and
   /// 'mix/<collection>/shuffle' shuffled. The collections are the widgets' and
@@ -132,6 +149,10 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
   static const String _kGroupTitle = 'android.media.browse.CONTENT_STYLE_GROUP_TITLE_HINT';
   static const int _kList = 1;
   static const int _kGrid = 2;
+
+  /// A row drawn as the app's Library menu row: the item's icon (a white
+  /// vector the car tints) beside its title.
+  static const int _kCategoryList = 3;
 
   /// Shows the car's "downloaded" mark on a song (2 = downloaded).
   static const String _kDownloadStatus = 'android.media.extra.DOWNLOAD_STATUS';
@@ -157,16 +178,77 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
   /// stamps the in-app "deliberate" pause too, so this is what tells them apart.
   DateTime? _externalPauseAt;
 
+  /// Whether Android Auto is showing Auvy right now. Checked every 10 s:
+  /// while it is, the buttons follow the car's layout (see broadcastState).
+  bool _inCar = false;
+
+  /// The playlist the car's "+" adds to: the one last picked in the car's
+  /// "Add to playlist" list (kept across launches).
+  String? _carAddTarget;
+  static const String carAddTargetKey = 'auvy_car_add_target';
+  static AuvyAudioHandler? _activeInstance;
+
+  /// Clears the remembered car playlist target on account reset so the
+  /// outgoing account's playlist name never leaks to the next account.
+  static void clearCarAddTarget() {
+    final inst = _activeInstance;
+    if (inst == null) return;
+    inst._carAddTarget = null;
+    inst._lastBroadcastSig = null;
+  }
+
+  /// The car's "Add to playlist" list (top of the Queue tab) and its rows.
+  static const String _folderAddTo = 'addto';
+  static const String _addToNew = 'addto/new';
+  static const String _addToPrefix = 'addto/pl/';
+
+  void _checkCar() async {
+    final now = await NativeAudioEngine.androidAutoConnected();
+    if (now == _inCar) return;
+    _inCar = now;
+    _lastBroadcastSig = null;
+    broadcastState();
+  }
+
   AuvyAudioHandler(this._playerNotifier) {
+    _activeInstance = this;
+    // Android Auto only exists on Android; avoid a 10 s channel wake-up on iOS/desktop.
+    if (Platform.isAndroid) {
+      // Lives as long as the handler (the whole process).
+      Timer.periodic(const Duration(seconds: 10), (_) => _checkCar());
+      _checkCar();
+    }
+    SharedPreferences.getInstance().then((p) {
+      _carAddTarget = p.getString(carAddTargetKey);
+    }).catchError((_) {});
     // Tell Android Auto when what it shows has changed: the library (likes,
     // playlists, downloads) and, below, Recently Played.
     try {
       _playerNotifier.ref.listen(libraryProvider, (_, __) => _scheduleBrowseRefresh());
     } catch (_) {}
+    // For You shows the home's lists: refresh when they're built or rebuilt.
+    try {
+      _playerNotifier.ref.listen<String>(
+          homeProvider.select((h) =>
+              '${h.speedDial.length}:${h.forgottenFavorites.length}:${h.quickPicks.length}:'
+              '${h.quickPicks.isEmpty ? '' : h.quickPicks.first.id}'),
+          (_, __) => _scheduleBrowseRefresh());
+    } catch (_) {}
     // Push player state changes to the lock screen and notification.
     _playerNotifier.addListener((state) {
-       if (state.history.length != _historyLength) {
+       // The newest entry too: history is capped, so once full its length
+       // never changes and Recently Played in the car went stale.
+       final newest = state.history.isEmpty ? null : state.history.first.id;
+       if (state.history.length != _historyLength || newest != _historyNewest) {
          _historyLength = state.history.length;
+         _historyNewest = newest;
+         _scheduleBrowseRefresh();
+       }
+       // The Queue tab follows the queue: a skip, an added song, a new list.
+       final queueNow =
+           '${state.queue.length}:${state.currentIndex}:${state.currentSong?.id}';
+       if (queueNow != _queueSeen) {
+         _queueSeen = queueNow;
          _scheduleBrowseRefresh();
        }
        // Record real listening activity on both play and pause; pausing then pressing
@@ -190,7 +272,7 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
          // The per-method calls below remain as an earlier, harmless trigger.
          if (state.isPlaying) {
            _cancelIdleKillTimer();
-         } else {
+         } else if (!_stopped) {
            _scheduleIdleKillTimer();
          }
        }
@@ -267,6 +349,14 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
   /// Runs a playback command and returns what Siri should say (null: nothing,
   /// the system's now-playing speaks for itself).
   Future<String?> _runCommand(String name, Map<String, dynamic> args) async {
+    if (name == 'playCollection' || name == 'playPlaylist' || name == 'searchPlay') {
+      try {
+        await _playerNotifier.ref
+            .read(libraryProvider.notifier)
+            .firstLoad
+            .timeout(const Duration(seconds: 6));
+      } catch (_) {/* play what there is */}
+    }
     final source = switch ((args['from'] ?? '').toString()) {
       'siri' => 'Siri',
       'widget' => 'Widget',
@@ -279,17 +369,24 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
     final current = _playerNotifier.currentState.currentSong;
     switch (name) {
       case 'togglePlay':
-        if (_playerNotifier.currentState.isPlaying) {
+        if (_playerNotifier.currentState.isPlaying ||
+            _playerNotifier.currentState.isLoading) {
           _pauseFrom = source;
           await pause();
           return 'Paused';
         }
         return _resumeOnRequest();
       case 'play':
-        if (_playerNotifier.currentState.isPlaying) return null;
+        if (_playerNotifier.currentState.isPlaying ||
+            _playerNotifier.currentState.isLoading) {
+          return null;
+        }
         return _resumeOnRequest();
       case 'pause':
-        if (!_playerNotifier.currentState.isPlaying) return null;
+        if (!_playerNotifier.currentState.isPlaying &&
+            !_playerNotifier.currentState.isLoading) {
+          return null;
+        }
         _pauseFrom = source;
         await pause();
         return 'Paused';
@@ -351,7 +448,7 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
       final now = _playerNotifier.currentState.currentSong;
       return now == null ? 'Nothing to resume yet' : 'Playing ${now.title}';
     }
-    if (!state.isPlaying) _playerNotifier.togglePlay(haptic: false);
+    if (!state.isPlaying && !state.isLoading) _playerNotifier.togglePlay(haptic: false);
     broadcastState();
     return null;
   }
@@ -468,6 +565,15 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
       _playerNotifier.cycleRepeatMode();
       return null;
     }
+    if (name == 'carPlus') {
+      _carPlus();
+      return null;
+    }
+    if (name == 'toggleShuffle') {
+      _playerNotifier.toggleShuffle();
+      broadcastState();
+      return null;
+    }
     return super.customAction(name, extras);
   }
 
@@ -512,6 +618,40 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
     return super.click(button);
   }
 
+  /// When an external PLAY was last ignored because Auvy had been idle longer
+  /// than [_kResumeWindow]. A deliberate second press shortly after overrides
+  /// the idle guard (a stray multipoint Bluetooth key fires once; a human who
+  /// gets silence presses Play again).
+  DateTime? _ignoredIdlePlayAt;
+
+  /// True when the PLAY currently being handled came from an on-screen Android
+  /// media UI controller (notification shade, lock screen, launcher widget).
+  bool _lastPlayWasFromUi = false;
+
+  /// Minimum spacing for a deliberate second press after an idle rejection so a
+  /// duplicate hardware bounce firing within a single click isn't mistaken for
+  /// a human tapping again.
+  static const Duration kIdleRepressMin = Duration(milliseconds: 200);
+
+  /// Window in which a second external PLAY after an idle rejection is treated
+  /// as deliberate and honoured.
+  static const Duration kIdleRepressWindow = Duration(seconds: 10);
+
+  /// Whether a PLAY at [now] is a deliberate second press after an idle
+  /// rejection at [ignoredAt].
+  static bool isIdleRepress({required DateTime? ignoredAt, required DateTime now}) {
+    if (ignoredAt == null) return false;
+    final since = now.difference(ignoredAt);
+    return since >= kIdleRepressMin && since < kIdleRepressWindow;
+  }
+
+  /// Built-in speaker or HDMI: no Bluetooth or wired headset is attached, so an
+  /// external PLAY can only come from an on-screen system control (iOS Lock
+  /// Screen / Control Center / Dynamic Island, Android media card), never a
+  /// stray multipoint headset key.
+  static bool isNonHeadsetRoute(String? route) =>
+      route == 'speaker' || route == 'hdmi';
+
   /// Rejects a PLAY that was not meant for Auvy.
   ///
   /// Every call to [play] comes from outside the app (in-app play/pause goes
@@ -525,6 +665,7 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
   /// misrouted key arrives with no recent listening. The last-listening time is
   /// persisted so a real resume still works after Android kills the process.
   Future<bool> _shouldIgnoreExternalPlay() async {
+    _lastPlayWasFromUi = false;
     final state = _playerNotifier.currentState;
 
     // Already playing, nothing to guard.
@@ -541,10 +682,33 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
       return false;
     }
 
-    // Android Auto is connected: the car's screen is where the user is, and its
-    // play button is as deliberate as the app's. Without this, the car's play
-    // button was refused when the app had been idle a long while.
+    // Desktop (macOS / Windows): Auvy only runs when explicitly opened; keyboard
+    // media keys, macOS Control Center, and the Windows media flyout are always
+    // deliberate even when another window has focus or after hours paused.
+    if (DesktopPlatform.isComputer) return false;
+
+    // Android Auto or iOS CarPlay is connected: the car's screen is where the
+    // user is, and its play button is as deliberate as the app's. Without this,
+    // the car's play button was refused when the app had been idle a long while.
     if (await NativeAudioEngine.androidAutoConnected()) return false;
+    if (Platform.isIOS && await AudioOutputService.isCarMode()) return false;
+
+    // An on-screen Android media controller (notification shade, lock screen
+    // media player, launcher widget) tapped Play directly — never a stray
+    // multipoint Bluetooth headset key.
+    if (await NativeAudioEngine.consumeRecentPlayFromUi()) {
+      _lastPlayWasFromUi = true;
+      return false;
+    }
+
+    // On mobile when no Bluetooth or wired headset is attached (built-in
+    // speaker or HDMI), an external PLAY cannot be a stray multipoint headset
+    // key — it came from the iOS Lock Screen / Control Center / Dynamic Island
+    // or Android's media controls.
+    if (isNonHeadsetRoute(await AudioOutputService.currentRoute())) {
+      _lastPlayWasFromUi = true;
+      return false;
+    }
 
     // This process has been playing: trust the press.
     //
@@ -558,6 +722,19 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
     // because notification buttons arrive as the same media-button events as a
     // headset press and would otherwise be blocked too.
     if (!ListeningPolicy.allowExternalPlayStart) {
+      // On iOS, Lock Screen / Control Center taps with AirPods/headphones
+      // connected are indistinguishable from headset keys, so honour a
+      // deliberate second press within kIdleRepressWindow instead of locking
+      // out the iOS Lock Screen forever.
+      if (Platform.isIOS) {
+        final now = DateTime.now();
+        if (isIdleRepress(ignoredAt: _ignoredIdlePlayAt, now: now)) {
+          _ignoredIdlePlayAt = null;
+          print('media controls: second PLAY on iOS with headset toggle off — treating as deliberate');
+          return false;
+        }
+        _ignoredIdlePlayAt = now;
+      }
       print('STOP: Ignoring external PLAY: "Start from headset button" is off '
           'and nothing has played in this process');
       return true;
@@ -570,20 +747,36 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
       return true;
     }
 
+    final now = DateTime.now();
     final lastUse = await _lastUserPlaybackAt();
     if (lastUse == null) {
+      if (isIdleRepress(ignoredAt: _ignoredIdlePlayAt, now: now)) {
+        _ignoredIdlePlayAt = null;
+        print('media controls: second PLAY after idle rejection — treating as deliberate');
+        return false;
+      }
+      _ignoredIdlePlayAt = now;
       // No playback in this process and no recent history: almost certainly a
       // resumption restart triggered by a stray key.
-      print('STOP: Ignoring external PLAY: no recent playback by this user');
+      print('STOP: Ignoring external PLAY: no recent playback by this user '
+          '(press play again within ${kIdleRepressWindow.inSeconds}s to start anyway)');
       return true;
     }
-    final idle = DateTime.now().difference(lastUse);
+    final idle = now.difference(lastUse);
     if (idle > _kResumeWindow) {
+      if (isIdleRepress(ignoredAt: _ignoredIdlePlayAt, now: now)) {
+        _ignoredIdlePlayAt = null;
+        print('media controls: second PLAY after idle rejection — treating as deliberate');
+        return false;
+      }
+      _ignoredIdlePlayAt = now;
       print('STOP: Ignoring external PLAY: Auvy has been idle for '
           '${idle.inMinutes}m (> ${_kResumeWindow.inMinutes}m) and is not in the '
-          'foreground — treating as a misrouted media button');
+          'foreground — treating as a misrouted media button '
+          '(press play again within ${kIdleRepressWindow.inSeconds}s to start anyway)');
       return true;
     }
+    _ignoredIdlePlayAt = null;
     return false;
   }
 
@@ -678,6 +871,7 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
   }
 
   Future<bool> _isEarbudBounceNow() async {
+    if (_lastPlayWasFromUi || DesktopPlatform.isComputer) return false;
     final pausedAt = _autoPausedAt;
     if (pausedAt == null || !ListeningPolicy.ignoreEarbudBounce) return false;
     final route = await AudioOutputService.currentRoute();
@@ -764,20 +958,31 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
 
   @override
   Future<void> play() async {
-    if (await _shouldIgnoreExternalPlay()) return;
+    if (await _shouldIgnoreExternalPlay()) {
+      // Re-sync paused state to OS controls so iOS Lock Screen / Control Center
+      // does not linger in an optimistic playing/spinner state on a rejected tap.
+      if (!_stopped) {
+        _lastBroadcastSig = null;
+        broadcastState();
+      }
+      return;
+    }
+    _ignoredIdlePlayAt = null;
     if (await _isEarbudBounceNow()) return;
     // A PLAY right after one that was ignored: that one was a press.
     if (_bouncedPlayAt != null) unawaited(_learnFromRepress());
     // Logged like pause() below: without it, music an earbud started looked the
     // same in the activity log as music that started by itself.
-    if (!_playerNotifier.currentState.isPlaying) {
+    if (!_playerNotifier.currentState.isPlaying &&
+        !_playerNotifier.currentState.isLoading) {
       print('media controls: play (headset, notification, lock screen or watch)');
     }
     _cancelIdleKillTimer();
     _stopped = false;
-    // Only resume when actually paused. togglePlay() flips the state, so calling it
-    // while already playing would pause instead.
-    if (!_playerNotifier.currentState.isPlaying) {
+    // Only resume when actually paused and not already loading. Calling
+    // togglePlay() while loading would abort and restart stream resolution.
+    if (!_playerNotifier.currentState.isPlaying &&
+        !_playerNotifier.currentState.isLoading) {
       _playerNotifier.togglePlay();
     }
     broadcastState();
@@ -792,7 +997,8 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
     _externalPauseAt = DateTime.now();
     final from = _pauseFrom;
     _pauseFrom = 'headset, notification, lock screen or watch';
-    if (_playerNotifier.currentState.isPlaying) {
+    if (_playerNotifier.currentState.isPlaying ||
+        _playerNotifier.currentState.isLoading) {
       // Only external controls reach here, so this line tells a pause the listener
       // asked for from one that "happened by itself".
       print('media controls: pause ($from)');
@@ -885,35 +1091,75 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
   @override
   Future<List<MediaItem>> getChildren(String parentMediaId,
       [Map<String, dynamic>? options]) async {
+    // Diagnostics: how long each car list takes and how often the car asks.
+    final sw = Stopwatch()..start();
+    final out = await _children(parentMediaId, options);
+    print('car: list "$parentMediaId" ${out.length} rows in ${sw.elapsedMicroseconds / 1000} ms');
+    return out;
+  }
+
+  Future<List<MediaItem>> _children(String parentMediaId,
+      [Map<String, dynamic>? options]) async {
     if (parentMediaId == AudioService.recentRootId) {
       final item = await _lastPlayedItem();
       return item == null ? const [] : [item];
     }
 
+    // Flow's four tabs, in its order. For You and Playlists are grids of
+    // covers; Library and Queue are lists.
     if (parentMediaId == AudioService.browsableRootId) {
       return [
-        _folderItem(_tabHome, 'Home',
-            art: _tabIcon('home'), childStyle: const {_kPlayableStyle: _kGrid}),
+        _folderItem(_tabForYou, 'For You',
+            art: _tabIcon('for_you'),
+            childStyle: const {_kBrowsableStyle: _kGrid, _kPlayableStyle: _kGrid}),
+        _folderItem(_tabLibrary, 'Library',
+            art: _tabIcon('library'), childStyle: const {_kBrowsableStyle: _kCategoryList}),
         _folderItem(_folderPlaylists, 'Playlists',
             art: _tabIcon('playlists'), childStyle: const {_kBrowsableStyle: _kGrid}),
-        _folderItem(_tabLibrary, 'Library',
-            art: _tabIcon('library'), childStyle: const {_kBrowsableStyle: _kGrid}),
-        _folderItem(_folderRecent, 'Recent',
-            art: _tabIcon('recent'), childStyle: const {_kPlayableStyle: _kList}),
+        _folderItem(_folderQueue, 'Queue',
+            art: _tabIcon('queue'), childStyle: const {_kPlayableStyle: _kList}),
       ];
     }
 
-    if (parentMediaId == _tabHome) return _homeTiles();
+    if (parentMediaId == _tabForYou || parentMediaId == _tabHome) return _forYou();
 
-    // Library: the same tiles as the app's library, in the user's accent.
+    if (parentMediaId == _folderAddTo) return _addToRows();
+
+    // Library, as the app's Library menu (Flow's): a row per list with the
+    // app's own icon for it, each opening to its songs. History lives here (it
+    // was a tab of its own); Cached shows when it has songs.
     if (parentMediaId == _tabLibrary) {
       return [
-        for (final (id, title) in const [
-          (_folderLiked, 'Liked Songs'),
-          (_folderDownloads, 'Downloads'),
-          (_folderCached, 'Cached'),
+        for (final (id, title, icon) in const [
+          (_folderLiked, 'Liked Songs', 'liked'),
+          (_folderDownloads, 'Downloads', 'download'),
+          (_folderRecent, 'History', 'history'),
+          (_folderCached, 'Cached', 'cached'),
         ])
-          _folderItem(id, title, songs: _songsForFolder(id), art: _folderArt(id, const [])),
+          if (id != _folderCached || _songsForFolder(id).isNotEmpty)
+            _folderItem(id, title, songs: _songsForFolder(id), art: _rowIcon(icon)),
+      ];
+    }
+
+    // Queue, as Flow's: what's playing and what's next. A tap moves within
+    // the queue, as tapping a row of the app's queue does.
+    if (parentMediaId == _folderQueue) {
+      final upNext = _upNext();
+      final playing = _addable();
+      return [
+        // Spotify's "add to playlist" for the playing song: Android Auto can't
+        // open a menu from Now Playing, so the choice lives here.
+        if (playing != null)
+          MediaItem(
+            id: _folderAddTo,
+            title: 'Add to playlist',
+            artist: playing.title,
+            artUri: _carIcon('ic_car_add'),
+            playable: false,
+            extras: const {_kPlayableStyle: _kList},
+          ),
+        for (var i = 0; i < upNext.length && i < 200; i++)
+          _songItem('song/$_folderQueue/$i|${Uri.encodeComponent(upNext[i].id)}', upNext[i]),
       ];
     }
 
@@ -921,26 +1167,52 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
     // cover (a grid item without one is drawn as a warning triangle).
     if (parentMediaId == _folderPlaylists) {
       final names = _playlistNames();
+      // Each playlist's own picture, found in one pass over the library
+      // rather than a pass per playlist (a long library made this tab slow).
+      final pictures = <String, Uri>{};
+      try {
+        for (final item in _playerNotifier.ref.read(libraryProvider).allItems) {
+          if (pictures.containsKey(item.title) || !item.image.startsWith('http')) continue;
+          final uri = Uri.tryParse(item.image);
+          if (uri != null) pictures[item.title] = uri;
+        }
+      } catch (_) {}
       return [
         for (var i = 0; i < names.length; i++)
-          _folderItem('$_playlistPrefix/$i', names[i],
-              songs: _songsForFolder('$_playlistPrefix/$i'), art: _playlistArt(names[i])),
+          _folderItem(_playlistId(names[i]), names[i],
+              songs: _songsForFolder(_playlistId(names[i])),
+              art: pictures[names[i]] ?? _tile('playlist')),
       ];
     }
 
     final songs = _songsForFolder(parentMediaId);
     if (songs.isEmpty) return const [];
+    // The whole list goes to the car in one Binder transaction (about 1 MB):
+    // a few thousand liked songs failed it, and the folder showed empty. A
+    // paged request gets its page; an unpaged one the first 500 rows
+    // ("Shuffle all" still plays the whole folder).
+    final page = options?['android.media.browse.extra.PAGE'];
+    final pageSize = options?['android.media.browse.extra.PAGE_SIZE'];
+    const unpagedCap = 500;
+    var from = 0;
+    var to = songs.length < unpagedCap ? songs.length : unpagedCap;
+    if (page is int && pageSize is int && page >= 0 && pageSize > 0) {
+      from = page * pageSize;
+      if (from >= songs.length) return const [];
+      to = from + pageSize > songs.length ? songs.length : from + pageSize;
+    }
     return [
       // One tap to shuffle the whole folder (see [_shufflePrefix]), under the
-      // folder's own picture.
-      MediaItem(
+      // folder's own picture. On the first page only.
+      if (from == 0) MediaItem(
         id: '$_shufflePrefix/$parentMediaId',
         title: 'Shuffle all',
         artist: '${songs.length} songs',
         artUri: _folderArt(parentMediaId, songs),
         playable: true,
       ),
-      for (var i = 0; i < songs.length; i++) _songItem('song/$parentMediaId/$i', songs[i]),
+      for (var i = from; i < to; i++)
+        _songItem('song/$parentMediaId/$i|${Uri.encodeComponent(songs[i].id)}', songs[i]),
     ];
   }
 
@@ -958,9 +1230,154 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
         extras: childStyle,
       );
 
+  static Uri _carIcon(String name) =>
+      Uri.parse('android.resource://com.auvy.app/drawable/$name');
+
+  /// The playing song, when it can go in a playlist (not live radio).
+  Song? _addable() {
+    final song = _playerNotifier.currentState.currentSong;
+    if (song == null || song.mediaKind == MediaKind.liveStream) return null;
+    return song;
+  }
+
+  /// The user's own playlists a song can be added to, empty ones included
+  /// (one just made in the car, say).
+  List<String> _addTargets() {
+    try {
+      final lib = _playerNotifier.ref.read(libraryProvider);
+      final names = <String>{
+        for (final i in lib.allItems)
+          // The app's own "Add to playlist" sheet's rule.
+          if (i.category == LibraryCategory.playlist && !i.isSystemFolder)
+            i.title,
+      }.toList()
+        ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+      return names;
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  bool _inPlaylist(String name, Song song) {
+    try {
+      return (_playerNotifier.ref.read(libraryProvider).playlistSongs[name] ?? const [])
+          .any((s) => s.id == song.id);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// "Add to playlist": a new playlist first (the car can't type a name, so
+  /// it is named for the day; rename it on the phone), then every playlist,
+  /// the one "+" adds to first.
+  List<MediaItem> _addToRows() {
+    final song = _addable();
+    if (song == null) return const [];
+    final targets = _addTargets();
+    if (_carAddTarget != null && targets.remove(_carAddTarget)) {
+      targets.insert(0, _carAddTarget!);
+    }
+    return [
+      MediaItem(
+        id: _addToNew,
+        title: 'New playlist',
+        artist: _newCarPlaylistName(),
+        artUri: _carIcon('ic_car_add'),
+        playable: true,
+      ),
+      for (final name in targets)
+        MediaItem(
+          id: '$_addToPrefix${Uri.encodeComponent(name)}',
+          title: name,
+          artist: _inPlaylist(name, song)
+              ? 'Added'
+              : '${_songsForFolder(name).length} songs',
+          artUri: _inPlaylist(name, song) ? _carIcon('ic_car_added') : _playlistArt(name),
+          playable: true,
+        ),
+    ];
+  }
+
+  /// "Car mix – 13 Dec", or "Car mix – 13 Dec (2)" when that is taken.
+  String _newCarPlaylistName() {
+    const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+    final now = DateTime.now();
+    final base = 'Car mix – ${now.day} ${months[now.month - 1]}';
+    final taken = _addTargets().toSet();
+    if (!taken.contains(base)) return base;
+    for (var n = 2;; n++) {
+      if (!taken.contains('$base ($n)')) return '$base ($n)';
+    }
+  }
+
+  /// Adds the playing song to [name] (made first when [create]) and makes it
+  /// what "+" adds to. Playback is left alone.
+  void _carAddTo(String name, {bool create = false}) {
+    final song = _addable();
+    if (song == null) return;
+    try {
+      final notifier = _playerNotifier.ref.read(libraryProvider.notifier);
+      if (create) notifier.addPlaylist(name);
+      notifier.addSongToPlaylist(name, song);
+    } catch (_) {
+      return;
+    }
+    _carAddTarget = name;
+    SharedPreferences.getInstance().then((p) => p.setString(carAddTargetKey, name)).catchError((_) => false);
+    _lastBroadcastSig = null;
+    broadcastState();
+    _scheduleBrowseRefresh();
+  }
+
+  /// The "+" button: adds the playing song to the last playlist picked in
+  /// the car (a new one the first time), or takes it out again when it is
+  /// already there (Spotify's toggle).
+  void _carPlus() {
+    final song = _addable();
+    if (song == null) return;
+    final target = _carAddTarget;
+    if (target == null || !_addTargets().contains(target)) {
+      _carAddTo(_newCarPlaylistName(), create: true);
+      return;
+    }
+    if (_inPlaylist(target, song)) {
+      try {
+        _playerNotifier.ref.read(libraryProvider.notifier).removeSongFromPlaylist(target, song.id);
+      } catch (_) {}
+      _lastBroadcastSig = null;
+      broadcastState();
+      _scheduleBrowseRefresh();
+      return;
+    }
+    _carAddTo(target);
+  }
+
   /// A tab's icon: the app's own (ic_car_tab_*), white; the car tints it.
   static Uri _tabIcon(String name) =>
       Uri.parse('android.resource://com.auvy.app/drawable/ic_car_tab_$name');
+
+  /// A Library row's icon, the one the app's Library menu draws for it
+  /// (ic_car_row_*), white; the car tints it.
+  static Uri _rowIcon(String name) =>
+      Uri.parse('android.resource://com.auvy.app/drawable/ic_car_row_$name');
+
+  /// A song's picture for the car: its web cover, or a downloaded song's own
+  /// cover through CarArtProvider (the car can't open the app's files; only
+  /// cover files of the audio cache are served, and only to Android Auto).
+  static final RegExp _cacheCover = RegExp(r'[/\\]audio_cache[/\\]((?:col)?cover_[A-Za-z0-9_-]{1,120}\.jpg)$');
+  Uri? _songArt(Song song) {
+    if (song.image.startsWith('http')) return Uri.tryParse(song.image);
+    String path = song.image;
+    if (_cacheCover.firstMatch(path) == null) {
+      try {
+        path = AudioCacheManager().getTrackInfo(song.id)?.localImagePath ?? '';
+      } catch (_) {
+        path = '';
+      }
+    }
+    final m = _cacheCover.firstMatch(path);
+    return m == null ? null : Uri.parse('$_kTileAuthority/cover/${m[1]}');
+  }
 
   /// The library's own tile for a collection (the shattered heart, the 50, …) in
   /// the user's accent: [name] is the image's name without its colour
@@ -989,9 +1406,8 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
         return _tile('cached');
     }
     if (folderId.startsWith('$_playlistPrefix/')) {
-      final names = _playlistNames();
-      final i = int.tryParse(folderId.substring(_playlistPrefix.length + 1)) ?? -1;
-      if (i >= 0 && i < names.length) return _playlistArt(names[i]);
+      final name = _playlistNameOf(folderId);
+      if (name != null) return _playlistArt(name);
     }
     return _coverFor(songs);
   }
@@ -1020,12 +1436,14 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
   MediaItem _songItem(String id, Song song) {
     final offline = AudioCacheManager().isExplicitlyDownloaded(song.id) ||
         AudioCacheManager().isCached(song.id);
+    // The length beside the artist, as the app's queue rows show it.
+    final length = song.duration.trim();
     return MediaItem(
       id: id,
       title: song.title,
-      artist: song.artist,
+      artist: length.isEmpty || length == '0:00' ? song.artist : '${song.artist} • $length',
       album: song.albumTitle,
-      artUri: song.image.startsWith('http') ? Uri.tryParse(song.image) : null,
+      artUri: _songArt(song),
       playable: true,
       extras: offline ? const {_kDownloadStatus: 2} : null,
     );
@@ -1034,17 +1452,46 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
   /// The first web cover in [songs], or the themed playlist tile.
   Uri _coverFor(List<Song> songs) {
     for (final song in songs.take(20)) {
-      if (song.image.startsWith('http')) {
-        final uri = Uri.tryParse(song.image);
-        if (uri != null) return uri;
-      }
+      final uri = _songArt(song);
+      if (uri != null) return uri;
     }
     return _tile('playlist');
   }
 
-  /// Home: a grid of one-tap starts, the lists people play in the car, each
-  /// under the library's own tile for it (Recently Played shows what was last
-  /// on). Empty ones are left out rather than shown as tiles that do nothing.
+  /// For You, as Flow's: the mixes as covers that open to their songs, then
+  /// Auvy's one-tap starts. Empty ones are left out rather than shown as tiles
+  /// that do nothing.
+  List<MediaItem> _forYou() {
+    final out = <MediaItem>[];
+    void mix(String folderId, String title, Uri art) {
+      final songs = _songsForFolder(folderId);
+      if (songs.isEmpty) return;
+      out.add(MediaItem(
+        id: folderId,
+        title: title,
+        artist: '${songs.length} songs',
+        artUri: art,
+        playable: false,
+        extras: const {_kGroupTitle: 'Your mixes', _kPlayableStyle: _kList},
+      ));
+    }
+
+    // The home's own lists first, each under its first song's cover.
+    for (final (id, title) in const [
+      (_homeSpeedDial, 'Speed dial'),
+      (_homeRediscover, 'Rediscover'),
+      (_homeQuickPicks, 'Quick picks'),
+    ]) {
+      mix(id, title, _coverFor(_songsForFolder(id)));
+    }
+    mix(kWeeklyDiscoveryTitle, kWeeklyDiscoveryTitle, _tile('weekly_discovery'));
+    mix(_folderTop50, 'My Top 50', _tile('top_50'));
+    out.addAll(_homeTiles());
+    return out;
+  }
+
+  /// The one-tap starts under For You's mixes, each under the library's own
+  /// tile for it (Recently Played shows what was last on).
   List<MediaItem> _homeTiles() {
     final out = <MediaItem>[];
     void tile(String collection, String title, List<Song> songs,
@@ -1062,9 +1509,6 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
 
     tile('liked', 'Shuffle Liked Songs', _songsForFolder(_folderLiked),
         art: _tile('liked_songs'), shuffle: true);
-    tile('weekly', kWeeklyDiscoveryTitle, _songsForFolder(kWeeklyDiscoveryTitle),
-        art: _tile('weekly_discovery'));
-    tile('top50', 'My Top 50', _songsForFolder(_folderTop50), art: _tile('top_50'));
     final recent = _songsForFolder(_folderRecent);
     tile('recent', 'Recently Played', recent, art: _coverFor(recent));
     // Downloads play with no signal, which is often the point in a car.
@@ -1089,8 +1533,12 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
   /// list opened before the library loaded (or before a like) doesn't stay
   /// stale. Debounced: the library changes in bursts.
   void _scheduleBrowseRefresh() {
+    if (_inCar && _carAddTarget != null) broadcastState();
     _browseRefresh?.cancel();
-    _browseRefresh = Timer(const Duration(seconds: 2), () => _browseChanged.add(const {}));
+    _browseRefresh = Timer(const Duration(seconds: 2), () {
+      print('car: lists changed, the car reloads what it shows');
+      _browseChanged.add(const {});
+    });
   }
 
   @override
@@ -1127,8 +1575,23 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
     return [for (var i = 0; i < found.length; i++) _songItem('$_searchPrefix/$i', found[i])];
   }
 
-  /// The user's playlists in a stable order (sorted by name), matching how the
-  /// browse tree numbered them, so a tap cannot play the wrong playlist.
+  /// A playlist's browse id: its name, not its place in the list. Positions
+  /// shifted when a playlist was added, renamed, synced in or emptied, and a
+  /// tap inside one then played a row of another.
+  String _playlistId(String name) =>
+      '$_playlistPrefix/${Uri.encodeComponent(name)}';
+
+  String? _playlistNameOf(String folderId) {
+    try {
+      final name =
+          Uri.decodeComponent(folderId.substring(_playlistPrefix.length + 1));
+      return _playlistNames().contains(name) ? name : null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// The user's playlists in a stable order (sorted by name).
   List<String> _playlistNames() {
     try {
       final lib = _playerNotifier.ref.read(libraryProvider);
@@ -1147,6 +1610,18 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
     }
   }
 
+  /// The Queue tab: the playing song and what follows it.
+  List<Song> _upNext() {
+    final st = _playerNotifier.currentState;
+    final q = st.queue;
+    if (q.isEmpty) {
+      final cur = st.currentSong;
+      return cur == null ? const [] : [cur];
+    }
+    final from = st.currentIndex.clamp(0, q.length - 1);
+    return q.sublist(from);
+  }
+
   /// Resolves a browse folder id to its songs from live state, so the car always
   /// matches the phone.
   List<Song> _songsForFolder(String folderId) {
@@ -1154,10 +1629,9 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
       final lib = _playerNotifier.ref.read(libraryProvider);
       // 'pl/<index>': a user playlist, using the same stable order.
       if (folderId.startsWith('$_playlistPrefix/')) {
-        final idx = int.tryParse(folderId.substring(_playlistPrefix.length + 1));
-        final names = _playlistNames();
-        if (idx == null || idx < 0 || idx >= names.length) return const [];
-        return lib.playlistSongs[names[idx]] ?? const [];
+        final name = _playlistNameOf(folderId);
+        if (name == null) return const [];
+        return lib.playlistSongs[name] ?? const [];
       }
       switch (folderId) {
         case _folderLiked:
@@ -1173,6 +1647,14 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
           return lib.playlistSongs['Cached'] ?? const [];
         case _folderRecent:
           return _playerNotifier.currentState.history;
+        case _folderQueue:
+          return _upNext();
+        case _homeSpeedDial:
+          return _playerNotifier.ref.read(homeProvider).speedDial;
+        case _homeRediscover:
+          return _playerNotifier.ref.read(homeProvider).forgottenFavorites;
+        case _homeQuickPicks:
+          return _playerNotifier.ref.read(homeProvider).quickPicks;
         default:
           // Any other id is a user playlist name.
           return lib.playlistSongs[folderId] ?? const [];
@@ -1259,6 +1741,17 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
       return;
     }
 
+    // 'addto/…': a row of "Add to playlist". Adds the playing song; what is
+    // playing doesn't change.
+    if (mediaId == _addToNew) {
+      _carAddTo(_newCarPlaylistName(), create: true);
+      return;
+    }
+    if (mediaId.startsWith(_addToPrefix)) {
+      _carAddTo(Uri.decodeComponent(mediaId.substring(_addToPrefix.length)));
+      return;
+    }
+
     // 'mix/<collection>[/shuffle]': a Home tile.
     if (mediaId.startsWith('$_mixPrefix/')) {
       final parts = mediaId.split('/');
@@ -1297,12 +1790,27 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
     // index is taken from the end.
     final parts = mediaId.split('/');
     if (parts.length < 3) return;
-    final index = int.tryParse(parts.last) ?? -1;
+    // '<index>|<song id>': the id finds the song if the list moved since the
+    // car showed it (a new play shifts Recently Played, a like shifts Liked
+    // Songs), and the index is the fallback.
+    final last = parts.last.split('|');
+    var index = int.tryParse(last.first) ?? -1;
     final folderId = parts.sublist(1, parts.length - 1).join('/');
     final songs = _songsForFolder(folderId);
+    if (last.length > 1) {
+      final wanted = Uri.decodeComponent(last[1]);
+      if (index < 0 || index >= songs.length || songs[index].id != wanted) {
+        index = songs.indexWhere((s) => s.id == wanted);
+      }
+    }
     if (index < 0 || index >= songs.length) return;
     _cancelIdleKillTimer();
     _stopped = false;
+    if (folderId == _folderQueue) {
+      // Within the queue, as the app's queue rows do; the queue stays.
+      await _playerNotifier.playSong(songs[index], source: 'Queue');
+      return;
+    }
     await _playerNotifier.playSong(
       songs[index],
       newQueue: songs,
@@ -1345,6 +1853,13 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
   /// name), then the library, then the catalogue. Shared by Android's voice
   /// search and Siri's "Search Auvy".
   Future<String?> _playFromQuery(String query, {required String source}) async {
+    // Assistant's "play Road Trip" at a cold start: the library first.
+    try {
+      await _playerNotifier.ref
+          .read(libraryProvider.notifier)
+          .firstLoad
+          .timeout(const Duration(seconds: 6));
+    } catch (_) {}
     final lower = query.toLowerCase().trim();
     final asked = lower.replaceFirst(RegExp(r'^(my |the )'), '').replaceFirst(RegExp(r' playlist$'), '').trim();
     if (asked == 'liked songs' || asked == 'likes' || asked == 'liked' || asked == 'favourites' ||
@@ -1425,12 +1940,21 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
     final title = normalizedTrackTitle(song.title);
     if (title.isEmpty) return 0;
     if (title == normalizedQuery) return 1.0;
-    if (title.contains(normalizedQuery) || normalizedQuery.contains(title)) {
-      return 0.9;
-    }
+    // Whole words only, and a title found inside the query must be most of
+    // it (or the rest must be its artist): as plain substrings, "Lose
+    // Yourself" played a saved "Lose", "7 rings" a saved "7", and "something"
+    // matched "ME!".
+    final q = ' $normalizedQuery ';
+    final t = ' $title ';
     final artist = normalizedPrimaryArtist(song.artist);
+    if (t.contains(q)) return 0.9;
+    if (q.contains(t)) {
+      final rest = q.replaceFirst(t, ' ').trim();
+      if (title.length >= normalizedQuery.length * 0.6) return 0.9;
+      if (artist.isNotEmpty && ' $rest '.contains(' $artist ')) return 0.9;
+    }
     if (artist.isNotEmpty &&
-        (normalizedQuery.contains(artist) || artist == normalizedQuery)) {
+        (artist == normalizedQuery || q.contains(' $artist '))) {
       return 0.5;
     }
     return 0;
@@ -1441,6 +1965,14 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
     _cancelIdleKillTimer();
     _stopped = true;
     await NativeAudioEngine.pause();
+    if (_playerNotifier.mounted) {
+      final state = _playerNotifier.currentState;
+      _pushWidgetAndPresence(
+        state,
+        isPlaying: false,
+        isLiked: _isSongLiked(state.currentSong?.id),
+      );
+    }
     // Broadcast a final idle state with no controls, so every controller treats
     // the session as ended, then let audio_service stop the service.
     _lastBroadcastSig = null;
@@ -1473,42 +2005,13 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
 
   // --- State broadcasting ---
 
-  void broadcastState() {
-    final state = _playerNotifier.currentState;
-
-    // Session ended: stay silent until playback really restarts, or the dismissed
-    // notification would reappear.
-    if (_stopped) {
-      if (state.isPlaying || state.isLoading) {
-        _stopped = false; // a real new play — revive the session
-      } else {
-        return;
-      }
-    }
-
-    final isPlaying = state.isPlaying;
-    final isLiked = _isSongLiked(state.currentSong?.id);
-
-    // Nothing the system cares about changed: skip the platform call. The position
-    // isn't in the signature: the system moves the progress on by itself, so only a
-    // jump (a seek) is news.
-    final sig = '$isPlaying|$isLiked|${state.isLoading}|${state.repeatMode}|'
-        '${state.isShuffle}|${state.speed}|'
-        '${state.duration.inSeconds}|${state.currentSong?.id}';
-    final nowMs = DateTime.now().millisecondsSinceEpoch;
-    final posMs = state.position.inMilliseconds;
-    final jumped = positionJumped(
-        lastPosMs: _lastBroadcastPosMs, lastAtMs: _lastBroadcastAtMs, moving: _lastBroadcastMoving,
-        speed: state.speed, posMs: posMs, nowMs: nowMs);
-    if (sig == _lastBroadcastSig && !jumped) return;
-    _lastBroadcastSig = sig;
-    _lastBroadcastPosMs = posMs;
-    _lastBroadcastAtMs = nowMs;
-    _lastBroadcastMoving = isPlaying && !state.isLoading;
-
-    // Mirror into the home-screen widget (it has its own dedupe).
-    // During Private Session, keep track/artist/queue off the lock/home screen
-    // widgets (matching DevicePresenceService).
+  /// Mirrors current state to home-screen widgets and other devices' Connect
+  /// output sheets without re-posting a dismissed OS media notification.
+  void _pushWidgetAndPresence(
+    PlayerState state, {
+    required bool isPlaying,
+    required bool isLiked,
+  }) {
     final hideWidgetDetails = ListeningPolicy.privateSession;
     WidgetService.push(
       title: hideWidgetDetails
@@ -1547,9 +2050,62 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
       positionMs: state.position.inMilliseconds,
       durationMs: state.duration.inMilliseconds,
     );
+  }
+
+  void broadcastState() {
+    final state = _playerNotifier.currentState;
+    final isPlaying = state.isPlaying;
+    final isLiked = _isSongLiked(state.currentSong?.id);
+
+    // Session ended: keep the dismissed media notification dismissed until
+    // playback really restarts, while still pushing widget/Connect updates
+    // (e.g. heart toggle or final paused state after external STOP).
+    if (_stopped) {
+      if (state.isPlaying || state.isLoading) {
+        _stopped = false; // a real new play — revive the session
+      } else {
+        _pushWidgetAndPresence(state, isPlaying: false, isLiked: isLiked);
+        return;
+      }
+    }
 
     final isRadio = state.currentSong?.mediaKind == MediaKind.liveStream;
     final canDialRadio = isRadio && _playerNotifier.radioStations.length >= 2;
+    // In the car, Spotify's layout: "+" (into a playlist) where Previous
+    // was, then Next. Android Auto's small card beside the map shows two
+    // buttons and puts the first extra one in Previous's place when there is
+    // no Previous. Only while the car is connected: the phone, headphones and
+    // lock screen keep Previous.
+    final carLayout = _inCar && !isRadio;
+    final target = _carAddTarget;
+    final inTarget = target != null && state.currentSong != null && _inPlaylist(target, state.currentSong!);
+
+    // Nothing the system cares about changed: skip the platform call. The position
+    // isn't in the signature: the system moves the progress on by itself, so only a
+    // jump (a seek) is news. Car layout / "+" state / radio dial count are included
+    // so phone-side playlist edits immediately update the car's button.
+    final sig = '$isPlaying|$isLiked|${state.isLoading}|${state.repeatMode}|'
+        '${state.isShuffle}|${state.speed}|'
+        '${state.duration.inSeconds}|${state.currentSong?.id}|'
+        '$carLayout|$target|$inTarget|$canDialRadio';
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final posMs = state.position.inMilliseconds;
+    final jumped = positionJumped(
+        lastPosMs: _lastBroadcastPosMs, lastAtMs: _lastBroadcastAtMs, moving: _lastBroadcastMoving,
+        speed: state.speed, posMs: posMs, nowMs: nowMs);
+    if (sig == _lastBroadcastSig && !jumped) return;
+    _lastBroadcastSig = sig;
+    _lastBroadcastPosMs = posMs;
+    _lastBroadcastAtMs = nowMs;
+    _lastBroadcastMoving = isPlaying && !state.isLoading;
+
+    _pushWidgetAndPresence(state, isPlaying: isPlaying, isLiked: isLiked);
+
+    final addControl = MediaControl.custom(
+      androidIcon: inTarget ? 'drawable/ic_car_added' : 'drawable/ic_car_add',
+      label: target == null ? 'Add to playlist' : (inTarget ? 'In $target' : 'Add to $target'),
+      name: 'carPlus',
+    );
 
     // Convert to audio_service constants.
     final repeatMode = state.repeatMode == RepeatMode.one 
@@ -1569,22 +2125,16 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
               : [
                   isPlaying ? MediaControl.pause : MediaControl.play,
                 ])
+          : carLayout
+              ? [
+                  addControl,
+                  isPlaying ? MediaControl.pause : MediaControl.play,
+                  MediaControl.skipToNext,
+                  _repeatControl(state.repeatMode),
+                  _shuffleControl(state.isShuffle),
+                ]
           : [
-              MediaControl.custom(
-                androidIcon: switch (state.repeatMode) {
-                  RepeatMode.one => 'drawable/ic_repeat_one',
-                  RepeatMode.all => 'drawable/ic_repeat_on',
-                  _ => 'drawable/ic_repeat_off',
-                },
-                // The label is read by TalkBack and shown by Android Auto, so it names the
-                // current mode.
-                label: switch (state.repeatMode) {
-                  RepeatMode.one => 'Repeat one',
-                  RepeatMode.all => 'Repeat all',
-                  _ => 'Repeat off',
-                },
-                name: 'cycleRepeat',
-              ),
+              _repeatControl(state.repeatMode),
               MediaControl.skipToPrevious,
               isPlaying ? MediaControl.pause : MediaControl.play,
               MediaControl.skipToNext,
@@ -1596,11 +2146,15 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
                 label: isLiked ? 'Unlike' : 'Like',
                 name: 'toggleLike',
               ),
+              // Flow's car has Shuffle beside Repeat and Like. Last, so the
+              // phone's notification (two extra buttons) keeps Repeat and Like.
+              _shuffleControl(state.isShuffle),
             ],
       systemActions: isRadio
           ? {
               MediaAction.play,
               MediaAction.pause,
+              MediaAction.playPause,
               MediaAction.stop,
               if (canDialRadio) MediaAction.skipToNext,
               if (canDialRadio) MediaAction.skipToPrevious,
@@ -1608,9 +2162,10 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
           : {
               MediaAction.play,
               MediaAction.pause,
+              MediaAction.playPause,
               MediaAction.seek,
               MediaAction.skipToNext,
-              MediaAction.skipToPrevious,
+              if (!carLayout) MediaAction.skipToPrevious,
               MediaAction.setRepeatMode,
               MediaAction.setShuffleMode,
               MediaAction.fastForward,
@@ -1621,7 +2176,7 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
       // one button for standalone radio, three transport buttons for normal playback.
       androidCompactActionIndices: isRadio
           ? (canDialRadio ? const [0, 1, 2] : const [0])
-          : const [1, 2, 3],
+          : (carLayout ? const [0, 1, 2] : const [1, 2, 3]),
       // Loading counts as playing for the service: during an auto-advance isPlaying
       // is briefly false, and dropping out of the foreground then would let Doze cut
       // the network mid-resolve. The play/pause icon still follows the real isPlaying.
@@ -1658,8 +2213,9 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
   void _scheduleIdleKillTimer() {
     _cancelIdleKillTimer();
     _idleKillTimer = Timer(_maxIdleDuration, () {
-      print('1 hour idle — stopping background service');
-      _playerNotifier.stopAndDismiss();
+      if (DesktopPlatform.isComputer) return;
+      print('1 hour idle — releasing background service');
+      unawaited(_playerNotifier.releaseIdleSession());
     });
   }
 
@@ -1677,7 +2233,24 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
     Duration? validDuration = isLiveRadio ? null : item.duration;
     if (validDuration == Duration.zero) validDuration = null;
 
-    final updatedItem = item.copyWith(duration: validDuration);
+    // The picture as an address Android Auto can load itself. The phone gets
+    // a local file (instant, and Samsung's Now Bar keeps the first publish),
+    // which the car can't open: its full Now Playing drew the bitmap, but the
+    // small card beside the map loads the picture by address and stayed
+    // blank. A web cover, or a downloaded song's cover through CarArtProvider.
+    final carArt = (currentSong != null && currentSong.id == item.id && !isLiveRadio)
+        ? _songArt(currentSong)
+        : (item.artUri != null && item.artUri!.scheme.startsWith('http') ? item.artUri : null);
+    final updatedItem = item.copyWith(
+      duration: validDuration,
+      extras: carArt == null
+          ? item.extras
+          : {
+              ...?item.extras,
+              'android.media.metadata.ALBUM_ART_URI': carArt.toString(),
+              'android.media.metadata.ART_URI': carArt.toString(),
+            },
+    );
     mediaItem.add(updatedItem);
     broadcastState();
   }
@@ -1685,5 +2258,28 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
   void setQueueIndex(int index) {
     broadcastState();
   }
+
+
+  /// Repeat, named for its current mode: the label is read by TalkBack and
+  /// shown by Android Auto.
+  static MediaControl _repeatControl(RepeatMode mode) => MediaControl.custom(
+        androidIcon: switch (mode) {
+          RepeatMode.one => 'drawable/ic_repeat_one',
+          RepeatMode.all => 'drawable/ic_repeat_on',
+          _ => 'drawable/ic_repeat_off',
+        },
+        label: switch (mode) {
+          RepeatMode.one => 'Repeat one',
+          RepeatMode.all => 'Repeat all',
+          _ => 'Repeat off',
+        },
+        name: 'cycleRepeat',
+      );
+
+  static MediaControl _shuffleControl(bool on) => MediaControl.custom(
+        androidIcon: on ? 'drawable/ic_shuffle_on' : 'drawable/ic_shuffle_off',
+        label: on ? 'Shuffle on' : 'Shuffle off',
+        name: 'toggleShuffle',
+      );
 
 }

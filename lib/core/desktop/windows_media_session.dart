@@ -45,17 +45,26 @@ class WindowsMediaSession {
     await _states?.cancel();
     _items = _states = null;
     _handler = null;
+    _lastKey = '';
+    _sendGen++;
+    active.value = false;
     try {
       await _channel.invokeMethod('clear');
     } catch (_) {}
   }
 
+  /// Bumped by every send, so a late reply to an older update can't mark
+  /// the session active after a newer clear (media keys then went nowhere).
+  static int _sendGen = 0;
+
   static Future<void> _send() async {
     final handler = _handler;
     if (handler == null) return;
+    final gen = ++_sendGen;
     final item = handler.mediaItem.value;
     final state = handler.playbackState.value;
     if (item == null || state.processingState == AudioProcessingState.idle && !state.playing) {
+      active.value = false;
       if (_lastKey.isNotEmpty) {
         _lastKey = '';
         try {
@@ -69,6 +78,9 @@ class WindowsMediaSession {
     // broadcast, which can be seconds old by the time a play/pause sends it.
     final position = state.position;
     final art = item.artUri;
+    final controls = state.controls.map((c) => c.action).toSet();
+    final canNext = controls.contains(MediaAction.skipToNext);
+    final canPrevious = controls.contains(MediaAction.skipToPrevious);
     final key = [
       item.id,
       item.title,
@@ -77,6 +89,8 @@ class WindowsMediaSession {
       art?.toString() ?? '',
       item.duration?.inMilliseconds ?? 0,
       state.playing,
+      canNext,
+      canPrevious,
     ].join('\u0001');
     // The timeline only needs resending when the position jumped (a seek)
     // rather than moved on with the clock; Windows advances it itself.
@@ -89,7 +103,6 @@ class WindowsMediaSession {
     _lastSentAt = now;
     _lastSentPosition = position;
 
-    final controls = state.controls.map((c) => c.action).toSet();
     try {
       final ok = await _channel.invokeMethod<bool>('update', {
         'title': item.title,
@@ -104,7 +117,7 @@ class WindowsMediaSession {
         'canNext': controls.isEmpty || controls.contains(MediaAction.skipToNext),
         'canPrevious': controls.isEmpty || controls.contains(MediaAction.skipToPrevious),
       });
-      active.value = ok ?? false;
+      if (gen == _sendGen) active.value = ok ?? false;
     } on MissingPluginException {
       active.value = false;
     } catch (_) {}

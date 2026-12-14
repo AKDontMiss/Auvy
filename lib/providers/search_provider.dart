@@ -105,18 +105,50 @@ class SearchNotifier extends StateNotifier<SearchState> {
       clearSearch();
       return;
     }
+    if (ListeningPolicy.offlineMode) {
+      ++_searchId;
+      state = state.copyWith(
+        query: trimmed,
+        tracks: const [],
+        albums: const [],
+        artists: const [],
+        playlists: const [],
+        isLoading: false,
+        error: "You're offline — search requires an internet connection",
+      );
+      return;
+    }
     final currentId = ++_searchId;
     final logQuery = ListeningPolicy.searchPaused ? '<redacted>' : '"$trimmed"';
     print('Search: starting global search #$currentId for $logQuery');
     state = state.copyWith(isLoading: true, clearError: true);
 
     try {
+      Object? firstError;
+      var failedScopes = 0;
+      Future<SearchCategoricalResult> runScope(SearchContextScope scope) async {
+        try {
+          return await _searchService.executeScopedSearch(
+            trimmed,
+            scope: scope,
+            rethrowErrors: true,
+          );
+        } catch (e) {
+          failedScopes++;
+          firstError ??= e;
+          return SearchCategoricalResult(items: const [], continuationToken: null);
+        }
+      }
+
       final results = await Future.wait([
-        _searchService.executeScopedSearch(trimmed, scope: SearchContextScope.tracks),
-        _searchService.executeScopedSearch(trimmed, scope: SearchContextScope.albums),
-        _searchService.executeScopedSearch(trimmed, scope: SearchContextScope.artists),
-        _searchService.executeScopedSearch(trimmed, scope: SearchContextScope.playlists),
+        runScope(SearchContextScope.tracks),
+        runScope(SearchContextScope.albums),
+        runScope(SearchContextScope.artists),
+        runScope(SearchContextScope.playlists),
       ]);
+      if (failedScopes == results.length && firstError != null) {
+        throw firstError!;
+      }
 
       if (currentId != _searchId) {
         print('Search: dropping obsolete results for search #$currentId (current #$_searchId)');
@@ -206,6 +238,7 @@ final searchProvider = StateNotifierProvider<SearchNotifier, SearchState>((ref) 
 /// suggestions is a normal state.
 final searchSuggestionsProvider =
     FutureProvider.family.autoDispose<List<String>, String>((ref, query) async {
+  if (ListeningPolicy.offlineMode) return const [];
   final q = query.trim();
   // Below three characters the completions are mostly noise and every keystroke
   // is a fresh query, which is the worst ratio of requests to usefulness.

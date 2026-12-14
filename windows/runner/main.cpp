@@ -20,16 +20,49 @@ constexpr const wchar_t kInstanceMutex[] = L"Local\\Auvy.Desktop.Instance";
 // One Auvy per Windows session. Two copies would share %APPDATA%\Auvy, each
 // saving its own in-memory library over the other's. A second launch brings
 // the running window forward, out of the notification area too, and exits.
+//
+// A launch while the running Auvy is quitting (it saves first, which takes a
+// few seconds) waits for it to end and then starts: before, it showed the
+// window of the Auvy that was going away and exited, so the launch was lost.
+// The mutex is still the only gate, so two launches that both waited can't
+// both start: one creates it, the other finds it and shows that one.
 static bool AnotherInstanceIsRunning() {
-  ::CreateMutexW(nullptr, FALSE, kInstanceMutex);
-  if (::GetLastError() != ERROR_ALREADY_EXISTS) return false;
-  if (HWND existing = ::FindWindowW(L"FLUTTER_RUNNER_WIN32_WINDOW", L"Auvy")) {
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    HANDLE mutex = ::CreateMutexW(nullptr, FALSE, kInstanceMutex);
+    if (::GetLastError() != ERROR_ALREADY_EXISTS) return false;  // held from here on
+    HWND existing = ::FindWindowW(L"FLUTTER_RUNNER_WIN32_WINDOW", L"Auvy");
+    if (existing == nullptr) {
+      // The previous Auvy may have just destroyed its window while finishing
+      // shutdown (still holding the mutex for a moment): release our handle
+      // and retry briefly before giving up.
+      ::CloseHandle(mutex);
+      ::Sleep(150);
+      continue;
+    }
     // This launch is the one in front, so it may let the running Auvy come
     // forward; Auvy then shows itself (FlutterWindow::ShowFromTray).
     DWORD process = 0;
     ::GetWindowThreadProcessId(existing, &process);
     if (process != 0) ::AllowSetForegroundWindow(process);
-    ::PostMessageW(existing, AuvyShowMessage(), 0, 0);
+    DWORD_PTR answer = 0;
+    if (!::SendMessageTimeoutW(existing, AuvyShowMessage(), 0, 0, SMTO_ABORTIFHUNG, 3000,
+                               &answer)) {
+      // Busy or not responding: it shows itself once it gets to the message.
+      ::PostMessageW(existing, AuvyShowMessage(), 0, 0);
+      return true;
+    }
+    if (answer != static_cast<DWORD_PTR>(kAuvyShowRefusedQuitting)) return true;
+    // Quitting: wait for that process to end. Our own handle keeps the
+    // mutex's name alive, so it is let go first and asked for again.
+    HANDLE running = ::OpenProcess(SYNCHRONIZE, FALSE, process);
+    ::CloseHandle(mutex);
+    if (running != nullptr) {
+      const DWORD waited = ::WaitForSingleObject(running, 30000);
+      ::CloseHandle(running);
+      // Still saving after half a minute: leave it be rather than start
+      // beside it.
+      if (waited != WAIT_OBJECT_0) return true;
+    }
   }
   return true;
 }

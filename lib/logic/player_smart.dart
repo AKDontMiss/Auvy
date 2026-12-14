@@ -151,7 +151,19 @@ extension PlayerSmartController on PlayerNotifier {
 
     final connectivity = ref.read(connectivityProvider);
     if (connectivity.isOffline) {
-      print("Offline - skipping top-up");
+      // Every catalogue source needs the network; offline, autoplay continues
+      // from what is on this device instead of letting the music stop.
+      final upcoming = currentState.userQueue.length +
+          currentState.contextQueue.length +
+          currentState.autoplayQueue.length;
+      if (upcoming >= 5) return;
+      final picks = _offlineAutoplayPicks(10 - currentState.autoplayQueue.length);
+      if (picks.isEmpty) {
+        print("Offline - nothing on this device left to autoplay");
+        return;
+      }
+      _appendAutoplay(picks);
+      print("OK: Offline autoplay queued ${picks.length} downloaded/cached tracks.");
       return;
     }
     if (!force &&
@@ -247,7 +259,7 @@ extension PlayerSmartController on PlayerNotifier {
           final signature = '${song.title.toLowerCase()}_${song.artist.toLowerCase()}';
           
           // Skip anything already queued (by id or signature) or blocked.
-          if (existingIds.contains(song.id) || existingSignatures.contains(signature) || taste.blacklistedIds.contains(song.id)) continue;
+          if (existingIds.contains(song.id) || existingSignatures.contains(signature) || intelNotifier.isHidden(song)) continue;
 
           // Skip placeholder junk (tracks or channels literally named "General", "Top",
           // "Unknown", etc.).
@@ -351,37 +363,72 @@ extension PlayerSmartController on PlayerNotifier {
       }
 
       if (finalPicks.isNotEmpty) {
-        final updatedAutoplay = [...currentState.autoplayQueue, ...finalPicks];
-        final newFullQueue = [
-          currentState.currentSong!,
-          ...currentState.userQueue,
-          ...currentState.contextQueue,
-          ...updatedAutoplay,
-        ];
-        // The native player owns playback; only the queue state is updated here.
-        if (!mounted) return;
-        currentState = currentState.copyWith(
-          autoplayQueue: updatedAutoplay,
-          queue: newFullQueue,
-          // Keep the unshuffled snapshot in sync, or turning shuffle off would drop
-          // tracks added while shuffled.
-          originalQueue: currentState.isShuffle
-              ? [...currentState.originalQueue, ...finalPicks]
-              : newFullQueue,
-        );
-
         // No prefetching here: downloading upcoming tracks while the current one
         // streams competed for bandwidth and caused stutter. The next track is warmed
         // once, near the end of the current one, in _preloadNextTrack.
+        _appendAutoplay(finalPicks);
         print("OK: Refilled queue with ${finalPicks.length} tracks after $attempts attempts.");
-        // Saved, so a restart comes back to this queue: the lanes were only
-        // written on other actions, and an app closed after a refill reopened
-        // with an empty Up next (or older lanes that mislabelled the songs).
-        _saveSettingsDebounced();
       }
     } catch (e) {
       print("ERROR: Smart Autoplay Error: $e");
     }
+  }
+
+  /// Appends [picks] to the autoplay lane and rebuilds the queue around them.
+  /// The native player owns playback; only the queue state changes here.
+  void _appendAutoplay(List<Song> picks) {
+    final current = currentState.currentSong;
+    if (!mounted || current == null || picks.isEmpty) return;
+    final updatedAutoplay = [...currentState.autoplayQueue, ...picks];
+    final newFullQueue = [
+      current,
+      ...currentState.userQueue,
+      ...currentState.contextQueue,
+      ...updatedAutoplay,
+    ];
+    currentState = currentState.copyWith(
+      autoplayQueue: updatedAutoplay,
+      queue: newFullQueue,
+      // Keep the unshuffled snapshot in sync, or turning shuffle off would drop
+      // tracks added while shuffled.
+      originalQueue: currentState.isShuffle
+          ? [...currentState.originalQueue, ...picks]
+          : newFullQueue,
+    );
+    // Saved, so a restart comes back to this queue: the lanes were only
+    // written on other actions, and an app closed after a refill reopened
+    // with an empty Up next (or older lanes that mislabelled the songs).
+    _saveSettingsDebounced();
+  }
+
+  /// Up to [needed] songs that can play with no network: downloads and the
+  /// playback cache, taste-ranked with a shuffle's variety. See
+  /// [pickOfflineAutoplay].
+  List<Song> _offlineAutoplayPicks(int needed) {
+    final cache = AudioCacheManager();
+    final current = currentState.currentSong;
+    final taste = ref.read(intelligenceProvider);
+    final intel = ref.read(intelligenceProvider.notifier);
+    return pickOfflineAutoplay(
+      pool: [...cache.getDownloadedTracks(), ...cache.getAutoCachedTracks()],
+      exclude: {
+        if (current != null) current.id,
+        ...currentState.queue.map((s) => s.id),
+        ...currentState.blacklistedIds,
+        ...taste.blacklistedIds,
+      },
+      recentHistory: currentState.history.map((s) => s.id).toList(),
+      needed: needed,
+      score: (s) => intel.getSongScore(s),
+      // Music only: a downloaded podcast episode or hidden twin is not a song to autoplay.
+      allowed: (s) =>
+          s.mediaKind == MediaKind.music &&
+          !intel.isHidden(s) &&
+          cache.downloadCollectionOf(s.id)?.kind != 'Podcasts' &&
+          !isJunkMusicTerm(s.artist) &&
+          !isJunkMusicTerm(s.title),
+      currentArtist: current?.artist,
+    );
   }
 
   /// Whether to use contextual or fully personalised recommendations.
@@ -585,9 +632,9 @@ extension PlayerSmartController on PlayerNotifier {
       ?currentState.currentSong?.id,
       for (final s in currentState.queue) s.id,
     };
-    final blocked = ref.read(intelligenceProvider).blacklistedIds;
+    final intel = ref.read(intelligenceProvider.notifier);
     final recent = currentState.history.take(15).map((s) => s.id).toSet();
-    final open = pool.where((s) => !queued.contains(s.id) && !blocked.contains(s.id));
+    final open = pool.where((s) => !queued.contains(s.id) && !intel.isHidden(s));
     final fresh = open.where((s) => !recent.contains(s.id)).toList()..shuffle();
     final again = open.where((s) => recent.contains(s.id)).toList()..shuffle();
     print('Artist radio "$name": ${fresh.length} fresh, ${again.length} heard lately');
@@ -988,19 +1035,66 @@ extension PlayerSmartController on PlayerNotifier {
   /// song the listener chose; see _getCatalogRadioRecommendations) and taste.
   /// Returns what happened, in words a person can be shown (the queue's
   /// refresh button says exactly this): never a guess from queue lengths.
+  /// [list] minus the suggestions about to be replaced (still queued, so not
+  /// the song playing), for the unshuffled snapshot.
+  List<Song> _withoutReplacedAutoplay(List<Song> list) {
+    final old = {for (final s in currentState.autoplayQueue) s.id};
+    old.remove(currentState.currentSong?.id);
+    if (old.isEmpty) return list;
+    return [for (final s in list) if (!old.contains(s.id)) s];
+  }
+
   Future<String> refreshAutoplay() async {
     final currentSong = currentState.currentSong;
     if (currentSong == null) return 'Nothing is playing';
 
-    if (currentSong.id.startsWith('http')) {
-      print("Live Stream active - cannot refresh autoplay");
-      return 'A live station has no suggestions';
+    if (currentSong.mediaKind != MediaKind.music) {
+      print("${currentSong.mediaKind.name} active - cannot refresh autoplay");
+      return currentSong.mediaKind == MediaKind.liveStream
+          ? 'A live station has no suggestions'
+          : 'Suggestions are for music only';
     }
 
     // ref.read, not watch: watching here would make playerProvider depend on
     // connectivity and recreate the whole PlayerNotifier on a Wi-Fi/mobile switch
     // mid-playback.
     final connectivity = ref.read(connectivityProvider);
+    if (connectivity.isOffline &&
+        currentSong.mediaKind == MediaKind.music &&
+        currentState.contextType != 'artist_radio') {
+      if (currentState.repeatMode == RepeatMode.all) {
+        return 'Repeat All is on: turn it off for new suggestions';
+      }
+      // Offline: a fresh set from this device's downloads and cache.
+      final prevNext = _upNextId();
+      final kept = currentState.autoplayQueue;
+      currentState = currentState.copyWith(autoplayQueue: const []);
+      final picks = _offlineAutoplayPicks(15);
+      if (picks.isEmpty) {
+        currentState = currentState.copyWith(autoplayQueue: kept);
+        return 'Nothing else downloaded or cached to play';
+      }
+      final rebuilt = [
+        currentSong,
+        ...currentState.userQueue,
+        ...currentState.contextQueue,
+        ...picks,
+      ];
+      currentState = currentState.copyWith(
+        autoplayQueue: picks,
+        queue: rebuilt,
+        originalQueue: currentState.isShuffle
+            ? [
+                ...currentState.originalQueue
+                    .where((s) => !kept.any((k) => k.id == s.id)),
+                ...picks,
+              ]
+            : rebuilt,
+      );
+      resyncUpcomingIfChanged(prevNext);
+      _saveSettingsDebounced();
+      return 'Queued ${picks.length} from your downloads and cache';
+    }
     if (connectivity.isOffline || !connectivity.shouldPreload) {
       print("Offline or data saver active - skipping autoplay refresh");
       return connectivity.isOffline
@@ -1017,7 +1111,6 @@ extension PlayerSmartController on PlayerNotifier {
     final busySince = Stopwatch()..start();
     try {
       final searchService = ref.read(searchServiceProvider);
-      final intel = ref.read(intelligenceProvider);
       final intelNotifier = ref.read(intelligenceProvider.notifier);
 
       // The history too, as the top-up does (_topUpQueueInner): every track that
@@ -1046,6 +1139,7 @@ extension PlayerSmartController on PlayerNotifier {
         if (currentState.repeatMode == RepeatMode.all) {
           return 'Repeat All is on: turn it off for new suggestions';
         }
+        final prevNext = _upNextId();
         final radioQueue = [
           live,
           ...currentState.userQueue,
@@ -1056,9 +1150,13 @@ extension PlayerSmartController on PlayerNotifier {
           autoplayQueue: picks,
           queue: radioQueue,
           originalQueue: currentState.isShuffle
-              ? [...currentState.originalQueue, ...picks]
+              ? [
+                  ..._withoutReplacedAutoplay(currentState.originalQueue),
+                  ...picks,
+                ]
               : radioQueue,
         );
+        resyncUpcomingIfChanged(prevNext);
         print('OK: Artist radio refreshed with ${picks.length} tracks');
         return 'Queued ${picks.length} more from this artist';
       }
@@ -1116,7 +1214,7 @@ extension PlayerSmartController on PlayerNotifier {
       final seenScoreIds = <String>{};
       bool usable(Song song) =>
           !existingIds.contains(song.id) &&
-          !intel.blacklistedIds.contains(song.id) &&
+          !intelNotifier.isHidden(song) &&
           !isJunkMusicTerm(song.artist) &&
           !isJunkMusicTerm(song.title);
 
@@ -1223,6 +1321,7 @@ extension PlayerSmartController on PlayerNotifier {
       }
       if (freshTracks.isEmpty) return 'Nothing new found right now';
 
+      final prevNext = _upNextId();
       final newQueue = [
         liveSong,
         ...currentState.userQueue,
@@ -1236,10 +1335,16 @@ extension PlayerSmartController on PlayerNotifier {
         queue: newQueue,
         // Keep the unshuffled snapshot consistent so unshuffling keeps the refreshed
         // tracks.
+        // The replaced suggestions leave it too: kept, they piled up with
+        // every refresh and came back when Repeat All rebuilt its loop.
         originalQueue: currentState.isShuffle
-            ? [...currentState.originalQueue, ...freshTracks]
+            ? [
+                ..._withoutReplacedAutoplay(currentState.originalQueue),
+                ...freshTracks,
+              ]
             : newQueue,
       );
+      resyncUpcomingIfChanged(prevNext);
 
       print("OK: Autoplay successfully populated with ${freshTracks.length} tracks");
       return 'Queued ${freshTracks.length} more like this';
@@ -1549,10 +1654,10 @@ extension PlayerSmartController on PlayerNotifier {
         currentState.queue.isEmpty ||
         currentState.repeatMode == RepeatMode.one) return;
 
-    // "Sleep at end of track": nothing follows, so nothing to warm. Preparing a
-    // next item would let the native player roll into it at the boundary, which is
-    // exactly what this setting prevents.
-    if (currentState.sleepAtEndOfTrack) return;
+    // "Sleep at end of track" or active A-B loop: nothing follows, so nothing to
+    // warm. Preparing a next item would let the native player roll into it at
+    // the boundary instead of stopping or looping back to point A.
+    if (currentState.sleepAtEndOfTrack || currentState.isLoopActive) return;
 
     final duration = currentState.duration;
     final position = currentState.position;

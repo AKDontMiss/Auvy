@@ -343,8 +343,12 @@ class PlayerRoute extends PageRouteBuilder<void> {
 
   bool get isTracking => _fingerDown;
 
+  CurvedAnimation? _desktopCurve;
+
   @override
   void dispose() {
+    _desktopCurve?.dispose();
+    _desktopCurve = null;
     _scaleY?.dispose();
     _scaleY = null;
     _barPicture?.dispose();
@@ -368,11 +372,15 @@ class PlayerRoute extends PageRouteBuilder<void> {
     if (desktopSlide) {
       // Smooth GPU-only vertical slide up from the docked bottom mini-player
       // and back down on close. Never uses whole-window Opacity/SaveLayer.
-      final curved = CurvedAnimation(
-        parent: animation,
-        curve: const Cubic(0.20, 0.85, 0.20, 1.0),
-        reverseCurve: const Cubic(0.32, 0.0, 0.20, 1.0),
-      );
+      if (_desktopCurve == null || _desktopCurve!.parent != animation) {
+        _desktopCurve?.dispose();
+        _desktopCurve = CurvedAnimation(
+          parent: animation,
+          curve: const Cubic(0.20, 0.85, 0.20, 1.0),
+          reverseCurve: const Cubic(0.32, 0.0, 0.20, 1.0),
+        );
+      }
+      final curved = _desktopCurve!;
       return AnimatedBuilder(
         animation: curved,
         child: RepaintBoundary(child: child),

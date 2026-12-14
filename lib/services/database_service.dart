@@ -30,11 +30,19 @@ Future<String> _databaseFilePath() async {
   final legacy = join(await getDatabasesPath(), name);
   if (!File(target).existsSync() && File(legacy).existsSync()) {
     try {
-      // The sidecars travel with the database: a WAL holds committed pages
-      // the main file does not have yet.
-      for (final suffix in const ['-wal', '-shm', '-journal', '']) {
+      // Move the main database file FIRST so a failure leaves the legacy DB
+      // together with its WAL/SHM sidecars instead of stranding the main file
+      // without committed WAL pages.
+      File(legacy).renameSync(target);
+      for (final suffix in const ['-wal', '-shm', '-journal']) {
         final f = File('$legacy$suffix');
-        if (f.existsSync()) f.renameSync('$target$suffix');
+        if (f.existsSync()) {
+          try {
+            f.renameSync('$target$suffix');
+          } catch (e) {
+            print('db: sidecar $suffix move failed ($e)');
+          }
+        }
       }
       print('db: moved $name out of Documents into Application Support');
     } catch (e) {
@@ -84,8 +92,13 @@ class DatabaseService {
         try {
           final cutoff = DateTime.now().millisecondsSinceEpoch -
               const Duration(hours: 24).inMilliseconds;
-          final count = await db.delete('page_caches',
-              where: 'timestamp < ?', whereArgs: [cutoff]);
+          // Never purge user search history (`history:*` and `hist_*:*`), which
+          // shares the `page_caches` table alongside ephemeral browse caches.
+          final count = await db.delete(
+            'page_caches',
+            where: "timestamp < ? AND cacheKey NOT LIKE 'history:%' AND cacheKey NOT LIKE 'hist_%'",
+            whereArgs: [cutoff],
+          );
           if (count > 0) {
             print('db: purged $count expired page cache rows on open');
           }
@@ -243,7 +256,7 @@ class DatabaseService {
           DateTime.now().millisecondsSinceEpoch - maxAge.inMilliseconds;
       final deleted = await db.delete(
         'page_caches',
-        where: 'timestamp < ?',
+        where: "timestamp < ? AND cacheKey NOT LIKE 'history:%' AND cacheKey NOT LIKE 'hist_%'",
         whereArgs: [cutoff],
       );
       if (deleted > 0) {

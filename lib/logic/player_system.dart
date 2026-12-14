@@ -196,21 +196,22 @@ extension PlayerSystemController on PlayerNotifier {
     final notifier = ref.read(connectivityProvider.notifier);
 
     bool wasConnected = ref.read(connectivityProvider).isConnected;
+    bool wasOfflineMode = ref.read(connectivityProvider).isInOfflineMode;
     bool wasWifi = ref.read(connectivityProvider).isWifi;
     _connectivitySubscription = notifier.stream.listen((connState) {
-      // Check isConnected first: isWifi is also false when there is no network at
-      // all, which would log an outage as "Mobile".
-      print('Network: ${!connState.isConnected ? "none (offline)" : connState.isWifi ? "WiFi" : "Mobile"}');
+      // Check hasInternet (covers both real disconnection and Manual Offline Mode).
+      print('Network: ${!connState.hasInternet ? "offline (${connState.isInOfflineMode ? 'manual' : 'none'})" : connState.isWifi ? "WiFi" : "Mobile"}');
 
-      // A reconnect after any offline gap: cached stream URLs are bound to the old
-      // IP address and will fail with 403. Samsung phones often drop and reconnect
-      // Wi-Fi under Doze (frequently with a new IP but the same "wifi" type), so a
-      // reconnect must invalidate URLs just like a network type switch.
-      final reconnected = !wasConnected && connState.isConnected;
-      // A seamless Wi-Fi↔mobile switch keeps isConnected true throughout, so
+      // A reconnect after any offline gap (including turning Manual Offline Mode
+      // OFF): cached stream URLs may be stale/IP-bound and pending retries need
+      // to fire immediately.
+      final exitedOfflineMode =
+          wasOfflineMode && !connState.isInOfflineMode && connState.isConnected;
+      final reconnected = !wasConnected && connState.isConnected || exitedOfflineMode;
+      // A seamless Wi-Fi↔mobile switch keeps hasInternet true throughout, so
       // `reconnected` is false, but the cached URLs are still bound to the old IP.
       // Treat a type change like a reconnect.
-      final typeSwitched = connState.isConnected && connState.isWifi != wasWifi;
+      final typeSwitched = !connState.isInOfflineMode && connState.isConnected && connState.isWifi != wasWifi;
       if (typeSwitched || reconnected) {
         print('Network ${reconnected ? 'reconnected' : 'type switched'} — invalidating all cached stream URLs');
         _audioService.invalidateAllStreams();
@@ -235,8 +236,9 @@ extension PlayerSystemController on PlayerNotifier {
           _preloadedSongId = null;
         }
       }
-      if (connState.isConnected) wasWifi = connState.isWifi;
+      if (connState.hasInternet) wasWifi = connState.isWifi;
       wasConnected = connState.isConnected;
+      wasOfflineMode = connState.isInOfflineMode;
 
       // Network type no longer changes audio quality here. "Mobile = lower, Wi-Fi =
       // restore" was often wrong (captive-portal Wi-Fi can be far worse than good
@@ -403,13 +405,17 @@ extension PlayerSystemController on PlayerNotifier {
       }));
 
       _subscriptions.add(session.becomingNoisyEventStream.listen((_) {
-        // Headphones unplugged. Also cancel any pending interruption resume, so
-        // unplugging during a call doesn't start the speaker when the call ends.
+        // Headphones unplugged. Also cancel any pending interruption resume (both
+        // Dart's 1s timer and Android's native resumeOnFocusGain), so unplugging
+        // during a call never blasts the speaker when the call ends.
         print('Audio becoming noisy: headphones unplugged, pausing immediately');
         _playInterrupted = false;
+        _interruptionGeneration++;
         if (currentState.isPlaying) {
           _pausedByDeviceLoss = DateTime.now();
           togglePlay(haptic: false);
+        } else {
+          NativeAudioEngine.pause();
         }
       }));
 
@@ -468,6 +474,7 @@ extension PlayerSystemController on PlayerNotifier {
             .any((d) => d.isOutput && headphoneTypes.contains(d.type));
         if (lostHeadphone && currentState.isPlaying) {
           _playInterrupted = false;
+          _interruptionGeneration++;
           // A timestamp, not a bool: it allows the auto-resume below only for a device
           // coming back soon, not for an unrelated headset connected hours later.
           _pausedByDeviceLoss = DateTime.now();
@@ -479,6 +486,11 @@ extension PlayerSystemController on PlayerNotifier {
         // race and sets isPlaying false before this runs; see the next block for how
         // that case is still recorded.
         if (lostHeadphone) {
+          _playInterrupted = false;
+          _interruptionGeneration++;
+          // Also cancel native resumeOnFocusGain (e.g. unplugging during a call)
+          // and any stale iOS playWhenReady if emitPosition beat this callback.
+          NativeAudioEngine.pause();
           // Record the device loss anyway when native paused just before this handler. Two
           // callbacks react to one hardware event and the pause still happened because
           // the device went away; without the record, reconnecting could only resume
@@ -514,9 +526,11 @@ extension PlayerSystemController on PlayerNotifier {
         if (!connectedHeadphone) return;
         // Log declined reconnects too, so they're distinguishable from a listener that
         // never ran. Only reached when a headphone really connected.
-        if (currentState.currentSong == null || currentState.isPlaying) {
+        if (currentState.currentSong == null ||
+            currentState.isPlaying ||
+            currentState.isLoading) {
           print('Output device connected but not resuming: '
-              '${currentState.currentSong == null ? "nothing is loaded" : "already playing"}');
+              '${currentState.currentSong == null ? "nothing is loaded" : "already playing or loading"}');
           return;
         }
 
@@ -548,7 +562,8 @@ extension PlayerSystemController on PlayerNotifier {
         Future.delayed(const Duration(milliseconds: 350), () async {
           if (!mounted ||
               currentState.currentSong == null ||
-              currentState.isPlaying) {
+              currentState.isPlaying ||
+              currentState.isLoading) {
             return;
           }
 
@@ -566,7 +581,8 @@ extension PlayerSystemController on PlayerNotifier {
             // The await above is a platform round trip; things may have changed.
             if (!mounted ||
                 currentState.currentSong == null ||
-                currentState.isPlaying) {
+                currentState.isPlaying ||
+                currentState.isLoading) {
               return;
             }
           }
@@ -604,12 +620,15 @@ extension PlayerSystemController on PlayerNotifier {
   /// Saves where playback is now (and a spoken-word bookmark). Called when the
   /// app leaves the screen: the periodic save is spaced out (see the position
   /// ticker), and the app may not come back.
-  void persistPositionNow() {
+  Future<void> persistPositionNow() async {
     final song = currentState.currentSong;
     if (song == null || !song.hasSeekablePosition) return;
     _lastPositionPersist = DateTime.now();
-    _persistPositionOnly();
-    if (song.isSpokenWord) _savePodcastPosition(song, currentPositionProvider.value);
+    await Future.wait([
+      _persistPositionOnly(),
+      if (song.isSpokenWord)
+        _savePodcastPosition(song, currentPositionProvider.value),
+    ]);
   }
 
   Future<void> _persistPositionOnly() async {
@@ -727,6 +746,12 @@ extension PlayerSystemController on PlayerNotifier {
         //
         // The cooldown check for a refusing account (see _maxNoStreamStreak) comes
         // first, so a refusal costs one comparison instead of a sweep of every client.
+        // Respect Manual Offline Mode and real offline state before hitting
+        // network or penalising the no-stream backoff streak.
+        if (ref.read(connectivityProvider).isOffline) {
+          print('Offline: native stream resolve suppressed for $videoId');
+          return null;
+        }
         final nowMs = DateTime.now().millisecondsSinceEpoch;
         if (_resolvesBackedOff()) {
           print('STOP: resolve suppressed for '
@@ -987,6 +1012,9 @@ extension PlayerSystemController on PlayerNotifier {
       // already false by now and would reload the track paused.
       onError: (playWhenReady) {
         if (!mounted) return;
+        // Native failed to load or play this track — clear the loaded stamp so a
+        // later Play tap reloads instead of resuming an empty or previous item.
+        _nativeLoadedSongId = null;
         final livePos = currentPositionProvider.value;
         final pos = (livePos > Duration.zero)
             ? livePos
@@ -1001,9 +1029,11 @@ extension PlayerSystemController on PlayerNotifier {
         // Record "playing a moment ago" for the disconnect handler, since
         // native's becoming-noisy pause often sets isPlaying false before it runs.
         if (isPlaying) _lastPlayingAt = DateTime.now();
-        // Clear a stuck `isLoading` once native reports playback (playing, or the
-        // clock moving); otherwise the mini-player and progress bar could stay frozen.
-        if (currentState.isLoading && (isPlaying || position > Duration.zero)) {
+        // Clear a stuck `isLoading` once native reports playback — but do NOT let
+        // a final pause tick (isPlaying=false, position>0) clear `isLoading` while
+        // an outage/CDN retry hold (_pendingNetworkRetry) is active.
+        if (currentState.isLoading &&
+            (isPlaying || (_pendingNetworkRetry == null && position > Duration.zero))) {
           currentState = currentState.copyWith(isLoading: false);
         }
         // Audible progress means the network works again: clear the cross-track
@@ -1147,9 +1177,11 @@ extension PlayerSystemController on PlayerNotifier {
               source: currentState.playbackSource);
           return;
         }
-        // A-B loop active: go back to loopStart instead of advancing.
+        // A-B loop active: jump back to loopStart and resume (EOF leaves
+        // native players paused/ended on desktop, iOS, and Android).
         if (currentState.isLoopActive && currentState.loopStart != null) {
           seek(currentState.loopStart!);
+          NativeAudioEngine.resume();
           return;
         }
 
@@ -1344,13 +1376,18 @@ extension PlayerSystemController on PlayerNotifier {
           return;
         }
         if (currentState.isLoopActive && currentState.loopStart != null) {
+          final loopSong = currentState.currentSong;
           final loopStart = currentState.loopStart!;
-          print('A-B loop: dropping gapless advance to $videoId and looping to $loopStart');
+          print('A-B loop: dropping gapless advance to $videoId and reloading at $loopStart');
           try {
             NativeAudioEngine.clearUpcoming();
           } catch (_) {}
           _preloadedSongId = null;
-          seek(loopStart);
+          // ExoPlayer already transitioned into `videoId`, so reload the looped
+          // song at `loopStart` rather than seeking inside the next track.
+          if (loopSong != null) {
+            _loadAndPlay(loopSong, playImmediately: true, startFrom: loopStart);
+          }
           return;
         }
         final finished = currentState.currentSong;
@@ -1418,6 +1455,23 @@ extension PlayerSystemController on PlayerNotifier {
   // session while KEEPING Dart's currentSong/queue intact so returning to the
   // app (including onto an open PlayerPage) never hangs on an empty-song
   // spinner and pressing Play reloads cleanly from the saved position.
+  /// Releases native audio resources after prolonged pause without clearing
+  /// `currentSong`, `position`, or `queue` — so tapping Play later from the
+  /// OS media player, keyboard, or in-app controls reloads from the exact spot.
+  Future<void> releaseIdleSession({bool stopMediaSession = true}) async {
+    if (!mounted || currentState.isPlaying) return;
+    await NativeAudioEngine.stop();
+    if (!mounted) return;
+    _nativeLoadedSongId = null;
+    _preloadedSongId = null;
+    _preloadGen++;
+    if (stopMediaSession) {
+      try {
+        await _audioHandler?.stop();
+      } catch (_) {}
+    }
+  }
+
   void _resetInactivityTimer() {
     _inactivityTimer?.cancel();
     _inactivityTimer = Timer(const Duration(hours: 3), () async {
@@ -1429,9 +1483,13 @@ extension PlayerSystemController on PlayerNotifier {
         _nativeLoadedSongId = null;
         _preloadedSongId = null;
         _preloadGen++;
-        try {
-          await _audioHandler?.stop();
-        } catch (_) {}
+        // On desktop, keep the OS media session (macOS Now Playing / Windows
+        // media flyout) attached so keyboard Play still resumes after hours.
+        if (!DesktopPlatform.isComputer) {
+          try {
+            await _audioHandler?.stop();
+          } catch (_) {}
+        }
       }
     });
   }
@@ -1491,8 +1549,10 @@ extension PlayerSystemController on PlayerNotifier {
         ListeningPolicy.pauseOnMute;
     final eqEnabled   = prefs.getBool('auvy_eq_enabled') ?? false;
     final eqBandsRaw  = prefs.getStringList('auvy_eq_bands');
-    final eqBands     = eqBandsRaw != null
-        ? eqBandsRaw.map((s) => double.tryParse(s) ?? 0.0).toList()
+    final eqBands     = (eqBandsRaw != null && eqBandsRaw.length == 5)
+        ? eqBandsRaw
+            .map((s) => (double.tryParse(s) ?? 0.0).clamp(-12.0, 12.0))
+            .toList()
         : List<double>.filled(5, 0.0);
 
     List<Song> userQueue = userQueueJson != null
@@ -1638,12 +1698,18 @@ extension PlayerSystemController on PlayerNotifier {
     if (current != null && fullQueue.isNotEmpty) {
       try {
         final restored = Duration(milliseconds: accurateResumePosMs);
-        // The progress bar, and a backup pushed while this loads, read this
-        // directly; without it the restored track shows (and hands over) 0:00.
-        if (accurateResumePosMs > 0) currentPositionProvider.value = restored;
+        // Keep PlayerState.position and currentPositionProvider in sync so a
+        // cold-start togglePlay() never resumes from an older timestamp.
+        if (accurateResumePosMs > 0) {
+          currentPositionProvider.value = restored;
+          currentState = currentState.copyWith(position: restored);
+        }
         await _loadAndPlay(current, playImmediately: false,
             startFrom: accurateResumePosMs > 0 ? restored : null);
         if (accurateResumePosMs > 0) unawaited(_settleAt(current, restored, playing: false));
+        // Arm the inactivity timer on cold-restored paused sessions too so an
+        // untouched overnight restore still frees native resources cleanly.
+        if (mounted && !currentState.isPlaying) _resetInactivityTimer();
       } catch (e) {
         print('WARN: Hardware queue restore failed: $e');
       }
@@ -1864,15 +1930,20 @@ extension PlayerSystemController on PlayerNotifier {
 
   /// Removes a single song from the in-memory/persisted session history list.
   void removeFromSessionHistory(String songId) {
-    if (!currentState.history.any((s) => s.id == songId)) return;
+    final removedIdx = currentState.history.indexWhere((s) => s.id == songId);
+    if (removedIdx == -1) return;
     final next = currentState.history.where((s) => s.id != songId).toList();
     _historyPlayedAt.remove(songId);
     _historyPlayedDevice.remove(songId);
+    if (removedIdx <= _navIndex && _navIndex > 0) {
+      _navIndex--;
+    }
+    _navIndex = next.isEmpty ? 0 : _navIndex.clamp(0, next.length - 1);
     currentState = currentState.copyWith(
       history: next,
       historyPlayedAt: Map<String, int>.from(_historyPlayedAt),
       historyPlayedDevice: Map<String, String>.from(_historyPlayedDevice),
-      historyCursor: currentState.historyCursor.clamp(0, next.length),
+      historyCursor: _navIndex,
     );
     _saveSettings();
   }
@@ -1944,6 +2015,8 @@ extension PlayerSystemController on PlayerNotifier {
     if (currentState.currentSong != null) {
       await prefs.setString('auvy_current_song',
           jsonEncode(currentState.currentSong!.toMap()));
+    } else {
+      await prefs.remove('auvy_current_song');
     }
 
     await prefs.setInt(
@@ -1954,12 +2027,18 @@ extension PlayerSystemController on PlayerNotifier {
 
     if (currentState.contextId != null) {
       await prefs.setString('auvy_ctx_id', currentState.contextId!);
+    } else {
+      await prefs.remove('auvy_ctx_id');
     }
     if (currentState.contextType != null) {
       await prefs.setString('auvy_ctx_type', currentState.contextType!);
+    } else {
+      await prefs.remove('auvy_ctx_type');
     }
     if (currentState.contextTitle != null) {
       await prefs.setString('auvy_ctx_title', currentState.contextTitle!);
+    } else {
+      await prefs.remove('auvy_ctx_title');
     }
 
     await prefs.setBool('auvy_crossfade', currentState.crossfadeEnabled);
@@ -1993,6 +2072,12 @@ extension PlayerSystemController on PlayerNotifier {
         // _restoreResumeState).
         await prefs.setString('player_resume_location', currentState.locationName ?? '');
         await prefs.setString('player_resume_context_title', currentState.contextTitle ?? '');
+      } else {
+        await prefs.remove('player_resume_song');
+        await prefs.remove('player_resume_position_ms');
+        await prefs.remove('player_resume_source');
+        await prefs.remove('player_resume_location');
+        await prefs.remove('player_resume_context_title');
       }
       // Keep the podcast bookmark fresh too, so an app kill mid-episode still
       // resumes correctly next time.
@@ -2134,7 +2219,14 @@ extension PlayerSystemController on PlayerNotifier {
     // Pin top tracks early (without downloading at launch) so eviction respects
     // them from the first cleanup.
     _refreshTopTrackCaching(download: false);
+    int? cleanedAtEpoch;
     _cacheCleanupTimer = Timer.periodic(const Duration(minutes: 5), (_) async {
+      // Nothing cached or removed since the last pass and nothing playing: the
+      // pass would re-measure every file (synchronously, on the UI thread) to
+      // find what it found five minutes ago. Paused overnight that was ~100
+      // full passes for nothing.
+      final epoch = AudioCacheManager.cacheEpoch.value;
+      if (!currentState.isPlaying && cleanedAtEpoch == epoch) return;
       // Refresh pins and top up the top-track cache before pruning.
       await _refreshTopTrackCaching(download: true);
       try {
@@ -2145,6 +2237,7 @@ extension PlayerSystemController on PlayerNotifier {
         await _cacheManager.enforceCacheLimit(
             currentPlayingId: currentState.currentSong?.id,
             protectedIds: _activePlaybackProtectedIds);
+        cleanedAtEpoch = AudioCacheManager.cacheEpoch.value;
       } catch (e) {
         print('WARN: Cache cleanup error: $e');
       }
@@ -2443,9 +2536,14 @@ extension PlayerSystemController on PlayerNotifier {
   /// Updates the notification and lock screen title/artist when a live station's
   /// on-air song changes.
   void _updateLiveRadioNotification(Song song, String? streamTitle) {
-    if (_audioHandler == null || streamTitle == null || streamTitle.trim().isEmpty) return;
+    // The same filter as the in-app card: an ad break's automation markers
+    // ("Spot Block End", digitalAds=…) became the lock-screen title. Null
+    // keeps the last real title. Capped, since a stream can send ~4 KB.
+    final sanitized = IcyMetadataService.sanitizeStreamTitle(streamTitle);
+    if (_audioHandler == null || sanitized == null) return;
     if (currentState.currentSong?.id != song.id) return;
-    final clean = streamTitle.trim();
+    final clean =
+        sanitized.length > 200 ? '${sanitized.substring(0, 200)}…' : sanitized;
     String displayTitle = song.title;
     String displayArtist = song.artist;
     if (clean.contains(' - ')) {
@@ -2520,9 +2618,14 @@ extension PlayerSystemController on PlayerNotifier {
           try {
             String streamUrl = '';
             String? ua;
-            // Resolve an MP4 stream URL if the track isn't already on disk so
-            // cacheTrack can download & tag it instead of bailing on promote-only.
-            if (!_cacheManager.isCached(song.id)) {
+            // Resolve an MP4 stream URL if the track isn't already on disk, OR
+            // if the cached copy is a non-MP4 container (e.g. Opus/WebM) so
+            // cacheTrack can re-fetch taggable MP4 instead of promoting bare Opus.
+            final cachedContainer = _cacheManager.isCached(song.id)
+                ? await _cacheManager.containerOf(song.id)
+                : null;
+            if (!_cacheManager.isCached(song.id) ||
+                (cachedContainer != null && cachedContainer != 'M4A')) {
               final stream = await _audioService
                   .getStreamWithFallback(song.id, song.title, song.artist,
                       preferMp4: true)
@@ -2548,6 +2651,7 @@ extension PlayerSystemController on PlayerNotifier {
   }
 
   void dontRecommend(Song song) async {
+    final prevNext   = _upNextId();
     final isCurrent  = currentState.currentSong?.id == song.id;
     final newBl      = Set<String>.from(currentState.blacklistedIds)..add(song.id);
 
@@ -2560,12 +2664,14 @@ extension PlayerSystemController on PlayerNotifier {
     final newUser = filter(currentState.userQueue);
     final newCtx  = filter(currentState.contextQueue);
     final newAuto = filter(currentState.autoplayQueue);
+    final newOrig = filter(currentState.originalQueue);
 
     currentState = currentState.copyWith(
       blacklistedIds: newBl,
       userQueue:      newUser,
       contextQueue:   newCtx,
       autoplayQueue:  newAuto,
+      originalQueue:  newOrig,
       queue:          [
         // Keep the current track at index 0 in both cases: when disliking the current
         // track, playNext() below advances to queue[1], so leaving it out would skip
@@ -2576,7 +2682,11 @@ extension PlayerSystemController on PlayerNotifier {
       ],
     );
 
-    if (isCurrent) playNext();
+    if (isCurrent) {
+      playNext();
+    } else {
+      resyncUpcomingIfChanged(prevNext);
+    }
     _saveSettings();
   }
 
@@ -2651,11 +2761,14 @@ extension PlayerSystemController on PlayerNotifier {
     final podcastSpd    = prefs.getDouble('auvy_podcast_speed') ?? 1.0;
     final eqEnabled     = prefs.getBool('auvy_eq_enabled') ?? false;
     final eqBandsRaw    = prefs.getStringList('auvy_eq_bands');
-    final eqBands       = eqBandsRaw != null
-        ? eqBandsRaw.map((s) => double.tryParse(s) ?? 0.0).toList()
+    final eqBands       = (eqBandsRaw != null && eqBandsRaw.length == 5)
+        ? eqBandsRaw
+            .map((s) => (double.tryParse(s) ?? 0.0).clamp(-12.0, 12.0))
+            .toList()
         : List<double>.filled(5, 0.0);
     final cacheLimit    = prefs.getInt('auvy_max_cache_size') ?? currentState.maxCacheSizeMB;
 
+    PodcastIds.learn(restoredHistory);
     currentState = currentState.copyWith(
       crossfadeEnabled: crossfade,
       crossfadeDuration: Duration(seconds: crossfadeSec),

@@ -26,6 +26,14 @@ kotlin {
 
 android {
     namespace = "com.auvy.app"
+    // The car's and the media notification's icons keep fixed resource ids
+    // (car_resource_ids.txt, aapt2's format: no comments allowed). Android
+    // Auto caches an app's icons by id across updates: when new drawables
+    // shifted the ids (2026-12-13) the car drew Repeat where Like belongs.
+    // Add new car icons there with an unused id; never change or reuse one.
+    androidResources {
+        additionalParameters += listOf("--stable-ids", file("car_resource_ids.txt").absolutePath)
+    }
     // The APIs the build can see (androidx.core 1.19 and permission_handler 13
     // need 37). Behaviour on phones follows targetSdk below, a separate choice:
     // raising that opts into the new Android version's behaviour changes.
@@ -51,8 +59,8 @@ android {
         // not read the pubspec value), and tag the release `v<name>+<code>`, e.g.
         // v1.2.9+2090. A bare `v1.2.9` parses as build 0 and the in-app updater will
         // never offer it.
-        versionCode = 2215
-        versionName = "1.5.2"
+        versionCode = 2216
+        versionName = "1.5.3"
 
         // Only the ARM ABIs are shipped: arm64-v8a for modern phones and
         // armeabi-v7a for 32-bit ones. x86_64 (emulators, some Chromebooks) is
@@ -170,6 +178,9 @@ dependencies {
     val media3 = "1.11.1"
     implementation("androidx.media3:media3-exoplayer:$media3")
     implementation("androidx.media3:media3-exoplayer-hls:$media3") // HLS (.m3u8) live radio
+    // Radio over OkHttp: its DNS hook checks every redirect hop's address
+    // before connecting, which DefaultHttpDataSource can't (see publicOnly).
+    implementation("androidx.media3:media3-datasource-okhttp:$media3")
     implementation("androidx.media3:media3-common:$media3")
     implementation("androidx.media3:media3-datasource:$media3")
     // media3 SimpleCache/CacheDataSource live in media3-datasource; the SimpleCache

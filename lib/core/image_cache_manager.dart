@@ -77,6 +77,7 @@ class _CountingFileService extends FileService {
     final response = await _inner.get(url, headers: headers);
     final declared = response.contentLength ?? 0;
     if (declared > _maxImageBytes) {
+      unawaited(response.content.listen((_) {}).cancel());
       throw const HttpException('Image exceeds 12 MB cap');
     }
     fetches++;
@@ -97,7 +98,12 @@ class _CountingFileService extends FileService {
 
 class CustomImageCacheManager extends CacheManager {
   static const key = 'auvyImageCache';
-  
+
+  /// Shared SQLite repository so [dropUntrackedOnce] participates in the same
+  /// open/close reference count as the live [CacheManager] instead of closing
+  /// sqflite's singleInstance database connection underneath it.
+  static final CacheObjectProvider _repo = CacheObjectProvider(databaseName: key);
+
   static final CustomImageCacheManager _instance = CustomImageCacheManager._();
   factory CustomImageCacheManager() => _instance;
   
@@ -115,7 +121,7 @@ class CustomImageCacheManager extends CacheManager {
       // arrive, a dropped frame on any screen loading new art. On the computer
       // the same API runs on SQLite through FFI, on its own isolate (see
       // DesktopPlatform.install).
-      repo: CacheObjectProvider(databaseName: key),
+      repo: _repo,
       // Uses the app's shared, tracked HTTP client, so image bytes show up in the
       // Storage & data screen and reuse pooled connections.
       fileService: _CountingFileService(
@@ -132,13 +138,12 @@ class CustomImageCacheManager extends CacheManager {
     try {
       final prefs = await SharedPreferences.getInstance();
       if (prefs.getBool(flag) == true) return;
-      final repo = CacheObjectProvider(databaseName: key);
-      await repo.open();
+      await _repo.open();
       final Set<String> tracked;
       try {
-        tracked = {for (final o in await repo.getAllObjects()) o.relativePath};
+        tracked = {for (final o in await _repo.getAllObjects()) o.relativePath};
       } finally {
-        await repo.close();
+        await _repo.close();
       }
       final dir = Directory(p.join((await getTemporaryDirectory()).path, key));
       var removed = 0;

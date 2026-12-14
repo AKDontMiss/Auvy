@@ -10,6 +10,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
 import 'package:auvy/core/utils/share_origin.dart';
 import 'package:auvy/data/dummy_data.dart';
+import 'package:auvy/logic/media_kind.dart';
 import 'package:auvy/presentation/widgets/auvy_image.dart';
 import 'package:auvy/services/haptic_service.dart';
 import 'package:auvy/services/lyrics_translation_service.dart';
@@ -83,9 +84,6 @@ class SharePostcard extends StatelessWidget {
   }
 
   static const double _w = 340;
-
-  /// The card's width, so what sits under it (the share buttons) can match.
-  static const double cardWidth = _w;
   static const double _h = 604; // 9:16
 
   Widget _artwork({required double size}) {
@@ -510,23 +508,30 @@ bool _isCatalogPlaylistId(String id) =>
 /// every share path correct. Podcasts also have `http` ids, so they're checked
 /// before radio.
 PostcardKind postcardKindForSong(Song song) {
-  if (song.albumTitle == 'Podcast') return PostcardKind.podcast;
-  if (song.id.startsWith('http')) return PostcardKind.radio;
-  return PostcardKind.track;
+  return switch (song.mediaKind) {
+    MediaKind.podcast || MediaKind.audiobook => PostcardKind.podcast,
+    MediaKind.liveStream => PostcardKind.radio,
+    MediaKind.music => PostcardKind.track,
+  };
 }
 
 Future<void> _handlePostcardShare(
     BuildContext context, GlobalKey key, Song song, PostcardKind kind) async {
   try {
+    final origin = shareOriginOf(context);
     final boundary = key.currentContext?.findRenderObject() as RenderRepaintBoundary?;
     if (boundary == null) return;
 
     final image = await boundary.toImage(pixelRatio: 3.0);
-    final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
-    // Native image memory, not GC'd by Dart. Every share leaked one 1020x1812
-    // texture without this.
-    image.dispose();
-    final pngBytes = byteData!.buffer.asUint8List();
+    final ByteData? byteData;
+    try {
+      byteData = await image.toByteData(format: ui.ImageByteFormat.png);
+    } finally {
+      // Native image memory, not GC'd by Dart. Always release even on error.
+      image.dispose();
+    }
+    if (byteData == null) return;
+    final pngBytes = byteData.buffer.asUint8List();
 
     final tempDir = await getTemporaryDirectory();
     // Clean up old share images first. Each PNG is 1.5–4 MB (1020×1812 at 3x) with a
@@ -557,7 +562,7 @@ Future<void> _handlePostcardShare(
       text: link.isEmpty ? null : '${song.title} — ${song.displayArtist}\n$link',
       // Required on iPad, ignored elsewhere (see shareOriginOf); without it sharing
       // fails on iPad.
-      sharePositionOrigin: shareOriginOf(context),
+      sharePositionOrigin: origin,
     ));
   } catch (e) {
     AnimatedToast.message('Failed to share: $e');
@@ -571,21 +576,13 @@ void showSharePostcardDialog(
   PostcardKind kind = PostcardKind.track,
   List<String> lyricLines = const [],
   String lyricLanguage = 'original',
-  @Deprecated('Use kind: PostcardKind.artist') bool isArtist = false,
 }) {
-  // Back-compat for call sites still passing the old flag.
-  var resolved = isArtist ? PostcardKind.artist : kind;
   // Upgrade ONLY a plain `track`. Everything else — album, playlist, artist,
   // lyrics — was asked for explicitly and must stay what the caller said, but
   // `track` is the default, which is how episodes and stations ended up labelled
   // SONG. Resolving it here fixes every share entry point at once.
-  if (resolved == PostcardKind.track) resolved = postcardKindForSong(song);
-  // A phone: Flow's share sheet.
-  {
-    _showFlowShareSheet(context, song, themeColor, resolved, lyricLines, lyricLanguage);
-    return;
-  }
-
+  final resolved = kind == PostcardKind.track ? postcardKindForSong(song) : kind;
+  _showFlowShareSheet(context, song, themeColor, resolved, lyricLines, lyricLanguage);
 }
 
 

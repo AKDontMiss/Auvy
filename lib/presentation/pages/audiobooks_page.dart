@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:auvy/presentation/widgets/search_back_scope.dart';
 import 'package:auvy/presentation/desktop/desktop_wide.dart';
 import 'package:auvy/presentation/desktop/desktop_shell.dart';
 import 'package:auvy/presentation/widgets/flow_motion.dart';
@@ -11,6 +12,7 @@ import 'package:auvy/core/app_navigation.dart';
 import 'package:auvy/data/audiobook_model.dart';
 import 'package:auvy/data/dummy_data.dart';
 import 'package:auvy/presentation/pages/podcast_page.dart' show podcastPositionsProvider, EpisodeProgress;
+import 'package:auvy/logic/bookmark_keys.dart';
 import 'package:auvy/presentation/widgets/animated_toast.dart';
 import 'package:auvy/presentation/widgets/auvy_image.dart';
 import 'package:auvy/presentation/widgets/auvy_search_field.dart';
@@ -64,12 +66,20 @@ class _AudiobooksPageState extends ConsumerState<AudiobooksPage> {
           ref.invalidate(audiobookListProvider(audiobookBrowse(sort: sort, language: language)));
         }
       },
-      searchField: AuvySearchField(
-        controller: _search,
-        hint: 'Search books or authors',
-        height: 48,
-        textInputAction: TextInputAction.search,
-        onChanged: (v) => setState(() => _query = v),
+      // Back with a search open returns to the Audiobooks home.
+      searchField: SearchBackScope(
+        active: _search.text.isNotEmpty,
+        onClear: () {
+          _search.clear();
+          setState(() => _query = '');
+        },
+        child: AuvySearchField(
+          controller: _search,
+          hint: 'Search books or authors',
+          height: 48,
+          textInputAction: TextInputAction.search,
+          onChanged: (v) => setState(() => _query = v),
+        ),
       ),
       chips: ListView(
         scrollDirection: Axis.horizontal,
@@ -84,8 +94,11 @@ class _AudiobooksPageState extends ConsumerState<AudiobooksPage> {
           ),
         ],
       ),
-      body: searching
-          ? _BookList(
+      // Results arrive and leave with the app's page motion.
+      body: FlowContentSwitch(
+        showTop: searching,
+        base: _AudiobookHome(accent: accent, language: language),
+        top: !searching ? const SizedBox.shrink() : _BookList(
               query: (
                 sort: AudiobookSort.popular,
                 genre: null,
@@ -96,8 +109,8 @@ class _AudiobooksPageState extends ConsumerState<AudiobooksPage> {
               accent: accent,
               emptyMessage:
                   'No books match "${_query.trim()}"${language == null ? '' : ' in $language'}',
-            )
-          : _AudiobookHome(accent: accent, language: language),
+            ),
+      ),
     );
   }
 }
@@ -293,7 +306,7 @@ Future<void> pickAudiobookLanguage(BuildContext context, WidgetRef ref, Color ac
       ),
     ),
   );
-  if (picked != null) {
+  if (picked != null && context.mounted) {
     ref.read(audiobookLanguageProvider.notifier).state = picked.isEmpty ? null : picked;
   }
 }
@@ -520,7 +533,11 @@ class _AudiobookDetailPageState extends ConsumerState<AudiobookDetailPage> {
         const <String, EpisodeProgress>{};
     final resumeIndex = progress == null || progress.finished
         ? -1
-        : chapters.indexWhere((c) => c.streamUrl == progress.chapterUrl);
+        // By file name too: the host is whichever Archive server answered,
+        // so after a restart the saved chapter's URL often differs.
+        : chapters.indexWhere((c) =>
+            c.streamUrl == progress.chapterUrl ||
+            _fileOf(c.streamUrl) == _fileOf(progress.chapterUrl));
 
     return DynamicBackground(
       child: Scaffold(
@@ -573,7 +590,13 @@ class _AudiobookDetailPageState extends ConsumerState<AudiobookDetailPage> {
                     chapter: c,
                     all: chapters,
                     accent: accent,
-                    progress: positions[c.streamUrl.hashCode.toString()] ?? EpisodeProgress.none,
+                    // Keyed on the Archive item + file, not the replica host
+                    // that served this fetch (bookmark_keys.dart).
+                    progress: findBookmark(
+                            positions,
+                            spokenWordBookmarkKeys(id: c.streamUrl, audiobook: true),
+                            stampOf: (p) => p.updatedAtMs) ??
+                        EpisodeProgress.none,
                     played: resumeIndex >= 0 && i < resumeIndex ||
                         (progress?.finished ?? false),
                   );
@@ -967,4 +990,10 @@ Future<void> openAudiobookOfSong(WidgetRef ref, Song song) async {
   }
   AppNavigation.pushOnActiveTab(AudiobookDetailPage(book: listed[id] ?? book),
       name: 'audiobook:$id');
+}
+
+/// The file name at the end of an Archive chapter URL.
+String _fileOf(String url) {
+  final segs = Uri.tryParse(url)?.pathSegments ?? const <String>[];
+  return segs.isEmpty ? url : Uri.decodeComponent(segs.last);
 }

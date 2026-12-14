@@ -45,14 +45,6 @@ class DataUsageStats {
   }
   
   String get totalMB => (totalBytes / (1024 * 1024)).toStringAsFixed(2);
-  String get averagePerRequest => requestCount > 0 
-      ? ((totalBytes / requestCount) / 1024).toStringAsFixed(1) 
-      : "0";
-  
-  Duration get runningTime => DateTime.now().difference(startTime);
-  String get ratePerMinute => runningTime.inMinutes > 0
-      ? ((totalBytes / runningTime.inMinutes) / (1024 * 1024)).toStringAsFixed(2)
-      : "0.00";
 }
 
 class DataUsageNotifier extends StateNotifier<DataUsageStats> {
@@ -83,6 +75,7 @@ class DataUsageNotifier extends StateNotifier<DataUsageStats> {
     try {
       final n = await const MethodChannel('com.auvy.app/native_player')
           .invokeMethod<int>('drainAudioBytes');
+      if (!mounted) return;
       if (n != null && n > 0) {
         trackRequest(n, category: 'audio_stream', endpoint: '/player');
       }
@@ -92,6 +85,7 @@ class DataUsageNotifier extends StateNotifier<DataUsageStats> {
   }
 
   void trackRequest(int bytes, {String category = 'other', String? endpoint}) {
+    if (!mounted) return;
     final newByCategory = Map<String, int>.from(state.bytesByCategory);
     newByCategory[category] = (newByCategory[category] ?? 0) + bytes;
 
@@ -191,8 +185,13 @@ class DataTrackingHttpClient extends http.BaseClient {
   void _record(int bytes, String category, String? endpoint) {
     final tracker = _tracker;
     if (tracker != null) {
-      tracker.trackRequest(bytes, category: category, endpoint: endpoint);
-      return;
+      if (tracker.mounted) {
+        tracker.trackRequest(bytes, category: category, endpoint: endpoint);
+        return;
+      }
+      // Tracker was disposed (e.g. provider container rebuild); drop the stale
+      // reference and buffer bytes until a fresh tracker attaches.
+      _tracker = null;
     }
     _pendingBytes[category] = (_pendingBytes[category] ?? 0) + bytes;
     _pendingRequests++;

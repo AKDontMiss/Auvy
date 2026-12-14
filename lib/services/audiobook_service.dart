@@ -256,6 +256,9 @@ class AudiobookService {
   /// One book with its description and playable chapters, from the item's own
   /// metadata (one request): the files are there, the durations are exact, and
   /// it works for a book known only by id (a chapter in the queue, a saved book).
+  /// [details] already fetched this session, without the network.
+  static Audiobook? cachedDetails(String id) => _bookCache[id];
+
   static Future<Audiobook?> details(String id, {Audiobook? listed}) async {
     if (id.isEmpty) return listed;
     final hit = _bookCache[id];
@@ -438,7 +441,8 @@ List<AudiobookChapter> parseChapters(Map<String, dynamic> decoded) {
     for (var i = 0; i < chosen.length; i++)
       AudiobookChapter(
         title: _chapterTitle(chosen[i].$1, chosen[i].$2),
-        streamUrl: 'https://$server$dir/${Uri.encodeComponent(chosen[i].$2)}',
+        streamUrl:
+            'https://$server$dir/${chosen[i].$2.split('/').map(Uri.encodeComponent).join('/')}',
         duration: Audiobook.parseLength(chosen[i].$1['length']),
         index: i,
       )

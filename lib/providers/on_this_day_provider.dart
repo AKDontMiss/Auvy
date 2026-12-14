@@ -38,18 +38,23 @@ OnThisDayShelf? _memo;
 final onThisDayProvider = Provider<OnThisDayShelf>((ref) {
   final firstPlays =
       ref.watch(intelligenceProvider.select((s) => s.firstPlayTimestamps));
-  if (firstPlays.isEmpty) return OnThisDayShelf.empty;
+  if (firstPlays.isEmpty) {
+    _memo = null;
+    _memoKey = null;
+    return OnThisDayShelf.empty;
+  }
 
+  final intel = ref.read(intelligenceProvider);
   final now = DateTime.now();
-  final key = '${now.year}-${now.month}-${now.day}:${firstPlays.length}';
+  final key =
+      '${now.year}-${now.month}-${now.day}:${firstPlays.length}:${intel.trackMetadata.length}:${identityHashCode(firstPlays)}';
   final cached = _memo;
   if (cached != null && _memoKey == key) return cached;
 
-  final intel = ref.read(intelligenceProvider);
   // (window in days, subtitle) — narrowest first.
   const attempts = <(int, String)>[
     (0, 'You first heard these today, years back'),
-    (3, 'Around this time last year'),
+    (3, 'Around this time in years past'),
     (10, 'Around this time in years past'),
   ];
 
@@ -63,10 +68,13 @@ final onThisDayProvider = Provider<OnThisDayShelf>((ref) {
     );
     if (found.isEmpty) continue;
     // An exact match can name the interval precisely, because every entry
-    // shares today's date; a widened one cannot, so it stays general.
+    // shares today's date; a widened one says "last year" only when every
+    // match actually is from 1 year ago.
     final label = window == 0 && found.every((a) => a.yearsAgo == found.first.yearsAgo)
         ? found.first.label
-        : subtitle;
+        : (window == 3 && found.every((a) => a.yearsAgo == 1)
+            ? 'Around this time last year'
+            : subtitle);
     final shelf = OnThisDayShelf(
       songs: found.map((a) => a.song).toList(),
       subtitle: label,

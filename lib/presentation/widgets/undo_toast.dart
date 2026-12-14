@@ -49,6 +49,7 @@ class UndoToast {
     _pendingExpire = onExpire;
     _pillKey = GlobalKey<_UndoPillState>();
     
+    var settled = false;
     late final OverlayEntry entry;
     entry = OverlayEntry(
       builder: (_) => _UndoPill(
@@ -61,7 +62,8 @@ class UndoToast {
         top: top,
         accent: container.read(themeProvider),
         onUndo: () {
-          if (_entry != entry) return;
+          if (settled || _entry != entry) return;
+          settled = true;
           _timer?.cancel();
           _pendingExpire = null;
           HapticService.light();
@@ -69,7 +71,8 @@ class UndoToast {
           _dismiss();
         },
         onDismissed: () {
-          if (_entry != entry) return;
+          if (settled || _entry != entry) return;
+          settled = true;
           _timer?.cancel();
           final expire = _pendingExpire;
           _pendingExpire = null;
@@ -83,7 +86,8 @@ class UndoToast {
     overlay.insert(entry);
     
     _timer = Timer(duration, () {
-      if (_entry != entry) return;
+      if (settled || _entry != entry) return;
+      settled = true;
       final expire = _pendingExpire;
       _pendingExpire = null;
       expire?.call();

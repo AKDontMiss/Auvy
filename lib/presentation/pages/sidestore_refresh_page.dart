@@ -80,8 +80,9 @@ class SideStoreRefreshPage extends ConsumerWidget {
               onTap: () async {
                 HapticService.selection();
                 await notifier.markRefreshed();
+                if (!context.mounted) return;
                 final at = ref.read(signingReminderProvider).expiresAt;
-                if (at != null && context.mounted) {
+                if (at != null) {
                   final loc = MaterialLocalizations.of(context);
                   AnimatedToast.message('Got it: signed until ${loc.formatMediumDate(at)}');
                 }

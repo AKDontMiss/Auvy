@@ -3,12 +3,14 @@
 #include <dwmapi.h>
 #include <flutter/standard_method_codec.h>
 #include <flutter_windows.h>
+#include <shellapi.h>
 #include <shlobj.h>
 
 #include <algorithm>
 #include <cctype>
 #include <set>
 #include <string>
+#include <vector>
 
 #include "resource.h"
 #include "utils.h"
@@ -105,6 +107,49 @@ bool IsYouTubeHost(const std::string& host) {
   return host == "youtube.com" ||
          (host.size() > suffix.size() &&
           host.compare(host.size() - suffix.size(), suffix.size(), suffix) == 0);
+}
+
+bool EndsWithLabel(const std::string& host, const std::string& domain) {
+  return host == domain ||
+         (host.size() > domain.size() + 1 &&
+          host.compare(host.size() - domain.size(), domain.size(), domain) == 0 &&
+          host[host.size() - domain.size() - 1] == '.');
+}
+
+bool AllLetters(const std::string& s, size_t min, size_t max) {
+  if (s.size() < min || s.size() > max) return false;
+  return std::all_of(s.begin(), s.end(), [](unsigned char c) { return c >= 'a' && c <= 'z'; });
+}
+
+// Google's and YouTube's own hosts (from HostOf, so https only): where
+// sign-in happens. The same list as Android's LoginActivity.isSignInHost and
+// the phones' AuvyCookies.
+bool IsSignInHost(const std::string& host) {
+  if (host.empty()) return false;
+  for (const char* d : {"youtube.com", "gstatic.com", "googleusercontent.com", "googleapis.com",
+                        "ggpht.com", "google.com", "withgoogle.com", "googlesource.com"}) {
+    if (EndsWithLabel(host, d)) return true;
+  }
+  // Country sites: google.de, accounts.google.co.uk.
+  std::vector<std::string> labels;
+  size_t start = 0;
+  for (size_t dot; (dot = host.find('.', start)) != std::string::npos; start = dot + 1) {
+    labels.push_back(host.substr(start, dot - start));
+  }
+  labels.push_back(host.substr(start));
+  const size_t n = labels.size();
+  if (n >= 2 && labels[n - 2] == "google" && AllLetters(labels[n - 1], 2, 3)) return true;
+  return n >= 3 && labels[n - 3] == "google" && AllLetters(labels[n - 2], 2, 3) &&
+         AllLetters(labels[n - 1], 2, 2);
+}
+
+// A page in the sign-in window that isn't a sign-in page opens in the browser
+// instead (a help or privacy link), as on the phones.
+void OpenInBrowser(LPCWSTR uri) {
+  const std::string target = Lower(Utf8FromUtf16(uri));
+  if (target.rfind("https://", 0) == 0 || target.rfind("http://", 0) == 0) {
+    ::ShellExecuteW(nullptr, L"open", uri, nullptr, nullptr, SW_SHOWNORMAL);
+  }
 }
 
 std::string TakeString(LPWSTR value) {
@@ -246,6 +291,7 @@ void AuvyLogin::OpenLogin(Result result) {
   pending_ = std::move(result);
   finished_ = false;
   checking_ = false;
+  ++attempt_id_;
   ua_index_ = 0;
   session_cookies_.clear();
   last_host_.clear();
@@ -291,11 +337,16 @@ void AuvyLogin::OpenLogin(Result result) {
 
 void AuvyLogin::CreateWebView() {
   std::weak_ptr<bool> weak_alive = alive_;
+  const uint64_t attempt = attempt_id_;
+  HWND target_window = window_;
   const HRESULT hr = ::CreateCoreWebView2EnvironmentWithOptions(
       nullptr, ProfileDir().c_str(), nullptr,
       Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>(
-          [this, weak_alive](HRESULT result, ICoreWebView2Environment* environment) -> HRESULT {
-            if (weak_alive.expired()) return S_OK;
+          [this, weak_alive, attempt, target_window](HRESULT result,
+                                                     ICoreWebView2Environment* environment) -> HRESULT {
+            if (weak_alive.expired() || attempt != attempt_id_ || window_ != target_window) {
+              return S_OK;
+            }
             if (FAILED(result) || !environment || !window_) {
               Finish(false, "WebView2 could not start");
               return S_OK;
@@ -304,8 +355,13 @@ void AuvyLogin::CreateWebView() {
             environment_->CreateCoreWebView2Controller(
                 window_,
                 Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>(
-                    [this, weak_alive](HRESULT result, ICoreWebView2Controller* controller) -> HRESULT {
-                      if (weak_alive.expired()) return S_OK;
+                    [this, weak_alive, attempt, target_window](
+                        HRESULT result, ICoreWebView2Controller* controller) -> HRESULT {
+                      if (weak_alive.expired() || attempt != attempt_id_ ||
+                          window_ != target_window) {
+                        if (controller) controller->Close();
+                        return S_OK;
+                      }
                       if (FAILED(result) || !controller || !window_) {
                         Finish(false, "WebView2 could not open a view");
                         return S_OK;
@@ -335,11 +391,33 @@ void AuvyLogin::CreateWebView() {
                                  ICoreWebView2NewWindowRequestedEventArgs* args) -> HRESULT {
                                 LPWSTR uri = nullptr;
                                 if (SUCCEEDED(args->get_Uri(&uri)) && uri) {
-                                  const std::string target = Utf8FromUtf16(uri);
-                                  if (!HostOf(target).empty()) sender->Navigate(uri);
+                                  if (IsSignInHost(HostOf(Utf8FromUtf16(uri)))) {
+                                    sender->Navigate(uri);
+                                  } else {
+                                    OpenInBrowser(uri);
+                                  }
                                 }
                                 ::CoTaskMemFree(uri);
                                 args->put_Handled(TRUE);
+                                return S_OK;
+                              })
+                              .Get(),
+                          nullptr);
+                      // The window stays on sign-in pages; anything else opens
+                      // in the browser, outside the view holding the session.
+                      webview_->add_NavigationStarting(
+                          Callback<ICoreWebView2NavigationStartingEventHandler>(
+                              [](ICoreWebView2*, ICoreWebView2NavigationStartingEventArgs* args)
+                                  -> HRESULT {
+                                LPWSTR uri = nullptr;
+                                if (SUCCEEDED(args->get_Uri(&uri)) && uri) {
+                                  const std::string target = Utf8FromUtf16(uri);
+                                  if (!IsSignInHost(HostOf(target)) && target != "about:blank") {
+                                    args->put_Cancel(TRUE);
+                                    OpenInBrowser(uri);
+                                  }
+                                }
+                                ::CoTaskMemFree(uri);
                                 return S_OK;
                               })
                               .Get(),
@@ -383,11 +461,12 @@ void AuvyLogin::CreateWebView() {
 // session is kept, so signing in again is one click on the account chooser.
 void AuvyLogin::PrepareJarThenLoad() {
   std::weak_ptr<bool> weak_alive = alive_;
+  const uint64_t attempt = attempt_id_;
   cookies_->GetCookies(
       L"https://accounts.google.com",
       Callback<ICoreWebView2GetCookiesCompletedHandler>(
-          [this, weak_alive](HRESULT result, ICoreWebView2CookieList* list) -> HRESULT {
-            if (weak_alive.expired() || finished_) return S_OK;
+          [this, weak_alive, attempt](HRESULT result, ICoreWebView2CookieList* list) -> HRESULT {
+            if (weak_alive.expired() || finished_ || attempt != attempt_id_) return S_OK;
             bool session = false;
             if (SUCCEEDED(result)) JoinCookies(list, &session);
             const std::wstring marker = ClearMarker();
@@ -459,11 +538,12 @@ void AuvyLogin::CheckForSession() {
   if (!IsYouTubeHost(host)) return;
   checking_ = true;
   std::weak_ptr<bool> weak_alive = alive_;
+  const uint64_t attempt = attempt_id_;
   cookies_->GetCookies(
       L"https://music.youtube.com",
       Callback<ICoreWebView2GetCookiesCompletedHandler>(
-          [this, weak_alive](HRESULT result, ICoreWebView2CookieList* list) -> HRESULT {
-            if (weak_alive.expired()) return S_OK;
+          [this, weak_alive, attempt](HRESULT result, ICoreWebView2CookieList* list) -> HRESULT {
+            if (weak_alive.expired() || attempt != attempt_id_) return S_OK;
             checking_ = false;
             if (finished_ || FAILED(result)) return S_OK;
             bool session = false;
@@ -498,7 +578,14 @@ void AuvyLogin::Finish(bool signed_in, const std::string& why) {
   }
 }
 
+void AuvyLogin::Cancel() {
+  // Finish posts the window's close; a window already finishing has its close
+  // posted already.
+  if (window_) Finish(false, "Auvy is quitting");
+}
+
 void AuvyLogin::CloseWindow() {
+  ++attempt_id_;
   if (window_) ::KillTimer(window_, kPollTimer);
   if (controller_) controller_->Close();
   cookies_.Reset();

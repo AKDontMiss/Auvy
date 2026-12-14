@@ -1,4 +1,5 @@
 import 'package:auvy/services/listening_policy.dart';
+import 'package:auvy/presentation/widgets/search_back_scope.dart';
 import 'package:auvy/presentation/desktop/desktop_wide.dart';
 import 'package:flutter/material.dart';
 import 'package:auvy/presentation/widgets/flow_motion.dart';
@@ -316,11 +317,13 @@ class _HistoryPageState extends ConsumerState<HistoryPage> {
     // Overview numbers from the exact play ledger.
     int playsToday = 0, playsWeek = 0, playsTotal = 0;
     final todayStart = DateTime(now.year, now.month, now.day);
-    final weekStart = todayStart.subtract(const Duration(days: 6));
+    final weekStart = DateTime(now.year, now.month, now.day - 6);
     // Compared as milliseconds: no date is made for each play.
     final todayMs = todayStart.millisecondsSinceEpoch;
     final weekMs = weekStart.millisecondsSinceEpoch;
-    intel.playHistory.forEach((_, stamps) {
+    intel.playHistory.forEach((id, stamps) {
+      if (id.startsWith('onb_') || id.startsWith('dummy')) return;
+      if (!intel.trackMetadata.containsKey(id)) return;
       for (final raw in stamps) {
         int ts = raw;
         if (ts <= 0) continue;
@@ -463,13 +466,23 @@ class _HistoryPageState extends ConsumerState<HistoryPage> {
 
     void deleteEntry(_HistoryEntry entry) {
       final song = entry.song;
-      final removedRaw = ref
-          .read(intelligenceProvider.notifier)
-          .removePlayEvent(song.id, playedAt: entry.playedAt);
+      // Capture notifiers synchronously so UndoToast (which lives in the root
+      // Overlay for 4s) never touches a disposed `ref` if the user navigates back.
+      final intelNotifier = ref.read(intelligenceProvider.notifier);
+      final playerNotifier = ref.read(playerProvider.notifier);
+      final removedRaw =
+          intelNotifier.removePlayEvent(song.id, playedAt: entry.playedAt);
       final wasInSession =
           ref.read(playerProvider).history.any((s) => s.id == song.id);
-      if (wasInSession && removedRaw == null) {
-        ref.read(playerProvider.notifier).removeFromSessionHistory(song.id);
+      // If removing this play event left zero ledger events for this song, also
+      // remove it from session history so the session-fallback loop doesn't
+      // immediately resurrect it on the next build.
+      final noLedgerLeft =
+          ref.read(intelligenceProvider).playHistory[song.id]?.isEmpty ?? true;
+      final removedFromSession =
+          wasInSession && (removedRaw == null || noLedgerLeft);
+      if (removedFromSession) {
+        playerNotifier.removeFromSessionHistory(song.id);
       }
       if (!mounted) return;
       UndoToast.show(
@@ -477,13 +490,14 @@ class _HistoryPageState extends ConsumerState<HistoryPage> {
         text: 'Removed "${song.title}" from history',
         onUndo: () {
           if (removedRaw != null) {
-            ref.read(intelligenceProvider.notifier).restorePlayEvent(song, removedRaw);
-          } else if (wasInSession) {
-            ref.read(playerProvider.notifier).restoreSessionHistory(
-                  song,
-                  playedAtMs: entry.playedAt?.millisecondsSinceEpoch,
-                  device: entry.deviceName,
-                );
+            intelNotifier.restorePlayEvent(song, removedRaw);
+          }
+          if (removedFromSession) {
+            playerNotifier.restoreSessionHistory(
+              song,
+              playedAtMs: entry.playedAt?.millisecondsSinceEpoch,
+              device: entry.deviceName,
+            );
           }
         },
       );
@@ -496,11 +510,39 @@ class _HistoryPageState extends ConsumerState<HistoryPage> {
           radius: radius,
           onTap: () {
             HapticService.light();
+            final song = entry.song;
+            if (song.mediaKind == MediaKind.liveStream) {
+              final seen = <String>{};
+              final dial = <Song>[
+                for (final e in shown)
+                  if (e.song.mediaKind == MediaKind.liveStream && seen.add(e.song.id))
+                    e.song,
+              ];
+              ref.read(playerProvider.notifier).playStation(song, dial);
+              return;
+            }
+            if (song.isSpokenWord) {
+              ref.read(playerProvider.notifier).playSong(
+                    song,
+                    newQueue: [song],
+                    isManual: true,
+                    source: 'History',
+                  );
+              return;
+            }
             final at = shown.indexOf(entry);
-            final queue = shown.sublist(at < 0 ? 0 : at).map((e) => e.song).toList();
+            final seenIds = <String>{};
+            final queue = <Song>[];
+            for (final e in shown.sublist(at < 0 ? 0 : at)) {
+              if (e.song.mediaKind != MediaKind.music) continue;
+              if (seenIds.add(e.song.id)) {
+                queue.add(e.song);
+                if (queue.length >= 100) break;
+              }
+            }
             ref.read(playerProvider.notifier).playSong(
-                  entry.song,
-                  newQueue: queue,
+                  song,
+                  newQueue: queue.isEmpty ? [song] : queue,
                   isManual: true,
                   source: 'History',
                 );
@@ -523,7 +565,14 @@ class _HistoryPageState extends ConsumerState<HistoryPage> {
               // Flow's search field: 16 at the sides, 8 above and below.
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                child: AuvySearchField(
+                // Back with text typed clears it first.
+                child: SearchBackScope(
+                  active: _query.isNotEmpty,
+                  onClear: () {
+                    _searchController.clear();
+                    setState(() => _query = '');
+                  },
+                  child: AuvySearchField(
                   controller: _searchController,
                   hint: 'Search history',
                   onChanged: (v) => setState(() => _query = v),
@@ -538,6 +587,7 @@ class _HistoryPageState extends ConsumerState<HistoryPage> {
                             setState(() => _query = '');
                           },
                         ),
+                ),
                 ),
               ),
               _filterRow(theme, years, kinds),
@@ -557,7 +607,7 @@ class _HistoryPageState extends ConsumerState<HistoryPage> {
                               child: Padding(
                                 padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
                                 child: _countsCard(tones, playsToday, playsWeek, playsTotal,
-                                    found: _query.trim().isNotEmpty ? entries.length : null),
+                                    found: filtered ? entries.length : null),
                               ),
                             ),
                             for (final (group, built) in shownDays)
@@ -603,11 +653,20 @@ class _HistoryPageState extends ConsumerState<HistoryPage> {
   /// Flow's chip row: the kinds, then the order and the year, each a chip
   /// that opens a short menu.
   Widget _filterRow(Color theme, List<int> years, Set<MediaKind> kinds) {
-    final kindOptions = <MediaKind?>[
-      null,
-      for (final k in MediaKind.values)
-        if (kinds.contains(k)) k,
-    ];
+    // Only when more than one kind was played: with music alone, "All" and
+    // "Songs" would be the same list, and a lone "Songs" chip reads as if some
+    // rows weren't songs. Kept while a kind is picked (a search can narrow the
+    // list to one kind, or its last podcast play be deleted), so "All" is
+    // always there to undo it.
+    final kindOptions = kinds.length < 2 && _kind == null
+        ? const <MediaKind?>[]
+        : <MediaKind?>[
+            null,
+            // The picked kind keeps its chip, shown selected, even when the
+            // search has no row of it.
+            for (final k in MediaKind.values)
+              if (kinds.contains(k) || k == _kind) k,
+          ];
     return SizedBox(
       height: 52,
       child: ListView(
@@ -722,7 +781,7 @@ class _HistoryPageState extends ConsumerState<HistoryPage> {
       ),
       child: Row(
         children: [
-          if (found != null) cell('$found', found == 1 ? 'Found' : 'Found', highlight: true),
+          if (found != null) cell('$found', 'Found', highlight: true),
           cell('$today', 'Today', highlight: found == null && today > 0),
           cell('$week', 'This week'),
           cell('$total', 'All plays'),
@@ -865,7 +924,19 @@ class _FlowHistoryRow extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final song = entry.song;
-    final playing = ref.watch(playerProvider.select((p) => p.currentSong?.id == song.id));
+    final playing = ref.watch(playerProvider.select((p) {
+      final cur = p.currentSong;
+      if (cur == null) return false;
+      return isSameTrack(
+        playingId: cur.id,
+        playingTitle: cur.title,
+        playingArtist: cur.artist,
+        rowId: song.id,
+        rowTitle: song.title,
+        rowArtist: song.displayArtist,
+        requireArtist: true,
+      );
+    }));
     final time = entry.playedAt != null ? HistoryPage._timeLabel(entry.playedAt!) : '';
     final name = entry.deviceName?.trim() ?? '';
     final device = name.isEmpty || name == 'Unknown device' ? null : name;

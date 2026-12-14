@@ -1,8 +1,10 @@
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:auvy/data/dummy_data.dart';
+import 'package:auvy/logic/media_kind.dart';
 import 'package:auvy/services/http_pool.dart';
 import 'package:auvy/services/icy_metadata_service.dart';
+import 'package:auvy/services/listening_policy.dart';
 
 /// Represents a broadcast program slot in a radio station schedule with minute precision.
 class RadioProgram {
@@ -132,40 +134,47 @@ class RadioScheduleService {
       if (parsed != null && parsed > 100) return parsed;
     }
 
-    final combined = '$title $url $album';
-    if (combined.contains('p1')) return 132;
-    if (combined.contains('p2 musik')) return 562;
-    if (combined.contains('p2')) return 163;
-    if (combined.contains('din gata')) return 576;
-    if (combined.contains('p3')) return 164;
-    if (combined.contains('p4 plus')) return 951;
-    if (combined.contains('p4 stockholm')) return 701;
-    if (combined.contains('p4 göteborg') || combined.contains('p4 goteborg')) return 212;
-    if (combined.contains('p4 malmö') || combined.contains('p4 malmo')) return 207;
-    if (combined.contains('p4 blekinge')) return 213;
-    if (combined.contains('p4 dalarna')) return 223;
-    if (combined.contains('p4 gotland')) return 205;
-    if (combined.contains('p4 gävleborg') || combined.contains('p4 gavleborg')) return 210;
-    if (combined.contains('p4 halland')) return 220;
-    if (combined.contains('p4 jämtland') || combined.contains('p4 jamtland')) return 200;
-    if (combined.contains('p4 jönköping') || combined.contains('p4 jonkoping')) return 203;
-    if (combined.contains('p4 kalmar')) return 201;
-    if (combined.contains('p4 kristianstad')) return 211;
-    if (combined.contains('p4 kronoberg')) return 214;
-    if (combined.contains('p4 norrbotten')) return 209;
-    if (combined.contains('p4 sjuhärad') || combined.contains('p4 sjuharad')) return 206;
-    if (combined.contains('p4 skaraborg')) return 208;
-    if (combined.contains('p4 sörmland') || combined.contains('p4 sormland')) return 202;
-    if (combined.contains('p4 uppland')) return 218;
-    if (combined.contains('p4 värmland') || combined.contains('p4 varmland')) return 204;
-    if (combined.contains('p4 väst') || combined.contains('p4 vast')) return 219;
-    if (combined.contains('p4 västerbotten') || combined.contains('p4 vasterbotten')) return 215;
-    if (combined.contains('p4 västernorrland') || combined.contains('p4 vasternorrland')) return 216;
-    if (combined.contains('p4 västmanland') || combined.contains('p4 vastmanland')) return 217;
-    if (combined.contains('p4 örebro') || combined.contains('p4 orebro')) return 221;
-    if (combined.contains('p4 östergötland') || combined.contains('p4 ostergotland')) return 222;
-    if (combined.contains('p4')) return 701;
-    if (combined.contains('p6')) return 166;
+    // Whole words only: as substrings "p3" matched every "mp3" stream URL,
+    // and "p4 väst" matched P4 Västerbotten, Västernorrland and Västmanland.
+    // URL punctuation becomes spaces so "p3-mp3-192" still reads as P3.
+    final combined =
+        '$title ${url.replaceAll(RegExp(r'[^a-z0-9åäöé]+'), ' ')} $album';
+    bool has(String name) => RegExp(
+            '(?<![a-z0-9åäöé])${RegExp.escape(name)}(?![a-z0-9åäöé])')
+        .hasMatch(combined);
+    if (has('p1')) return 132;
+    if (has('p2 musik')) return 562;
+    if (has('p2')) return 163;
+    if (has('din gata')) return 576;
+    if (has('p3')) return 164;
+    if (has('p4 plus')) return 951;
+    if (has('p4 stockholm')) return 701;
+    if (has('p4 göteborg') || has('p4 goteborg')) return 212;
+    if (has('p4 malmö') || has('p4 malmo')) return 207;
+    if (has('p4 blekinge')) return 213;
+    if (has('p4 dalarna')) return 223;
+    if (has('p4 gotland')) return 205;
+    if (has('p4 gävleborg') || has('p4 gavleborg')) return 210;
+    if (has('p4 halland')) return 220;
+    if (has('p4 jämtland') || has('p4 jamtland')) return 200;
+    if (has('p4 jönköping') || has('p4 jonkoping')) return 203;
+    if (has('p4 kalmar')) return 201;
+    if (has('p4 kristianstad')) return 211;
+    if (has('p4 kronoberg')) return 214;
+    if (has('p4 norrbotten')) return 209;
+    if (has('p4 sjuhärad') || has('p4 sjuharad')) return 206;
+    if (has('p4 skaraborg')) return 208;
+    if (has('p4 sörmland') || has('p4 sormland')) return 202;
+    if (has('p4 uppland')) return 218;
+    if (has('p4 värmland') || has('p4 varmland')) return 204;
+    if (has('p4 väst') || has('p4 vast')) return 219;
+    if (has('p4 västerbotten') || has('p4 vasterbotten')) return 215;
+    if (has('p4 västernorrland') || has('p4 vasternorrland')) return 216;
+    if (has('p4 västmanland') || has('p4 vastmanland')) return 217;
+    if (has('p4 örebro') || has('p4 orebro')) return 221;
+    if (has('p4 östergötland') || has('p4 ostergotland')) return 222;
+    if (has('p4')) return 701;
+    if (has('p6')) return 166;
 
     // Default to P1 for national Swedish Radio
     return 132;
@@ -303,7 +312,7 @@ class RadioScheduleService {
     bool force = false,
     bool isCurrentlyPlaying = false,
   }) async {
-    if (!song.id.startsWith('http')) return;
+    if (song.mediaKind != MediaKind.liveStream || ListeningPolicy.offlineMode) return;
     try {
       // Refresh does two separate things, and only one of them is unsafe while
       // playing, so they're gated separately (the player page always passes
@@ -345,7 +354,7 @@ class RadioScheduleService {
 
   /// Called when native ExoPlayer reports ICY metadata on the active stream.
   static void onNativeIcyMetadata(Song song, VoidCallback? onUpdated) {
-    if (!song.id.startsWith('http')) return;
+    if (song.mediaKind != MediaKind.liveStream) return;
     final now = DateTime.now();
     final cacheKey = _bucketKey(song.id, now);
     _scheduleCache.remove(cacheKey);

@@ -13,6 +13,7 @@ import 'package:auvy/services/http_pool.dart';
 import 'package:auvy/services/listening_policy.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:auvy/presentation/widgets/animated_toast.dart';
+import 'package:auvy/services/update_signature.dart';
 import 'package:auvy/services/update_state.dart';
 import 'package:auvy/core/backend_config.dart';
 import 'package:auvy/services/event_log.dart';
@@ -159,6 +160,26 @@ class UpdaterService {
     return Uri.parse(url).path.toLowerCase().endsWith('.sha256');
   }
 
+  /// A trusted host and a companion `.sig` signature asset (see
+  /// [UpdateSignature]).
+  static bool isSignatureAssetUrl(String url) {
+    if (!isTrustedReleaseUrl(url)) return false;
+    return Uri.parse(url).path.toLowerCase().endsWith('.sig');
+  }
+
+  /// Why a Windows update can't be installed before it is even downloaded, or
+  /// null: [installWindowsExe] refuses an installer without a signature, or
+  /// when this build has no pinned key, so downloading ~100 MB first (on
+  /// every launch, for the silent updater) would only be thrown away.
+  static String? windowsUpdateBlocker(String sigUrl) {
+    if (!Platform.isWindows) return null;
+    if (kUpdateSigningPublicKeyHex.isEmpty) {
+      return 'This build cannot verify updates; download the new version from the release page';
+    }
+    if (sigUrl.isEmpty) return 'This update is not signed by Auvy';
+    return null;
+  }
+
   /// The asset this PLATFORM can actually act on.
   static bool isInstallableAssetUrl(String url) => Platform.isIOS
       ? isSideloadSourceUrl(url)
@@ -207,10 +228,43 @@ class UpdaterService {
     }
   }
 
-  /// Runs the verified Windows Inno Setup installer silently in place with
-  /// zero wizard prompts and automatic relaunch (`/VERYSILENT /RESTARTAUVY`).
-  /// Inno Setup's `AskAuvyToQuit()` cleanly closes this running instance first.
-  static Future<String?> installWindowsExe(String path) async {
+  /// Runs the Windows Inno Setup installer silently in place with zero wizard
+  /// prompts and automatic relaunch (`/VERYSILENT /RESTARTAUVY`). Inno Setup's
+  /// `AskAuvyToQuit()` cleanly closes this running instance first.
+  ///
+  /// The ONLY place an installer is launched, so every check lives here and no
+  /// caller can skip one: the file must be signed by Auvy's release key
+  /// ([sigUrl], see [UpdateSignature]) — the `.sha256` comes from the same
+  /// release and proves nothing about who made it — and be a newer Auvy
+  /// installer. Refused files are deleted.
+  static Future<String?> installWindowsExe(String path,
+      {required String sigUrl}) async {
+    final file = File(path);
+    Future<String> refuse(String why) async {
+      try { await file.delete(); } catch (_) {}
+      logEvent('update: installer refused ($why)');
+      return why;
+    }
+
+    final client = http.Client();
+    try {
+      final sigText = await _fetchSignature(client, sigUrl);
+      if (sigText == null) return await refuse('This update is not signed by Auvy');
+      if (!await UpdateSignature.verifyFile(file, sigText)) {
+        return await refuse('The update signature is not valid');
+      }
+      logEvent('update: release signature verified');
+      final pkgInfo = await PackageInfo.fromPlatform();
+      final curVer = pkgInfo.buildNumber.isEmpty
+          ? pkgInfo.version
+          : '${pkgInfo.version}+${pkgInfo.buildNumber}';
+      final winErr = await verifyWindowsInstaller(path, curVer);
+      if (winErr != null) return await refuse(winErr);
+    } catch (e) {
+      return await refuse('Could not verify the update (${e.runtimeType})');
+    } finally {
+      try { client.close(); } catch (_) {}
+    }
     try {
       await Process.start(
         path,
@@ -260,7 +314,24 @@ class UpdaterService {
     if (sha256Url.isEmpty || !isSha256AssetUrl(sha256Url)) {
       return null;
     }
-    var url = sha256Url;
+    final text = await _fetchSmallAsset(client, sha256Url, maxBytes: 4096);
+    if (text == null) return null;
+    final match = RegExp(r'\b([0-9a-fA-F]{64})\b').firstMatch(text);
+    return match?.group(1)?.toLowerCase();
+  }
+
+  /// Downloads the update's `.sig` (base64 DER signature), or null.
+  static Future<String?> _fetchSignature(
+      http.Client client, String sigUrl) async {
+    if (sigUrl.isEmpty || !isSignatureAssetUrl(sigUrl)) return null;
+    return _fetchSmallAsset(client, sigUrl, maxBytes: kMaxSignatureAssetBytes);
+  }
+
+  /// A small text release asset, through the same manual-redirect host
+  /// allowlist as the installer itself; null when unavailable or too big.
+  static Future<String?> _fetchSmallAsset(
+      http.Client client, String assetUrl, {required int maxBytes}) async {
+    var url = assetUrl;
     var hops = 0;
     while (true) {
       final req = http.Request('GET', Uri.parse(url))..followRedirects = false;
@@ -286,11 +357,9 @@ class UpdaterService {
         try { await resp.stream.drain(); } catch (_) {}
         return null;
       }
-      final raw = await readStreamedBytesBounded(resp, maxBytes: 4096);
+      final raw = await readStreamedBytesBounded(resp, maxBytes: maxBytes);
       if (raw == null) return null;
-      final text = utf8.decode(raw, allowMalformed: true).trim();
-      final match = RegExp(r'\b([0-9a-fA-F]{64})\b').firstMatch(text);
-      return match?.group(1)?.toLowerCase();
+      return utf8.decode(raw, allowMalformed: true).trim();
     }
   }
 
@@ -328,11 +397,21 @@ class UpdaterService {
     required String latestVersion,
     required String downloadUrl,
     required String sha256Url,
+    String sigUrl = '',
     BuildContext? context,
     Color? themeColor,
     bool manualCheck = false,
   }) async {
     if (!isInstallableAssetUrl(downloadUrl)) return;
+    final blocked = windowsUpdateBlocker(sigUrl);
+    if (blocked != null) {
+      logEvent('update: v${displayVersion(latestVersion)} not installed ($blocked)');
+      if (manualCheck && context != null && context.mounted) {
+        AnimatedToast.show(context,
+            text: blocked, icon: Icons.gpp_maybe_rounded, color: Colors.orange);
+      }
+      return;
+    }
     if (_desktopUpdateInFlight) {
       if (manualCheck && context != null && context.mounted) {
         AnimatedToast.show(
@@ -424,9 +503,13 @@ class UpdaterService {
       }
 
       final fileSize = await file.length();
-      if (fileSize < 1024 * 100) {
+      if (fileSize < 1024 * 100 || (total > 0 && fileSize != total)) {
         try { await file.delete(); } catch (_) {}
-        throw Exception('Downloaded file appears corrupt (${fileSize}B)');
+        throw Exception(
+          total > 0 && fileSize != total
+              ? 'Downloaded file is incomplete ($fileSize of $total bytes)'
+              : 'Downloaded file appears corrupt (${fileSize}B)',
+        );
       }
       final head = await file.openRead(0, 4).first;
       if (Platform.isWindows) {
@@ -464,17 +547,6 @@ class UpdaterService {
         logEvent('update: sha256 verified');
       }
 
-      if (Platform.isWindows) {
-        final pkgInfo = await PackageInfo.fromPlatform();
-        final curVer = pkgInfo.buildNumber.isEmpty
-            ? pkgInfo.version
-            : '${pkgInfo.version}+${pkgInfo.buildNumber}';
-        final winErr = await verifyWindowsInstaller(path, curVer);
-        if (winErr != null) {
-          try { await file.delete(); } catch (_) {}
-          throw Exception(winErr);
-        }
-      }
 
       logEvent('update: silent desktop download finished '
           '(${(fileSize / 1048576).toStringAsFixed(1)} MB in '
@@ -485,7 +557,7 @@ class UpdaterService {
       await UpdateState.markJustUpdated(cleanVer);
       final err = Platform.isMacOS
           ? await installMacDmg(path)
-          : await installWindowsExe(path);
+          : await installWindowsExe(path, sigUrl: sigUrl);
       if (err != null) {
         await UpdateState.markJustUpdated('');
         logEvent('update: silent desktop install failed ($err)');
@@ -584,7 +656,7 @@ class UpdaterService {
     void remove() {
       if (removed) return;
       removed = true;
-      entry.remove();
+      if (entry.mounted) entry.remove();
     }
 
     entry = OverlayEntry(
@@ -686,6 +758,7 @@ class UpdaterService {
         String releaseUrl = data['html_url'] ?? '';
         String matchedAssetName = '';
         String sha256Url = '';
+        String sigUrl = '';
         final assets = data['assets'] as List? ?? [];
         // The asset name looked for here and the one the validator accepts come from
         // the same place, so they can't drift apart.
@@ -723,6 +796,16 @@ class UpdaterService {
               break;
             }
           }
+          final wantSig = '$matchedAssetName.sig';
+          for (final asset in assets) {
+            final name = (asset['name'] as String? ?? '').toLowerCase();
+            if (name != wantSig) continue;
+            final candidate = asset['browser_download_url'] as String? ?? '';
+            if (isSignatureAssetUrl(candidate)) {
+              sigUrl = candidate;
+              break;
+            }
+          }
         }
 
         final packageInfo = await PackageInfo.fromPlatform();
@@ -752,6 +835,7 @@ class UpdaterService {
               latestVersion: latestVersion,
               downloadUrl: releaseUrl,
               sha256Url: sha256Url,
+              sigUrl: sigUrl,
               context: manualCheck ? context : null,
               themeColor: themeColor,
               manualCheck: manualCheck,
@@ -767,13 +851,13 @@ class UpdaterService {
             if (!await UpdateState.shouldAnnounce(latestVersion)) return;
             await UpdateState.setLastNotifiedTag(latestVersion);
             if (!context.mounted) return;
-            _showUpdateBanner(context, currentVersion, latestVersion, releaseUrl, changelog, themeColor, sha256Url: sha256Url);
+            _showUpdateBanner(context, currentVersion, latestVersion, releaseUrl, changelog, themeColor, sha256Url: sha256Url, sigUrl: sigUrl);
             return;
           }
           if (manualCheck) {
             AnimatedToast.show(context, text: "Update found!", icon: Icons.download_rounded, color: themeColor);
           }
-          _showUpdateDialog(context, currentVersion, latestVersion, releaseUrl, changelog, themeColor, sha256Url: sha256Url);
+          _showUpdateDialog(context, currentVersion, latestVersion, releaseUrl, changelog, themeColor, sha256Url: sha256Url, sigUrl: sigUrl);
         } else {
           if (!context.mounted) return;
           if (manualCheck) {
@@ -946,7 +1030,7 @@ class UpdaterService {
   /// "VIEW" opens the full update dialog; "DISMISS" just hides it.
   static void _showUpdateBanner(BuildContext context, String currentVersion,
       String newVersion, String url, String changelog, Color themeColor,
-      {String sha256Url = ''}) {
+      {String sha256Url = '', String sigUrl = ''}) {
     final messenger = ScaffoldMessenger.of(context);
     messenger.clearMaterialBanners();
     Widget pill(String label, VoidCallback onTap,
@@ -1066,13 +1150,17 @@ class UpdaterService {
                     UpdateState.setSkippedTag(newVersion);
                   }, textColor: Colors.white38),
                   const SizedBox(width: 8),
-                  pill('Later', () => messenger.hideCurrentMaterialBanner()),
+                  pill('Later', () {
+                    messenger.hideCurrentMaterialBanner();
+                    UpdateState.clearLastNotifiedTag();
+                  }),
                   const Spacer(),
                   pill('What changed', () {
                     messenger.hideCurrentMaterialBanner();
+                    if (!context.mounted) return;
                     _showUpdateDialog(context, currentVersion, newVersion, url,
                         changelog, themeColor,
-                        sha256Url: sha256Url);
+                        sha256Url: sha256Url, sigUrl: sigUrl);
                   }, filled: true),
                 ],
               ),
@@ -1085,7 +1173,7 @@ class UpdaterService {
   }
   static void _showUpdateDialog(BuildContext context, String currentVersion,
       String newVersion, String url, String changelog, Color themeColor,
-      {String sha256Url = '', bool autoInstall = false}) {
+      {String sha256Url = '', String sigUrl = '', bool autoInstall = false}) {
     showDialog(
       context: context,
       barrierDismissible: false,
@@ -1094,6 +1182,7 @@ class UpdaterService {
         newVersion: newVersion,
         downloadUrl: url,
         sha256Url: sha256Url,
+        sigUrl: sigUrl,
         changelog: changelog,
         themeColor: themeColor,
         autoInstall: autoInstall,
@@ -1111,7 +1200,7 @@ class UpdateNoteLine {
 }
 
 class _UpdateDialog extends StatefulWidget {
-  final String currentVersion, newVersion, downloadUrl, sha256Url, changelog;
+  final String currentVersion, newVersion, downloadUrl, sha256Url, sigUrl, changelog;
   final Color themeColor;
   final bool autoInstall;
   const _UpdateDialog({
@@ -1119,6 +1208,7 @@ class _UpdateDialog extends StatefulWidget {
     required this.newVersion,
     required this.downloadUrl,
     this.sha256Url = '',
+    this.sigUrl = '',
     required this.changelog,
     required this.themeColor,
     this.autoInstall = false,
@@ -1219,6 +1309,12 @@ class _UpdateDialogState extends State<_UpdateDialog> {
           color: Colors.red);
       return;
     }
+    final blocked = UpdaterService.windowsUpdateBlocker(widget.sigUrl);
+    if (blocked != null) {
+      AnimatedToast.show(context,
+          text: blocked, icon: Icons.gpp_maybe_rounded, color: Colors.orange);
+      return;
+    }
     setState(() {
       _isDownloading = true;
       _connecting = true;
@@ -1315,7 +1411,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
               'The download stopped. Check your connection and try again.'));
         });
         await for (final chunk in bytes) {
-          if (_cancelled) return; // user cancelled
+          if (_cancelled) break; // user cancelled — fall through to delete partial file
           if (received == 0) {
             logEvent('update: first bytes after ${watch.elapsedMilliseconds} ms '
                 '(${total > 0 ? '${(total / 1048576).toStringAsFixed(1)} MB' : 'size not given'})');
@@ -1345,9 +1441,13 @@ class _UpdateDialogState extends State<_UpdateDialog> {
       }
 
       final fileSize = await file.length();
-      if (fileSize < 1024 * 100) {
+      if (fileSize < 1024 * 100 || (total > 0 && fileSize != total)) {
         try { await file.delete(); } catch (_) {}
-        throw Exception('Downloaded file appears corrupt (${fileSize}B)');
+        throw Exception(
+          total > 0 && fileSize != total
+              ? 'Downloaded file is incomplete ($fileSize of $total bytes)'
+              : 'Downloaded file appears corrupt (${fileSize}B)',
+        );
       }
       final head = await file.openRead(0, 4).first;
       if (Platform.isAndroid) {
@@ -1439,7 +1539,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
     await UpdateState.markJustUpdated(UpdaterService.displayVersion(widget.newVersion));
     final err = Platform.isMacOS
         ? await UpdaterService.installMacDmg(path)
-        : await UpdaterService.installWindowsExe(path);
+        : await UpdaterService.installWindowsExe(path, sigUrl: widget.sigUrl);
     if (err != null) {
       await UpdateState.markJustUpdated('');
       if (mounted) {
@@ -1533,7 +1633,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
     final isDesktop = Platform.isMacOS || Platform.isWindows;
     final screenH = MediaQuery.of(context).size.height;
     return PopScope(
-      canPop: false,
+      canPop: !_isDownloading && !_isInstalling,
       child: Dialog(
         backgroundColor: Colors.transparent,
         insetPadding: EdgeInsets.symmetric(
@@ -1766,7 +1866,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
                       ]),
                     ),
                   Row(children: [
-                    if (!_isDone && (!widget.autoInstall || _errorText != null)) ...[
+                    if (!_isInstalling && (!widget.autoInstall || _errorText != null || _isDone)) ...[
                       Expanded(
                         child: SizedBox(
                           height: 52,
@@ -1778,7 +1878,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
                               ),
                             ),
                             onPressed: () => Navigator.pop(context),
-                            child: Text(_errorText != null ? 'Close' : 'Later',
+                            child: Text(_errorText != null || _isDone ? 'Close' : 'Later',
                                 style: const TextStyle(
                                     color: Colors.white54,
                                     fontWeight: FontWeight.w800,
@@ -1886,6 +1986,7 @@ class _JustUpdatedBannerState extends State<_JustUpdatedBanner> {
   bool _visible = false;
   bool _closing = false;
   Timer? _autoHide;
+  Timer? _removeTimer;
 
   @override
   void initState() {
@@ -1901,12 +2002,14 @@ class _JustUpdatedBannerState extends State<_JustUpdatedBanner> {
     _closing = true;
     _autoHide?.cancel();
     if (mounted) setState(() => _visible = false);
-    Timer(const Duration(milliseconds: 240), widget.onDismiss);
+    _removeTimer?.cancel();
+    _removeTimer = Timer(const Duration(milliseconds: 240), widget.onDismiss);
   }
 
   @override
   void dispose() {
     _autoHide?.cancel();
+    _removeTimer?.cancel();
     super.dispose();
   }
 

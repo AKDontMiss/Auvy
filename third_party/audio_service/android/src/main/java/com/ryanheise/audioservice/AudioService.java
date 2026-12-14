@@ -45,6 +45,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 import io.flutter.embedding.engine.FlutterEngine;
 
@@ -103,8 +104,10 @@ public class AudioService extends MediaBrowserServiceCompat {
     static AudioService instance;
     private static PendingIntent contentIntent;
     private static ServiceListener listener;
+    /** Optional hook invoked after a fresh MediaSessionCompat is created (e.g. LiteralMediaKeys). */
+    public static volatile Runnable onSessionCreated;
     private static List<MediaSessionCompat.QueueItem> queue = new ArrayList<>();
-    private static final Map<String, MediaMetadataCompat> mediaMetadataCache = new HashMap<>();
+    private static final Map<String, MediaMetadataCompat> mediaMetadataCache = new ConcurrentHashMap<>();
 
     public static void init(ServiceListener listener) {
         AudioService.listener = listener;
@@ -175,6 +178,7 @@ public class AudioService extends MediaBrowserServiceCompat {
     Bitmap loadArtBitmap(String artUriString, String loadThumbnailUri) {
         Bitmap bitmap = artBitmapCache.get(artUriString);
         if (bitmap != null) return bitmap;
+        ParcelFileDescriptor parcelFileDescriptor = null;
         try {
             // There are 3 cases handled by this function:
             //   1. content URI with openFileDescriptor
@@ -200,7 +204,7 @@ public class AudioService extends MediaBrowserServiceCompat {
                             return null;
                         }
                     } else {
-                        ParcelFileDescriptor parcelFileDescriptor = getContentResolver().openFileDescriptor(artUri, "r");
+                        parcelFileDescriptor = getContentResolver().openFileDescriptor(artUri, "r");
                         if (parcelFileDescriptor != null) {
                             fileDescriptor = parcelFileDescriptor.getFileDescriptor();
                         } else {
@@ -239,11 +243,19 @@ public class AudioService extends MediaBrowserServiceCompat {
                     }
                 }
             }
-            artBitmapCache.put(artUriString, bitmap);
+            if (bitmap != null) {
+                artBitmapCache.put(artUriString, bitmap);
+            }
             return bitmap;
         } catch (Exception e) {
             e.printStackTrace();
             return null;
+        } finally {
+            if (parcelFileDescriptor != null) {
+                try {
+                    parcelFileDescriptor.close();
+                } catch (IOException ignored) {}
+            }
         }
     }
 
@@ -278,11 +290,13 @@ public class AudioService extends MediaBrowserServiceCompat {
     private String notificationChannelId;
     private LruCache<String, Bitmap> artBitmapCache;
     private boolean playing = false;
+    private boolean foregroundStarted = false;
     private AudioProcessingState processingState = AudioProcessingState.idle;
     private int repeatMode;
     private int shuffleMode;
     private boolean notificationCreated;
     private final Handler handler = new Handler(Looper.getMainLooper());
+    private final Runnable updateNotificationRunnable = this::updateNotification;
     private VolumeProviderCompat volumeProvider;
 
     public AudioProcessingState getProcessingState() {
@@ -308,6 +322,7 @@ public class AudioService extends MediaBrowserServiceCompat {
         repeatMode = 0;
         shuffleMode = 0;
         notificationCreated = false;
+        foregroundStarted = false;
         playing = false;
         processingState = AudioProcessingState.idle;
         mediaSession = new MediaSessionCompat(this, "media-session");
@@ -319,6 +334,15 @@ public class AudioService extends MediaBrowserServiceCompat {
                 .setActions(AUTO_ENABLED_ACTIONS);
         mediaSession.setPlaybackState(stateBuilder.build());
         mediaSession.setCallback(mediaSessionCallback = new MediaSessionCallback());
+        if (listener == null) {
+            AudioServicePlugin.reattachListenerIfAlive();
+        }
+        Runnable hook = onSessionCreated;
+        if (hook != null) {
+            try {
+                hook.run();
+            } catch (RuntimeException ignored) {}
+        }
         setSessionToken(mediaSession.getSessionToken());
         mediaSession.setQueue(queue);
 
@@ -348,6 +372,26 @@ public class AudioService extends MediaBrowserServiceCompat {
 
     @Override
     public int onStartCommand(final Intent intent, int flags, int startId) {
+        // MediaButtonReceiver starts AudioService via startForegroundService() on
+        // API 26+. Satisfy Android's 5-second startForeground() contract immediately
+        // so an ignored media key (or closed-app wake) never triggers a fatal
+        // ForegroundServiceDidNotStartInTimeException, then drop foreground if
+        // playback does not actually begin.
+        if (intent != null && Intent.ACTION_MEDIA_BUTTON.equals(intent.getAction()) && !foregroundStarted) {
+            try {
+                internalStartForeground();
+            } catch (RuntimeException ignored) {
+                // Android 12+ background FGS restriction; still deliver the key below.
+            }
+            handler.postDelayed(() -> {
+                if (!playing && foregroundStarted) {
+                    exitForegroundState();
+                    if (listener == null) {
+                        stop();
+                    }
+                }
+            }, 2500L);
+        }
         MediaButtonReceiver.handleIntent(mediaSession, intent);
         return START_NOT_STICKY;
     }
@@ -360,7 +404,8 @@ public class AudioService extends MediaBrowserServiceCompat {
     @Override
     public void onDestroy() {
         super.onDestroy();
-        if (listener != null) {
+        boolean isCurrentInstance = (instance == this);
+        if (isCurrentInstance && listener != null && !AudioServicePlugin.hasLiveActivity()) {
             listener.onDestroy();
             listener = null;
         }
@@ -373,13 +418,11 @@ public class AudioService extends MediaBrowserServiceCompat {
         compactActionIndices = null;
         releaseMediaSession();
         ServiceCompat.stopForeground(this, config.androidResumeOnClick ? STOP_FOREGROUND_DETACH : STOP_FOREGROUND_REMOVE);
-        // This still does not solve the Android 11 problem.
-        // if (notificationCreated) {
-        //     NotificationManager notificationManager = getNotificationManager();
-        //     notificationManager.cancel(NOTIFICATION_ID);
-        // }
+        foregroundStarted = false;
         releaseWakeLock();
-        instance = null;
+        if (isCurrentInstance) {
+            instance = null;
+        }
         notificationCreated = false;
     }
 
@@ -557,7 +600,7 @@ public class AudioService extends MediaBrowserServiceCompat {
         mediaSession.setShuffleMode(shuffleMode);
         mediaSession.setCaptioningEnabled(captioningEnabled);
 
-        if (!wasPlaying && playing) {
+        if ((!wasPlaying && playing) || (playing && !foregroundStarted)) {
             enterPlayingState();
         } else if (wasPlaying && !playing) {
             exitPlayingState();
@@ -704,13 +747,24 @@ public class AudioService extends MediaBrowserServiceCompat {
     }
 
     private void enterPlayingState() {
-        ContextCompat.startForegroundService(this, new Intent(AudioService.this, AudioService.class));
         if (!mediaSession.isActive())
             mediaSession.setActive(true);
-
-        acquireWakeLock();
         mediaSession.setSessionActivity(contentIntent);
-        internalStartForeground();
+        try {
+            ContextCompat.startForegroundService(this, new Intent(AudioService.this, AudioService.class));
+            acquireWakeLock();
+            internalStartForeground();
+        } catch (RuntimeException e) {
+            // Android 12+ may reject FGS promotion from a background trigger
+            // (e.g. remote Connect or Bluetooth auto-resume). Keep foregroundStarted
+            // false so the next setState(..., playing=true) retries once eligible,
+            // and still update the notification so controls stay visible.
+            foregroundStarted = false;
+            try {
+                getNotificationManager().notify(NOTIFICATION_ID, buildNotification());
+                notificationCreated = true;
+            } catch (RuntimeException ignored) {}
+        }
     }
 
     private void exitPlayingState() {
@@ -721,11 +775,13 @@ public class AudioService extends MediaBrowserServiceCompat {
 
     private void exitForegroundState() {
         ServiceCompat.stopForeground(this, STOP_FOREGROUND_DETACH);
+        foregroundStarted = false;
         releaseWakeLock();
     }
 
     private void internalStartForeground() {
         startForeground(NOTIFICATION_ID, buildNotification());
+        foregroundStarted = true;
         notificationCreated = true;
     }
 
@@ -803,8 +859,8 @@ public class AudioService extends MediaBrowserServiceCompat {
         }
         this.mediaMetadata = mediaMetadata;
         mediaSession.setMetadata(mediaMetadata);
-        handler.removeCallbacksAndMessages(null);
-        handler.post(this::updateNotification);
+        handler.removeCallbacks(updateNotificationRunnable);
+        handler.post(updateNotificationRunnable);
     }
 
     private MediaMetadataCompat putArtToMetadata(MediaMetadataCompat mediaMetadata) {

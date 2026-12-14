@@ -156,12 +156,15 @@ final class AuvyCommands: NSObject, FlutterSceneLifeCycleDelegate {
             return self.isLaunchRepeat(Self.intentKey(command, args))
         }
         if repeated { return .done(nil) }
-        switch await waitForDart(seconds: 3, queueing: (command, args)) {
+        // Wait longer when the app is already foregrounding so slow cold starts
+        // never drop the intent, and always invoke directly once Dart is ready
+        // so Siri receives Dart's real reply/error text.
+        let waitSeconds: Double = await MainActor.run {
+            UIApplication.shared.applicationState == .background ? 3.0 : 8.0
+        }
+        switch await waitForDart(seconds: waitSeconds) {
         case .timedOut:
             return .needsApp
-        case .tookQueued:
-            // Dart came up during the wait and ran it from the held list.
-            return .done(nil)
         case .ready:
             break
         }
@@ -171,6 +174,7 @@ final class AuvyCommands: NSObject, FlutterSceneLifeCycleDelegate {
                     continuation.resume(returning: .needsApp)
                     return
                 }
+                self.lastIntent = (Self.intentKey(command, args), Date())
                 var answered = false
                 let finish: (String?) -> Void = { message in
                     guard !answered else { return }
@@ -186,34 +190,27 @@ final class AuvyCommands: NSObject, FlutterSceneLifeCycleDelegate {
         }
     }
 
-    private enum DartWait { case ready, tookQueued, timedOut }
+    private enum DartWait { case ready, timedOut }
 
-    /// Whether Dart is listening. If not, [queueing] is held for it: Dart takes
-    /// it on "ready" if that comes within the wait. If the wait runs out it is
-    /// dropped: the intent then asks iOS to open Auvy, and iOS runs it again.
-    private func waitForDart(seconds: Double, queueing: (String, [String: Any])) async -> DartWait {
+    /// Waits up to [seconds] for Dart's command channel to become ready without
+    /// queueing into [pending], so [runFromIntent] can invoke directly and await
+    /// Dart's spoken reply (and a timeout never leaves a duplicate behind).
+    private func waitForDart(seconds: Double) async -> DartWait {
         await withCheckedContinuation { continuation in
             DispatchQueue.main.async {
                 if self.channel != nil && self.dartReady {
                     continuation.resume(returning: .ready)
                     return
                 }
-                let entry = UUID()
-                self.pending.append((entry, queueing.0, queueing.1, Date()))
                 var done = false
                 self.readyWaiters.append {
                     guard !done else { return }
                     done = true
-                    continuation.resume(returning: .tookQueued)
+                    continuation.resume(returning: .ready)
                 }
                 DispatchQueue.main.asyncAfter(deadline: .now() + seconds) {
                     guard !done else { return }
                     done = true
-                    // The intent now asks iOS to open Auvy, and iOS runs the intent
-                    // AGAIN once it has. The held copy goes, or the command runs
-                    // twice: one widget tap on a closed app played, then paused at
-                    // once.
-                    self.pending.removeAll { $0.id == entry }
                     continuation.resume(returning: .timedOut)
                 }
             }

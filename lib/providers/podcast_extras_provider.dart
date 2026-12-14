@@ -17,7 +17,7 @@ final currentPodcastEpisodeProvider =
   if (show == null) return null;
   final episodes = await ref.read(podcastEpisodesProvider(show).future);
   for (final ep in episodes) {
-    if (ep.streamUrl == song.id) return ep;
+    if (ep.streamUrl == song.id || ep.toSong().id == song.id) return ep;
   }
   // Enclosure URLs can carry per-fetch tracking prefixes — fall back to title.
   final titleLower = song.title.toLowerCase().trim();

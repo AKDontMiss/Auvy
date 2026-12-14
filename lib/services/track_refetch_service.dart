@@ -5,6 +5,7 @@ import 'package:flutter/painting.dart' show PaintingBinding;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:auvy/data/dummy_data.dart';
+import 'package:auvy/logic/media_kind.dart';
 import 'package:auvy/logic/track_refetch.dart';
 import 'package:auvy/presentation/widgets/auvy_image.dart' show auvyImageForgetFile;
 import 'package:auvy/providers/artwork_override_provider.dart';
@@ -79,10 +80,11 @@ class TrackRefetchService {
   /// Returns what changed. Never throws: a refetch failing is a "nothing found",
   /// not an error dialog.
   static Future<TrackRefetchOutcome> refetch(ProviderContainer providers, Song song) async {
-    // Live radio has no catalogue entry, no lyrics and no album — there is nothing
-    // to refetch, and searching for the station name would return music.
-    final isLiveRadio = song.id.startsWith('http') && song.albumTitle != 'Podcast';
-    if (isLiveRadio) return const TrackRefetchOutcome(notFound: true);
+    // Live radio, podcasts, and audiobooks have no YouTube Music catalogue entry —
+    // searching for their title would return random music and corrupt metadata.
+    if (song.mediaKind != MediaKind.music) {
+      return const TrackRefetchOutcome(notFound: true);
+    }
 
     final search = providers.read(searchServiceProvider);
 

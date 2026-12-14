@@ -23,6 +23,7 @@ import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.HttpDataSource
+import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.datasource.cache.CacheDataSource
 import androidx.media3.datasource.cache.ContentMetadataMutations
@@ -73,6 +74,18 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
         // Always points at the MOST RECENT channel, so the single listener /
         // position reporter report to the live engine after a recreation.
         @Volatile private var activeChannel: MethodChannel? = null
+
+        /// Whether this process is playing or holding a queue (main thread). A
+        /// process started by Android Auto or a media button has no activity,
+        /// and retiring it after headless work would stop that playback.
+        internal fun isPlayerActive(): Boolean {
+            val p = sharedPlayer ?: return false
+            return try {
+                p.playWhenReady || p.playbackState != Player.STATE_IDLE
+            } catch (_: Exception) {
+                false
+            }
+        }
 
         /// Put a short diagnostic in the log Dart can export.
         ///
@@ -944,6 +957,7 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                         "positionMs" to posMs,
                         "durationMs" to (if (dur == C.TIME_UNSET) 0L else dur),
                         "isPlaying" to player.isPlaying,
+                        "playWhenReady" to player.playWhenReady,
                         // Which song this tick is about (Dart drops a tick for a
                         // song it has already moved on from).
                         "videoId" to (player.currentMediaItem?.mediaId ?: "")
@@ -1062,8 +1076,12 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                     // the user resumes manually.
                     android.media.AudioManager.AUDIOFOCUS_LOSS -> {
                         hasAudioFocus = false
+                        // Back to full volume for the next play: cleared while
+                        // ducked, the duck's 0.2 stayed on the player.
+                        if (isDucked) p.volume = appVolume * normalizationVolumeScale()
                         isDucked = false
                         resumeOnFocusGain = false
+                        awaitingPlay = false
                         if (p.playWhenReady) p.pause()
                         android.util.Log.i("AuvyPlayer", "audiofocus LOSS → pause (focus released)")
                         noteToDart("audio focus lost to another app — paused")
@@ -1071,7 +1089,10 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                     // Transient loss (nav prompt, short clip, phone call). Pause and remember
                     // to auto-resume; preserve an existing true flag across back-to-back transient losses.
                     android.media.AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                        resumeOnFocusGain = resumeOnFocusGain || p.playWhenReady
+                        hasAudioFocus = false
+                        val pendingFetchPlay = awaitingVideo != null && awaitingPlay
+                        resumeOnFocusGain = resumeOnFocusGain || p.playWhenReady || pendingFetchPlay
+                        awaitingPlay = false
                         // Stamped so the GAIN branch can tell a momentary
                         // interruption from the user having moved on, and so a
                         // call, which legitimately runs long — is exempt.
@@ -1099,7 +1120,11 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                         if (resumeOnFocusGain) {
                             resumeOnFocusGain = false
                             if (shouldResumeOnFocusGain()) {
-                                p.play()
+                                if (awaitingVideo != null) {
+                                    awaitingPlay = true
+                                } else {
+                                    p.play()
+                                }
                                 android.util.Log.i("AuvyPlayer", "audiofocus GAIN → resume")
                                 noteToDart("audio focus regained — resumed")
                             }
@@ -1107,7 +1132,10 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                     }
                     else -> {
                         if (change < 0) {
-                            resumeOnFocusGain = resumeOnFocusGain || p.playWhenReady
+                            hasAudioFocus = false
+                            val pendingFetchPlay = awaitingVideo != null && awaitingPlay
+                            resumeOnFocusGain = resumeOnFocusGain || p.playWhenReady || pendingFetchPlay
+                            awaitingPlay = false
                             transientLossAtMs = android.os.SystemClock.elapsedRealtime()
                             lostToCall = isPhoneCallActive()
                             if (p.playWhenReady) p.pause()
@@ -1120,7 +1148,9 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                             p.volume = appVolume * normalizationVolumeScale()
                             if (resumeOnFocusGain) {
                                 resumeOnFocusGain = false
-                                if (shouldResumeOnFocusGain()) p.play()
+                                if (shouldResumeOnFocusGain()) {
+                                    if (awaitingVideo != null) awaitingPlay = true else p.play()
+                                }
                             }
                             android.util.Log.i("AuvyPlayer",
                                 "audiofocus unhandled GAIN code=" + change)
@@ -1135,6 +1165,36 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
             .setOnAudioFocusChangeListener(listener, mainHandler)
             .setWillPauseWhenDucked(false) // we duck ourselves (above)
             .build()
+
+        // Headphones gone while paused for a call or a clip: no resume when
+        // focus comes back, or the music came out of the loudspeaker.
+        // ExoPlayer's own becoming-noisy handling only pauses a player that is
+        // playing, and this one was already paused for the loss. Registered
+        // once per process, like the listener above.
+        try {
+            val noisy = object : android.content.BroadcastReceiver() {
+                override fun onReceive(c: Context?, i: android.content.Intent?) {
+                    if (i?.action != android.media.AudioManager.ACTION_AUDIO_BECOMING_NOISY) return
+                    mainHandler.post {
+                        if (resumeOnFocusGain || awaitingPlay) {
+                            android.util.Log.i("AuvyPlayer",
+                                "output gone during a focus loss — not resuming")
+                        }
+                        resumeOnFocusGain = false
+                        if (!hasAudioFocus) awaitingPlay = false
+                    }
+                }
+            }
+            val filter = android.content.IntentFilter(
+                android.media.AudioManager.ACTION_AUDIO_BECOMING_NOISY)
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                appContext.registerReceiver(noisy, filter, Context.RECEIVER_NOT_EXPORTED)
+            } else {
+                appContext.registerReceiver(noisy, filter)
+            }
+        } catch (e: Exception) {
+            android.util.Log.w("AuvyPlayer", "becoming-noisy receiver: $e")
+        }
     }
 
     // Best-effort "is a phone/VoIP call happening", via AudioManager.mode
@@ -1184,6 +1244,21 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
         val res = am.requestAudioFocus(req)
         hasAudioFocus = res == android.media.AudioManager.AUDIOFOCUS_REQUEST_GRANTED
         android.util.Log.i("AuvyPlayer", "requestAudioFocus → granted=$hasAudioFocus")
+        val p = sharedPlayer ?: return
+        if (hasAudioFocus) {
+            // Granted here, there is no GAIN callback: undo what an earlier
+            // duck or transient loss left, or every volume stayed capped at
+            // 0.2 and a later loss/gain resumed a pause the user made.
+            isDucked = false
+            resumeOnFocusGain = false
+            p.volume = appVolume * normalizationVolumeScale()
+        } else if (res == android.media.AudioManager.AUDIOFOCUS_REQUEST_FAILED) {
+            // Refused (a call is on): playing anyway went over the call, with
+            // no listener registered to ever pause it.
+            if (p.playWhenReady) p.pause()
+            awaitingPlay = false
+            noteToDart("audio focus refused (a call?) — not playing")
+        }
     }
 
     private fun abandonAudioFocusInternal() {
@@ -1529,7 +1604,15 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                             // For the song still being fetched: it starts playing once its
                             // file is in; playing now would restart the previous song.
                             awaitingPlay = true
+                        } else if (player.playbackState == Player.STATE_IDLE || player.currentMediaItem == null) {
+                            // Nothing prepared in ExoPlayer (e.g. failed cold load or stopped):
+                            // surface an error so Dart reloads the track instead of silently doing nothing.
+                            activeChannel?.invokeMethod("onPlayerError", mapOf("playWhenReady" to true))
                         } else {
+                            // Rewind to 0:00 if sitting at EOF (e.g. queue ran dry) so Play actually replays.
+                            if (player.playbackState == Player.STATE_ENDED) {
+                                player.seekTo(0L)
+                            }
                             player.play()
                         }
                         result.success(null)
@@ -2597,10 +2680,8 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
             .setConnectTimeoutMs(15000)
             .setReadTimeoutMs(15000)
             .setDefaultRequestProperties(requestProps)
-            // Covers all three shapes this factory ends up in — the chunked
-            // source below, open-ended icecast, and HLS radio. A listener
-            // added here rides along into each, so none of them can be the
-            // path that quietly goes uncounted.
+            // Counts the chunked source below; radio and open-ended streams
+            // go through publicOnly, which adds the same listener.
             .setTransferListener(AudioTrafficCounter)
 
         // Bound every Range request to the known content length: googlevideo can
@@ -2634,7 +2715,7 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                         .build()
                 )
                 .build()
-            return HlsMediaSource.Factory(httpFactory).createMediaSource(liveItem)
+            return HlsMediaSource.Factory(publicOnly(userAgent, requestProps)).createMediaSource(liveItem)
         }
 
         val factory: DataSource.Factory = if (clen > 0) {
@@ -2646,7 +2727,7 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
             DataSource.Factory { ChunkedDataSource(httpFactory.createDataSource(), 512L * 1024, clen) }
         } else {
             // No known length (live icecast/direct stream) — open-ended HTTP.
-            httpFactory
+            publicOnly(userAgent, requestProps)
         }
 
         val mediaSourceFactory = ProgressiveMediaSource.Factory(factory)
@@ -2656,3 +2737,90 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
     }
 }
 
+/// Radio and direct streams come from directories anyone can add to, and the
+/// URL check before playing was text only: a station redirecting to the
+/// router (or naming LAN segments in its playlist) was played from, and https
+/// could fall back to http. These go through OkHttp, whose DNS hook refuses a
+/// non-public address before any hop connects: the first URL and every
+/// redirect, each HLS playlist and segment. The address checked is the one
+/// connected to, so a name can't resolve public for the check and private for
+/// the request.
+private val radioClient: okhttp3.OkHttpClient by lazy {
+    okhttp3.OkHttpClient.Builder()
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .dns(object : okhttp3.Dns {
+            override fun lookup(hostname: String): List<java.net.InetAddress> {
+                val addrs = okhttp3.Dns.SYSTEM.lookup(hostname)
+                if (addrs.isEmpty() || addrs.any { !SafeNativeNet.isPublicAddress(it) }) {
+                    throw java.net.UnknownHostException("Blocked non-public stream address")
+                }
+                return addrs
+            }
+        })
+        // Redirects are followed here rather than by OkHttp, so each target is
+        // checked before anything connects to it: a literal private IP (which
+        // skips the DNS hook) and an https station handing off to plain http
+        // are refused. http to https is allowed, as it was.
+        .followRedirects(false)
+        .addInterceptor { chain -> followPublicRedirects(chain) }
+        .build()
+}
+
+private fun followPublicRedirects(chain: okhttp3.Interceptor.Chain): okhttp3.Response {
+    var request = chain.request()
+    var startedHttps = request.url.isHttps
+    for (hop in 0..10) {
+        val response = chain.proceed(request)
+        if (!response.isRedirect) return response
+        val next = response.header("Location")?.let { request.url.resolve(it) } ?: return response
+        response.close()
+        if (startedHttps && !next.isHttps) {
+            throw java.io.IOException("Blocked https to http redirect")
+        }
+        if (!SafeNativeNet.isPlausiblePublicHttpUrl(next.toString())) {
+            throw java.io.IOException("Blocked redirect to a non-public address")
+        }
+        if (next.isHttps) startedHttps = true
+        val prev = request.url
+        request = request.newBuilder().url(next).build()
+        if (next.host != prev.host || next.port != prev.port || next.scheme != prev.scheme) {
+            request = request.newBuilder()
+                .removeHeader("Authorization")
+                .removeHeader("Cookie")
+                .build()
+        }
+    }
+    throw java.net.ProtocolException("Too many redirects")
+}
+
+private fun publicOnly(userAgent: String, requestProps: Map<String, String>): DataSource.Factory {
+    val okFactory = OkHttpDataSource.Factory(radioClient)
+        .setUserAgent(userAgent)
+        .setDefaultRequestProperties(requestProps)
+        // Radio counts toward the data-usage tally like every other stream.
+        .setTransferListener(AudioTrafficCounter)
+    return DataSource.Factory { PublicOnlyDataSource(okFactory.createDataSource()) }
+}
+
+private class PublicOnlyDataSource(private val inner: DataSource) : DataSource {
+    override fun addTransferListener(transferListener: androidx.media3.datasource.TransferListener) =
+        inner.addTransferListener(transferListener)
+
+    override fun open(dataSpec: DataSpec): Long {
+        // Fails fast with a clear reason; the DNS hook above is what holds.
+        if (!SafeNativeNet.isPublicHttpUrl(dataSpec.uri.toString())) {
+            throw java.io.IOException("Blocked non-public stream address")
+        }
+        return inner.open(dataSpec)
+    }
+
+    override fun read(buffer: ByteArray, offset: Int, length: Int): Int =
+        inner.read(buffer, offset, length)
+
+    override fun getUri(): Uri? = inner.uri
+
+    override fun getResponseHeaders(): Map<String, List<String>> = inner.responseHeaders
+
+    override fun close() = inner.close()
+}

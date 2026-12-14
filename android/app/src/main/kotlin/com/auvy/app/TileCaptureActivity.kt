@@ -35,6 +35,7 @@ class TileCaptureActivity : Activity() {
             startCapture()
         } catch (e: Exception) {
             Log.w(TAG, "tile capture launch failed: ${e.javaClass.simpleName} ${e.message}")
+            RecognizeTileService.requestRefresh(this)
         }
         finishQuietly()
     }
@@ -51,7 +52,15 @@ class TileCaptureActivity : Activity() {
         ) {
             // Granted just now, and the activity is still in the foreground — capture immediately
             // rather than making them tap the tile a second time.
-            startCapture()
+            try {
+                startCapture()
+            } catch (e: Exception) {
+                Log.w(TAG, "tile capture after grant failed: ${e.javaClass.simpleName} ${e.message}")
+                RecognizeTileService.requestRefresh(this)
+            }
+        } else {
+            // Permission denied: reset the tile from its optimistic "Listening…" state.
+            RecognizeTileService.requestRefresh(this)
         }
         finishQuietly()
     }

@@ -33,6 +33,12 @@ class RateLimiter {
   /// Waits for permission to make one call: immediately while tokens remain,
   /// otherwise spaced by [minInterval].
   Future<void> _acquire() async {
+    // Respect any active 429/503 cooldown (`_lastCall` in the future) BEFORE
+    // checking token credit so a token refill cannot bypass or wipe the hold.
+    final now = DateTime.now();
+    if (now.isBefore(_lastCall)) {
+      await Future<void>.delayed(_lastCall.difference(now));
+    }
     _refill();
 
     if (_tokens >= 1) {
@@ -58,8 +64,10 @@ class RateLimiter {
     _tokens = 0;
     final until = DateTime.now().add(cooldown);
     // A `_lastCall` in the future is how [_acquire] expresses "not yet".
+    // Anchor `_lastRefill` to `_lastCall` so tokens cannot refill until the
+    // cooldown actually elapses.
     if (until.isAfter(_lastCall)) _lastCall = until;
-    _lastRefill = DateTime.now();
+    _lastRefill = _lastCall;
   }
 
   void _refill() {

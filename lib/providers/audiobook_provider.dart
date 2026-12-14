@@ -311,21 +311,39 @@ class AudiobookLibraryNotifier extends StateNotifier<AudiobookLibraryState> {
     final id = audiobookIdOf(song);
     final p = state.progress[id];
     if (id.isEmpty || p == null || !mounted) return;
-    if (_ref.read(connectivityProvider).isOffline) return;
-    final book = await AudiobookService.details(id);
+    // Offline, the chapter list already loaded this session still answers:
+    // returning early left a book finished on a flight "in progress" for good.
+    final book = _ref.read(connectivityProvider).isOffline
+        ? AudiobookService.cachedDetails(id)
+        : await AudiobookService.details(id);
     final chapters = book?.chapters ?? const [];
-    if (chapters.isEmpty || chapters.last.streamUrl != song.id || !mounted) return;
+    // By file name: the host in a chapter URL is whichever Archive replica
+    // answered (d1, d2…), so a later fetch's URL differs and the book was
+    // never marked finished.
+    String fileOf(String url) {
+      final segs = Uri.tryParse(url)?.pathSegments ?? const <String>[];
+      return segs.isEmpty ? url : Uri.decodeComponent(segs.last);
+    }
+    if (chapters.isEmpty ||
+        fileOf(chapters.last.streamUrl) != fileOf(song.id) ||
+        !mounted) {
+      return;
+    }
+    // Forgotten while the chapter list loaded: marking it finished would bring
+    // it back into "Continue listening".
+    final live = state.progress[id];
+    if (live == null) return;
     state = AudiobookLibraryState(saved: state.saved, progress: {
       ...state.progress,
       id: BookProgress(
-          book: p.book,
+          book: live.book,
           chapterUrl: song.id,
           chapterTitle: song.title,
           updatedMs: DateTime.now().millisecondsSinceEpoch,
           finished: true),
     });
     await _save();
-    print('audiobooks: finished "${p.book.title}"');
+    print('audiobooks: finished "${live.book.title}"');
   }
 }
 

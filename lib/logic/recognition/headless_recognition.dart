@@ -3,6 +3,8 @@ import 'package:flutter/services.dart';
 
 import 'package:auvy/services/audio_capture_service.dart';
 import 'package:auvy/services/recognition_history.dart';
+import 'package:auvy/services/listening_policy.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:auvy/services/song_recognition_service.dart';
 
 /// Identifies a song while the app is closed (Android).
@@ -67,8 +69,12 @@ Future<void> headlessRecognitionMain() async {
     if (r != null) {
       // Also recorded here so a match found while the app was closed still appears
       // in Recognised songs.
+      // Respects "Pause listening history": this engine never loads
+      // ListeningPolicy, so the setting is read straight from preferences.
       try {
-        await RecognitionHistory.add(RecognitionEntry(
+        final prefs = await SharedPreferences.getInstance();
+        final paused = prefs.getBool(ListeningPolicy.kPauseListening) ?? false;
+        if (!paused) await RecognitionHistory.add(RecognitionEntry(
           title: r.title,
           artist: r.artist,
           coverArtUrl: r.bestCoverArt,

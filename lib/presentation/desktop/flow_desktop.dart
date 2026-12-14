@@ -907,7 +907,7 @@ class _FlowDesktopPlayerBarState extends ConsumerState<FlowDesktopPlayerBar> {
                         color: liked ? scheme.primary : scheme.onSurfaceVariant,
                         size: 20,
                       ),
-                      onPressed: () => ref.read(libraryProvider.notifier).toggleSongLike(song),
+                      onPressed: () => ref.read(playerProvider.notifier).toggleLike(),
                     ),
                   );
                 }),
@@ -1004,14 +1004,22 @@ class _PaneButton extends ConsumerWidget {
 /// Whether the bar shows the time left instead of the length.
 final ValueNotifier<bool> _showRemaining = ValueNotifier(false);
 
-class _Transport extends ConsumerWidget {
+class _Transport extends ConsumerStatefulWidget {
   const _Transport();
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<_Transport> createState() => _TransportState();
+}
+
+class _TransportState extends ConsumerState<_Transport> {
+  double? _dragValue;
+
+  @override
+  Widget build(BuildContext context) {
     final scheme = _scheme(ref);
     final playing = ref.watch(playerProvider.select((p) => p.isPlaying));
     final shuffle = ref.watch(playerProvider.select((p) => p.isShuffle));
+    final smartShuffle = ref.watch(smartShuffleModeProvider);
     final repeat = ref.watch(playerProvider.select((p) => p.repeatMode));
     final duration = ref.watch(playerProvider.select((p) => p.duration));
     // A live station has no length to seek in (its "duration" is what is
@@ -1028,9 +1036,14 @@ class _Transport extends ConsumerWidget {
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
             IconButton(
-              tooltip: shuffle ? 'Shuffle on' : 'Shuffle',
-              icon: Icon(Icons.shuffle_rounded, color: tone(shuffle), size: 20),
-              onPressed: n.toggleShuffle,
+              tooltip: smartShuffle
+                  ? 'Smart shuffle on'
+                  : (shuffle ? 'Shuffle on' : 'Shuffle'),
+              icon: Icon(
+                  smartShuffle ? Icons.auto_awesome_rounded : Icons.shuffle_rounded,
+                  color: tone(shuffle || smartShuffle),
+                  size: 20),
+              onPressed: n.cycleShuffleMode,
             ),
             IconButton(
               tooltip: 'Previous (${DesktopShell.cmdName}+←)',
@@ -1108,9 +1121,13 @@ class _Transport extends ConsumerWidget {
         else
         ValueListenableBuilder<Duration>(
           valueListenable: currentPositionProvider,
-          builder: (context, pos, _) {
+          builder: (context, livePos, _) {
             final total = duration.inMilliseconds;
-            final at = total <= 0 ? 0.0 : (pos.inMilliseconds / total).clamp(0.0, 1.0);
+            final at = _dragValue ??
+                (total <= 0 ? 0.0 : (livePos.inMilliseconds / total).clamp(0.0, 1.0));
+            final pos = _dragValue != null && total > 0
+                ? Duration(milliseconds: (_dragValue! * total).round())
+                : livePos;
             String t(Duration d) => '${d.inMinutes}:${(d.inSeconds % 60).toString().padLeft(2, '0')}';
             final style = TextStyle(color: scheme.onSurfaceVariant, fontSize: 12);
             return Row(
@@ -1131,8 +1148,16 @@ class _Transport extends ConsumerWidget {
                       thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
                     ),
                     child: Slider(
-                      value: at,
-                      onChanged: total <= 0 ? null : (v) => n.seek(Duration(milliseconds: (v * total).round())),
+                      value: at.clamp(0.0, 1.0),
+                      onChanged: total <= 0
+                          ? null
+                          : (v) => setState(() => _dragValue = v),
+                      onChangeEnd: total <= 0
+                          ? null
+                          : (v) {
+                              setState(() => _dragValue = null);
+                              n.seek(Duration(milliseconds: (v * total).round()));
+                            },
                     ),
                   ),
                 ),
@@ -1266,7 +1291,6 @@ class FlowDesktopSidePane extends ConsumerWidget {
   /// cover and controls keep generous horizontal room.
   final double width;
   static const double defaultWidth = 340;
-  static const double playerWidth = 420;
 
   static double responsivePlayerWidth(double windowWidth) =>
       (windowWidth * 0.30).clamp(360.0, 440.0);
@@ -1548,9 +1572,13 @@ class _BarLinkState extends State<_BarLink> {
   }
 }
 
+bool _shortcutsPopupOpen = false;
+
 /// The computer's keyboard shortcuts, listed (Settings → Keyboard shortcuts,
 /// or Ctrl+/ (⌘/ on the Mac) anywhere).
 void showKeyboardShortcuts(BuildContext context) {
+  if (_shortcutsPopupOpen) return;
+  _shortcutsPopupOpen = true;
   final cmd = DesktopShell.cmdName;
   final keys = <(String, String)>[
     ('Space', 'Play or pause'),
@@ -1603,5 +1631,5 @@ void showKeyboardShortcuts(BuildContext context) {
         ),
       );
     }),
-  );
+  ).whenComplete(() => _shortcutsPopupOpen = false);
 }

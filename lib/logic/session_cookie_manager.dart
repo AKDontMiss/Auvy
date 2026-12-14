@@ -117,6 +117,15 @@ class SessionCookieManager {
   encrypt.Encrypter? _encrypter;
   encrypt.Encrypter? _gcmEncrypter;
 
+  /// Clears the cached in-memory AES encrypters (called after
+  /// `secureStorage.deleteAll()` during account deletion so subsequent logins
+  /// in the same process generate and persist a fresh key instead of writing
+  /// ciphertext encrypted with a deleted key).
+  void resetInMemoryKey() {
+    _encrypter = null;
+    _gcmEncrypter = null;
+  }
+
   /// Returns the device's 32-byte encryption key, creating it on first use.
   Future<encrypt.Encrypter> _getEncrypter() async {
     if (_encrypter != null) return _encrypter!;

@@ -143,8 +143,12 @@ class _SongRecognitionSheetState extends ConsumerState<_SongRecognitionSheet>
   }
 
   Future<void> _start() async {
+    final usePendingPcm = widget.pendingPcm != null && !_pendingPcmUsed;
+    if (usePendingPcm) _pendingPcmUsed = true;
     setState(() {
       _outcome = null;
+      _resolved = null;
+      _viaMicFallback = false;
       _inlineNote = null;
       _awaitingCaptureStart = false;
       _phase = RecognitionPhase.requestingPermission;
@@ -152,7 +156,7 @@ class _SongRecognitionSheetState extends ConsumerState<_SongRecognitionSheet>
     _pulse.repeat();
 
     final outcome = widget.source == ListenSource.device
-        ? await _captureAndRecognise()
+        ? await _captureAndRecognise(pendingPcm: usePendingPcm ? widget.pendingPcm : null)
         : await _service.recognize(
             onPhase: (p) {
               if (mounted) setState(() => _phase = p);
@@ -160,9 +164,9 @@ class _SongRecognitionSheetState extends ConsumerState<_SongRecognitionSheet>
           );
     // Post the result notification first, before any mounted check: the tile posted
     // "Identifying…", and replacing it must happen even if the sheet was dismissed.
-    // Only for the quick-settings path; mic and long-press identification happen
-    // with the sheet on screen.
-    if (widget.pendingPcm != null) {
+    // Only for the initial quick-settings capture; manual retries happen with the
+    // sheet on screen.
+    if (usePendingPcm) {
       if (outcome.isSuccess) {
         final r = outcome.result!;
         await AudioCaptureService.notifyFound(r.title, r.artist);
@@ -205,11 +209,15 @@ class _SongRecognitionSheetState extends ConsumerState<_SongRecognitionSheet>
   /// sheet can say so.
   bool _viaMicFallback = false;
 
-  Future<RecognitionOutcome> _captureAndRecognise() async {
+  /// Ensures a tile-captured [widget.pendingPcm] buffer is consumed only once, so
+  /// tapping "Try again" captures fresh audio instead of re-submitting the failed clip.
+  bool _pendingPcmUsed = false;
+
+  Future<RecognitionOutcome> _captureAndRecognise({Uint8List? pendingPcm}) async {
     try {
       // A tile capture is already recorded — never re-capture, which would prompt
       // for consent and record the wrong moment.
-      final pcm = widget.pendingPcm ??
+      final pcm = pendingPcm ??
           await AudioCaptureService.capture(seconds: 8.0);
       if (!mounted) return RecognitionOutcome.error('Cancelled.');
       return await _service.recognizeFromPcm(
@@ -318,6 +326,8 @@ class _SongRecognitionSheetState extends ConsumerState<_SongRecognitionSheet>
       });
 
   void _openArtist() => _withResolved('artist', (song) async {
+        // Capture search service before popping the sheet (popping disposes ref).
+        final search = ref.read(searchServiceProvider);
         final rootCtx = Navigator.of(context, rootNavigator: true).context;
         Navigator.of(context).maybePop();
         // Same disambiguation the track menus use: a multi-artist track asks
@@ -326,7 +336,7 @@ class _SongRecognitionSheetState extends ConsumerState<_SongRecognitionSheet>
         final chosen = await ContentMenus.pickArtist(rootCtx, song);
         if (chosen == null) return;
         final targetId =
-            await ContentMenus.resolveArtistTarget(ref, song, chosen);
+            await ContentMenus.resolveArtistTargetWith(search, song, chosen);
         final pseudo = Song(
           id: targetId,
           title: chosen,

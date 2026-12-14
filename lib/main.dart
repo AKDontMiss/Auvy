@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'package:auvy/logic/podcast_ids.dart';
+import 'package:auvy/services/app_commands.dart';
 import 'dart:io' show Platform;
 import 'package:auvy/core/large_prefs_store.dart';
 import 'package:auvy/services/catalog_api_client.dart';
@@ -248,6 +250,7 @@ void main() {
         if (NativeAudioEngine.platformAvailable) {
           startApp('Activity attached to a previously headless engine');
         }
+        unawaited(AppCommands.reannounce());
         return null;
       });
 
@@ -386,6 +389,9 @@ Future<void> _initBackgroundServices() async {
       try {
         final cacheManager = AudioCacheManager();
         await cacheManager.initialize();
+        // Saved podcast episodes keep their ids when a feed moves their URLs.
+        PodcastIds.learn(cacheManager.getDownloadedTracks(), downloaded: true);
+        PodcastIds.learn(cacheManager.getAutoCachedTracks(), downloaded: true);
         Timer.periodic(const Duration(hours: 1), (_) => cacheManager.cleanup());
       } catch (e) { print("WARN: CacheManager init error: $e"); }
       print('boot: cache manager ${DateTime.now().difference(t).inMilliseconds}ms');

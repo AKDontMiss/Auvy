@@ -1,5 +1,6 @@
 import 'dart:io' show Platform;
 
+import 'package:auvy/logic/audio_cache_manager.dart';
 import 'package:auvy/core/desktop/hosted_channels.dart';
 import 'package:auvy/core/desktop/windows_player.dart';
 import 'package:auvy/core/desktop/windows_prefs_store.dart';
@@ -25,6 +26,13 @@ import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 /// menu-bar item).
 class DesktopPlatform {
   DesktopPlatform._();
+
+  /// Saves the app's own pending changes (position, library, taste) before
+  /// the process ends. Quitting with the window open (tray Quit, the
+  /// updater) never reports "hidden" to Dart: the engine queues it on
+  /// WM_DESTROY and is destroyed before it runs, so the hooks that save on
+  /// leaving never ran. Awaited by the exit flush, before the stores.
+  static final List<Future<void> Function()> beforeExit = [];
 
   static bool get isWindows => !kIsWeb && Platform.isWindows;
 
@@ -129,12 +137,28 @@ class _FlushOnExit with WidgetsBindingObserver {
 
   @override
   Future<AppExitResponse> didRequestAppExit() async {
-    try {
-      await _playerHost.dispose();
-    } catch (_) {}
+    // Data first, each step bounded, the player last: a hung libmpv teardown
+    // awaited first meant nothing was saved and Quit never finished (and the
+    // updater's wait for the app to close ran out).
+    Future<void> bounded(Future<void> Function() step, int seconds) async {
+      try {
+        await step().timeout(Duration(seconds: seconds));
+      } catch (_) {}
+    }
+
+    await bounded(
+        () => Future.wait([
+              for (final hook in DesktopPlatform.beforeExit)
+                Future(hook).catchError((_) {}),
+            ]),
+        4);
+    // The cache index's own write is coalesced too; queue it into prefs first.
+    await bounded(() => AudioCacheManager().flushIndex(), 2);
     final store = SharedPreferencesStorePlatform.instance;
-    if (store is LargePrefsStore) await store.flush();
-    await _prefs?.flush();
+    if (store is LargePrefsStore) await bounded(store.flush, 4);
+    final prefs = _prefs;
+    if (prefs != null) await bounded(prefs.flush, 4);
+    await bounded(_playerHost.dispose, 3);
     return AppExitResponse.exit;
   }
 }

@@ -6,7 +6,6 @@ import 'dart:math';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
-import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/widgets.dart';
 
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -175,7 +174,21 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
   ///
   /// Rejoining uses joinSession (the normal listener path) even for a former host;
   /// if the host seat is vacant, host migration promotes whoever is eligible.
+  /// The launch-time rejoin, while it runs. A Create or Join tapped meanwhile
+  /// waits for it, or both would start engines (two codes, leaked tickers).
+  Completer<void>? _restoring;
+
   Future<void> _restoreSessionIfStillLive() async {
+    final done = _restoring = Completer<void>();
+    try {
+      await _restoreSessionInner();
+    } finally {
+      done.complete();
+      if (identical(_restoring, done)) _restoring = null;
+    }
+  }
+
+  Future<void> _restoreSessionInner() async {
     try {
       final prefs = await SharedPreferences.getInstance();
       final code = prefs.getString(_kRememberedCode);
@@ -204,10 +217,12 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
       }
 
       print('LT: rejoining session $code — it is still running');
-      final err = await joinSession(code);
+      final err = await joinSession(code, fromRestore: true);
       if (err != null) {
         print('LT: could not rejoin $code ($err) — forgetting it');
-        await _forgetSession();
+        // Only this code: a session joined meanwhile saved its own.
+        final now = (await SharedPreferences.getInstance()).getString(_kRememberedCode);
+        if (now == code) await _forgetSession();
       }
     } catch (e) {
       // Never let a restore attempt break app start.
@@ -483,6 +498,8 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
   void Function()? _positionListener;
   StreamSubscription<DocumentSnapshot<Map<String, dynamic>>>? _roomSub;
   StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _membersSub;
+  Timer? _resubscribeTimer;
+  int _resubscribeAttempts = 0;
   Timer? _hostTicker;
   Timer? _guestTicker;
   Timer? _presenceTimer;
@@ -523,6 +540,14 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
   /// Freshest hostSeenMs seen from ANY source — a room snapshot, or the claim
   /// transaction's own read. See _checkHostAlive.
   int _hostSeenObserved = 0;
+
+  /// When (this device's clock) the room last arrived from the server rather
+  /// than the local cache, and when this device last couldn't have heard from
+  /// it (offline, or its ticks stopped by Doze). The host's stamp only says
+  /// something once a server copy has arrived since then.
+  int _roomFromServerAtMs = 0;
+  int _deafSinceMs = 0;
+  int _lastAliveCheckMs = 0;
 
   /// Rate-limits takeover attempts. See _checkHostAlive.
   int _lastClaimAtMs = 0;
@@ -597,7 +622,9 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
 
   /// Start hosting. Returns an error message, or null on success.
   Future<String?> createSession() async {
+    await _restoring?.future;
     if (state.active) return 'You are already in a session.';
+    if (state.busy) return 'Still connecting — try again in a moment.';
     state = state.copyWith(busy: true, clearNotice: true);
     try {
       final authErr = await _ensureAuth();
@@ -652,8 +679,10 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
   }
 
   /// Join an existing session by code. Returns an error message, or null.
-  Future<String?> joinSession(String rawCode) async {
+  Future<String?> joinSession(String rawCode, {bool fromRestore = false}) async {
+    if (!fromRestore) await _restoring?.future;
     if (state.active) return 'You are already in a session.';
+    if (state.busy) return 'Still connecting — try again in a moment.';
     final code = rawCode.trim().toUpperCase();
     if (code.length != _codeLength) return 'Codes are 6 characters.';
     state = state.copyWith(busy: true, clearNotice: true);
@@ -1111,7 +1140,26 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
     // If this device is offline, the host isn't the one who went missing: this device's
     // outage also produces stale stamps, and a claim is a write that can't succeed
     // offline anyway. A reconnect brings a fresh snapshot and the check runs again.
-    if (!_ref.read(connectivityProvider).hasInternet) return;
+    final localNow = DateTime.now().millisecondsSinceEpoch;
+    // Ticks that stopped for a while (Doze, the app frozen in the background)
+    // are an outage too: nothing was heard, whatever connectivity says.
+    if (_lastAliveCheckMs > 0 && localNow - _lastAliveCheckMs > 10000) {
+      _deafSinceMs = localNow;
+    }
+    _lastAliveCheckMs = localNow;
+    if (!_ref.read(connectivityProvider).hasInternet) {
+      _deafSinceMs = localNow;
+      return;
+    }
+    // Back online, but the room hasn't come from the server since: the stamp
+    // in hand is from before the outage and would make a live host look gone.
+    // A room that didn't change sends no new snapshot, so this waits at most one
+    // more "gone" window for one; after that, the stamp is judged as it is.
+    if (_deafSinceMs > 0 &&
+        _roomFromServerAtMs <= _deafSinceMs &&
+        localNow - _deafSinceMs < _hostGoneMs) {
+      return;
+    }
     final age = _nowServerMs() - seen;
     // A future-dated stamp means the clocks disagree, NOT that the host is
     // IMMORTAL. Both devices estimate the server clock independently (each can be
@@ -1190,6 +1238,9 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
         print('LT: host claim declined — the room was not abandoned');
         return;
       }
+      // Left (or the session changed) while the claim was in flight: becoming
+      // host now would start a host engine with no room behind it.
+      if (!mounted || _code != code || state.role != LtRole.guest) return;
       _promoteToHost();
     } catch (e) {
       print('LT: host claim FAILED: $e');
@@ -1714,7 +1765,19 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
     _reportedReadyFor = null; // a new session hasn't heard any report
 
     // The room document: what is playing, and whether the session is alive.
+    _subscribeGuestRoom(code);
+
+    // Drift + enforcement loop. Runs fast (800 ms) but does nothing when
+    // already in sync, so it's just a couple of comparisons per tick.
+    _guestTicker =
+        Timer.periodic(const Duration(milliseconds: 500), (_) => _guestTick());
+  }
+
+  void _subscribeGuestRoom(String code) {
+    _roomSub?.cancel();
+    _queueSub?.cancel();
     _roomSub = _roomRef(code).snapshots().listen((snap) {
+      _resubscribeAttempts = 0;
       if (state.role != LtRole.guest) return;
       final data = snap.data();
       if (!snap.exists || data == null || data['active'] != true) {
@@ -1726,6 +1789,9 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
       // the whole snapshot on rev would freeze the stamp and make a live host look
       // gone.
       _room = data;
+      if (!snap.metadata.isFromCache) {
+        _roomFromServerAtMs = DateTime.now().millisecondsSinceEpoch;
+      }
       final seenMs = (data['hostSeenMs'] as num?)?.toInt() ?? 0;
       if (seenMs > _hostSeenObserved) _hostSeenObserved = seenMs;
 
@@ -1743,7 +1809,7 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
       }
       _rev = rev;
       _applyRoom();
-    }, onError: (_) {});
+    }, onError: (Object e) => _onListenerError('room', e));
 
     // The mirrored queue, on its own document (see _pushQueue), with its own
     // subscription, separate from the room listener.
@@ -1782,12 +1848,30 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
       // Named rather than swallowed: a rules rejection here looks exactly like a
       // host who never queued anything.
       print('LT guest: queue mirror subscribe FAILED: $e');
+      _onListenerError('queue', e);
     });
+  }
 
-    // Drift + enforcement loop. Runs fast (800 ms) but does nothing when
-    // already in sync, so it's just a couple of comparisons per tick.
-    _guestTicker =
-        Timer.periodic(const Duration(milliseconds: 500), (_) => _guestTick());
+  /// Recovers Firestore listeners after an expired Firebase ID token or
+  /// transient transport error instead of letting the session go silently deaf.
+  void _onListenerError(String which, Object e) {
+    print('LT: $which listener error ($e)');
+    if (!mounted || !state.active || _code == null) return;
+    if (_resubscribeTimer != null || _resubscribeAttempts >= 6) return;
+    _resubscribeAttempts++;
+    final delaySec = (1 << _resubscribeAttempts).clamp(2, 30);
+    final code = _code!;
+    _resubscribeTimer = Timer(Duration(seconds: delaySec), () async {
+      _resubscribeTimer = null;
+      if (!mounted || !state.active || _code != code) return;
+      if (e is FirebaseException &&
+          (e.code == 'unauthenticated' || e.code == 'permission-denied')) {
+        await CloudSyncService.refreshAuthToken();
+        if (!mounted || !state.active || _code != code) return;
+      }
+      _watchMembers();
+      if (state.role == LtRole.guest) _subscribeGuestRoom(code);
+    });
   }
 
   Future<void> _applyRoom() async {
@@ -2056,6 +2140,9 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
     // A guest promoted to host is already watching.
     if (_positionListener != null) return;
     _positionSongId = _ref.read(playerProvider).currentSong?.id;
+    // Clear Android's PlayheadEstimator immediately on any manual seek so
+    // scrubbing on a guest isn't masked by pre-seek estimator samples.
+    onPlayerSeek = _playhead.clear;
     _positionListener = () {
       _positionSeenAtLocalMs = DateTime.now().millisecondsSinceEpoch;
       _positionSongId = _ref.read(playerProvider).currentSong?.id;
@@ -2468,10 +2555,12 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
   void _watchMembers() {
     final code = _code;
     if (code == null) return;
+    _membersSub?.cancel();
     _membersSub = _roomRef(code)
         .collection('members')
         .snapshots()
         .listen((snap) {
+      _resubscribeAttempts = 0;
       if (!mounted || !state.active) return;
       // A killed app leaves its member document behind (only a graceful leave deletes
       // it), so members whose heartbeat is three beats old are hidden. Documents aren't
@@ -2571,17 +2660,23 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
           return;
         }
         _hostRowMisses = 0;
-        if (host.lastSeenMs != _lastHostSeenValue) {
-          _lastHostSeenValue = host.lastSeenMs;
+        // Host member stamps fire every ~50 s while room `hostSeenMs` fires
+        // every 25 s: consider BOTH so a 100 s member-stamp hiccup never ends
+        // a healthy session, and require >130 s of freeze before counting strikes.
+        final effectiveHostSeen = host.lastSeenMs > _hostSeenObserved
+            ? host.lastSeenMs
+            : _hostSeenObserved;
+        if (effectiveHostSeen != _lastHostSeenValue) {
+          _lastHostSeenValue = effectiveHostSeen;
           _lastHostSeenAtLocalMs = nowLocal;
           _hostStaleStrikes = 0;
         } else if (_lastHostSeenAtLocalMs > 0 &&
-            nowLocal - _lastHostSeenAtLocalMs > 90000) {
+            nowLocal - _lastHostSeenAtLocalMs > 130000) {
           // This device's own outage isn't the host going quiet: both look like "no fresh snapshot".
           // While offline there's no evidence either way, so hold rather than hang up; the
           // next snapshot after reconnecting settles it.
           if (!_ref.read(connectivityProvider).hasInternet) {
-            // Rebased, so reconnecting does not immediately trip the 90 s test on
+            // Rebased, so reconnecting does not immediately trip the stale test on
             // a gap that was this device's own.
             _lastHostSeenAtLocalMs = nowLocal;
             _hostStaleStrikes = 0;
@@ -2595,7 +2690,7 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
         }
         _prevMemberCount = members.length;
       }
-    }, onError: (_) {});
+    }, onError: (Object e) => _onListenerError('members', e));
   }
 
   void _sendPresenceStamp() {
@@ -2631,6 +2726,9 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
   void _startPresence() {
     print('LT: starting presence loop (role=${state.role})');
     _presenceTicks = 0;
+    // A second start (host promotion, a rejoin) must not leave the first loop
+    // running underneath.
+    _presenceTimer?.cancel();
     _sendPresenceStamp();
     _presenceTimer = Timer.periodic(_presenceEvery, (_) {
       _sendPresenceStamp();
@@ -2821,9 +2919,9 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
     if (ref == null || _outbox.isEmpty) return;
     final payload = Map<String, dynamic>.from(_outbox.removeAt(0));
     final sig = payload.remove('_sig')?.toString() ?? '';
-    final now = DateTime.now().millisecondsSinceEpoch;
+    final now = _nowServerMs();
     _lastSentSig = sig;
-    _lastSentAtMs = now;
+    _lastSentAtMs = DateTime.now().millisecondsSinceEpoch;
     // The nonce is what makes it exactly-once. Firestore replays snapshots (a
     // local write echoes back, a reconnect re-delivers), so an action keyed only
     // by its name would be applied twice — a double toggle is a no-op the user
@@ -3062,7 +3160,7 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
       // a request nobody acted on within a minute has been superseded.
       final sentAtMs = int.tryParse(nonce.split('-').first);
       if (sentAtMs != null &&
-          DateTime.now().millisecondsSinceEpoch - sentAtMs > _requestMaxAgeMs) {
+          _nowServerMs() - sentAtMs > _requestMaxAgeMs) {
         // Remembered anyway, so a replay of it does not re-run this arithmetic
         // every snapshot for the rest of the session.
         _rememberNonce(nonce);
@@ -3250,6 +3348,7 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
       currentPositionProvider.removeListener(posListener);
       _positionListener = null;
     }
+    if (onPlayerSeek == _playhead.clear) onPlayerSeek = null;
     _playheadPoll?.cancel();
     _playheadPoll = null;
     _playhead.clear();
@@ -3264,6 +3363,9 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
     _roomSub = null;
     _queueSub?.cancel();
     _queueSub = null;
+    _resubscribeTimer?.cancel();
+    _resubscribeTimer = null;
+    _resubscribeAttempts = 0;
     _outboxTimer?.cancel();
     _outboxTimer = null;
     _outbox.clear();
@@ -3271,13 +3373,23 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
     _lastSentSig = null;
     _membersSub?.cancel();
     _membersSub = null;
-    // Filled by the subscription just cancelled, so it belongs to the session
-    // that is ending. It was never cleared anywhere: entries accumulated for
-    // every uid ever seen, and — the reason this matters more than the bytes —
-    // a stale "ready for song X" from an earlier session could answer for a
-    // member who rejoined, since readiness is judged by comparing this to the
-    // current song id.
     _memberReadyFor.clear();
+    _seenRequestNonces.clear();
+    _barrierSongId = '';
+    _barrierStartedAtMs = 0;
+    _barrierHeld = false;
+    _barrierGraceUntilMs = 0;
+    _reportedReadyFor = null;
+    _mirrorUser = const [];
+    _mirrorContext = const [];
+    _mirrorAuto = const [];
+    _mirrorContextTitle = null;
+    _lastHostSeenValue = -1;
+    _lastHostSeenAtLocalMs = 0;
+    _hostStaleStrikes = 0;
+    _claiming = false;
+    _lastLocalSeekAtMs = 0;
+    _suppressGuestEchoUntilMs = 0;
     _hostTicker?.cancel();
     _hostTicker = null;
     _execTimer?.cancel();
@@ -3303,6 +3415,9 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
     _prevMemberCount = 0;
     _hostRowMisses = 0;
     _hostSeenObserved = 0;
+    _roomFromServerAtMs = 0;
+    _deafSinceMs = 0;
+    _lastAliveCheckMs = 0;
     _lastClaimAtMs = 0;
   }
 }

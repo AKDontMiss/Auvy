@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:auvy/presentation/theme/auvy_tokens.dart';
 import 'package:auvy/presentation/widgets/settings_kit.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:auvy/presentation/widgets/settings_kit.dart' show AuvyPageHeader;
+import 'package:auvy/presentation/widgets/animated_toast.dart';
 import 'package:auvy/providers/theme_provider.dart';
 import 'package:auvy/presentation/widgets/dynamic_background.dart';
 import 'package:auvy/presentation/widgets/auvy_image.dart';
@@ -20,9 +20,13 @@ class AboutPage extends ConsumerWidget {
   const AboutPage({super.key});
 
   Future<void> _launchUrl(String url) async {
-    final Uri uri = Uri.parse(url);
-    if (!await launchUrl(uri, mode: LaunchMode.externalApplication)) {
-      throw Exception('Could not launch $url');
+    try {
+      final Uri uri = Uri.parse(url);
+      if (!await launchUrl(uri, mode: LaunchMode.externalApplication)) {
+        AnimatedToast.message("Couldn't open link");
+      }
+    } catch (_) {
+      AnimatedToast.message("Couldn't open link");
     }
   }
 

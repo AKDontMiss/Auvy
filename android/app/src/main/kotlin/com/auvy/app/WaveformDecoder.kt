@@ -138,6 +138,7 @@ object WaveformDecoder {
             var floatPcm = false
             var inputDone = false
             var outputDone = false
+            var emptyOutputPolls = 0
             // Every free input buffer is filled and every ready output taken each
             // round, waiting only when nothing came out. One buffer in and one out
             // per round, each with its own wait, left the decoder idle between
@@ -159,6 +160,13 @@ object WaveformDecoder {
                     }
                 }
                 var outIndex = decoder.dequeueOutputBuffer(info, TIMEOUT_US)
+                if (outIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                    // Guard against buggy hardware/OEM codecs that never emit
+                    // BUFFER_FLAG_END_OF_STREAM after input EOS (300 × 10ms ≈ 3s).
+                    if (inputDone && ++emptyOutputPolls >= 300) return null
+                } else {
+                    emptyOutputPolls = 0
+                }
                 while (outIndex != MediaCodec.INFO_TRY_AGAIN_LATER && !outputDone) {
                     if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                         val out = decoder.outputFormat

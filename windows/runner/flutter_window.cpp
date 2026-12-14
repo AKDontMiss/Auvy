@@ -15,6 +15,11 @@ namespace {
 // The main window's timer that draws one more frame after a resize.
 constexpr UINT_PTR kRedrawAfterResizeTimer = 0xA0F1;
 
+// How long a sign-out or shutdown waits for the app to save. Windows ends the
+// process once WM_ENDSESSION returns, and after about five seconds lists Auvy
+// as an app stopping the shutdown; this stays under that.
+constexpr ULONGLONG kSessionEndSaveMs = 4500;
+
 }  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
@@ -124,7 +129,48 @@ void FlutterWindow::ShowFromTray() {
 // icon, and the window is destroyed once the app agrees.
 void FlutterWindow::Quit() {
   quitting_ = true;
+  quit_requested_ = true;
+  // The engine asks the app to exit, and so runs its save (position, library,
+  // taste), only when the closing window is the process's last top-level
+  // window. An open sign-in window is another one, so quitting with it open
+  // skipped the save. It closes first: its close is posted ahead of this one.
+  if (login_) login_->Cancel();
   ::PostMessageW(GetHandle(), WM_CLOSE, 0, 0);
+}
+
+// Windows is signing out or shutting down, and ends the process as soon as
+// WM_ENDSESSION returns: the close Quit posts would never be handled, so the
+// app never saved. Quit is run here, with the window's messages handled (the
+// app's reply comes back through them), until the window is gone or the time
+// is up, so a stuck save can't hold the shutdown.
+void FlutterWindow::SaveBeforeSessionEnds() {
+  if (GetHandle() == nullptr) return;
+  // Already quitting from the menu: its close is under way; only wait for it.
+  // A second close would ask the app to save a second time.
+  if (!quit_requested_) Quit();
+  const ULONGLONG deadline = ::GetTickCount64() + kSessionEndSaveMs;
+  bool quit_seen = false;
+  WPARAM quit_code = 0;
+  while (!quit_seen && GetHandle() != nullptr) {
+    const ULONGLONG now = ::GetTickCount64();
+    if (now >= deadline) break;
+    if (::MsgWaitForMultipleObjectsEx(0, nullptr, static_cast<DWORD>(deadline - now),
+                                      QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_TIMEOUT) {
+      break;
+    }
+    ::MSG msg;
+    while (::PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+      if (msg.message == WM_QUIT) {
+        quit_seen = true;
+        quit_code = msg.wParam;
+        break;
+      }
+      ::TranslateMessage(&msg);
+      ::DispatchMessageW(&msg);
+    }
+  }
+  // The window's end posts the quit; it is the main loop's to see.
+  if (quit_seen) ::PostQuitMessage(static_cast<int>(quit_code));
 }
 
 LRESULT
@@ -135,6 +181,10 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   // (app_messages.h), before Flutter sees anything.
   if (tray_ && tray_->HandleMessage(message, wparam, lparam)) return 0;
   if (message == AuvyShowMessage()) {
+    // A second launch while this Auvy is saving to quit: it waits for this
+    // one to end and starts in its place (main.cpp), so the window stays
+    // closed rather than coming back for a moment.
+    if (quitting_) return kAuvyShowRefusedQuitting;
     ShowFromTray();
     return 0;
   }
@@ -158,11 +208,15 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       break;
     case WM_ENDSESSION:
       if (!wparam) {
-        quitting_ = false;  // cancelled
+        quitting_ = quit_requested_;  // cancelled
       } else if (lparam & ENDSESSION_CLOSEAPP) {
-        // Restart Manager asked this app alone to close; a session end
-        // stops the process by itself.
+        // Restart Manager asked this app alone to close, and waits for it.
         Quit();
+      } else {
+        // The session ends: save now, before returning lets Windows end the
+        // process. The window and the engine may be gone after this.
+        SaveBeforeSessionEnds();
+        return 0;
       }
       break;
   }

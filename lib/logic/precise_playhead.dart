@@ -1,6 +1,8 @@
 import 'dart:async';
 import 'dart:io' show Platform;
 
+import 'package:flutter/widgets.dart' show AppLifecycleState, WidgetsBinding;
+
 import 'package:auvy/core/native_audio_engine.dart';
 import 'package:auvy/logic/playhead_estimator.dart';
 
@@ -52,19 +54,39 @@ class PrecisePlayhead {
     return _estimator.estimateAt(DateTime.now().millisecondsSinceEpoch)?.round();
   }
 
-  /// A seek or a song change made here: the estimate starts over.
-  void reset() => _estimator.clear();
+  /// A seek or a song change made here: the estimate starts over, read at once.
+  void reset() {
+    _estimator.clear();
+    _idleSkip = 0;
+  }
+
+  /// Ticks still to skip: paused, it is asked once a second rather than ten
+  /// times (a reading of "playing" again resumes the full rate).
+  int _idleSkip = 0;
 
   Future<void> _read() async {
     if (_reading) return;
+    // Not in front (screen off, another app): nothing is drawn from this, so
+    // the native call and the wake-up are saved; a resume starts afresh.
+    final life = WidgetsBinding.instance.lifecycleState;
+    if (life != null && life != AppLifecycleState.resumed) {
+      _estimator.clear();
+      return;
+    }
+    if (_idleSkip > 0) {
+      _idleSkip--;
+      return;
+    }
     _reading = true;
     try {
       final before = DateTime.now().millisecondsSinceEpoch;
       final r = await NativeAudioEngine.positionNow();
+      if (_holders == 0) return;
       final after = DateTime.now().millisecondsSinceEpoch;
       // Projected across a pause or a load, older readings would overshoot.
       if (r == null || r['isPlaying'] != true) {
         _estimator.clear();
+        _idleSkip = 9;
         return;
       }
       final song = r['videoId'] as String?;

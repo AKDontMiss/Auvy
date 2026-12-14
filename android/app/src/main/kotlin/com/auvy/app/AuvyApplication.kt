@@ -54,10 +54,28 @@ class AuvyApplication : Application(), EngineHost {
                 "attachPlayer" -> {
                     if (player == null) {
                         player = NativePlayerManager(this, MethodChannel(messenger, PLAYER_CHANNEL))
+                        // The widget channel too: only MainActivity set it up,
+                        // so through a drive started by Android Auto (no
+                        // screen) every widget push failed and the home-screen
+                        // widget showed the song from before. MainActivity
+                        // replaces it when it attaches.
+                        val widget = MethodChannel(messenger, "com.auvy.app/widget")
+                        widget.setMethodCallHandler { c, r ->
+                            if (c.method == "update") {
+                                (c.arguments as? Map<*, *>)?.let {
+                                    WidgetBridge.handleUpdate(applicationContext, it)
+                                }
+                                r.success(null)
+                            } else {
+                                r.notImplemented()
+                            }
+                        }
+                        if (WidgetBridge.channel == null) WidgetBridge.channel = widget
                     }
                     result.success(true)
                 }
                 "installMediaKeys" -> result.success(LiteralMediaKeys.install())
+                "consumeRecentPlayFromUi" -> result.success(LiteralMediaKeys.consumeRecentPlayFromUi())
                 else -> result.notImplemented()
             }
         }

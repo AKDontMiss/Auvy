@@ -228,7 +228,12 @@ Song conformedForDisplay(WidgetRef ref, Song song) {
   if (entry == null) {
     ref.read(conformProvider.notifier).ensure(song);
   }
-  Song resolved = entry?.audio ?? song;
+  // The match is remembered by id, merged onto whichever row first asked for
+  // it; a search result's single, say. Merged again onto THIS row, so an album
+  // shows its own cover and name on every track, not another page's.
+  final audio = entry?.audio;
+  Song resolved =
+      audio == null ? song : SearchService.mergeConformedAudio(song, audio);
 
   // Don't download a cover that is about to be replaced: a video row's 16:9 still will
   // be replaced by the audio cover once the lookup lands. A blank path makes

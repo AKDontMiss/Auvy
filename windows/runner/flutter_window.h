@@ -44,6 +44,9 @@ class FlutterWindow : public Win32Window {
   // quits from the icon's menu, for the setup, or when Windows signs out.
   std::unique_ptr<TrayIcon> tray_;
   bool quitting_ = false;
+  // Quit was asked for (the menu, the setup), not only the session's end:
+  // a sign-out that is then cancelled leaves it quitting.
+  bool quit_requested_ = false;
 
   // `com.auvy.app/tray`: the app's release alerts, shown from the icon
   // ("notify"), and "openAlert" back when one is clicked.
@@ -52,6 +55,7 @@ class FlutterWindow : public Win32Window {
   void HideToTray();
   void ShowFromTray();
   void Quit();
+  void SaveBeforeSessionEnds();
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

@@ -539,9 +539,10 @@ final class AuvyStreamLoader: NSObject {
 
     /// Ask Dart for a fresh URL and wait for the answer.
     private func reresolve(videoId: String, expect: Int64) -> AuvyStreamSource? {
+        guard let resolver = resolver else { return nil }
         let semaphore = DispatchSemaphore(value: 0)
         var fresh: AuvyStreamSource?
-        resolver?.resolveStream(videoId: videoId, expectContentLength: expect) { result in
+        resolver.resolveStream(videoId: videoId, expectContentLength: expect) { result in
             fresh = result
             semaphore.signal()
         }

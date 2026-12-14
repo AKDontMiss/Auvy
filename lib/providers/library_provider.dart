@@ -1,4 +1,6 @@
 import 'dart:convert';
+import 'package:auvy/logic/podcast_ids.dart';
+import 'package:auvy/services/library_blob_gen.dart';
 import 'package:auvy/logic/music_link.dart';
 import 'package:auvy/services/event_log.dart';
 import 'dart:async';
@@ -15,8 +17,15 @@ import 'package:auvy/providers/podcast_provider.dart';
 import 'package:auvy/data/dummy_data.dart';
 import 'package:auvy/logic/audio_cache_manager.dart';
 import 'package:auvy/logic/download_helper.dart';
+import 'package:auvy/logic/download_folder_adoption.dart';
 import 'package:auvy/logic/library_integrity.dart';
 import 'package:auvy/logic/song_details_completion.dart';
+import 'package:auvy/logic/download_enrichment.dart';
+import 'package:auvy/logic/track_refetch.dart' show refetchQuery, isPlausibleRefetch;
+import 'package:auvy/logic/media_kind.dart';
+import 'package:auvy/providers/connectivity_provider.dart';
+import 'package:auvy/providers/player_provider.dart';
+import 'package:auvy/services/lyrics_service.dart';
 import 'package:auvy/providers/search_provider.dart';
 import 'package:auvy/core/native_audio_engine.dart';
 import 'package:auvy/providers/keep_fresh_provider.dart';
@@ -28,6 +37,7 @@ import 'package:auvy/providers/recent_playlists_provider.dart'
 import 'package:auvy/providers/intelligence_provider.dart'
     show computeTop50, intelligenceProvider;
 import 'package:auvy/services/audio_service.dart';
+import 'package:auvy/services/search_service.dart';
 import 'package:auvy/services/cloud_sync_service.dart';
 import 'package:auvy/services/set_log.dart';
 import 'package:auvy/providers/download_provider.dart';
@@ -179,7 +189,6 @@ class LibraryState {
   final Set<String> likedSongIds; 
   final List<Song> likedSongs; 
   final List<Album> likedAlbums;
-  final List<Album> followedPodcasts;
   final List<LibraryItem> likedPlaylists;
   final List<Song> subscribedArtists;
   final Map<String, List<Song>> playlistSongs; 
@@ -194,7 +203,6 @@ class LibraryState {
     this.isGrid = false,
     this.searchQuery = '',
     this.filteredItems = const [],
-    this.followedPodcasts = const [],
     this.allItems = const [],
     this.likedSongIds = const {},
     this.likedSongs = const [],
@@ -358,6 +366,19 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
     // in memory here and _saveToDisk writes memory back over the file, so writing
     // prefs directly would be undone by the next like.
     CloudSyncService.onLibrarySetsMerged = applyMergedSets;
+    // Downloads started outside this notifier (playlist page, launch resume)
+    // honour a delete of their collection too.
+    DownloadHelper.collectionCancelled = (type, name) =>
+        mounted && _cancelledCollectionDownloads.contains('$type|$name');
+    DownloadHelper.collectionStarted =
+        (type, name) => _cancelledCollectionDownloads.remove('$type|$name');
+    // Drain any cross-device set-log merge that arrived during cold start
+    // before LibraryNotifier was constructed.
+    final earlyMerged = CloudSyncService.pendingMergedLibrarySets;
+    if (earlyMerged != null) {
+      CloudSyncService.pendingMergedLibrarySets = null;
+      _pendingMergedSets = earlyMerged;
+    }
 
     ref.listen<Map<String, String>>(artworkOverrideProvider, (prev, next) {
       if (next.isNotEmpty) {
@@ -447,6 +468,7 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
       sortOption: librarySortFromName(prefs.getString(kLibrarySortKey)),
       isGrid: prefs.getBool(kLibraryGridKey) ?? state.isGrid,
     );
+    _loadedBlobGen = LibraryBlobGen.value;
     var savedData = prefs.getString(_kLibraryKey);
 
     // Last-known-good fallback
@@ -699,6 +721,12 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
         );
         // The stored library is now in memory, so saving is safe again.
         _loaded = true;
+        if (!_firstLoad.isCompleted) _firstLoad.complete();
+        // Saved podcast episodes keep their ids when a feed moves their URLs.
+        PodcastIds.learn([
+          ...state.likedSongs,
+          for (final list in state.playlistSongs.values) ...list,
+        ]);
         // Now that saving is allowed, write back any repair made above — see
         // _pendingRepairSave.
         if (_pendingRepairSave) {
@@ -737,6 +765,7 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
       // Nothing stored (a genuinely fresh install) — an empty library IS the
       // truth here, so persistence is safe.
       _loaded = true;
+      if (!_firstLoad.isCompleted) _firstLoad.complete();
       _drainPendingMergedSets();
     }
 
@@ -865,7 +894,8 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
   }
 
   void togglePlaylistLike(LibraryItem item, {List<Song>? tracks}) {
-    final isLiked = state.likedPlaylists.any((p) => p.title == item.title) ||
+    final wasLikedPlaylist = state.likedPlaylists.any((p) => p.title == item.title);
+    final isLiked = wasLikedPlaylist ||
         state.allItems.any((i) =>
             i.title == item.title &&
             !i.isSystemFolder &&
@@ -882,6 +912,9 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
           !i.isSystemFolder &&
           i.category == LibraryCategory.playlist);
       newPlaylistSongs.remove(item.title);
+      if (!wasLikedPlaylist && !item.subtitle.startsWith('Podcast • ')) {
+        SetLog.instance.record(SetLog.ownPlaylists, item.title, member: false);
+      }
     } else {
       final count = tracks?.length ?? item.songCount;
       final saved = LibraryItem(
@@ -930,21 +963,68 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
   Future<({List<({Song song, String streamUrl, String? userAgent})> batch,
           List<Song> failed})>
       _resolveForDownload(List<Song> tracks, AudioCacheManager cache,
-          {void Function(int done, int total)? onProgress}) async {
-    final pending = tracks
-        .where((s) => !(cache.isExplicitlyDownloaded(s.id) &&
-            cache.getCachedPath(s.id) != null))
-        .toList();
+          {void Function(int done, int total)? onProgress,
+          bool Function()? isCancelled}) async {
+    final pending = tracks.where((s) {
+      if (cache.isExplicitlyDownloaded(s.id) &&
+          cache.downloadedFileExists(s.id)) {
+        return false;
+      }
+      final twin = SearchService.peekConformedAudio(s.id);
+      if (twin != null &&
+          cache.isExplicitlyDownloaded(twin.id) &&
+          cache.downloadedFileExists(twin.id)) {
+        return false;
+      }
+      return true;
+    }).toList();
     final batch = <({Song song, String streamUrl, String? userAgent})>[];
     final failed = <Song>[];
     if (pending.isEmpty) return (batch: batch, failed: failed);
+    onProgress?.call(0, pending.length);
 
     const lanes = 6;
     var done = 0;
     for (var i = 0; i < pending.length; i += lanes) {
+      if (isCancelled?.call() == true) break;
       final chunk = pending.sublist(i, (i + lanes).clamp(0, pending.length));
-      final resolved = await Future.wait(chunk.map((song) async {
+      final resolved = await Future.wait(chunk.map((rawSong) async {
         try {
+          if (isCancelled?.call() == true) return null;
+          Song song = rawSong;
+          final knownTwin = SearchService.peekConformedAudio(rawSong.id);
+          if (knownTwin != null) {
+            song = Song(
+              id: knownTwin.id,
+              title: knownTwin.title.isNotEmpty ? knownTwin.title : rawSong.title,
+              artist: knownTwin.artist.isNotEmpty ? knownTwin.artist : rawSong.artist,
+              image: rawSong.image.isNotEmpty ? rawSong.image : knownTwin.image,
+              albumTitle: rawSong.albumTitle.isNotEmpty ? rawSong.albumTitle : knownTwin.albumTitle,
+              albumId: rawSong.albumId.isNotEmpty ? rawSong.albumId : knownTwin.albumId,
+              duration: knownTwin.duration.isNotEmpty ? knownTwin.duration : rawSong.duration,
+              releaseDate: rawSong.releaseDate.isNotEmpty ? rawSong.releaseDate : knownTwin.releaseDate,
+            );
+          } else if (!SearchService.processVideos && rawSong.looksLikeVideo) {
+            final conformed = await SearchService()
+                .conformToAudioCached(rawSong)
+                .timeout(const Duration(seconds: 6), onTimeout: () => null);
+            if (conformed != null) {
+              song = Song(
+                id: conformed.id,
+                title: conformed.title.isNotEmpty ? conformed.title : rawSong.title,
+                artist: conformed.artist.isNotEmpty ? conformed.artist : rawSong.artist,
+                image: rawSong.image.isNotEmpty ? rawSong.image : conformed.image,
+                albumTitle: rawSong.albumTitle.isNotEmpty ? rawSong.albumTitle : conformed.albumTitle,
+                albumId: rawSong.albumId.isNotEmpty ? rawSong.albumId : conformed.albumId,
+                duration: conformed.duration.isNotEmpty ? conformed.duration : rawSong.duration,
+                releaseDate: rawSong.releaseDate.isNotEmpty ? rawSong.releaseDate : conformed.releaseDate,
+              );
+              if (cache.isExplicitlyDownloaded(song.id) &&
+                  cache.downloadedFileExists(song.id)) {
+                return (song: song, streamUrl: '', userAgent: null);
+              }
+            }
+          }
           // preferMp4, so album downloads can carry tags and cover art (WebM can't, and
           // Android's media scanner won't index it), as single downloads already do.
           final stream = await _audio
@@ -962,7 +1042,7 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
         final r = resolved[k];
         if (r == null) {
           failed.add(chunk[k]);
-        } else {
+        } else if (r.streamUrl.isNotEmpty) {
           batch.add(r);
         }
       }
@@ -978,21 +1058,51 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
   Future<void> downloadFullPlaylist(LibraryItem playlistItem, List<Song> tracks,
       {int attempt = 0, bool fromExternal = false}) async {
     // 1. Save to Library (ensures it shows up as a distinct playlist).
-    // When downloading an external playlist from Search/Browse, also record it
-    // in likedPlaylists so Library -> Playlists classifies it under "Saved"
-    // rather than "Created" by the user.
+    // When downloading an external playlist from Search/Browse, disambiguate if
+    // a user-created playlist already owns the same title so the saved tracks
+    // are never silently hidden behind an unrelated local playlist.
+    var targetTitle = playlistItem.title;
+    if (fromExternal) {
+      final alreadySavedExternal =
+          state.likedPlaylists.any((p) => p.title == targetTitle);
+      final titleTakenByOther = !alreadySavedExternal &&
+          state.allItems.any((i) =>
+              i.title == targetTitle && i.category == LibraryCategory.playlist);
+      if (titleTakenByOther) {
+        var candidate = '$targetTitle (Saved)';
+        var n = 2;
+        while (state.allItems.any((i) =>
+            i.title == candidate && i.category == LibraryCategory.playlist)) {
+          candidate = '$targetTitle (Saved $n)';
+          n++;
+          if (n > 50) break;
+        }
+        targetTitle = candidate;
+      }
+    }
+    final effectiveItem = targetTitle == playlistItem.title
+        ? playlistItem
+        : LibraryItem(
+            title: targetTitle,
+            subtitle: playlistItem.subtitle,
+            image: playlistItem.image,
+            category: playlistItem.category,
+            dateAdded: playlistItem.dateAdded,
+            songCount: tracks.length,
+          );
     final created = savePlaylistFromSearch(
-      Song(id: '', title: playlistItem.title, artist: '', image: playlistItem.image),
+      Song(id: '', title: targetTitle, artist: '', image: effectiveItem.image),
       tracks,
     );
-    if (fromExternal && created &&
-        !state.likedPlaylists.any((p) => p.title == playlistItem.title)) {
+    if (fromExternal &&
+        created &&
+        !state.likedPlaylists.any((p) => p.title == targetTitle)) {
       final savedItem = state.allItems.firstWhere(
-        (i) => i.title == playlistItem.title && i.category == LibraryCategory.playlist,
-        orElse: () => playlistItem,
+        (i) => i.title == targetTitle && i.category == LibraryCategory.playlist,
+        orElse: () => effectiveItem,
       );
       final newLiked = [savedItem, ...state.likedPlaylists];
-      SetLog.instance.record(SetLog.playlists, playlistItem.title, member: true);
+      SetLog.instance.record(SetLog.playlists, targetTitle, member: true);
       state = state.copyWith(likedPlaylists: newLiked);
       _updateSystemFolder("Liked Playlists", "${newLiked.length} Playlists", null);
       _applyFilterAndSort();
@@ -1001,27 +1111,46 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
     
     // 2. Resolve Stream URLs (Identify which songs fail lookup immediately)
     final cache = AudioCacheManager();
+    if (effectiveItem.image.startsWith('http')) {
+      unawaited(cache.cacheCoverUrl(effectiveItem.image));
+    }
     // Stream resolution lives in _resolveForDownload, which uses _audio.
 
+    final cancelKey = _collectionCancelKey(targetTitle, isPlaylist: true);
+    _cancelledCollectionDownloads.remove(cancelKey);
+    bool isCancelled() =>
+        !mounted || _accountResetting || _cancelledCollectionDownloads.contains(cancelKey);
+
     final dl = ref.read(downloadProvider.notifier);
-    dl.startDownload(tracks.length, playlistItem.title, kind: 'Playlist');
+    dl.startDownload(tracks.length, targetTitle, kind: 'Playlist');
     int failedCount = 0;
     // Kept until done or given up on (see downloadAlbumAsPlaylist).
-    final jobKey = 'Playlist|${playlistItem.title}';
+    final jobKey = 'Playlist|$targetTitle';
     var retrying = false;
     await DownloadHelper.rememberJob(jobKey, {
       'kind': 'Playlist',
-      'title': playlistItem.title,
-      'subtitle': playlistItem.subtitle,
-      'image': playlistItem.image,
+      'title': targetTitle,
+      'attempt': attempt,
+      'subtitle': effectiveItem.subtitle,
+      'image': effectiveItem.image,
       'songs': [for (final t in tracks) t.toMap()],
     });
     try {
       final resolved = await _resolveForDownload(tracks, cache,
-          onProgress: (done, total) => dl.updateProgress(done));
+          isCancelled: isCancelled,
+          onProgress: (done, total) => dl.updateProgress(done, total: total));
+      if (isCancelled()) return;
       final batch = resolved.batch;
       final failedLookupSongs = resolved.failed;
       dl.beginTransfer(batch.length);
+
+      // Build track number lookup covering both original and conformed audio ids.
+      final trackNumbers = <String, int>{};
+      for (var i = 0; i < tracks.length; i++) {
+        trackNumbers[tracks[i].id] = i + 1;
+        final twin = SearchService.peekConformedAudio(tracks[i].id);
+        if (twin != null) trackNumbers[twin.id] = i + 1;
+      }
 
       // 3. Trigger Batch Download with explicit flag
       final List<bool> results = await cache.batchCacheTrack(
@@ -1029,10 +1158,12 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
         parallelDownloads: 3, 
         isExplicitDownload: true, // Mark as permanent download
         downloadType: 'Playlist',
-        collectionName: playlistItem.title,
-        onProgress: (done, total) => dl.updateProgress(done),
-        trackNumbers: {for (var i = 0; i < tracks.length; i++) tracks[i].id: i + 1},
+        collectionName: targetTitle,
+        onProgress: (done, total) => dl.updateProgress(done, total: total),
+        trackNumbers: trackNumbers,
+        isCancelled: isCancelled,
       );
+      if (isCancelled()) return;
 
       // 4. Identify tracks that failed during the actual audio transfer
       final List<Song> failedDownloadSongs = [];
@@ -1045,42 +1176,54 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
       // blocked/removed video = endless background network + battery drain).
       final totalFailed = [...failedLookupSongs, ...failedDownloadSongs];
       failedCount = totalFailed.length;
-      if (totalFailed.isNotEmpty && mounted && attempt < 3) {
+      if (totalFailed.isNotEmpty && mounted && !isCancelled() && attempt < 3 &&
+          // Out of space: a retry would only fill the disk again.
+          !AudioCacheManager.storageFullRecently) {
         final wait = Duration(minutes: 3 * (attempt + 1));
-        print("${totalFailed.length} tracks failed in '${playlistItem.title}'. "
+        print("${totalFailed.length} tracks failed in '$targetTitle'. "
             "Retry ${attempt + 1}/3 in ${wait.inMinutes} min...");
-        late final Timer retryTimer;
-        retryTimer = Timer(wait, () {
-          _downloadRetryTimers.remove(retryTimer);
-          if (!mounted || _accountResetting) return;
-          final stillExists = state.allItems.any((i) =>
-              i.category == LibraryCategory.playlist && i.title == playlistItem.title);
-          if (!stillExists) return;
-          // The whole list again (see downloadAlbumAsPlaylist).
-          downloadFullPlaylist(playlistItem, tracks, attempt: attempt + 1);
-        });
-        _downloadRetryTimers.add(retryTimer);
+        void scheduleRetry(Duration delay) {
+          late final Timer retryTimer;
+          retryTimer = Timer(delay, () {
+            _downloadRetryTimers.remove(retryTimer);
+            if (_collectionRetryTimers[cancelKey] == retryTimer) {
+              _collectionRetryTimers.remove(cancelKey);
+            }
+            if (!mounted || _accountResetting || isCancelled()) {
+              unawaited(DownloadHelper.forgetJob(jobKey));
+              return;
+            }
+            final stillExists = state.allItems.any((i) =>
+                i.category == LibraryCategory.playlist && i.title == targetTitle);
+            if (!stillExists) {
+              unawaited(DownloadHelper.forgetJob(jobKey));
+              return;
+            }
+            // Don't clobber another active download banner; defer briefly.
+            if (ref.read(downloadProvider).isDownloading) {
+              scheduleRetry(const Duration(seconds: 30));
+              return;
+            }
+            // The whole list again (see downloadAlbumAsPlaylist).
+            downloadFullPlaylist(effectiveItem, tracks, attempt: attempt + 1);
+          });
+          _downloadRetryTimers.add(retryTimer);
+          _collectionRetryTimers[cancelKey]?.cancel();
+          _collectionRetryTimers[cancelKey] = retryTimer;
+        }
+        scheduleRetry(wait);
         retrying = true;
       } else if (totalFailed.isNotEmpty) {
-        print("STOP: Giving up on ${totalFailed.length} track(s) in '${playlistItem.title}' after 3 retries.");
+        print("STOP: Giving up on ${totalFailed.length} track(s) in '$targetTitle' after 3 retries.");
       }
     } catch (e, st) {
-      print("Error in downloadFullPlaylist for '${playlistItem.title}': $e\n$st");
+      print("Error in downloadFullPlaylist for '$targetTitle': $e\n$st");
       failedCount = tracks.length;
     } finally {
       // The banner is dismissed here and nowhere else, reporting the failure count, so
       // a run that ends early never leaves it on screen.
       dl.finishDownload(failed: failedCount);
-      if (!retrying) await DownloadHelper.forgetJob(jobKey);
-
-      // Cleanup progress after this attempt
-      Future.delayed(const Duration(seconds: 2), () {
-        if (mounted) {
-          final finalMap = Map<String, double>.from(state.downloadProgressMap);
-          finalMap.remove(playlistItem.title);
-          state = state.copyWith(downloadProgressMap: finalMap);
-        }
-      });
+      if (!retrying || isCancelled()) await DownloadHelper.forgetJob(jobKey);
     }
   }
 
@@ -1170,7 +1313,18 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
         final ytTracks = await searchService.getPlaylistTracks(playlistId);
         if (ytTracks.isEmpty) throw 'No tracks found in this YouTube playlist. Is it private?';
         
-        const ytName = 'YouTube Import';
+        var ytName = 'YouTube Import';
+        if (state.allItems.any((i) =>
+            i.title == ytName && i.category == LibraryCategory.playlist)) {
+          var n = 2;
+          while (state.allItems.any((i) =>
+              i.title == 'YouTube Import $n' &&
+              i.category == LibraryCategory.playlist)) {
+            n++;
+            if (n > 50) break;
+          }
+          ytName = 'YouTube Import $n';
+        }
         final playlistSong = Song(id: 'yt_$playlistId', title: ytName, artist: 'YouTube', image: ytTracks.first.image);
         // Refused on the name means nothing was written, and the caller has to
         // be able to say so rather than report the fetched count as imported.
@@ -1727,11 +1881,20 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
     newPlaylistMap[album.title] = tracks;
     
     state = state.copyWith(allItems: newAllItems, playlistSongs: newPlaylistMap);
+    _applyFilterAndSort();
     _saveToDisk();
     
     // 2. Resolve Stream URLs and identify failures
     final cache = AudioCacheManager();
+    if (album.image.startsWith('http')) {
+      unawaited(cache.cacheCoverUrl(album.image));
+    }
     // Stream resolution lives in _resolveForDownload, which uses _audio.
+    final cancelKey = _collectionCancelKey(album.title, isPlaylist: false);
+    _cancelledCollectionDownloads.remove(cancelKey);
+    bool isCancelled() =>
+        !mounted || _accountResetting || _cancelledCollectionDownloads.contains(cancelKey);
+
     final dl = ref.read(downloadProvider.notifier);
     dl.startDownload(tracks.length, album.title, kind: 'Album');
     int failedCount = 0;
@@ -1742,15 +1905,25 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
     await DownloadHelper.rememberJob(jobKey, {
       'kind': 'Album',
       'album': album.toMap(),
+      'attempt': attempt,
       'artist': artistName,
       'songs': [for (final t in tracks) t.toMap()],
     });
     try {
       final resolved = await _resolveForDownload(tracks, cache,
-          onProgress: (done, total) => dl.updateProgress(done));
+          isCancelled: isCancelled,
+          onProgress: (done, total) => dl.updateProgress(done, total: total));
+      if (isCancelled()) return;
       final batch = resolved.batch;
       final failedLookupSongs = resolved.failed;
       dl.beginTransfer(batch.length);
+
+      final trackNumbers = <String, int>{};
+      for (var i = 0; i < tracks.length; i++) {
+        trackNumbers[tracks[i].id] = i + 1;
+        final twin = SearchService.peekConformedAudio(tracks[i].id);
+        if (twin != null) trackNumbers[twin.id] = i + 1;
+      }
 
       // 3. Execute batch download with explicit download flag
       final results = await cache.batchCacheTrack(
@@ -1759,9 +1932,11 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
         isExplicitDownload: true, 
         downloadType: 'Album',
         collectionName: album.title,
-        onProgress: (done, total) => dl.updateProgress(done),
-        trackNumbers: {for (var i = 0; i < tracks.length; i++) tracks[i].id: i + 1},
+        onProgress: (done, total) => dl.updateProgress(done, total: total),
+        trackNumbers: trackNumbers,
+        isCancelled: isCancelled,
       );
+      if (isCancelled()) return;
 
       // 4. Handle failures and schedule retry
       final List<Song> failedDownloadSongs = [];
@@ -1775,22 +1950,41 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
       // cap this recursed every 3 min FOREVER on region-blocked/removed tracks —
       // a permanent battery + data drain. After the cap, give up (those tracks
       // genuinely can't be fetched).
-      if (totalFailed.isNotEmpty && mounted && attempt < 2) {
+      if (totalFailed.isNotEmpty && mounted && !isCancelled() && attempt < 2 &&
+          !AudioCacheManager.storageFullRecently) {
         print("${totalFailed.length} tracks failed in album '${album.title}'. "
             "Retry ${attempt + 1}/2 in 3 mins...");
-        late final Timer retryTimer;
-        retryTimer = Timer(const Duration(minutes: 3), () {
-          _downloadRetryTimers.remove(retryTimer);
-          if (!mounted || _accountResetting) return;
-          final stillExists = state.allItems.any((i) =>
-              i.category == LibraryCategory.album && i.title == album.title);
-          if (!stillExists) return;
-          // The whole list again: what is on disk is skipped, and the album keeps
-          // all its tracks and their numbers (the failed ones alone replaced the
-          // album's track list with just those).
-          downloadAlbumAsPlaylist(album, artistName, tracks, attempt: attempt + 1);
-        });
-        _downloadRetryTimers.add(retryTimer);
+        void scheduleRetry(Duration delay) {
+          late final Timer retryTimer;
+          retryTimer = Timer(delay, () {
+            _downloadRetryTimers.remove(retryTimer);
+            if (_collectionRetryTimers[cancelKey] == retryTimer) {
+              _collectionRetryTimers.remove(cancelKey);
+            }
+            if (!mounted || _accountResetting || isCancelled()) {
+              unawaited(DownloadHelper.forgetJob(jobKey));
+              return;
+            }
+            final stillExists = state.allItems.any((i) =>
+                i.category == LibraryCategory.album && i.title == album.title);
+            if (!stillExists) {
+              unawaited(DownloadHelper.forgetJob(jobKey));
+              return;
+            }
+            if (ref.read(downloadProvider).isDownloading) {
+              scheduleRetry(const Duration(seconds: 30));
+              return;
+            }
+            // The whole list again: what is on disk is skipped, and the album keeps
+            // all its tracks and their numbers (the failed ones alone replaced the
+            // album's track list with just those).
+            downloadAlbumAsPlaylist(album, artistName, tracks, attempt: attempt + 1);
+          });
+          _downloadRetryTimers.add(retryTimer);
+          _collectionRetryTimers[cancelKey]?.cancel();
+          _collectionRetryTimers[cancelKey] = retryTimer;
+        }
+        scheduleRetry(const Duration(minutes: 3));
         retrying = true;
       } else if (totalFailed.isNotEmpty) {
         print("STOP: ${totalFailed.length} tracks in '${album.title}' still failed after "
@@ -1808,15 +2002,7 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
     } finally {
       // The banner is dismissed here and nowhere else (see downloadFullPlaylist).
       dl.finishDownload(failed: failedCount);
-      if (!retrying) await DownloadHelper.forgetJob(jobKey);
-
-      Future.delayed(const Duration(seconds: 2), () {
-        if (mounted) {
-          final finalMap = Map<String, double>.from(state.downloadProgressMap);
-          finalMap.remove(album.title);
-          state = state.copyWith(downloadProgressMap: finalMap);
-        }
-      });
+      if (!retrying || isCancelled()) await DownloadHelper.forgetJob(jobKey);
     }
   }
 
@@ -1973,7 +2159,338 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
     Set<String> reachable,
   ) {
     if (collection == null) return false; // a loose single: Downloads is home
-    return reachable.contains(collection.name.trim().toLowerCase());
+    // Also by collectionKey: a folder an older build named "Heaven___Hell"
+    // belongs to the album "Heaven & Hell".
+    return reachable.contains(collection.name.trim().toLowerCase()) ||
+        reachable.contains(collectionKey(collection.name));
+  }
+
+  /// Gives every downloaded `Albums/<name>` and `Playlists/<name>` folder that
+  /// has no library row one again, so its tracks sit under that album (Library →
+  /// Albums → Downloaded) or playlist instead of piling up loose in Downloads.
+  /// Happens after a reinstall or a restore, or for a folder copied in by hand:
+  /// the scan finds the files, but the row that grouped them is gone.
+  ///
+  /// The folder says which it is: Auvy writes album downloads under `Albums/`
+  /// and playlist downloads under `Playlists/`. (Guessing from the artists
+  /// instead would call a single-artist playlist an album and a soundtrack or
+  /// compilation a playlist.)
+  ///
+  /// Never revives something the user removed: removing a collection deletes
+  /// its files, except tracks another album or playlist still holds, and any
+  /// track already in some list is skipped here. Returns whether rows were made.
+  bool _adoptOrphanCollectionFolders(AudioCacheManager cacheManager) {
+    // Before the saved library is in, every folder would look orphaned; during
+    // an account reset, the files are about to go.
+    if (!_loaded || _accountResetting) return false;
+    final systemTitles = {
+      ...kSystemLibraryTitles,
+      for (final i in state.allItems)
+        if (i.isSystemFolder) i.title,
+    };
+    final downloads = [
+      for (final s in cacheManager.getDownloadedTracks())
+        if (cacheManager.downloadCollectionOf(s.id) case final c?)
+          (
+            song: s,
+            kind: c.kind,
+            name: c.name,
+            path: cacheManager.getTrackInfo(s.id)?.filePath ?? '',
+          ),
+    ];
+    final filled = _fillEmptyAlbumRows(downloads, cacheManager);
+    final plans = planOrphanCollections(
+      downloads,
+      titled: {
+        for (final i in state.allItems) collectionKey(i.title),
+        ...state.playlistSongs.keys.map(collectionKey),
+      }..remove(''),
+      listed: {
+        for (final e in state.playlistSongs.entries)
+          if (!systemTitles.contains(e.key) && !isFreshReserveKey(e.key))
+            for (final s in e.value) s.id,
+      },
+    );
+    final renamed = _retitleDiskNamedAlbums();
+    final covered = _healAlbumRowCovers(cacheManager);
+    if (plans.isEmpty) return renamed || filled || covered;
+    final items = List<LibraryItem>.from(state.allItems);
+    final map = Map<String, List<Song>>.from(state.playlistSongs);
+    for (final p in plans) {
+      items.insert(
+        0,
+        LibraryItem(
+          title: p.title,
+          subtitle: p.isAlbum
+              ? 'Album • ${p.artist.isEmpty ? 'Various Artists' : p.artist} • ${_songCount(p.songs.length)}'
+              : 'Playlist • ${_songCount(p.songs.length)}',
+          // A track's cover, else the album's cached art (tracks copied in by
+          // hand, or saved without a cover link, carry none).
+          image: p.songs.map((s) => s.image).firstWhere((i) => i.isNotEmpty,
+              orElse: () =>
+                  cacheManager.getAlbumCoverArt(p.title) ??
+                  cacheManager.getAlbumCoverArt(p.songs.first.albumTitle) ??
+                  ''),
+          category: p.isAlbum ? LibraryCategory.album : LibraryCategory.playlist,
+          dateAdded: DateTime.now(),
+          songCount: p.songs.length,
+        ),
+      );
+      map[p.title] = p.songs;
+      if (!p.isAlbum) {
+        SetLog.instance.record(SetLog.ownPlaylists, p.title, member: true);
+      }
+      print('downloads: restored ${p.isAlbum ? 'album' : 'playlist'} '
+          '"${p.title}" (${p.songs.length} track(s)) from its download folder');
+    }
+    state = state.copyWith(allItems: items, playlistSongs: map);
+    _applyFilterAndSort();
+    return true;
+  }
+
+  bool _enrichRunning = false;
+  static const String _enrichedKey = 'auvy_detected_downloads_enriched_v1';
+
+  /// Gives tracks in downloaded album and playlist folders what "Refresh
+  /// details" would: lyrics saved for offline, and the length, year, artist and
+  /// a real title (not a file name) from the catalogue. For folders copied in
+  /// by hand, which arrive with only what the files say. See
+  /// download_enrichment.dart for what is and isn't taken.
+  ///
+  /// In the background, one track at a time, online and outside data saver
+  /// only; each track is done once. A track the catalogue can't match keeps
+  /// what it has, silently.
+  void _enrichDetectedDownloads(AudioCacheManager cache) {
+    if (_enrichRunning || !_loaded || _accountResetting) return;
+    final conn = ref.read(connectivityProvider);
+    if (conn.isOffline || !conn.shouldPreload) return;
+    _enrichRunning = true;
+    unawaited(_runDownloadEnrichment(cache).catchError((Object e) {
+      print('downloads: details pass stopped: $e');
+    }).whenComplete(() => _enrichRunning = false));
+  }
+
+  Future<void> _runDownloadEnrichment(AudioCacheManager cache) async {
+    final prefs = await SharedPreferences.getInstance();
+    final done = (prefs.getStringList(_enrichedKey) ?? const <String>[]).toList();
+    final doneSet = done.toSet();
+    final targets = [
+      for (final s in cache.getDownloadedTracks())
+        if (!doneSet.contains(s.id) &&
+            s.mediaKind == MediaKind.music &&
+            cache.downloadCollectionOf(s.id) != null &&
+            cache.downloadCollectionOf(s.id)!.kind != 'Podcasts')
+          s,
+    ];
+    if (targets.isEmpty) return;
+    print('downloads: filling details and lyrics for ${targets.length} '
+        'track(s) found in album/playlist folders');
+    final search = ref.read(searchServiceProvider);
+    var updated = 0;
+    // A pass is bounded; the rest wait for the next folder refresh.
+    for (final s in targets.take(40)) {
+      if (!mounted || _accountResetting) return;
+      final conn = ref.read(connectivityProvider);
+      if (conn.isOffline || !conn.shouldPreload) return;
+      var song = s;
+      // Details only for files copied in by hand (a synthetic local_ id). A
+      // track Auvy downloaded itself has a real id and already its full details
+      // in the library; the download index keeps no length, so judging by that
+      // searched every fresh download and replaced the library's fuller copies
+      // with thinner ones. Those get missing lyrics only.
+      final handCopied = s.id.startsWith('local_');
+      Song? found;
+      if (handCopied) {
+        try {
+          final probe = s.copyWith(title: cleanDiskTitle(s.title));
+          final results = await search
+              .search(refetchQuery(probe), 'track')
+              .timeout(const Duration(seconds: 12));
+          for (final r in results.take(8)) {
+            if (isPlausibleRefetch(probe, r)) {
+              found = r;
+              break;
+            }
+          }
+        } catch (_) {}
+      }
+      if (!mounted) return;
+      final fresh = enrichDetectedDownload(s, found);
+      if (handCopied && enrichmentChanged(s, fresh)) {
+        try {
+          await cache.applyRefreshedMetadata(fresh, silent: true);
+        } catch (_) {}
+        if (!mounted) return;
+        replaceSongEverywhere(fresh);
+        // The player's copies too (queue, history, now playing), or they keep
+        // showing the old title and a blank cover.
+        try {
+          ref.read(playerProvider.notifier).applyRefreshedMetadata(fresh);
+        } catch (_) {}
+        song = fresh;
+        updated++;
+      }
+      // Lyrics, unless a copy is already saved (Auvy's own downloads fetch
+      // them as they download). getLyrics saves its answer itself.
+      try {
+        if (await cache.getLyrics(song.id) == null) {
+          await LyricsService()
+              .getLyrics(song.title, song.artist,
+                  album: song.albumTitle,
+                  songId: song.id,
+                  trackDurationMs: LyricsService.durationMsFromDisplay(song.duration))
+              .timeout(const Duration(seconds: 20));
+        }
+      } catch (_) {}
+      done.add(s.id);
+      if (done.length > 4000) done.removeRange(0, done.length - 4000);
+      await prefs.setStringList(_enrichedKey, done);
+      await Future<void>.delayed(const Duration(milliseconds: 800));
+    }
+    if (updated > 0) {
+      print('downloads: details filled for $updated track(s)');
+      // One refresh for the whole pass (each track saved silently): the
+      // Downloads list takes the new titles, and album rows whose tracks had
+      // no cover may have one now.
+      _healAlbumRowCovers(cache);
+      refreshDownloadsFolder();
+      _saveToDisk(userInitiated: false);
+    }
+  }
+
+  /// Fills album rows that list no tracks from their download folders (see
+  /// [planEmptyAlbumFills]), and gives a row without a cover one from its
+  /// tracks or the album's cached art. Returns whether anything changed.
+  bool _fillEmptyAlbumRows(
+    List<DownloadedInFolder> downloads,
+    AudioCacheManager cacheManager,
+  ) {
+    final fills = planEmptyAlbumFills(downloads, emptyAlbumRows: [
+      for (final i in state.allItems)
+        if (i.category == LibraryCategory.album &&
+            !i.isSystemFolder &&
+            (state.playlistSongs[i.title]?.isEmpty ?? true))
+          i.title,
+    ]);
+    // A folder holding part of an album (a download that failed half-way)
+    // would make the row claim the whole album is downloaded.
+    for (final i in state.allItems) {
+      final got = fills[i.title];
+      if (got != null && i.songCount > got.length) fills.remove(i.title);
+    }
+    if (fills.isEmpty) return false;
+    final map = Map<String, List<Song>>.from(state.playlistSongs)..addAll(fills);
+    final items = [
+      for (final i in state.allItems)
+        if (fills[i.title] case final songs? when i.image.isEmpty)
+          LibraryItem(
+            title: i.title,
+            subtitle: i.subtitle,
+            image: songs.map((s) => s.image).firstWhere((x) => x.isNotEmpty,
+                orElse: () => cacheManager.getAlbumCoverArt(i.title) ?? ''),
+            isPinned: i.isPinned,
+            isCircle: i.isCircle,
+            category: i.category,
+            dateAdded: i.dateAdded,
+            songCount: i.songCount,
+            isSystemFolder: i.isSystemFolder,
+          )
+        else
+          i,
+    ];
+    for (final e in fills.entries) {
+      print('downloads: album "${e.key}" listed its ${e.value.length} '
+          'downloaded tracks');
+    }
+    state = state.copyWith(allItems: items, playlistSongs: map);
+    _applyFilterAndSort();
+    return true;
+  }
+
+  /// Gives a downloaded album row that carries its folder's disk-safe name
+  /// ("My_Dear_Melancholy_", from a build that turned unsafe characters into
+  /// `_`) the album's own name from its tracks' tags. Liked albums are left
+  /// alone (their title is the cross-device key), and so is a row whose real
+  /// name another row already has. Returns whether a row was renamed.
+  bool _retitleDiskNamedAlbums() {
+    final liked = {for (final a in state.likedAlbums) a.title};
+    final keys = {for (final i in state.allItems) i.title};
+    final items = List<LibraryItem>.from(state.allItems);
+    final map = Map<String, List<Song>>.from(state.playlistSongs);
+    var changed = false;
+    for (var n = 0; n < items.length; n++) {
+      final i = items[n];
+      if (i.category != LibraryCategory.album || i.isSystemFolder) continue;
+      if (!i.title.contains('_') || liked.contains(i.title)) continue;
+      final tracks = map[i.title];
+      if (tracks == null || tracks.isEmpty) continue;
+      final real = albumTitleFromTags(i.title, tracks);
+      if (real == null || keys.contains(real) || map.containsKey(real)) continue;
+      items[n] = LibraryItem(
+        title: real,
+        subtitle: i.subtitle,
+        image: i.image,
+        isPinned: i.isPinned,
+        isCircle: i.isCircle,
+        category: i.category,
+        dateAdded: i.dateAdded,
+        songCount: i.songCount,
+        isSystemFolder: i.isSystemFolder,
+      );
+      map[real] = map.remove(i.title)!;
+      keys.add(real);
+      changed = true;
+      print('downloads: album "${i.title}" now shows as "$real"');
+    }
+    if (!changed) return false;
+    state = state.copyWith(allItems: items, playlistSongs: map);
+    _applyFilterAndSort();
+    return true;
+  }
+
+  /// Album rows showing no cover (restored from a download folder with none
+  /// set, or pointing at a file gone since a reinstall) take one from their
+  /// tracks, else from the album's saved art. A row whose cover the listener
+  /// chose (an artwork override) is a file that exists, so it is never
+  /// touched. Returns whether any row changed.
+  bool _healAlbumRowCovers(AudioCacheManager cache) {
+    bool exists(String path) {
+      try {
+        return File(path).existsSync();
+      } catch (_) {
+        return false;
+      }
+    }
+
+    final items = List<LibraryItem>.from(state.allItems);
+    var changed = false;
+    for (var n = 0; n < items.length; n++) {
+      final i = items[n];
+      if (i.category != LibraryCategory.album || i.isSystemFolder) continue;
+      if (!rowCoverMissing(i.image, localExists: exists)) continue;
+      final tracks = state.playlistSongs[i.title] ?? const <Song>[];
+      final art = coverFromTracks(tracks, localExists: exists) ??
+          cache.getAlbumCoverArt(i.title) ??
+          (tracks.isNotEmpty ? cache.getAlbumCoverArt(tracks.first.albumTitle) : null);
+      if (art == null || art.isEmpty || art == i.image) continue;
+      items[n] = LibraryItem(
+        title: i.title,
+        subtitle: i.subtitle,
+        image: art,
+        isPinned: i.isPinned,
+        isCircle: i.isCircle,
+        category: i.category,
+        dateAdded: i.dateAdded,
+        songCount: i.songCount,
+        isSystemFolder: i.isSystemFolder,
+      );
+      changed = true;
+    }
+    if (!changed) return false;
+    print('downloads: gave album rows without a cover one from their tracks');
+    state = state.copyWith(allItems: items);
+    _applyFilterAndSort();
+    return true;
   }
 
   /// Rebuilds the Downloads folder from what is actually downloaded on disk.
@@ -2005,8 +2522,21 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
       final items = List<LibraryItem>.from(state.allItems);
       final map = Map<String, List<Song>>.from(state.playlistSongs);
       var created = 0;
+      var tracksChanged = false;
       for (final e in podsByShow.entries) {
-        map[e.key] = e.value;
+        // Merge downloaded episodes into any existing followed-show snapshot
+        // instead of overwriting the show's RSS snapshot with only downloaded eps.
+        final existing = map[e.key] ?? const <Song>[];
+        final seenIds = existing.map((s) => s.id).toSet();
+        final merged = <Song>[
+          ...existing,
+          for (final ep in e.value)
+            if (seenIds.add(ep.id)) ep,
+        ];
+        if (!_sameTracks(existing, merged)) {
+          map[e.key] = merged;
+          tracksChanged = true;
+        }
         if (items.any((i) => i.title.trim().toLowerCase() ==
             e.key.toLowerCase())) {
           continue; // already followed, or already made here
@@ -2020,17 +2550,22 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
             image: e.value.first.image,
             category: LibraryCategory.playlist,
             dateAdded: DateTime.now(),
-            songCount: e.value.length,
+            songCount: merged.length,
           ),
         );
         created++;
       }
-      state = state.copyWith(allItems: items, playlistSongs: map);
-      podcastRowsChanged = true;
-      print('downloads: ${podsByShow.length} show(s) with saved episodes '
-          '($created new library row(s)) — episodes now live under their show '
-          'rather than loose in Downloads');
+      if (created > 0 || tracksChanged) {
+        state = state.copyWith(allItems: items, playlistSongs: map);
+        podcastRowsChanged = true;
+        print('downloads: ${podsByShow.length} show(s) with saved episodes '
+            '($created new library row(s)) — episodes now live under their show '
+            'rather than loose in Downloads');
+      }
     }
+
+    if (_adoptOrphanCollectionFolders(cacheManager)) podcastRowsChanged = true;
+    _enrichDetectedDownloads(cacheManager);
 
     // Both spellings of every title: a download's collection comes from its sanitised
     // folder name, while library titles aren't sanitised.
@@ -2041,7 +2576,9 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
       ...state.playlistSongs.keys.map((k) => k.trim().toLowerCase()),
       ...state.playlistSongs.keys
           .map((k) => AudioCacheManager.folderNameFor(k).trim().toLowerCase()),
-    };
+      for (final i in state.allItems) collectionKey(i.title),
+      ...state.playlistSongs.keys.map(collectionKey),
+    }..remove('');
     // Only [_hiddenBecauseReachable] can hide a track, and it requires `reachable`:
     // no kind can be special-cased into invisibility without proving the user can
     // reach it elsewhere. (Hard-coding podcasts as hidden once made saved episodes
@@ -2152,9 +2689,12 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
   /// `_loaded = true` sites — a merge held on a load that then FAILED would
   /// otherwise sit there forever.
   void _drainPendingMergedSets() {
-    final held = _pendingMergedSets;
+    final held = _pendingMergedSets ?? CloudSyncService.pendingMergedLibrarySets;
     if (held == null) return;
     _pendingMergedSets = null;
+    if (identical(CloudSyncService.pendingMergedLibrarySets, held)) {
+      CloudSyncService.pendingMergedLibrarySets = null;
+    }
     applyMergedSets(held);
   }
 
@@ -2163,6 +2703,13 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
   /// over the real one and back it up. `_loadFailed` covers a load that threw; this
   /// covers one that hasn't happened yet.
   bool _loaded = false;
+
+  /// Completes when the library has first been read from disk. Commands that
+  /// arrive during start-up (a widget's Liked Songs, a shortcut's playlist,
+  /// "play Road Trip") wait for it: run at once they found an empty library
+  /// ("Liked Songs is empty") or played a catalogue song of that name.
+  final Completer<void> _firstLoad = Completer<void>();
+  Future<void> get firstLoad => _firstLoad.future;
 
   static const String _kLibraryKey = 'auvy_library_data';
 
@@ -2234,6 +2781,10 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
   /// for the incoming account to inherit. While set, saves are refused.
   bool _accountResetting = false;
 
+  /// [LibraryBlobGen] when the stored library was last read (see _saveToDisk).
+  int _loadedBlobGen = 0;
+  bool _reloadingForRestore = false;
+
   /// A fingerprint of the last written blob, so an identical save is skipped.
   /// Cleared whenever the stored copy changes behind this notifier (a cloud restore, an account
   /// reset), or the next needed save would be skipped.
@@ -2245,16 +2796,140 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
   /// as a backstop. Cleared alongside [_lastSavedSig].
   LibraryState? _lastEncodedState;
   final Set<Timer> _downloadRetryTimers = {};
+  final Map<String, Timer> _collectionRetryTimers = {};
+  final Set<String> _cancelledCollectionDownloads = {};
   Timer? _resumeTimer;
 
+  static String _collectionCancelKey(String title, {required bool isPlaylist}) =>
+      '${isPlaylist ? 'Playlist' : 'Album'}|$title';
+
+  /// Cancels any in-flight download, pending retry timer, and persisted resume
+  /// job for [title] so deleting a collection never resurrects it.
+  Future<void> cancelCollectionDownload(String title,
+      {required bool isPlaylist}) async {
+    final key = _collectionCancelKey(title, isPlaylist: isPlaylist);
+    _cancelledCollectionDownloads.add(key);
+    final t = _collectionRetryTimers.remove(key);
+    if (t != null) {
+      t.cancel();
+      _downloadRetryTimers.remove(t);
+    }
+    final kind = isPlaylist ? 'Playlist' : 'Album';
+    await DownloadHelper.forgetJob('$kind|$title');
+    // The helper's own resume job for it (playlist page downloads): kept, the
+    // next launch downloaded the deleted playlist again.
+    await DownloadHelper.forgetJob('helper|$kind|$title');
+    await DownloadHelper.forgetJob('helper|$kind|$title');
+  }
+
+  /// Song ids that are still referenced by at least one OTHER album or playlist
+  /// in the library besides ([excludedTitle], [isPlaylist]), so deleting one
+  /// collection relocates shared tracks to `Singles/` instead of wiping them.
+  Set<String> keepSongIdsExcluding(String excludedTitle,
+      {required bool isPlaylist}) {
+    final keep = <String>{};
+    final excludedCat =
+        isPlaylist ? LibraryCategory.playlist : LibraryCategory.album;
+    final otherTitles = <String>{
+      for (final item in state.allItems)
+        if (!item.isSystemFolder &&
+            !kSystemLibraryTitles.contains(item.title) &&
+            !(item.title == excludedTitle && item.category == excludedCat))
+          item.title,
+    };
+    // Liked songs too (a system collection, so not in otherTitles): one
+    // downloaded again from Liked Songs, or on its own, was only skipped as
+    // "already downloaded" and kept its single copy in this collection's
+    // folder, so deleting the collection deleted it. Moved to Singles instead.
+    for (final songs in [state.likedSongs, ...otherTitles.map((t) => state.playlistSongs[t])]) {
+      if (songs == null) continue;
+      for (final s in songs) {
+        keep.add(s.id);
+        final twin = SearchService.peekConformedAudio(s.id);
+        if (twin != null) keep.add(twin.id);
+      }
+    }
+    return keep;
+  }
+
+  /// Removes downloaded audio files for an album or playlist while keeping any
+  /// playlist/liked-album entry intact (and cleaning up unliked downloaded-only
+  /// album rows so the library stays consistent).
+  Future<void> removeCollectionDownloads(String title,
+      {required bool isPlaylist}) async {
+    await cancelCollectionDownload(title, isPlaylist: isPlaylist);
+    final keepIds = keepSongIdsExcluding(title, isPlaylist: isPlaylist);
+    await AudioCacheManager().deleteCollectionLocally(
+      title,
+      isPlaylist: isPlaylist,
+      keepSongIds: keepIds,
+    );
+    if (!isPlaylist && mounted) {
+      final isLiked = state.likedAlbums
+          .any((a) => a.recordType != 'podcast' && a.title == title);
+      if (!isLiked) {
+        final newAllItems = state.allItems
+            .where((i) => !(i.category == LibraryCategory.album &&
+                !i.isSystemFolder &&
+                i.title == title))
+            .toList();
+        final newPlaylistSongs = Map<String, List<Song>>.from(state.playlistSongs);
+        if (!newAllItems.any((i) => i.title == title)) {
+          newPlaylistSongs.remove(title);
+        }
+        if (newAllItems.length != state.allItems.length ||
+            newPlaylistSongs.length != state.playlistSongs.length) {
+          state = state.copyWith(
+              allItems: newAllItems, playlistSongs: newPlaylistSongs);
+          _applyFilterAndSort();
+          _saveToDisk();
+        }
+      }
+    }
+    if (mounted) refreshDownloadsFolder();
+  }
+
+  /// Finalises a committed collection deletion (after the Undo toast expires):
+  /// cancels active downloads/retries, forgets persisted resume jobs, wipes
+  /// unshared local files, and refreshes Downloads.
+  Future<void> commitDeletedCollection(LibraryItem item) async {
+    final isPlaylist = item.category == LibraryCategory.playlist;
+    await cancelCollectionDownload(item.title, isPlaylist: isPlaylist);
+    final keepIds = keepSongIdsExcluding(item.title, isPlaylist: isPlaylist);
+    await AudioCacheManager().deleteCollectionLocally(
+      item.title,
+      isPlaylist: isPlaylist,
+      keepSongIds: keepIds,
+    );
+    if (mounted) refreshDownloadsFolder();
+  }
+
   /// Re-runs unfinished user downloads (see [DownloadHelper.resumePending]).
-  Future<void> resumeUnfinishedDownloads() => DownloadHelper.resumePending(
+  Future<void> resumeUnfinishedDownloads() async {
+    if (!mounted || _accountResetting) return;
+    if (ref.read(downloadProvider).isDownloading) return;
+    await DownloadHelper.resumePending(
         onCollection: (job) async {
           final songs = DownloadHelper.songsOf(job);
           if (songs.isEmpty || !mounted || _accountResetting) return;
-          if (job['kind'] == 'Album') {
+          if (ref.read(downloadProvider).isDownloading) return;
+          // A resume counts as a retry. Restarting at 0 every launch meant a
+          // collection with a track that can't download (and on iOS, where
+          // retry timers don't run in the background) never reached the cap
+          // and downloaded again at every launch.
+          final isAlbum = job['kind'] == 'Album';
+          final attempt = ((job['attempt'] as num?)?.toInt() ?? 0) + 1;
+          if (attempt > (isAlbum ? 2 : 3)) {
+            final name = isAlbum
+                ? ((job['album'] as Map?)?['title'] ?? '').toString()
+                : (job['title'] ?? '').toString();
+            await DownloadHelper.forgetJob('${isAlbum ? 'Album' : 'Playlist'}|$name');
+            return;
+          }
+          if (isAlbum) {
             final album = Album.fromMap(Map<String, dynamic>.from(job['album'] as Map));
-            await downloadAlbumAsPlaylist(album, (job['artist'] ?? '').toString(), songs);
+            await downloadAlbumAsPlaylist(album, (job['artist'] ?? '').toString(), songs,
+                attempt: attempt);
           } else {
             await downloadFullPlaylist(
                 LibraryItem(
@@ -2264,16 +2939,19 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
                   category: LibraryCategory.playlist,
                   dateAdded: DateTime.now(),
                 ),
-                songs);
+                songs,
+                attempt: attempt);
           }
         },
       );
+  }
 
   void _cancelDownloadRetries() {
     for (final t in _downloadRetryTimers) {
       t.cancel();
     }
     _downloadRetryTimers.clear();
+    _collectionRetryTimers.clear();
   }
 
   @override
@@ -2313,6 +2991,27 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
   /// rescan); those may never be the reason a library becomes empty, so they get
   /// the extra check below. A real user action is always honoured.
   Future<void> _saveToDisk({bool userInitiated = true}) async {
+    // The stored library was replaced behind this notifier (a cloud or file
+    // restore) and not loaded yet: saving now wrote the pre-restore library
+    // over the restored one (and the next push uploaded it). Load the
+    // restored copy instead; the reload that follows a restore does the same.
+    if (_loaded && _loadedBlobGen != LibraryBlobGen.value) {
+      print("STOP: not saving the library: it was restored since it was "
+          "loaded — loading the restored copy");
+      _deferredSave?.cancel();
+      _deferredSave = null;
+      if (!_reloadingForRestore) {
+        _reloadingForRestore = true;
+        // Not straight away: the restore usually reloads it itself.
+        Future.delayed(const Duration(seconds: 3), () {
+          _reloadingForRestore = false;
+          if (mounted && _loadedBlobGen != LibraryBlobGen.value) {
+            unawaited(reloadFromStorage());
+          }
+        });
+      }
+      return;
+    }
     if (_accountResetting) {
       print("STOP: refusing to save the library: an account reset is in progress, "
           "so this write would restore the PREVIOUS account's data over the "
@@ -2428,6 +3127,9 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
   /// the gap this guard exists to close.
   Future<void> reloadFromStorage() {
     _accountResetting = false;
+    // Clear any latched parse-failure lock from an earlier load so a fresh
+    // restore/reload can persist again once `_init()` succeeds.
+    _loadFailed = false;
     // The stored blob was just replaced by someone else (a cloud restore, a
     // wipe). Any fingerprint held describes a copy that is gone, so the next
     // save must write rather than compare.
@@ -2454,6 +3156,14 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
   // Adds or removes a song from the "Liked Songs" collection.
   // [restoreAt]: when re-adding via Undo, the song's original position — so
   // undo puts it back where it was instead of hoisting it to the top.
+  /// Undo of a removal from Liked Songs: likes it back, at its old place,
+  /// unless it is already liked (re-liked from the player meanwhile). The
+  /// toggle it used could unlike it instead.
+  void relikeSong(Song song, {int restoreAt = -1}) {
+    if (state.likedSongIds.contains(song.id)) return;
+    toggleSongLike(song, restoreAt: restoreAt);
+  }
+
   void toggleSongLike(Song song, {int restoreAt = -1}) {
     final newSongs = List<Song>.from(state.likedSongs);
     final newIds = Set<String>.from(state.likedSongIds);
@@ -2634,18 +3344,39 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
 
   // Removes a specific track from a user-created playlist. Returns the index
   // the song sat at (so Undo can restore it in place), or -1 if absent.
-  int removeSongFromPlaylist(String playlistTitle, String songId) {
+  ///
+  /// With [at] (the row swiped), only that row goes: a playlist can hold the
+  /// same track twice, and matching by id removed every copy. If [at] doesn't
+  /// point at this song (a sorted or searched view), the first copy goes.
+  int removeSongFromPlaylist(String playlistTitle, String songId, {int? at}) {
   final currentSongs = state.playlistSongs[playlistTitle] ?? [];
-  final removedIndex = currentSongs.indexWhere((s) => s.id == songId);
-  final newSongs = currentSongs.where((s) => s.id != songId).toList();
+  final int removedIndex;
+  final List<Song> newSongs;
+  if (at != null) {
+    removedIndex = (at >= 0 && at < currentSongs.length && currentSongs[at].id == songId)
+        ? at
+        : currentSongs.indexWhere((s) => s.id == songId);
+    if (removedIndex < 0) return -1;
+    newSongs = [...currentSongs]..removeAt(removedIndex);
+  } else {
+    removedIndex = currentSongs.indexWhere((s) => s.id == songId);
+    newSongs = currentSongs.where((s) => s.id != songId).toList();
+  }
 
   if (newSongs.length == currentSongs.length) return -1; // No change
+  final copyRemains = newSongs.any((s) => s.id == songId);
 
   // Removed from THIS playlist only, with the moment — so it is not put back
   // by an older add on another phone, and so removing it here does not touch
   // the same track in any other playlist. See SetLog.playlistItems.
-  SetLog.instance
-      .record(SetLog.playlistItems(playlistTitle), songId, member: false);
+  // System folders ("Downloads", "Cached", etc.) are derived local views and
+  // never log cross-device playlist mutations.
+  final isSystem = kSystemLibraryTitles.contains(playlistTitle);
+  // Not while another copy stays: other phones would drop that one too.
+  if (!isSystem && !copyRemains) {
+    SetLog.instance
+        .record(SetLog.playlistItems(playlistTitle), songId, member: false);
+  }
 
   final newMap = Map<String, List<Song>>.from(state.playlistSongs);
   newMap[playlistTitle] = newSongs;
@@ -2654,13 +3385,15 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
     if (item.title == playlistTitle) {
       return LibraryItem(
         title: item.title, 
-        subtitle: "Playlist • ${_songCount(newSongs.length)}", 
+        subtitle: item.isSystemFolder
+            ? "${_songCount(newSongs.length)}"
+            : "Playlist • ${_songCount(newSongs.length)}", 
         image: item.image, 
         isPinned: item.isPinned, 
         category: item.category, 
         dateAdded: item.dateAdded, 
         songCount: newSongs.length, 
-        isSystemFolder: false
+        isSystemFolder: item.isSystemFolder
       );
     }
     return item;
@@ -2715,10 +3448,20 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
   /// playlist already contained it (callers then say "Already in <playlist>").
   /// Duplicates are matched on title + artist as well as id, since the same
   /// recording can have different video ids.
-  bool addSongToPlaylist(String playlistTitle, Song song, {int atIndex = -1}) {
+  ///
+  /// [restore] is an Undo putting back a row it removed: no duplicate check,
+  /// since the playlist may hold another copy or version of it, and refusing
+  /// left the song gone after "Undo". Nothing is added to a playlist that no
+  /// longer exists (a page left open after a delete made a hidden one).
+  bool addSongToPlaylist(String playlistTitle, Song song,
+      {int atIndex = -1, bool restore = false}) {
+    if (!kSystemLibraryTitles.contains(playlistTitle) &&
+        !state.allItems.any((i) => i.title == playlistTitle)) {
+      return false;
+    }
     final currentSongs = state.playlistSongs[playlistTitle] ?? [];
     final sig = '${song.title.toLowerCase().trim()}|${song.artist.toLowerCase().trim()}';
-    if (currentSongs.any((s) =>
+    if (!restore && currentSongs.any((s) =>
         s.id == song.id ||
         '${s.title.toLowerCase().trim()}|${s.artist.toLowerCase().trim()}' == sig)) {
       return false;
@@ -2730,12 +3473,27 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
     newSongs.insert(at, song);
     // Recorded AFTER the duplicate check, so re-adding a track already present
     // does not write a fresh timestamp for a change that did not happen.
-    SetLog.instance
-        .record(SetLog.playlistItems(playlistTitle), song.id, member: true);
+    if (!kSystemLibraryTitles.contains(playlistTitle)) {
+      SetLog.instance
+          .record(SetLog.playlistItems(playlistTitle), song.id, member: true);
+    }
     final newMap = Map<String, List<Song>>.from(state.playlistSongs);
     newMap[playlistTitle] = newSongs;
     final newAllItems = state.allItems.map((item) {
-      if (item.title == playlistTitle) return LibraryItem(title: item.title, subtitle: "Playlist • ${_songCount(newSongs.length)}", image: item.image, isPinned: item.isPinned, category: item.category, dateAdded: item.dateAdded, songCount: newSongs.length, isSystemFolder: false);
+      if (item.title == playlistTitle) {
+        return LibraryItem(
+          title: item.title,
+          subtitle: item.isSystemFolder
+              ? "${_songCount(newSongs.length)}"
+              : "Playlist • ${_songCount(newSongs.length)}",
+          image: item.image,
+          isPinned: item.isPinned,
+          category: item.category,
+          dateAdded: item.dateAdded,
+          songCount: newSongs.length,
+          isSystemFolder: item.isSystemFolder,
+        );
+      }
       return item;
     }).toList();
     state = state.copyWith(playlistSongs: newMap, allItems: newAllItems);
@@ -2925,6 +3683,8 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
         .toList();
 
     state = state.copyWith(allItems: items, playlistSongs: songs);
+    SetLog.instance.record(SetLog.ownPlaylists, oldName, member: false);
+    SetLog.instance.record(SetLog.ownPlaylists, next, member: true);
 
     // 3. The custom cover. setOverride re-encodes from the stored file under the new
     // key, and the old key is then dropped. The library item's image path is updated
@@ -2961,6 +3721,12 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
     try {
       ref.read(keepFreshProvider.notifier).rename(oldName, next);
     } catch (_) {}
+    // Keep downloaded files grouped under the renamed playlist folder on disk
+    // so refreshDownloadsFolder() doesn't spill them into loose Downloads.
+    try {
+      await AudioCacheManager()
+          .renameCollectionLocally(oldName, next, isPlaylist: true);
+    } catch (_) {}
 
     _applyFilterAndSort();
     _saveToDisk();
@@ -2974,6 +3740,7 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
     final newMap = Map<String, List<Song>>.from(state.playlistSongs);
     newMap[name] = [];
     state = state.copyWith(allItems: [newItem, ...state.allItems], playlistSongs: newMap);
+    SetLog.instance.record(SetLog.ownPlaylists, name, member: true);
     _applyFilterAndSort(); _saveToDisk();
   }
 
@@ -3088,6 +3855,7 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
             dateAdded: DateTime.now(),
             songCount: deduped.length,
           ));
+      SetLog.instance.record(SetLog.ownPlaylists, name, member: true);
       addedPlaylists++;
       addedTracks += deduped.length;
     });
@@ -3141,6 +3909,7 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
     final newMap = Map<String, List<Song>>.from(state.playlistSongs);
     newMap[playlistItem.title] = initialTracks;
     state = state.copyWith(allItems: [newItem, ...state.allItems], playlistSongs: newMap);
+    SetLog.instance.record(SetLog.ownPlaylists, playlistItem.title, member: true);
     _applyFilterAndSort(); _saveToDisk();
     return true;
   }
@@ -3269,12 +4038,18 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
         return n == 0 || n > podcastSnapshot;
       });
       if (!needsWork && now - last < const Duration(hours: 12).inMilliseconds) return;
+      // Offline nothing can be fetched; stamping the time anyway put the next
+      // real refresh 12 hours after coming back online.
+      if (ref.read(connectivityProvider).isOffline) return;
       await prefs.setInt(_kPodcastRefreshAt, now);
 
       var changed = 0;
       for (final p in podcasts) {
           try {
               final show = PodcastShow(collectionName: p.title, artistName: 'Podcast', artworkUrl: p.image, feedUrl: p.id);
+              // The provider keeps a fetched feed for 24 hours; a refresh read
+              // that copy and missed new episodes for up to a day.
+              ref.invalidate(podcastEpisodesProvider(show));
               final episodes = await ref.read(podcastEpisodesProvider(show).future);
               if (episodes.isEmpty || !mounted) continue;
               final snapshot = [for (final e in episodes.take(podcastSnapshot)) e.toSong()];
@@ -3293,15 +4068,35 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
 
   // Toggles the subscription status for a specific artist.
   bool toggleArtistSubscription(String artistName, String imageUrl, String artistId) {
-    final exists = state.subscribedArtists.any((a) => a.title == artistName);
+    final normName = artistName.toLowerCase().trim();
+    bool matches(Song a) =>
+        (artistId.isNotEmpty && a.id == artistId) ||
+        a.title.toLowerCase().trim() == normName;
+    final matched = state.subscribedArtists.where(matches).toList();
+    final exists = matched.isNotEmpty;
     List<Song> newList;
-    if (exists) newList = state.subscribedArtists.where((a) => a.title != artistName).toList();
-    else newList = [...state.subscribedArtists, Song(title: artistName, artist: "Artist", image: imageUrl, id: artistId)];
+    if (exists) {
+      newList = state.subscribedArtists.where((a) => !matches(a)).toList();
+    } else {
+      newList = [...state.subscribedArtists, Song(title: artistName, artist: "Artist", image: imageUrl, id: artistId)];
+    }
     _updateSystemFolder("Followed Artists",
         newList.length == 1 ? "1 artist" : "${newList.length} artists", null);
     // Followed/unfollowed, with the moment — so an unfollow on one device
     // is not undone by an older follow on another. See SetLog.
-    SetLog.instance.record(SetLog.artists, artistId, member: !exists);
+    if (exists) {
+      for (final m in matched) {
+        final logId = m.id.isNotEmpty ? m.id : artistId;
+        if (logId.isNotEmpty) {
+          SetLog.instance.record(SetLog.artists, logId, member: false);
+        }
+      }
+      if (artistId.isNotEmpty && !matched.any((m) => m.id == artistId)) {
+        SetLog.instance.record(SetLog.artists, artistId, member: false);
+      }
+    } else {
+      SetLog.instance.record(SetLog.artists, artistId, member: true);
+    }
     state = state.copyWith(subscribedArtists: newList); _saveToDisk();
     return !exists;
   }
@@ -3352,6 +4147,28 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
         SetLog.playlists, state.likedPlaylists, (LibraryItem p) => p.title);
     final artists =
         prune(SetLog.artists, state.subscribedArtists, (Song a) => a.id);
+    // The user's own playlists deleted or renamed away on another phone (or
+    // here, and brought back by one that still had them). Followed podcasts
+    // live under LibraryCategory.playlist too, tracked via SetLog.albums, so
+    // they must never be pruned as deleted own playlists.
+    final likedTitles = {for (final p in state.likedPlaylists) p.title};
+    final podcastTitles = {
+      for (final a in (albums ?? state.likedAlbums))
+        if (a.recordType == 'podcast') a.title,
+    };
+    final ownTitles = [
+      for (final i in state.allItems)
+        if (i.category == LibraryCategory.playlist &&
+            !i.isSystemFolder &&
+            !likedTitles.contains(i.title) &&
+            !i.subtitle.startsWith('Podcast • ') &&
+            !podcastTitles.contains(i.title))
+          i.title,
+    ];
+    final keptOwn = prune(SetLog.ownPlaylists, ownTitles, (String t) => t);
+    final goneOwn = keptOwn == null
+        ? const <String>{}
+        : ownTitles.toSet().difference(keptOwn.toSet());
 
     // Per-playlist membership. System folders are skipped: Downloads, Cached and My
     // Top 50 are derived from other state and have no add/remove decisions.
@@ -3373,7 +4190,8 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
         albums == null &&
         playlists == null &&
         artists == null &&
-        playlistSongs == null) {
+        playlistSongs == null &&
+        goneOwn.isEmpty) {
       if (missing > 0) {
         print('library: $missing item(s) another device added are not here '
             'yet — the snapshot restore carries them (${missingIn.join("; ")})');
@@ -3401,6 +4219,20 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
       allItems = allItems.where((i) => !dropped.contains(i.title)).toList();
       songsByTitle = Map<String, List<Song>>.from(songsByTitle)
         ..removeWhere((title, _) => dropped.contains(title));
+    }
+    if (goneOwn.isNotEmpty) {
+      // Only own playlist rows: albums and followed podcasts of the same name stay.
+      allItems = allItems
+          .where((i) => !(goneOwn.contains(i.title) &&
+              i.category == LibraryCategory.playlist &&
+              !i.isSystemFolder &&
+              !i.subtitle.startsWith('Podcast • ') &&
+              !podcastTitles.contains(i.title)))
+          .toList();
+      songsByTitle = Map<String, List<Song>>.from(songsByTitle)
+        ..removeWhere((title, _) => goneOwn.contains(title) && !podcastTitles.contains(title));
+      logEvent('library: ${goneOwn.length} playlist(s) deleted or renamed on '
+          'another device removed here');
     }
 
     state = state.copyWith(
@@ -3440,26 +4272,52 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
   DeletedLibraryItem? deleteItem(LibraryItem item) {
     if (item.isSystemFolder) return null;
 
+    // LibraryItem equality is by title alone, so a playlist and a liked album
+    // of the same name are "equal": deleting the playlist also removed (and
+    // unliked, on every device) the album. Matched on category as well.
+    final isPlaylist = item.category == LibraryCategory.playlist;
+    final isPodcastRow = isPlaylist &&
+        (item.subtitle.startsWith('Podcast • ') ||
+            state.likedAlbums.any(
+                (a) => a.recordType == 'podcast' && a.title == item.title));
     Album? likedAlbum;
-    for (final a in state.likedAlbums) {
-      if (a.title == item.title) { likedAlbum = a; break; }
+    if (!isPlaylist || isPodcastRow) {
+      for (final a in state.likedAlbums) {
+        if (a.title == item.title &&
+            (isPodcastRow ? a.recordType == 'podcast' : a.recordType != 'podcast')) {
+          likedAlbum = a;
+          break;
+        }
+      }
     }
     LibraryItem? likedPlaylist;
-    for (final p in state.likedPlaylists) {
-      if (p.title == item.title) { likedPlaylist = p; break; }
+    if (isPlaylist && !isPodcastRow) {
+      for (final p in state.likedPlaylists) {
+        if (p.title == item.title) { likedPlaylist = p; break; }
+      }
     }
     final snapshot = DeletedLibraryItem(
       item: item,
       songs: state.playlistSongs[item.title],
       likedAlbum: likedAlbum,
       likedPlaylist: likedPlaylist,
-      index: state.allItems.indexOf(item),
+      index: state.allItems.indexWhere(
+          (i) => i.title == item.title && i.category == item.category),
     );
 
-    final newAllItems = state.allItems.where((i) => i != item).toList();
+    final newAllItems = state.allItems
+        .where((i) => !(i.title == item.title && i.category == item.category))
+        .toList();
     final newPlaylistSongs = Map<String, List<Song>>.from(state.playlistSongs)..remove(item.title);
-    final newLikedAlbums = state.likedAlbums.where((a) => a.title != item.title).toList();
-    final newLikedPlaylists = state.likedPlaylists.where((p) => p.title != item.title).toList();
+    final newLikedAlbums = likedAlbum == null
+        ? state.likedAlbums
+        : state.likedAlbums
+            .where((a) => !(a.title == item.title &&
+                (isPodcastRow ? a.recordType == 'podcast' : a.recordType != 'podcast')))
+            .toList();
+    final newLikedPlaylists = likedPlaylist == null
+        ? state.likedPlaylists
+        : state.likedPlaylists.where((p) => p.title != item.title).toList();
 
     // Deleting from the library is a REMOVAL like any other, and it was the
     // one path that did not say so. Without these two lines, unfollowing here
@@ -3469,6 +4327,10 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
     }
     if (newLikedPlaylists.length != state.likedPlaylists.length) {
       SetLog.instance.record(SetLog.playlists, item.title, member: false);
+    }
+    // One of the user's own playlists (see SetLog.ownPlaylists).
+    if (isPlaylist && !isPodcastRow && likedPlaylist == null) {
+      SetLog.instance.record(SetLog.ownPlaylists, item.title, member: false);
     }
 
     state = state.copyWith(
@@ -3496,6 +4358,15 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
   void restoreItem(DeletedLibraryItem snapshot) {
     final item = snapshot.item;
     if (state.allItems.any((i) => i.title == item.title && i.category == item.category)) return;
+    final isPodcastRow = item.category == LibraryCategory.playlist &&
+        (item.subtitle.startsWith('Podcast • ') ||
+            snapshot.likedAlbum?.recordType == 'podcast');
+    if (item.category == LibraryCategory.playlist &&
+        !item.isSystemFolder &&
+        !isPodcastRow &&
+        snapshot.likedPlaylist == null) {
+      SetLog.instance.record(SetLog.ownPlaylists, item.title, member: true);
+    }
 
     // Back into its ORIGINAL slot (clamped — the list may have shrunk/grown
     // while the undo toast was showing), not appended to the end.
@@ -3601,7 +4472,6 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
 
   // Check functions for UI state (likes and subscriptions).
   bool isSongLiked(String id) => state.likedSongIds.contains(id);
-  bool isSubscribed(String artistName) => state.subscribedArtists.any((a) => a.title == artistName);
   bool isAlbumLiked(String albumTitle) => state.likedAlbums.any((a) => a.title == albumTitle);
 
   // Internal helper to update metadata for automatic system folders like "Liked Songs".

@@ -15,6 +15,7 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -72,6 +73,17 @@ object TrackFetcher {
 
     /** Active upstream DataSources keyed by videoId so unwanted fetches can abort immediately. */
     private val activeSources = ConcurrentHashMap<String, DataSource>()
+
+    /** Active download worker threads keyed by videoId so aborts can interrupt immediately. */
+    private val activeThreads = ConcurrentHashMap<String, Thread>()
+
+    /**
+     * Dedicated single-thread daemon executor for closing aborted DataSources so
+     * aborting when all 4 [executor] threads are saturated never deadlocks behind them.
+     */
+    private val abortExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "auvy-fetch-abort").apply { isDaemon = true }
+    }
 
     private class Waiter(val wanted: () -> Boolean, val done: (File?) -> Unit)
 
@@ -171,8 +183,9 @@ object TrackFetcher {
     fun abortIfUnwanted(videoId: String?) {
         if (videoId.isNullOrEmpty()) return
         if (wishes[videoId]?.any { it() } == true) return
+        activeThreads[videoId]?.interrupt()
         activeSources.remove(videoId)?.let { ds ->
-            executor.execute {
+            abortExecutor.execute {
                 try { ds.close() } catch (_: Exception) {}
             }
         }
@@ -289,6 +302,9 @@ object TrackFetcher {
         // Stopped because nobody wanted it (not a failure); decided once, so a wish
         // that returns just after can't turn it into one.
         var dropped = false
+        val worker = Thread.currentThread()
+        activeThreads[videoId] = worker
+        try {
         for (attempt in 1..ATTEMPTS) {
             if (!stillWanted()) { dropped = true; break }
             val ds = source()
@@ -380,6 +396,12 @@ object TrackFetcher {
                 activeSources.remove(videoId, ds)
                 try { ds.close() } catch (_: Exception) {}
             }
+        }
+        } finally {
+            activeThreads.remove(videoId, worker)
+            // Clear any leftover interrupt flag so this pooled thread starts clean
+            // for the next track queued on [executor].
+            Thread.interrupted()
         }
         part.delete()
         progress?.let {

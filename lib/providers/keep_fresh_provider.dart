@@ -188,9 +188,6 @@ class KeepFreshNotifier extends StateNotifier<KeepFreshState> {
 
   bool isOn(String title) => state.playlists.containsKey(title);
 
-  bool isSuggestion(String title, String songId) =>
-      state.playlists[title]?.suggestionIds.contains(songId) ?? false;
-
   /// Turns Keep fresh on and fills the playlist straight away.
   Future<bool> enable(String title, FreshCadence cadence) async {
     await _ready;
@@ -329,12 +326,12 @@ class KeepFreshNotifier extends StateNotifier<KeepFreshState> {
   }
 
   /// The start of the period [now] falls in: today's midnight, or this week's
-  /// Monday. Calendar-based, so every phone agrees on when the next one is due.
+  /// Monday. Uses calendar-day arithmetic so DST transitions never shift Monday
+  /// midnight to Sunday 23:00 or Monday 01:00.
   static DateTime periodStart(FreshCadence cadence, DateTime now) {
-    final day = DateTime(now.year, now.month, now.day);
     return cadence == FreshCadence.daily
-        ? day
-        : day.subtract(Duration(days: now.weekday - DateTime.monday));
+        ? DateTime(now.year, now.month, now.day)
+        : DateTime(now.year, now.month, now.day - (now.weekday - DateTime.monday));
   }
 
   static String weekKey(DateTime now) {
@@ -375,6 +372,7 @@ class KeepFreshNotifier extends StateNotifier<KeepFreshState> {
     }
     final want = (own.length / 4).round().clamp(3, 10);
 
+    final gen = _generation;
     state = state.copyWith(busy: {...state.busy, title});
     try {
       final picks = await suggestTracksForPlaylist(
@@ -385,7 +383,7 @@ class KeepFreshNotifier extends StateNotifier<KeepFreshState> {
         exclude: {...rotating, ...entry.retiredIds},
         limit: want,
       );
-      if (!mounted) return false;
+      if (!mounted || gen != _generation) return false;
       // Nothing came back (offline, every source refused): keep the current
       // suggestions rather than emptying them, and try again next time.
       if (picks.isEmpty) {

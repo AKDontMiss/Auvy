@@ -271,6 +271,9 @@ class ArtistPage extends ConsumerWidget with DesktopWidePage {
                               ref.read(playerProvider.notifier).playSong(
                                 pool.first,
                                 newQueue: pool,
+                                unshuffledQueue: data.topTracks,
+                                replaceContext: true,
+                                shuffleOverride: true,
                                 source: 'Artist radio',
                                 contextType: 'artist_radio',
                                 contextTitle: '${data.name} radio',
@@ -966,7 +969,10 @@ class _SwipeableArtistSongTile extends ConsumerWidget {
                       title: display.title,
                       artist: song.displayArtist,
                       duration: song.duration,
-                      size: 50),
+                      // The cover's own size and corners: a fixed box
+                      // stuck out past a density-scaled cover like a shadow.
+                      size: densityNow.artwork(50),
+                      borderRadius: ListeningPolicy.roundArtwork(8)),
                   // Cache badge updates live as tracks stream into the cache
                   // (cacheEpoch) instead of only on a full page rebuild.
                   Positioned(

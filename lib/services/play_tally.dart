@@ -77,6 +77,26 @@ class PlayTally {
     } catch (_) {}
   }
 
+  /// Plays brought in by an import (a backup file, another app's history),
+  /// credited to this device's tally. Merges rebuild the counts as baseline
+  /// plus every device's tally, so plays written only to `intel_play_counts`
+  /// vanished at the next cross-device merge. Positive amounts only.
+  Future<void> credit(Map<String, int> added) async {
+    if (added.isEmpty) return;
+    await _ensureLoaded();
+    var any = false;
+    added.forEach((id, n) {
+      if (id.isEmpty || n <= 0) return;
+      _own[id] = (_own[id] ?? 0) + n;
+      any = true;
+    });
+    if (!any) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(prefsKey, encode(_own));
+    } catch (_) {}
+  }
+
   /// This device's tally, for publishing into its shard.
   Future<String> exportJson() async {
     await _ensureLoaded();
@@ -100,6 +120,7 @@ class PlayTally {
     Map<String, int>? cloudBaseline,
   }) async {
     try {
+      await _ensureLoaded();
       final prefs = await SharedPreferences.getInstance();
       if (cloudBaseline != null) {
         // Adopt and remember, so a later offline launch uses the same number
@@ -117,8 +138,17 @@ class PlayTally {
       // later, when the real total is known.
       if (currentTotal.isEmpty) return const {};
 
-      await prefs.setString(baselineKey, encode(currentTotal));
-      return Map<String, int>.from(currentTotal);
+      // Subtract plays already counted in THIS device's own shard tally so
+      // pre-merge plays are not counted twice (once in the frozen baseline and
+      // once again in this device's own shard when tallies are summed).
+      final adjusted = <String, int>{};
+      for (final e in currentTotal.entries) {
+        final rem = e.value - (_own[e.key] ?? 0);
+        if (rem > 0) adjusted[e.key] = rem;
+      }
+
+      await prefs.setString(baselineKey, encode(adjusted));
+      return adjusted;
     } catch (_) {
       return Map<String, int>.from(cloudBaseline ?? currentTotal);
     }

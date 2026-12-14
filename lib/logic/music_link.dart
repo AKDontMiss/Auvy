@@ -130,13 +130,13 @@ class MusicLink {
 
     // ── Apple Music ──
     if (host == 'music.apple.com' || host == 'geo.music.apple.com' || host == 'itunes.apple.com') {
-      // /{country}/{type}/{slug}/{id}; the slug is sometimes missing.
-      if (segs.length < 3) return null;
+      // /{country}/{type}/{slug}/{id}; both country and slug are optional.
+      if (segs.length < 2) return null;
       final firstLower = segs[0].toLowerCase();
       final country = RegExp(r'^[a-z]{2}$').hasMatch(firstLower) ? firstLower : 'us';
       final typeIndex = segs.indexWhere(
           (s) => const {'album', 'song', 'playlist', 'artist', 'music-video'}.contains(s));
-      if (typeIndex < 0) return null;
+      if (typeIndex < 0 || typeIndex >= segs.length - 1) return null;
       final type = segs[typeIndex];
       final id = segs.last.replaceFirst(RegExp(r'^id'), '');
       final songId = uri.queryParameters['i'];

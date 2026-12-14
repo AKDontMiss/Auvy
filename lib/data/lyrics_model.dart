@@ -136,10 +136,35 @@ class LyricsData {
         }
       }
     }
+    // `[offset:+500]`: the file's own correction, in ms. Positive means the
+    // lyrics come earlier. Ignored, such files ran that far off.
+    final off = _offsetTag.firstMatch(syncedLyrics);
+    final offsetMs = off == null ? 0 : (int.tryParse(off.group(1)!) ?? 0);
+    if (offsetMs != 0 && offsetMs.abs() <= 60000) {
+      final shift = Duration(milliseconds: -offsetMs);
+      Duration at(Duration d) {
+        final t = d + shift;
+        return t.isNegative ? Duration.zero : t;
+      }
+
+      for (var i = 0; i < lines.length; i++) {
+        final l = lines[i];
+        lines[i] = LyricLine(
+          startTime: at(l.startTime),
+          words: l.words,
+          timedWords: l.timedWords
+              ?.map((w) => LyricWord(start: at(w.start), text: w.text))
+              .toList(),
+        );
+      }
+    }
     // Sort by time.
     lines.sort((a, b) => a.startTime.compareTo(b.startTime));
     return lines;
   }
+
+  static final RegExp _offsetTag =
+      RegExp(r'^\s*\[offset:\s*([+-]?\d+)\s*\]', multiLine: true, caseSensitive: false);
 
   /// Splits one enhanced-LRC line into timed words, or returns null when it has no
   /// word tags. Null ("no word data") is handled differently from an empty list.

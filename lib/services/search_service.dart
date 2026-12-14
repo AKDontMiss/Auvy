@@ -56,6 +56,7 @@ class SearchService {
     String query, {
     required SearchContextScope scope,
     String? continuationToken,
+    bool rethrowErrors = false,
   }) async {
     // The video mode is part of the key so the audio-only and video-allowed
     // result sets are cached separately (the FILTERED list is what's stored).
@@ -137,6 +138,7 @@ class SearchService {
       return SearchCategoricalResult(items: stronglyTypedSongs, continuationToken: nextToken);
     } catch (e) {
       print("WARN: Search Service execution error: $e");
+      if (rethrowErrors) rethrow;
       return SearchCategoricalResult(items: [], continuationToken: null);
     }
   }
@@ -222,6 +224,7 @@ class SearchService {
     final String trackAlbum = json['album'] ?? 'Single';
     final String trackThumbnail = getHighResImage(json['thumbnail'] ?? json['image'] ?? '');
     final int durationMs = json['durationMs'] ?? 0;
+    noteMusicVideo(trackId, (json['musicVideoType'] ?? '').toString());
 
     final int totalSeconds = (durationMs / 1000).round();
     final int minutes = totalSeconds ~/ 60;
@@ -298,12 +301,16 @@ class SearchService {
   /// Featured artists named in a title, e.g. "(feat. Juice WRLD)" → {juice wrld}.
   static Set<String> _featuredIn(String title) {
     final out = <String>{};
-    for (final m in RegExp(r'(?:feat|ft|featuring|with)\.?\s+([^)\]\-–]+)',
+    for (final m in RegExp(r'\b(?:feat|ft|featuring|with)\.?\s+([^)\]\-–]+)',
             caseSensitive: false)
         .allMatches(title)) {
-      for (final part in (m.group(1) ?? '')
-          .split(RegExp(r'\s*(?:,|&|\+|and|x|×)\s*', caseSensitive: false))) {
-        final p = part.toLowerCase().replaceAll(RegExp(r'[^a-z0-9 ]'), '').trim();
+      for (final part in (m.group(1) ?? '').split(RegExp(
+          r'\s*(?:,|&|\+|×)\s*|\s+(?:and|x)\s+',
+          caseSensitive: false))) {
+        final p = part
+            .toLowerCase()
+            .replaceAll(RegExp(r'[^\p{L}\p{N} ]', unicode: true), '')
+            .trim();
         if (p.isNotEmpty) out.add(p);
       }
     }
@@ -343,7 +350,7 @@ class SearchService {
       RegExp(r'\b(?:mv|hd|4k|visualizer|lyrics?)\b');
   static final RegExp _mBracketFeat =
       RegExp(r'[\(\[](?:feat|ft)\.?[^\)\]]*[\)\]]');
-  static final RegExp _mNonAlnum = RegExp(r'[^a-z0-9]+');
+  static final RegExp _mNonAlnum = RegExp(r'[^\p{L}\p{N}]+', unicode: true);
 
   /// Normalises a track title for matching: lower-case, strip common
   /// music-video decorations ("(Official Video)", "[MV]", …) and featured-artist
@@ -417,12 +424,14 @@ class SearchService {
   /// the looser contains-match, since video titles carry extra decorations.
   Future<Song?> resolveAudioEquivalent(Song song, {bool strict = false}) async {
     final wantTitle  = _normalizeTitleForMatch(song.title);
+    if (wantTitle.isEmpty) return null;
     final wantArtist = song.artist.toLowerCase().trim();
-    // Primary artist only (drop "feat."/collab tails) — the video's credit line
-    // is often "A, B & C" while the audio song is filed under just "A", so a
-    // cleaner query + a looser artist test find the studio version more often.
+    // Primary artist only (drop "feat."/collab tails) — require whitespace around
+    // alphabetic separators so names like "Daft Punk", "Taylor Swift", or "Alex"
+    // are never split mid-word.
     final primaryArtist = song.artist
-        .split(RegExp(r'\s*(?:,|;|&|\+|/|feat\.?|ft\.?|featuring|x|×)\s*',
+        .split(RegExp(
+            r'\s*(?:,|;|&|\+|/|×)\s*|\s+(?:feat\.?|ft\.?|featuring|with|x)\s+',
             caseSensitive: false))
         .map((s) => s.trim())
         .firstWhere((s) => s.isNotEmpty, orElse: () => song.artist.trim());
@@ -573,7 +582,7 @@ class SearchService {
   // [conformToAudioCached], so scrolling a playlist and then PLAYING one of its
   // tracks never spends a second lookup. `null` is cached too ("looked up, no
   // audio equivalent") so genuine video-only tracks aren't retried forever.
-  static final Map<String, Song?> _conformCache = {};
+  static final Map<String, ({Song? audio, int ts})> _conformCache = {};
   static final Map<String, Future<Song?>> _conformInFlight = {};
 
   /// Merges a matched audio track back onto the row the user opened.
@@ -588,8 +597,25 @@ class SearchService {
   /// video still, so a video row takes the audio's identity wholesale, including
   /// the proper square cover.
   static Song mergeConformedAudio(Song original, Song audio) {
-    // A video row has nothing worth preserving — take the audio as it is.
-    if (original.isMusicVideo) return audio;
+    // A video row from search or a feed has nothing worth preserving (its cover
+    // is the video's 16:9 still): take the audio as it is. A video row INSIDE an
+    // album is different: the album stamped its own square cover and name on it,
+    // and taking the twin's showed another edition's cover on that one row and
+    // in the player.
+    if (original.isMusicVideo) {
+      final img = original.image;
+      final videoStill = img.isEmpty ||
+          img.contains('ytimg.com/vi') ||
+          img.contains('youtube.com/vi');
+      if (videoStill || original.albumId.isEmpty) return audio;
+      return audio.copyWith(
+        image: img,
+        albumId: original.albumId,
+        albumTitle: original.albumTitle.isNotEmpty
+            ? original.albumTitle
+            : audio.albumTitle,
+      );
+    }
 
     return audio.copyWith(
       title: original.title.isNotEmpty ? original.title : audio.title,
@@ -610,8 +636,9 @@ class SearchService {
   /// equivalent" answers), so a refetch would replay the same wrong answer.
   static void forgetConform(String id) {
     if (id.isEmpty) return;
-    _conformCache.remove(id);
+    final removed = _conformCache.remove(id) != null;
     _conformInFlight.remove(id);
+    if (removed) _saveConformCacheDebounced();
   }
 
   /// Matches are also saved to disk. A video's audio equivalent never changes, and
@@ -638,12 +665,49 @@ class SearchService {
   static bool _conformLoaded = false;
   static Timer? _conformSaveDebounce;
 
+  // Ids YouTube has labelled music videos (OMV/UGC) in any listing. A copy of
+  // a song saved before its label was kept (an old queue, history, a Home
+  // card) has lost the label, so playback asks this too before deciding the
+  // song is plain audio. Newest last; a bounded set of bare ids (~40 KB).
+  static final Set<String> _knownVideoIds = <String>{};
+  static const String _kKnownVideosKey = 'auvy_known_music_videos_v1';
+  static const int _knownVideosCap = 3000;
+  static Timer? _knownVideosSaveDebounce;
+
+  /// Records [id] as a music video when [musicVideoType] says so.
+  static void noteMusicVideo(String id, String musicVideoType) {
+    if (id.length != 11) return;
+    if (!musicVideoType.contains('OMV') && !musicVideoType.contains('UGC')) return;
+    if (_knownVideoIds.contains(id)) return;
+    _knownVideoIds.add(id);
+    if (_knownVideoIds.length > _knownVideosCap) {
+      _knownVideoIds.remove(_knownVideoIds.first);
+    }
+    _knownVideosSaveDebounce?.cancel();
+    _knownVideosSaveDebounce = Timer(const Duration(seconds: 8), () async {
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setStringList(_kKnownVideosKey, _knownVideoIds.toList());
+      } catch (_) {}
+    });
+  }
+
+  /// Whether YouTube has labelled [id] a music video anywhere Auvy has seen it.
+  static bool isKnownMusicVideo(String id) => _knownVideoIds.contains(id);
+
   /// Read the persisted video→audio map. Call once at startup.
   static Future<void> loadConformCache() async {
     if (_conformLoaded) return;
     _conformLoaded = true;
     try {
       final prefs = await SharedPreferences.getInstance();
+      // Kept first: ids noted this session are newer than the saved ones.
+      final known = prefs.getStringList(_kKnownVideosKey) ?? const <String>[];
+      final fresh = _knownVideoIds.toList();
+      _knownVideoIds
+        ..clear()
+        ..addAll(known)
+        ..addAll(fresh);
       final raw = prefs.getString(_kConformKey);
       if (raw == null || raw.isEmpty) return;
       final map = jsonDecode(raw) as Map<String, dynamic>;
@@ -658,12 +722,13 @@ class SearchService {
             expired++;
             return; // re-check it; a twin may exist now
           }
-          _conformCache[videoId] = null;
+          _conformCache[videoId] = (audio: null, ts: ts);
           negative++;
           return;
         }
         try {
-          _conformCache[videoId] = Song.fromMap(Map<String, dynamic>.from(audio));
+          _conformCache[videoId] =
+              (audio: Song.fromMap(Map<String, dynamic>.from(audio)), ts: ts);
           positive++;
         } catch (_) {}
       });
@@ -685,11 +750,17 @@ class SearchService {
   static Future<void> _saveConformCache() async {
     try {
       final prefs = await SharedPreferences.getInstance();
-      final now = DateTime.now().millisecondsSinceEpoch;
+      final entries = _conformCache.entries.toList();
+      // Keep the NEWEST [_conformDiskCap] entries (LinkedHashMap preserves
+      // insertion order, oldest first) and preserve each entry's original
+      // timestamp so negative entries actually expire after 14 days.
+      final start = entries.length > _conformDiskCap
+          ? entries.length - _conformDiskCap
+          : 0;
       final out = <String, dynamic>{};
-      for (final e in _conformCache.entries) {
-        if (out.length >= _conformDiskCap) break;
-        out[e.key] = {'t': now, 'a': e.value?.toMap()};
+      for (var i = start; i < entries.length; i++) {
+        final e = entries[i];
+        out[e.key] = {'t': e.value.ts, 'a': e.value.audio?.toMap()};
       }
       await prefs.setString(_kConformKey, jsonEncode(out));
     } catch (e) {
@@ -697,18 +768,27 @@ class SearchService {
     }
   }
 
+  /// Synchronous peek into the learned video→audio conform cache (null if
+  /// unknown or no audio twin exists). Used by download badges and download
+  /// skip checks so a video track whose audio twin is already downloaded isn't
+  /// double-downloaded or shown as undownloaded.
+  static Song? peekConformedAudio(String videoId) =>
+      processVideos ? null : _conformCache[videoId]?.audio;
+
   /// Cached [resolveAudioEquivalent]: the matched audio [Song], or null when
   /// there is no convincing equivalent. Cached in memory and on disk and
   /// de-duplicated per video id across the app.
   Future<Song?> conformToAudioCached(Song song, {bool strict = false}) {
     final id = song.id;
     if (id.isEmpty) return Future.value(null);
-    if (_conformCache.containsKey(id)) return Future.value(_conformCache[id]);
+    if (_conformCache.containsKey(id)) return Future.value(_conformCache[id]!.audio);
     final existing = _conformInFlight[id];
     if (existing != null) return existing;
-    final fut = resolveAudioEquivalent(song, strict: strict).then((r) {
-      _conformCache[id] = r;
+    late final Future<Song?> fut;
+    fut = resolveAudioEquivalent(song, strict: strict).then((r) {
+      if (!identical(_conformInFlight[id], fut)) return r;
       _conformInFlight.remove(id);
+      _conformCache[id] = (audio: r, ts: DateTime.now().millisecondsSinceEpoch);
       // Learned once, kept for good. See _kConformKey.
       _saveConformCacheDebounced();
       logEvent(r == null
@@ -721,7 +801,7 @@ class SearchService {
       }
       return r;
     }).catchError((_) {
-      _conformInFlight.remove(id);
+      if (identical(_conformInFlight[id], fut)) _conformInFlight.remove(id);
       return null;
     });
     _conformInFlight[id] = fut;
@@ -1421,7 +1501,10 @@ class SearchService {
           );
           if (container.isNotEmpty) {
             sourceId = container['id'].toString();
-            tracks = await getPlaylistTracks(sourceId, maxPages: 1);
+            final isAlbum = container['type'] == 'album' || sourceId.startsWith('MPRE');
+            tracks = isAlbum
+                ? await _browseCollectionTracks(sourceId, isPlaylist: false, maxPages: 1)
+                : await getPlaylistTracks(sourceId, maxPages: 1);
           }
         }
 
@@ -1601,7 +1684,10 @@ class SearchService {
       );
       if (container.isNotEmpty) {
         sourceId = container['id'].toString();
-        tracks = await getPlaylistTracks(sourceId, maxPages: 1);
+        final isAlbum = container['type'] == 'album' || sourceId.startsWith('MPRE');
+        tracks = isAlbum
+            ? await _browseCollectionTracks(sourceId, isPlaylist: false, maxPages: 1)
+            : await getPlaylistTracks(sourceId, maxPages: 1);
       }
     }
     if (tracks.isEmpty) return null;
@@ -2071,6 +2157,7 @@ class SearchService {
       };
 
       final wanted = _canonicalArtistKey(artist);
+      if (wanted.isEmpty) return;
       var added = 0;
       for (final s in found) {
         final id = bareId(s.id);
@@ -2120,7 +2207,7 @@ class SearchService {
       t = parts.length > 1 ? parts[1] : parts.first;
     }
     t = t.replaceFirst(RegExp(r'^the\s+'), '');
-    return t.replaceAll(RegExp(r'[^a-z0-9]+'), '');
+    return t.replaceAll(RegExp(r'[^\p{L}\p{N}]+', unicode: true), '');
   }
 
 

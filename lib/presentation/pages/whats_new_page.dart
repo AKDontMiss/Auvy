@@ -1,15 +1,17 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
-import 'package:auvy/presentation/pages/section_page.dart';
+import 'package:auvy/presentation/desktop/desktop_hover.dart';
+import 'package:auvy/presentation/desktop/desktop_shell.dart';
+import 'package:auvy/presentation/desktop/desktop_wide.dart';
 import 'package:auvy/presentation/widgets/hub_kit.dart';
 import 'package:auvy/presentation/theme/accent_tones.dart';
 import 'package:auvy/presentation/theme/auvy_tokens.dart';
 import 'package:auvy/presentation/widgets/auvy_pill.dart';
+import 'package:auvy/presentation/widgets/interactive_pressable.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:auvy/core/app_navigation.dart';
-import 'package:auvy/data/dummy_data.dart';
 import 'package:auvy/data/artist_model.dart';
 import 'package:auvy/data/podcast_model.dart';
 import 'package:auvy/logic/whats_new_logic.dart';
@@ -27,6 +29,7 @@ import 'package:auvy/providers/search_provider.dart' show searchServiceProvider;
 import 'package:auvy/providers/theme_provider.dart';
 import 'package:auvy/providers/whats_new_provider.dart';
 import 'package:auvy/services/haptic_service.dart';
+import 'package:auvy/services/listening_policy.dart';
 import 'package:auvy/services/updater_service.dart';
 
 enum _Filter { all, music, podcasts, suggested, auvy }
@@ -70,7 +73,9 @@ class _WhatsNewPageState extends ConsumerState<WhatsNewPage> {
   @override
   void dispose() {
     _autoRefresh?.cancel();
-    _notifier.markAllSeen();
+    // Defer provider mutation out of dispose()/finalizeTree() so watching
+    // widgets (like Home's bell badge) are never marked dirty while tree-locked.
+    Future.microtask(_notifier.markAllSeen);
     super.dispose();
   }
 
@@ -529,7 +534,17 @@ Future<void> openWhatsNewRelease(BuildContext context, WidgetRef ref, WhatsNewIt
     // record with a similar name (another soundtrack from the same composer).
     final albums = await search.search(query, 'album');
     if (!context.mounted) return;
-    final match = albums.where((a) => normalizeArtistName(a.title) == want).firstOrNull;
+    // Exact first; then the title without its bracketed parts, by an entry that
+    // credits the artist. Apple and YouTube decorate titles differently: Apple's
+    // "My Only Vice [From GTAVI: Original Score]" is YouTube's "My Only Vice
+    // (feat. The Weeknd)", so an exact comparison never found it.
+    final loose = releaseTitleKey(item.title);
+    bool credits(String artists) =>
+        normalizeArtistName(artists).contains(normalizeArtistName(leadArtist(item.source)));
+    final match = albums.where((a) => normalizeArtistName(a.title) == want).firstOrNull ??
+        albums
+            .where((a) => releaseTitleKey(a.title) == loose && credits(a.artist))
+            .firstOrNull;
     if (match != null) {
       final album = Album(
         id: match.id,
@@ -547,9 +562,14 @@ Future<void> openWhatsNewRelease(BuildContext context, WidgetRef ref, WhatsNewIt
     final songs = await search.search(query, 'track');
     if (!context.mounted) return;
     final song = songs
-        .where((s) =>
-            normalizeArtistName(s.albumTitle) == want || normalizeArtistName(s.title) == want)
-        .firstOrNull;
+            .where((s) =>
+                normalizeArtistName(s.albumTitle) == want || normalizeArtistName(s.title) == want)
+            .firstOrNull ??
+        songs
+            .where((s) =>
+                (releaseTitleKey(s.title) == loose || releaseTitleKey(s.albumTitle) == loose) &&
+                credits(s.artist))
+            .firstOrNull;
     if (song == null) {
       AnimatedToast.message("Couldn't find ${item.title} on YouTube Music");
       return;
@@ -575,34 +595,23 @@ Future<Album?> _releaseOnArtistPage(WidgetRef ref, WhatsNewItem item) async {
   if (artist == null) return null;
   try {
     final data = await ref.read(artistProvider(artist.artistPageKey).future);
-    return [...?data?.singles, ...?data?.albums]
-        .where((a) => normalizeArtistName(a.title) == want)
-        .firstOrNull;
+    final releases = [...?data?.singles, ...?data?.albums, ...?data?.liveAlbums];
+    // Exact, else without bracketed decorations (see releaseTitleKey); safe
+    // loosely here, as these are this artist's own releases.
+    final loose = releaseTitleKey(item.title);
+    return releases.where((a) => normalizeArtistName(a.title) == want).firstOrNull ??
+        releases.where((a) => releaseTitleKey(a.title) == loose).firstOrNull;
   } catch (_) {
     return null;
   }
 }
 
-/// A release's tracks: its tracklist when the artist's page lists it, else
-/// the best search match for it as a single track. Empty when neither is found.
-Future<List<Song>> whatsNewReleaseTracks(WidgetRef ref, WhatsNewItem item) async {
-  final search = ref.read(searchServiceProvider);
-  try {
-    final album = await _releaseOnArtistPage(ref, item);
-    if (album != null) {
-      final tracks = await search.getAlbumTracksSmart(album.id, album.title, item.source);
-      if (tracks.isNotEmpty) return tracks;
-    }
-    final songs = await search.search('${item.source} ${item.title}', 'track');
-    return songs.isEmpty ? const [] : [songs.first];
-  } catch (_) {
-    return const [];
-  }
-}
+enum _ReleaseFilter { all, albums, singles }
 
-/// Home's New releases opened: every recent release's tracks in one list,
-/// newest release first, as a mix opens (see SectionPage).
-class NewReleasesPage extends ConsumerStatefulWidget {
+/// Home's New releases opened: every recent release shown as its own album,
+/// EP or single card (newest first) rather than flattened into individual
+/// tracks. Tapping a release opens its AlbumPage.
+class NewReleasesPage extends ConsumerStatefulWidget with DesktopWidePage {
   const NewReleasesPage({super.key, required this.releases});
   final List<WhatsNewItem> releases;
 
@@ -611,44 +620,296 @@ class NewReleasesPage extends ConsumerStatefulWidget {
 }
 
 class _NewReleasesPageState extends ConsumerState<NewReleasesPage> {
-  late final Future<List<Song>> _songs = _load();
+  _ReleaseFilter _filter = _ReleaseFilter.all;
+  String? _opening;
 
-  Future<List<Song>> _load() async {
-    final lists = await Future.wait([
-      for (final r in widget.releases) whatsNewReleaseTracks(ref, r),
-    ]);
-    final seen = <String>{};
-    return [
-      for (final l in lists)
-        for (final s in l)
-          if (seen.add(s.id)) s
-    ];
+  static bool _isAlbum(WhatsNewItem r) => r.label.toLowerCase() == 'album';
+
+  String _dateLabel(BuildContext context, WhatsNewItem item, DateTime now) {
+    if (item.dateMs <= 0) return '';
+    final d = DateTime.fromMillisecondsSinceEpoch(item.dateMs);
+    final today = DateTime(now.year, now.month, now.day);
+    final day = DateTime(d.year, d.month, d.day);
+    final days = day.difference(today).inDays;
+    if (days == 0) return 'Today';
+    if (days == -1) return 'Yesterday';
+    if (days < 0 && days > -7) return '${-days} days ago';
+    return MaterialLocalizations.of(context).formatShortMonthDay(d);
+  }
+
+  Future<void> _open(WhatsNewItem release) async {
+    if (_opening != null) return;
+    HapticService.light();
+    setState(() => _opening = release.key);
+    try {
+      await openWhatsNewRelease(context, ref, release);
+    } finally {
+      if (mounted) setState(() => _opening = null);
+    }
   }
 
   @override
   Widget build(BuildContext context) {
-    return FutureBuilder<List<Song>>(
-      future: _songs,
-      builder: (context, snap) {
-        if (snap.connectionState == ConnectionState.done) {
-          final songs = snap.data ?? const <Song>[];
-          if (songs.isNotEmpty) return SectionPage(title: 'New releases', songs: songs);
-        }
-        final done = snap.connectionState == ConnectionState.done;
-        return Scaffold(
-          backgroundColor: AccentTones.of(ref.watch(themeProvider)).page,
-          appBar: AppBar(
-            backgroundColor: Colors.transparent,
-            title: const Text('New releases'),
-          ),
-          body: Center(
-            child: done
-                ? const Text("Couldn't load the new releases",
-                    style: TextStyle(color: Colors.white70))
-                : const CircularProgressIndicator(),
-          ),
-        );
-      },
+    final accent = ref.watch(themeProvider);
+    final seen = ref.watch(whatsNewProvider.select((s) => s.seen));
+    final computer = DesktopShell.computer(context);
+    final now = DateTime.now();
+
+    final hasAlbums = widget.releases.any(_isAlbum);
+    final hasSingles = widget.releases.any((r) => !_isAlbum(r));
+    final showFilters = hasAlbums && hasSingles;
+    final activeFilter = showFilters ? _filter : _ReleaseFilter.all;
+
+    final visible = switch (activeFilter) {
+      _ReleaseFilter.all => widget.releases,
+      _ReleaseFilter.albums => widget.releases.where(_isAlbum).toList(),
+      _ReleaseFilter.singles => widget.releases.where((r) => !_isAlbum(r)).toList(),
+    };
+
+    final count = visible.length;
+    final subtitle = switch (activeFilter) {
+      _ReleaseFilter.all => '$count ${count == 1 ? 'release' : 'releases'}',
+      _ReleaseFilter.albums => '$count ${count == 1 ? 'album' : 'albums'}',
+      _ReleaseFilter.singles => '$count ${count == 1 ? 'single or EP' : 'singles & EPs'}',
+    };
+
+    final textScale = MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 1.5);
+    final horizontalPad = computer ? 24.0 : 16.0;
+    final crossSpacing = computer ? 18.0 : 14.0;
+    final mainSpacing = computer ? 22.0 : 18.0;
+
+    return DynamicBackground(
+      child: HubListPage(
+        title: 'New releases',
+        subtitle: subtitle,
+        body: visible.isEmpty
+            ? const Center(
+                child: Padding(
+                  padding: EdgeInsets.all(32),
+                  child: Text(
+                    'No new releases yet',
+                    style: TextStyle(color: AuvyTokens.textSecondary, fontSize: AuvyTokens.fontMd),
+                  ),
+                ),
+              )
+            : LayoutBuilder(
+                builder: (context, constraints) {
+                  final width = constraints.maxWidth;
+                  final cols = computer
+                      ? (width / 184).floor().clamp(3, 7)
+                      : (width / 172).floor().clamp(2, 4);
+                  final tileWidth =
+                      ((width - horizontalPad * 2 - crossSpacing * (cols - 1)) / cols)
+                          .clamp(96.0, 280.0);
+                  final textAllowance = 74.0 * textScale;
+
+                  return CustomScrollView(
+                    physics: const BouncingScrollPhysics(
+                      parent: AlwaysScrollableScrollPhysics(),
+                    ),
+                    slivers: [
+                      if (showFilters)
+                        SliverToBoxAdapter(
+                          child: SizedBox(
+                            height: 52,
+                            child: ListView(
+                              scrollDirection: Axis.horizontal,
+                              padding: EdgeInsets.symmetric(
+                                horizontal: horizontalPad,
+                                vertical: 8,
+                              ),
+                              children: [
+                                for (final (f, label) in const [
+                                  (_ReleaseFilter.all, 'All'),
+                                  (_ReleaseFilter.albums, 'Albums'),
+                                  (_ReleaseFilter.singles, 'Singles & EPs'),
+                                ])
+                                  Padding(
+                                    padding: const EdgeInsets.only(right: 8),
+                                    child: AuvyPill(
+                                      label: label,
+                                      selected: activeFilter == f,
+                                      accent: accent,
+                                      onTap: () => setState(() => _filter = f),
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      SliverPadding(
+                        padding: EdgeInsets.fromLTRB(
+                          horizontalPad,
+                          showFilters ? 10 : 14,
+                          horizontalPad,
+                          computer ? 120 : 180,
+                        ),
+                        sliver: SliverGrid(
+                          gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                            crossAxisCount: cols,
+                            crossAxisSpacing: crossSpacing,
+                            mainAxisSpacing: mainSpacing,
+                            mainAxisExtent: tileWidth + textAllowance,
+                          ),
+                          delegate: SliverChildBuilderDelegate(
+                            (context, index) {
+                              final r = visible[index];
+                              final date = _dateLabel(context, r, now);
+                              final meta = [
+                                if (r.source.isNotEmpty) r.source,
+                                if (r.label.isNotEmpty) r.label,
+                              ].join(' • ');
+                              return _NewReleaseGridTile(
+                                release: r,
+                                meta: meta,
+                                date: date,
+                                size: tileWidth,
+                                accent: accent,
+                                unseen: !seen.contains(r.key),
+                                loading: _opening == r.key,
+                                onTap: () => _open(r),
+                              );
+                            },
+                            childCount: visible.length,
+                          ),
+                        ),
+                      ),
+                    ],
+                  );
+                },
+              ),
+      ),
+    );
+  }
+}
+
+class _NewReleaseGridTile extends StatelessWidget {
+  const _NewReleaseGridTile({
+    required this.release,
+    required this.meta,
+    required this.date,
+    required this.size,
+    required this.accent,
+    required this.unseen,
+    required this.loading,
+    required this.onTap,
+  });
+
+  final WhatsNewItem release;
+  final String meta;
+  final String date;
+  final double size;
+  final Color accent;
+  final bool unseen;
+  final bool loading;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final art = AuvyImage(
+      path: release.image,
+      width: size,
+      height: size,
+      borderRadius: 16,
+      decodeWidth: (size * 2.2).round(),
+    );
+    return DesktopHover(
+      builder: (context, hovered) => InteractivePressable(
+        scaleDown: 0.96,
+        borderRadius: BorderRadius.circular(16),
+        onTap: onTap,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Stack(
+              clipBehavior: Clip.none,
+              children: [
+                SizedBox(
+                  width: size,
+                  height: size,
+                  child: StreamexArtworkHover(
+                    hovered: hovered,
+                    artwork: art,
+                    borderRadius: 16,
+                    width: size,
+                    height: size,
+                  ),
+                ),
+                if (loading)
+                  Positioned.fill(
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(
+                        ListeningPolicy.roundArtwork(16),
+                      ),
+                      child: ColoredBox(
+                        color: Colors.black54,
+                        child: Center(
+                          child: SizedBox(
+                            width: 24,
+                            height: 24,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2.2,
+                              color: accent,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                if (unseen)
+                  Positioned(
+                    right: -3,
+                    top: -3,
+                    child: Container(
+                      width: 14,
+                      height: 14,
+                      decoration: BoxDecoration(
+                        color: accent,
+                        shape: BoxShape.circle,
+                        border: Border.all(color: Colors.black, width: 2),
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Text(
+              release.title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: AuvyTokens.fontLg,
+                fontWeight: FontWeight.w500,
+              ),
+            ),
+            if (meta.isNotEmpty) ...[
+              const SizedBox(height: 2),
+              Text(
+                meta,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  color: AuvyTokens.textSecondary,
+                  fontSize: AuvyTokens.fontMd,
+                ),
+              ),
+            ],
+            if (date.isNotEmpty) ...[
+              const SizedBox(height: 2),
+              Text(
+                date,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  color: AuvyTokens.textMuted,
+                  fontSize: AuvyTokens.fontXs,
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
     );
   }
 }

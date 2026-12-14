@@ -194,13 +194,24 @@ class _LoginGatePageState extends ConsumerState<LoginGatePage>
     _finishing = true;
     setState(() => _busy = true);
     print('gate: approved since last time — entering without a new sign-in');
-    await notifier.registerAccountFromSession(
-      force: true,
-      fallbackIdentity: access.identity,
-    );
-    if (!mounted) return;
-    await _awaitCloudIfItCanChangeRouting();
-    if (mounted) await _proceed();
+    try {
+      await notifier.registerAccountFromSession(
+        force: true,
+        fallbackIdentity: access.identity,
+      );
+      if (!mounted) return;
+      await _awaitCloudIfItCanChangeRouting();
+      if (!mounted) return;
+      await _proceed();
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _finishing = false;
+          _failed = true;
+        });
+      }
+    }
   }
 
   Future<void> _startLogin() async {
@@ -210,61 +221,77 @@ class _LoginGatePageState extends ConsumerState<LoginGatePage>
 
     // NATIVE sign-in screen (LoginActivity — a plain WebView, which Google's
     // sign-in accepts where a custom-tab flow is refused).
-    final success = await _auth.signInWithNativeWebView();
+    bool success = false;
+    try {
+      success = await _auth.signInWithNativeWebView();
+    } catch (_) {
+      success = false;
+    }
 
     if (!mounted) return;
     if (success && !_finishing) {
       _finishing = true;
-      final notifier = ref.read(accountProvider.notifier);
+      try {
+        final notifier = ref.read(accountProvider.notifier);
 
-      // Approval gate: ask the Worker whether this account may use Auvy before letting
-      // it in.
-      //
-      // `unavailable` (Worker unreachable, or no cookie) is forgiven only for a device
-      // approved before for this account, and only within 14 days of the last
-      // successful check. Established users keep their music through an outage (playback
-      // needs no server); a never-approved device gets no benefit of the doubt, and a
-      // revoked user can't keep access by staying offline.
-      final access = await notifier.verifyAccess();
-      if (!mounted) return;
-      final bool tolerated =
-          access.status == 'unavailable' && await notifier.withinOfflineGrace();
-      if (!mounted) return;
-      if (access.status != 'approved' && !tolerated) {
-        // For a pending verdict the session is kept, so the user can be let in later with
-        // no second sign-in (see _resumeIfApproved); the button below clears it when the
-        // user asks to use a different account (LoginActivity skips the account chooser
-        // while a Google session is present). `invite_required` does drop the session and
-        // bring the chooser back, since a one-tap re-login would retry the same account.
-        // Transient verdicts (`unavailable`/`throttled`/`capacity`) keep the session.
-        // Revocation (an account that had access) is handled in MainLayout._ejectTo.
-        final aboutTheAccount = access.status == 'pending' ||
-            access.status == 'invite_required' ||
-            access.status == 'blocked' ||
-            access.status == 'closed';
+        // Approval gate: ask the Worker whether this account may use Auvy before letting
+        // it in.
+        //
+        // `unavailable` (Worker unreachable, or no cookie) is forgiven only for a device
+        // approved before for this account, and only within 14 days of the last
+        // successful check. Established users keep their music through an outage (playback
+        // needs no server); a never-approved device gets no benefit of the doubt, and a
+        // revoked user can't keep access by staying offline.
+        final access = await notifier.verifyAccess();
         if (!mounted) return;
-        setState(() {
-          _busy = false;
-          _finishing = false;
-          _gateStatus = access.status;
-          _gateIdentity = access.identity;
-          _gateDetail = access.detail;
-          _canSwitchAccount = aboutTheAccount;
-        });
-        return;
-      }
+        final bool tolerated =
+            access.status == 'unavailable' && await notifier.withinOfflineGrace();
+        if (!mounted) return;
+        if (access.status != 'approved' && !tolerated) {
+          // For a pending verdict the session is kept, so the user can be let in later with
+          // no second sign-in (see _resumeIfApproved); the button below clears it when the
+          // user asks to use a different account (LoginActivity skips the account chooser
+          // while a Google session is present). `invite_required` does drop the session and
+          // bring the chooser back, since a one-tap re-login would retry the same account.
+          // Transient verdicts (`unavailable`/`throttled`/`capacity`) keep the session.
+          // Revocation (an account that had access) is handled in MainLayout._ejectTo.
+          final aboutTheAccount = access.status == 'pending' ||
+              access.status == 'invite_required' ||
+              access.status == 'blocked' ||
+              access.status == 'closed';
+          if (!mounted) return;
+          setState(() {
+            _busy = false;
+            _finishing = false;
+            _gateStatus = access.status;
+            _gateIdentity = access.identity;
+            _gateDetail = access.detail;
+            _canSwitchAccount = aboutTheAccount;
+          });
+          return;
+        }
 
-      // Register the new cookie session so the account icon shows the signed-in user
-      // immediately. The Worker's verified identity is the fallback when account_menu
-      // won't answer, so the app doesn't show "Guest" after a successful sign-in.
-      await notifier.registerAccountFromSession(
-        force: true,
-        fallbackIdentity: access.identity,
-      );
-      // Cloud activation, waited on only where it can change the routing —
-      // see _awaitCloudIfItCanChangeRouting.
-      await _awaitCloudIfItCanChangeRouting();
-      if (mounted) await _proceed();
+        // Register the new cookie session so the account icon shows the signed-in user
+        // immediately. The Worker's verified identity is the fallback when account_menu
+        // won't answer, so the app doesn't show "Guest" after a successful sign-in.
+        await notifier.registerAccountFromSession(
+          force: true,
+          fallbackIdentity: access.identity,
+        );
+        if (!mounted) return;
+        // Cloud activation, waited on only where it can change the routing —
+        // see _awaitCloudIfItCanChangeRouting.
+        await _awaitCloudIfItCanChangeRouting();
+        if (mounted) await _proceed();
+      } catch (_) {
+        if (mounted) {
+          setState(() {
+            _busy = false;
+            _finishing = false;
+            _failed = true;
+          });
+        }
+      }
     } else {
       setState(() { _busy = false; _failed = true; });
     }
@@ -294,6 +321,7 @@ class _LoginGatePageState extends ConsumerState<LoginGatePage>
       if (!mounted) return;
       setState(() {
         _busy = false;
+        _finishing = false;
         _failed = true;
         _failureNote =
             "Couldn't reach your backup just now — your library is safe. "
@@ -307,7 +335,7 @@ class _LoginGatePageState extends ConsumerState<LoginGatePage>
       pageBuilder: (_, anim, secondary) =>
           hasOnboarded ? const MainLayout() : const OnboardingPage(),
       transitionsBuilder: (_, anim, secondary, child) => FadeTransition(
-          opacity: CurvedAnimation(parent: anim, curve: Curves.easeInOut),
+          opacity: anim.drive(CurveTween(curve: Curves.easeInOut)),
           child: child),
       transitionDuration: const Duration(milliseconds: 700),
     ));
@@ -477,17 +505,16 @@ class _LoginGatePageState extends ConsumerState<LoginGatePage>
                     // The last field on this screen: the action key submits
                     // rather than hunting for a button.
                     textInputAction: TextInputAction.done,
-                    style: const TextStyle(
+                    style: AuvyTokens.field(const TextStyle(
                         color: AuvyTokens.textPrimary,
                         fontSize: 15,
                         letterSpacing: 2,
-                        fontWeight: FontWeight.w600),
+                        fontWeight: FontWeight.w600)),
                     decoration: InputDecoration(
                       hintText: 'XXXX-XXXX-XXXX',
                       // The hint shows the code's shape (its only clue to
                       // length), so it has to meet 4.5:1 contrast.
-                      hintStyle:
-                          TextStyle(color: Colors.white.withValues(alpha: 0.6), letterSpacing: 2),
+                      hintStyle: AuvyTokens.field(TextStyle(color: Colors.white.withValues(alpha: 0.6), letterSpacing: 2)),
                       filled: true,
                       fillColor: AuvyTokens.raised,
                       border: OutlineInputBorder(
@@ -576,7 +603,9 @@ class _LoginGatePageState extends ConsumerState<LoginGatePage>
             // its cookie jar.
             if (_canSwitchAccount || _gateStatus == 'device_revoked') {
               await SessionCookieManager().clearCookies();
+              if (!mounted) return;
               await ref.read(accountProvider.notifier).resetDeviceSession();
+              if (!mounted) return;
             }
             await _startLogin();
           },

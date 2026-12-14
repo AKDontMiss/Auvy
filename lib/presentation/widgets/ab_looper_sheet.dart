@@ -174,7 +174,14 @@ class _ABLooperSheetContent extends ConsumerWidget {
                         : null,
                     onPlus: loopEnd != null &&
                             (songDuration == Duration.zero || loopEnd < songDuration)
-                        ? () => notifier.setLoopEnd(loopEnd + const Duration(seconds: 1))
+                        ? () {
+                            final next = loopEnd + const Duration(seconds: 1);
+                            notifier.setLoopEnd(
+                              songDuration > Duration.zero && next > songDuration
+                                  ? songDuration
+                                  : next,
+                            );
+                          }
                         : null,
                   ),
                 ),

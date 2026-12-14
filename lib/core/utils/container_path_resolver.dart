@@ -15,10 +15,6 @@ class ContainerPathResolver {
   static String? _currentDocumentsDir;
   static String? _currentSupportDir;
 
-  static String? get currentContainerRoot => _currentContainerRoot;
-  static String? get currentDocumentsDir => _currentDocumentsDir;
-  static String? get currentSupportDir => _currentSupportDir;
-
   @visibleForTesting
   static void resetForTesting() {
     _currentContainerRoot = null;

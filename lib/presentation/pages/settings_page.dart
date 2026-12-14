@@ -1,4 +1,6 @@
 import 'package:auvy/core/desktop/desktop_platform.dart';
+import 'package:auvy/presentation/widgets/search_back_scope.dart';
+import 'package:auvy/services/play_tally.dart';
 import 'package:flutter/material.dart';
 import 'package:auvy/presentation/desktop/desktop_shell.dart';
 import 'package:auvy/presentation/desktop/flow_desktop.dart';
@@ -58,6 +60,10 @@ import 'package:auvy/services/speed_probe.dart';
 import 'package:auvy/core/app_colors.dart';
 import 'package:auvy/providers/signing_reminder_provider.dart';
 import 'package:auvy/providers/whats_new_provider.dart';
+import 'package:auvy/providers/artwork_override_provider.dart';
+import 'package:auvy/providers/recent_playlists_provider.dart';
+import 'package:auvy/providers/audiobook_provider.dart';
+import 'package:auvy/providers/keep_fresh_provider.dart';
 import 'package:auvy/presentation/desktop/desktop_popup.dart';
 
 // Settings. Sections are rounded cards with tinted icon chips. Every player-state
@@ -147,19 +153,25 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
             SliverToBoxAdapter(
               child: Padding(
                 padding: const EdgeInsets.fromLTRB(24, 8, 24, 0),
-                child: TextField(
+                // Back with text typed clears it first.
+                child: SearchBackScope(
+                  active: _query.isNotEmpty,
+                  onClear: () {
+                    _searchController.clear();
+                    setState(() => _query = '');
+                  },
+                  child: TextField(
                   controller: _searchController,
                   onChanged: (v) => setState(() => _query = v),
                   // Filters as you type — see the note on the History search
                   // field. The action key dismisses the keyboard.
                   textInputAction: TextInputAction.search,
                   onSubmitted: (_) => FocusScope.of(context).unfocus(),
-                  style: const TextStyle(color: Colors.white, fontSize: AuvyTokens.fontMd),
+                  style: AuvyTokens.field(const TextStyle(color: Colors.white, fontSize: AuvyTokens.fontMd)),
                   decoration: InputDecoration(
                     isDense: true,
                     hintText: 'Search settings',
-                    hintStyle:
-                        const TextStyle(color: Colors.white60, fontSize: AuvyTokens.fontMd),
+                    hintStyle: AuvyTokens.field(const TextStyle(color: Colors.white60, fontSize: AuvyTokens.fontMd)),
                     prefixIcon: const Icon(Icons.search_rounded,
                         color: Colors.white38, size: 20),
                     suffixIcon: _query.isEmpty
@@ -181,6 +193,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                       borderSide: BorderSide.none,
                     ),
                   ),
+                ),
                 ),
               ),
             ),
@@ -1068,10 +1081,10 @@ class _ScrobbleRowState extends ConsumerState<_ScrobbleRow> {
               // One opaque line, pasted rather than typed. `done` dismisses;
               // there is no newline to want here.
               textInputAction: TextInputAction.done,
-              style: const TextStyle(color: Colors.white, fontSize: AuvyTokens.fontMd),
+              style: AuvyTokens.field(const TextStyle(color: Colors.white, fontSize: AuvyTokens.fontMd)),
               decoration: InputDecoration(
                 hintText: 'Paste token',
-                hintStyle: TextStyle(color: Colors.white.withOpacity(0.55)),
+                hintStyle: AuvyTokens.field(TextStyle(color: Colors.white.withOpacity(0.55))),
                 filled: true,
                 fillColor: Colors.white.withOpacity(0.06),
                 border: OutlineInputBorder(
@@ -1106,11 +1119,14 @@ class _ScrobbleRowState extends ConsumerState<_ScrobbleRow> {
     }
 
     setState(() => _busy = true);
-    final name = await ScrobbleService.instance.validate(action);
+    final check = await ScrobbleService.instance.validate(action);
     if (!mounted) return;
+    final name = check.user;
     if (name == null) {
       setState(() => _busy = false);
-      AnimatedToast.message('That token was rejected');
+      AnimatedToast.message(check.reached
+          ? 'That token was rejected'
+          : "Couldn't reach ListenBrainz. Try again when you're online");
       return;
     }
     await ScrobbleService.instance.setToken(action);
@@ -2899,8 +2915,12 @@ class _LibraryExportRowState extends ConsumerState<_LibraryExportRow> {
 
     // Auvy's own format first: it is the only one that can restore SETTINGS and
     // play history wholesale, so it must not be mistaken for a foreign archive.
+    // Busy while it's read: a large file takes a moment, and the screen sat
+    // still with nothing to show for it.
+    setState(() => _busy = true);
     final summary = await LibraryExportService.instance.peek(target);
     if (!mounted) return;
+    setState(() => _busy = false);
     if (summary != null) {
       await _restoreOwn(target, summary);
       return;
@@ -2930,12 +2950,39 @@ class _LibraryExportRowState extends ConsumerState<_LibraryExportRow> {
     if (ok != true || !mounted) return;
 
     setState(() => _busy = true);
+    final prefsBefore = await SharedPreferences.getInstance();
+    final countsBefore =
+        PlayTally.decode(prefsBefore.getString('intel_play_counts'));
     final restored = await LibraryExportService.instance.import(file);
+    if (restored > 0) {
+      // Plays the file adds, credited to this device so the next merge
+      // (baseline + every device's tally) doesn't drop them.
+      final countsAfter =
+          PlayTally.decode(prefsBefore.getString('intel_play_counts'));
+      await PlayTally.instance.credit({
+        for (final e in countsAfter.entries)
+          if (e.value > (countsBefore[e.key] ?? 0))
+            e.key: e.value - (countsBefore[e.key] ?? 0),
+      });
+    }
     // Prefs are the source of truth for these providers, so they have to be told
     // to re-read — the same reason the cloud restore reloads them.
     if (restored > 0) {
       try { await ref.read(intelligenceProvider.notifier).reloadFromStorage(); } catch (_) {}
+      try { await ref.read(artworkOverrideProvider.notifier).reloadFromStorage(); } catch (_) {}
       try { await ref.read(libraryProvider.notifier).reloadFromStorage(); } catch (_) {}
+      try {
+        final intel = ref.read(intelligenceProvider);
+        ref.read(libraryProvider.notifier).refreshTop50(
+            intel.playCounts, intel.trackMetadata, intel.firstPlayTimestamps);
+      } catch (_) {}
+      try { await ref.read(playerProvider.notifier).reloadSettings(); } catch (_) {}
+      try { await ref.read(audiobookLibraryProvider.notifier).reload(); } catch (_) {}
+      try { await ref.read(keepFreshProvider.notifier).reload(); } catch (_) {}
+      try { ref.invalidate(recentPlaylistsProvider); } catch (_) {}
+      // An unpushed change like any edit: without it, the next launch saw a
+      // newer cloud copy, no local changes, and restored over the file.
+      try { CloudSyncService.instance.scheduleBackup(); } catch (_) {}
     }
     if (!mounted) return;
     setState(() {
@@ -3128,31 +3175,38 @@ class _LibraryExportRowState extends ConsumerState<_LibraryExportRow> {
           'already have is replaced.',
       action: 'Import',
     );
-    if (ok != true) return;
+    if (ok != true || !mounted) return;
 
     final progress = ValueNotifier<String>('Starting…');
+    var dialogOpen = true;
     showDialog<void>(
       context: context,
       barrierDismissible: false,
-      builder: (_) => AlertDialog(
-        content: Row(
-          children: [
-            const SizedBox(
-                width: 18,
-                height: 18,
-                child: CircularProgressIndicator(strokeWidth: 2)),
-            const SizedBox(width: 14),
-            Expanded(
-              child: ValueListenableBuilder<String>(
-                valueListenable: progress,
-                builder: (_, text, __) => Text(text,
-                    style: const TextStyle(color: Colors.white, fontSize: AuvyTokens.fontSm)),
+      builder: (_) => PopScope(
+        canPop: false,
+        child: AlertDialog(
+          content: Row(
+            children: [
+              const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2)),
+              const SizedBox(width: 14),
+              Expanded(
+                child: ValueListenableBuilder<String>(
+                  valueListenable: progress,
+                  builder: (_, text, __) => Text(text,
+                      style: const TextStyle(color: Colors.white, fontSize: AuvyTokens.fontSm)),
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
-    );
+    ).whenComplete(() {
+      dialogOpen = false;
+      progress.dispose();
+    });
 
     final lib = ref.read(libraryProvider.notifier);
     final search = ref.read(searchServiceProvider);
@@ -3167,8 +3221,11 @@ class _LibraryExportRowState extends ConsumerState<_LibraryExportRow> {
         final resolved = await lib.resolveQueriesToSongs(
           group.queries,
           search,
-          onProgress: (done, total) =>
-              progress.value = 'Matching “$label” — $done of $total',
+          onProgress: (done, total) {
+            if (dialogOpen) {
+              progress.value = 'Matching “$label” — $done of $total';
+            }
+          },
         );
         missing += resolved.missing;
         if (resolved.songs.isEmpty) continue;
@@ -3182,8 +3239,9 @@ class _LibraryExportRowState extends ConsumerState<_LibraryExportRow> {
       importError = e;
       print('ERROR: track list import error: $e');
     } finally {
-      if (mounted) Navigator.of(context, rootNavigator: true).pop();
-      progress.dispose();
+      if (dialogOpen && mounted) {
+        Navigator.of(context, rootNavigator: true).pop();
+      }
     }
 
     if (!mounted) return;

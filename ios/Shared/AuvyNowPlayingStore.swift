@@ -98,8 +98,10 @@ enum AuvyNowPlayingStore {
         var state = load()
         guard state.isPlaying else { return }
         let now = Date().timeIntervalSince1970 * 1000
-        state.positionMs = min(state.durationMs > 0 ? state.durationMs : Int.max,
-                               state.positionMs + Int(max(0, now - state.sampledAtMs)))
+        if state.sampledAtMs > 0 {
+            state.positionMs = min(state.durationMs > 0 ? state.durationMs : Int.max,
+                                   state.positionMs + Int(max(0, now - state.sampledAtMs)))
+        }
         state.sampledAtMs = now
         state.isPlaying = false
         save(state)

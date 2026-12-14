@@ -15,6 +15,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <mutex>
 
 namespace wf = winrt::Windows::Foundation;
 namespace wm = winrt::Windows::Media;
@@ -84,6 +85,7 @@ struct MediaSession::State {
   winrt::event_token seek_token{};
   // The artwork last set, so play/pause doesn't fetch it again, and a counter
   // so a slow file lookup can't overwrite a newer song's artwork.
+  std::mutex display_mutex;
   std::string art;
   std::atomic<uint64_t> art_generation{0};
 };
@@ -190,13 +192,6 @@ void MediaSession::Update(const flutter::EncodableMap& args) {
   auto smtc = state_->smtc;
   if (!smtc) return;
   try {
-    auto updater = smtc.DisplayUpdater();
-    updater.Type(wm::MediaPlaybackType::Music);
-    auto music = updater.MusicProperties();
-    music.Title(Wide(Text(args, "title")));
-    music.Artist(Wide(Text(args, "artist")));
-    music.AlbumTitle(Wide(Text(args, "album")));
-
     // Only local drive-letter artwork files (never UNC shares like \\host\share
     // or remote URLs passed straight to WinRT CreateFromUri) may be loaded by
     // SMTC, preventing Windows Net-NTLMv2 SMB credential leaks and WinRT SSRF.
@@ -222,32 +217,49 @@ void MediaSession::Update(const flutter::EncodableMap& args) {
       }
     }
     const std::string art = safe_path.empty() ? std::string() : path;
-    if (art != state_->art) {
-      state_->art = art;
-      const uint64_t generation = ++state_->art_generation;
-      if (safe_path.empty()) {
+    std::wstring pending_art_path;
+    uint64_t pending_generation = 0;
+    {
+      std::lock_guard<std::mutex> lock(state_->display_mutex);
+      auto updater = smtc.DisplayUpdater();
+      updater.Type(wm::MediaPlaybackType::Music);
+      auto music = updater.MusicProperties();
+      music.Title(Wide(Text(args, "title")));
+      music.Artist(Wide(Text(args, "artist")));
+      music.AlbumTitle(Wide(Text(args, "album")));
+
+      if (art != state_->art) {
+        state_->art = art;
+        pending_generation = ++state_->art_generation;
+        // Clear the previous track's thumbnail immediately so a slow or failed
+        // async file lookup never leaves stale artwork on the new song.
         updater.Thumbnail(nullptr);
-      } else {
-        // A file needs an asynchronous lookup; its result applies only if no
-        // newer artwork was set meanwhile. The controls are agile, so this may
-        // run on the thread the lookup completes on.
-        std::weak_ptr<State> weak = state_;
-        ws::StorageFile::GetFileFromPathAsync(winrt::hstring(safe_path))
-            .Completed([weak, smtc, generation](const auto& op, wf::AsyncStatus status) {
-              if (status != wf::AsyncStatus::Completed) return;
-              const auto state = weak.lock();
-              if (!state) return;
-              if (state->art_generation.load() != generation) return;
-              try {
-                auto u = smtc.DisplayUpdater();
-                u.Thumbnail(wss::RandomAccessStreamReference::CreateFromFile(op.GetResults()));
-                u.Update();
-              } catch (const winrt::hresult_error&) {
-              }
-            });
+        if (!safe_path.empty()) {
+          pending_art_path = safe_path;
+        }
       }
+      updater.Update();
     }
-    updater.Update();
+    if (!pending_art_path.empty()) {
+      // A file needs an asynchronous lookup; its result applies only if no
+      // newer artwork was set meanwhile. The controls are agile, so this may
+      // run on the thread the lookup completes on.
+      std::weak_ptr<State> weak = state_;
+      ws::StorageFile::GetFileFromPathAsync(winrt::hstring(pending_art_path))
+          .Completed([weak, smtc, pending_generation](const auto& op, wf::AsyncStatus status) {
+            if (status != wf::AsyncStatus::Completed) return;
+            const auto state = weak.lock();
+            if (!state) return;
+            std::lock_guard<std::mutex> lock(state->display_mutex);
+            if (state->art_generation.load() != pending_generation) return;
+            try {
+              auto u = smtc.DisplayUpdater();
+              u.Thumbnail(wss::RandomAccessStreamReference::CreateFromFile(op.GetResults()));
+              u.Update();
+            } catch (const winrt::hresult_error&) {
+            }
+          });
+    }
 
     smtc.PlaybackStatus(Flag(args, "playing", false) ? wm::MediaPlaybackStatus::Playing
                                                      : wm::MediaPlaybackStatus::Paused);
@@ -255,16 +267,18 @@ void MediaSession::Update(const flutter::EncodableMap& args) {
     smtc.IsPreviousEnabled(Flag(args, "canPrevious", true));
     smtc.IsEnabled(true);
 
-    const int64_t duration = Number(args, "durationMs");
-    if (duration > 0) {
-      wm::SystemMediaTransportControlsTimelineProperties timeline;
-      timeline.StartTime(Ms(0));
-      timeline.EndTime(Ms(duration));
-      timeline.MinSeekTime(Ms(0));
-      timeline.MaxSeekTime(Ms(duration));
-      timeline.Position(Ms(Number(args, "positionMs")));
-      smtc.UpdateTimelineProperties(timeline);
-    }
+    // Sent every time, even with no length: a live station has none, and
+    // skipping the update left the previous song's seek bar and times in the
+    // media panel under the station. An empty timeline (all zero) shows none.
+    const int64_t length = Number(args, "durationMs");
+    const int64_t duration = length > 0 ? length : 0;
+    wm::SystemMediaTransportControlsTimelineProperties timeline;
+    timeline.StartTime(Ms(0));
+    timeline.EndTime(Ms(duration));
+    timeline.MinSeekTime(Ms(0));
+    timeline.MaxSeekTime(Ms(duration));
+    timeline.Position(Ms(duration > 0 ? Number(args, "positionMs") : 0));
+    smtc.UpdateTimelineProperties(timeline);
   } catch (const winrt::hresult_error&) {
   }
 }
@@ -274,11 +288,16 @@ void MediaSession::Clear() {
   auto smtc = state_->smtc;
   if (!smtc) return;
   try {
-    ++state_->art_generation;
-    state_->art.clear();
-    auto updater = smtc.DisplayUpdater();
-    updater.ClearAll();
-    updater.Update();
+    {
+      std::lock_guard<std::mutex> lock(state_->display_mutex);
+      ++state_->art_generation;
+      state_->art.clear();
+      auto updater = smtc.DisplayUpdater();
+      updater.ClearAll();
+      updater.Update();
+    }
+    // ClearAll leaves the timeline; the next thing shown may have none.
+    smtc.UpdateTimelineProperties(wm::SystemMediaTransportControlsTimelineProperties());
     smtc.PlaybackStatus(wm::MediaPlaybackStatus::Closed);
     smtc.IsEnabled(false);
   } catch (const winrt::hresult_error&) {

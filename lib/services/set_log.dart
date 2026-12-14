@@ -207,6 +207,11 @@ class SetLog {
   static const String artists = 'artists';
   static const String blacklist = 'blacklist';
 
+  /// The user's own playlists, by title: created (true) or deleted or renamed
+  /// away (false). Without it, another phone holding the playlist uploaded it
+  /// again and the delete or rename came undone everywhere.
+  static const String ownPlaylists = 'own_playlists';
+
   /// Membership of one user playlist. Its ORDER is not tracked here — see the
   /// note on the class.
   static String playlistItems(String playlistTitle) => 'pl:$playlistTitle';

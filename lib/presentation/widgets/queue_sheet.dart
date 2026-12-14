@@ -1,3 +1,4 @@
+import 'package:auvy/services/performance_monitor.dart';
 import 'package:auvy/services/listening_policy.dart';
 import 'dart:async';
 import 'package:flutter/material.dart';
@@ -44,6 +45,9 @@ EdgeInsets get _kTileInset => EdgeInsets.symmetric(
 /// The Autoplay row's marker in the list (Flow's endless-radio row).
 const String _autoplayRow = 'Autoplay';
 
+/// The "Show previously played" row's marker in the list.
+const String _historyToggleRow = 'HistoryToggle';
+
 class QueueSheet extends ConsumerStatefulWidget {
   /// The DraggableScrollableSheet's controller, when hosted in one. A
   /// DraggableScrollableSheet only knows a drag means "scroll the list" rather than
@@ -81,8 +85,41 @@ class QueueSheet extends ConsumerStatefulWidget {
   ConsumerState<QueueSheet> createState() => _QueueSheetState();
 }
 
-class _QueueSheetState extends ConsumerState<QueueSheet> {
+class _QueueSheetState extends ConsumerState<QueueSheet>
+    with SingleTickerProviderStateMixin {
   Timer? _undoTimer;
+
+  /// Recently played sits folded behind one row, so opening the queue goes
+  /// straight to what is playing. [_historyOpen] is the user's choice;
+  /// [_historyReveal] grows and shrinks the rows. While fully folded the rows
+  /// are left out of the list entirely, so they cost nothing.
+  bool _historyOpen = false;
+  late final AnimationController _historyReveal = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 320),
+    reverseDuration: const Duration(milliseconds: 260),
+  )..addStatusListener((s) {
+      // Folded: drop the rows from the list.
+      if (s == AnimationStatus.dismissed && mounted) setState(() {});
+    });
+  late final Animation<double> _historyCurve =
+      _historyReveal.drive(CurveTween(curve: Curves.easeOutCubic));
+
+  void _toggleHistory() {
+    HapticService.selection();
+    PerformanceMonitor.instance
+        .markMotion('queue history', const Duration(milliseconds: 400));
+    setState(() => _historyOpen = !_historyOpen);
+    if (!_historyOpen) {
+      _historyReveal.reverse();
+      return;
+    }
+    // The rows are built in this frame, at zero height; the opening starts
+    // in the next, so building them and moving them never share a frame.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _historyOpen) _historyReveal.forward();
+    });
+  }
   /// Only non-null when NOBODY passed a controller in. Disposing a controller
   /// owned by the host DraggableScrollableSheet would tear down a scrollable
   /// that outlives this widget.
@@ -136,6 +173,7 @@ class _QueueSheetState extends ConsumerState<QueueSheet> {
   @override
   void dispose() {
     _undoTimer?.cancel();
+    _historyReveal.dispose();
     _ownedController?.dispose();
     super.dispose();
   }
@@ -200,8 +238,17 @@ class _QueueSheetState extends ConsumerState<QueueSheet> {
       // One continuous list, as Flow's queue is: what played, what is playing
       // (its own colour) and what comes next, with no headers between them.
       if (historyItems.isNotEmpty) {
-        for (final song in historyItems) {
-          displayItems.add({'item': song, 'realIdx': -2, 'zone': 'history'});
+        displayItems.add({
+          'item': _historyToggleRow,
+          'realIdx': -4,
+          'zone': 'histToggle',
+          'count': historyItems.length,
+        });
+        // Listed while open or still folding away.
+        if (_historyOpen || !_historyReveal.isDismissed) {
+          for (final song in historyItems) {
+            displayItems.add({'item': song, 'realIdx': -2, 'zone': 'history'});
+          }
         }
       }
 
@@ -245,7 +292,11 @@ class _QueueSheetState extends ConsumerState<QueueSheet> {
         double offset = 0;
         for (var item in displayItems) {
           if (item['zone'] == 'current') break;
-          offset += item['zone'] == 'header' ? _kHeaderHeight : _kTileHeight;
+          offset += switch (item['zone']) {
+            'header' => _kHeaderHeight,
+            'history' => _kTileHeight * _historyReveal.value,
+            _ => _kTileHeight,
+          };
         }
         // Land with one played row above the playing one.
         offset = (offset - _kTileHeight).clamp(0.0, double.infinity);
@@ -295,16 +346,36 @@ class _QueueSheetState extends ConsumerState<QueueSheet> {
                 child: _PullLock(
                   pull: pull,
                   builder: (context, locked) => NotificationListener<ScrollNotification>(
-                  onNotification: pull == null ? null : _onPullScroll,
+                  onNotification: (n) {
+                    // Diagnostics only (a no-op unless they're on).
+                    if (n is ScrollStartNotification && n.depth == 0) {
+                      PerformanceMonitor.instance
+                          .markMotion('queue scroll', const Duration(milliseconds: 1200));
+                    }
+                    return pull == null ? false : _onPullScroll(n);
+                  },
+                  // No overscroll stretch when pulled from the player: pulling
+                  // past the top moves the sheet instead, and Android's
+                  // stretch re-rastered the whole list every frame of that
+                  // drag (30 of 55 frames over budget, worst 128 ms).
+                  child: ScrollConfiguration(
+                  behavior: pull == null
+                      ? ScrollConfiguration.of(context)
+                      : ScrollConfiguration.of(context).copyWith(overscroll: false),
                   child: ReorderableListView.builder(
                   scrollController: _scrollController,
                   // Pulled from the player: locked while half-open so vertical
                   // drags resize the sheet without fighting the list; once at
                   // full height, clamping physics lets an overscroll pull down.
+                  // Always scrollable: with Previously played folded the
+                  // list often fits the screen, and a list that fits never
+                  // starts a drag, so pulling down to hide the queue did
+                  // nothing until the history was unfolded.
                   physics: pull != null
                       ? (locked
                           ? const NeverScrollableScrollPhysics()
-                          : const ClampingScrollPhysics())
+                          : const ClampingScrollPhysics(
+                              parent: AlwaysScrollableScrollPhysics()))
                       : null,
                   padding: const EdgeInsets.only(bottom: 120, top: 4),
                   buildDefaultDragHandles: false,
@@ -370,6 +441,46 @@ class _QueueSheetState extends ConsumerState<QueueSheet> {
 
                   itemCount: displayItems.length,
                   itemBuilder: (context, index) {
+                    final data = displayItems[index];
+                    if (data['zone'] == 'histToggle') {
+                      return _buildHistoryToggle(themeColor, data['count'] as int,
+                          key: const ValueKey('history_toggle'));
+                    }
+                    final row = _buildRow(context, index, displayItems, queue,
+                        notifier, themeColor, isPlaying);
+                    if (data['zone'] != 'history') return row;
+                    // Grows and shrinks with the fold. Laid out once at full
+                    // height; only the clip changes per frame. No fade: an
+                    // opacity layer per row cost more than the move itself.
+                    return KeyedSubtree(
+                      key: ValueKey('reveal_${row.key}'),
+                      child: SizeTransition(
+                        sizeFactor: _historyCurve,
+                        axisAlignment: -1,
+                        child: RepaintBoundary(child: row),
+                      ),
+                    );
+                  },
+                ),
+                ),
+                ),
+                ),
+              )
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildRow(
+      BuildContext context,
+      int index,
+      List<Map<String, dynamic>> displayItems,
+      List<Song> queue,
+      PlayerNotifier notifier,
+      Color themeColor,
+      bool isPlaying) {
                     final data    = displayItems[index];
                     final item    = data['item'];
                     final int realIdx = data['realIdx'] as int;
@@ -562,16 +673,6 @@ class _QueueSheetState extends ConsumerState<QueueSheet> {
                       embedded: widget.embedded,
                       pull: widget.pull,
                     );
-                  },
-                ),
-                ),
-                ),
-              )
-            ],
-          ),
-        ),
-      ),
-    );
   }
 
   Widget _buildTrackTile({
@@ -923,6 +1024,76 @@ class _QueueSheetState extends ConsumerState<QueueSheet> {
   }
 
   /// Flow's endless-radio row: a radio glyph in the accent, the name, a switch.
+  /// The folded Recently played: one row in the shape of a track, its
+  /// chevron turning as the rows open beneath it.
+  Widget _buildHistoryToggle(Color themeColor, int count, {Key? key}) {
+    final tones = AccentTones.of(themeColor);
+    final art = densityNow.artwork(44);
+    return SizedBox(
+      key: key,
+      height: _kTileHeight,
+      child: Padding(
+        padding: _kTileInset,
+        child: Material(
+          color: _kRowColor,
+          borderRadius: BorderRadius.circular(14),
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: _toggleHistory,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              child: Row(
+                children: [
+                  Container(
+                    width: art,
+                    height: art,
+                    decoration: BoxDecoration(
+                      color: tones.primary.withValues(alpha: 0.16),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Icon(Icons.history_rounded,
+                        color: tones.primary, size: 22),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                            _historyOpen
+                                ? 'Hide previously played'
+                                : 'Show previously played',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                                color: Colors.white,
+                                fontSize: AuvyTokens.fontMd,
+                                fontWeight: FontWeight.w600)),
+                        SizedBox(height: densityNow.lineGap),
+                        Text(count == 1 ? '1 track' : '$count tracks',
+                            maxLines: 1,
+                            style: TextStyle(
+                                color: Colors.white.withValues(alpha: 0.6),
+                                fontSize: AuvyTokens.fontSm)),
+                      ],
+                    ),
+                  ),
+                  RotationTransition(
+                    turns: Tween(begin: 0.0, end: 0.5).animate(_historyCurve),
+                    child: Icon(Icons.expand_more_rounded,
+                        color: Colors.white.withValues(alpha: 0.7)),
+                  ),
+                  const SizedBox(width: 6),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildAutoplayRow(Color themeColor, {Key? key}) {
     final tones = AccentTones.of(themeColor);
     return StatefulBuilder(
@@ -937,8 +1108,9 @@ class _QueueSheetState extends ConsumerState<QueueSheet> {
             onTap: () async {
               HapticService.selection();
               await ListeningPolicy.setAutoplay(!ListeningPolicy.autoplay);
+              if (!mounted) return;
               setLocal(() {});
-              if (mounted) setState(() {});
+              setState(() {});
             },
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
@@ -960,8 +1132,9 @@ class _QueueSheetState extends ConsumerState<QueueSheet> {
                     onChanged: (v) async {
                       HapticService.selection();
                       await ListeningPolicy.setAutoplay(v);
+                      if (!mounted) return;
                       setLocal(() {});
-                      if (mounted) setState(() {});
+                      setState(() {});
                     },
                   ),
                 ],

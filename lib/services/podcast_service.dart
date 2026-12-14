@@ -6,6 +6,8 @@ import 'package:auvy/core/utils/safe_network.dart';
 import 'package:auvy/services/updater_service.dart' show UpdaterService;
 import 'package:auvy/logic/stall_watchdog.dart';
 import 'package:auvy/services/http_pool.dart';
+import 'package:auvy/services/catalog_api_clients.dart';
+import 'package:auvy/logic/bookmark_keys.dart' show normalizeEpisodeGuid;
 
 /// What [parseRssEpisodes] needs, in one sendable object.
 ///
@@ -57,6 +59,11 @@ final RegExp _rssTranscript = RegExp(
 final RegExp _rssChapters = RegExp(
     r'''<podcast:chapters[^>]+url=["']([^"']+)["'][^>]*>''',
     caseSensitive: false);
+// The item's permanent id. `<guid isPermaLink="false">` carries attributes, so
+// the open tag is matched loosely; CDATA-wrapped guids exist too.
+final RegExp _rssGuid = RegExp(
+    r'<guid(?:\s[^>]*)?>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/guid>',
+    caseSensitive: false);
 final RegExp _rssItunesImage =
     RegExp(r'''<itunes:image[^>]+href=["']([^"']+)["']''', caseSensitive: false);
 
@@ -75,9 +82,16 @@ List<PodcastEpisode> parseRssEpisodes(RssParseRequest req) {
 
     final dateMatch = _rssPubDate.firstMatch(itemXml);
     final durationStr = _rssDuration.firstMatch(itemXml)?.group(1)?.trim() ?? '0:00';
-    final notes = _rssContent.firstMatch(itemXml)?.group(1) ??
+    var notes = _rssContent.firstMatch(itemXml)?.group(1) ??
         _rssDescription.firstMatch(itemXml)?.group(1) ??
         '';
+    // Notes escaped as entities rather than wrapped in CDATA: decoded once
+    // here, like CDATA notes arrive. Left escaped, tag stripping found no tags,
+    // the later decode turned them into literal "<p>" text, and every
+    // timestamp sat on one line, so no chapters were found.
+    if (!notes.contains('<') && notes.contains('&lt;')) {
+      notes = decodeHtmlEntities(notes);
+    }
 
     // Prefer an SRT/VTT transcript when the item offers several formats.
     String transcriptUrl = '';
@@ -114,6 +128,7 @@ List<PodcastEpisode> parseRssEpisodes(RssParseRequest req) {
       transcriptUrl: transcriptUrl,
       chaptersUrl: chaptersUrl,
       feedUrl: req.feedUrl,
+      guid: normalizeEpisodeGuid(_rssGuid.firstMatch(itemXml)?.group(1) ?? ''),
     ));
   }
   return episodes;
@@ -328,9 +343,33 @@ class PodcastService {
   /// aren't an exact title match don't fall off the end. `country` matters: the
   /// catalogue differs per storefront. [limit] is lower where only the first
   /// match is wanted (finding a show by its exact name: 200 results is ~160 KB).
+  ///
+  /// By default it searches the listener's storefront AND the US one, the
+  /// local results first: a country's own shows (Sveriges Radio's) are only in
+  /// its store, and some international ones only in the US store.
   Future<List<PodcastShow>> searchPodcasts(String query,
-      {String country = 'US', int limit = 200}) async {
+      {String? country, int limit = 200}) async {
     if (query.isEmpty) return [];
+    final stores = country != null
+        ? [country.toLowerCase()]
+        : {storefront(), 'us'}.toList();
+    final found = await Future.wait(stores.map((c) => _searchIn(query, c, limit)));
+    // One row per show: Apple can list one feed under two ids (NRK's
+    // "P3 Dokumentar" twice), and the two stores overlap.
+    final seenIds = <String>{};
+    final seenFeeds = <String>{};
+    String feedKey(String url) =>
+        url.toLowerCase().replaceFirst(RegExp(r'^https?://'), '').replaceFirst(RegExp(r'/+$'), '');
+    return [
+      for (final list in found)
+        for (final show in list)
+          if ((show.trackId.isEmpty || seenIds.add(show.trackId)) &&
+              seenFeeds.add(feedKey(show.feedUrl)))
+            show,
+    ];
+  }
+
+  Future<List<PodcastShow>> _searchIn(String query, String country, int limit) async {
     try {
       final data = await _itunes(Uri.parse(
           'https://itunes.apple.com/search?term=${Uri.encodeComponent(query)}'
@@ -345,7 +384,15 @@ class PodcastService {
     } catch (e) {
       print("Podcast search error: $e");
     }
-    return [];
+    return const [];
+  }
+
+  /// The listener's Apple storefront ("se"), "us" when unknown. Charts come
+  /// from it, so lookups of what they list must ask it too: Apple's lookup
+  /// finds a country's own shows only in that country's store.
+  static String storefront() {
+    final c = CatalogApiClients.contentCountry.trim().toLowerCase();
+    return c.length == 2 ? c : 'us';
   }
 
   /// The genre chart: Apple's top shows for a category, rather than a keyword
@@ -376,7 +423,7 @@ class PodcastService {
       for (var i = 0; i < ids.length; i += 50) {
         final slice = ids.sublist(i, (i + 50).clamp(0, ids.length));
         final look = await _itunes(Uri.parse(
-            'https://itunes.apple.com/lookup?id=${slice.join(",")}&entity=podcast'));
+            'https://itunes.apple.com/lookup?id=${slice.join(",")}&entity=podcast&country=$country'));
         if (look == null) continue;
         final List results = look['results'] ?? const [];
         for (final r in results) {
@@ -438,13 +485,17 @@ class PodcastService {
   }
 
   /// One show by its catalogue id (a chart entry being opened).
+  /// The listener's storefront first (a chart from it can list shows only it
+  /// has: Sveriges Radio's "P3 Dokumentär" isn't in the US store), then the US.
   Future<PodcastShow?> lookupShow(String id) async {
-    final look = await _itunes(
-        Uri.parse('https://itunes.apple.com/lookup?id=${Uri.encodeQueryComponent(id)}&entity=podcast'));
-    final List results = look?['results'] ?? const [];
-    for (final r in results) {
-      final show = PodcastShow.fromJson(r);
-      if (show.feedUrl.isNotEmpty) return show;
+    for (final country in {storefront(), 'us'}) {
+      final look = await _itunes(Uri.parse('https://itunes.apple.com/lookup'
+          '?id=${Uri.encodeQueryComponent(id)}&entity=podcast&country=$country'));
+      final List results = look?['results'] ?? const [];
+      for (final r in results) {
+        final show = PodcastShow.fromJson(r);
+        if (show.feedUrl.isNotEmpty) return show;
+      }
     }
     return null;
   }
@@ -480,7 +531,7 @@ class PodcastService {
     try {
       final uri = Uri.parse('https://${UpdaterService.updateHost}/podcast'
           '?url=${Uri.encodeQueryComponent(show.feedUrl)}'
-          '&limit=${limit.clamp(1, 300)}');
+          '&limit=${limit.clamp(1, _workerEpisodeCap)}');
       final res = await HttpPool().getClient().get(uri).timeout(const Duration(seconds: 12));
       if (res.statusCode != 200) return null;
       final body = jsonDecode(utf8.decode(res.bodyBytes, allowMalformed: true)) as Map<String, dynamic>;
@@ -515,6 +566,10 @@ class PodcastService {
               isPublicHttpUrl(rawTranscript) ? rawTranscript : '',
           chaptersUrl: isPublicHttpUrl(rawChapters) ? rawChapters : '',
           feedUrl: show.feedUrl,
+          // The Worker reports it already (parseItem's `guid`), and it must
+          // come out spelled exactly as the direct parse spells it: either path
+          // can serve a refresh, and the bookmark key is built from this.
+          guid: normalizeEpisodeGuid((m['guid'] ?? '').toString()),
         ));
       }
       return episodes;
@@ -531,8 +586,22 @@ class PodcastService {
     // prefers an SRT/VTT transcript when there are several (the Worker reports only
     // the first).
     final viaWorker = await _episodesViaWorker(show, limit);
-    if (viaWorker != null && viaWorker.isNotEmpty) return viaWorker;
+    // The Worker answers at most [_workerEpisodeCap] episodes. A full answer
+    // from a show with more is cut short: the older episodes (and their resume
+    // points) vanished whenever the Worker was up and came back when it was
+    // down. So a full answer is checked against the feed itself.
+    final workerFull = viaWorker != null &&
+        viaWorker.length >= _workerEpisodeCap &&
+        limit > _workerEpisodeCap;
+    if (viaWorker != null && viaWorker.isNotEmpty && !workerFull) return viaWorker;
+    final direct = await _episodesDirect(show, limit);
+    if (workerFull && direct.length <= viaWorker.length) return viaWorker;
+    return direct;
+  }
 
+  static const int _workerEpisodeCap = 300;
+
+  Future<List<PodcastEpisode>> _episodesDirect(PodcastShow show, int limit) async {
     if (!isPublicHttpUrl(show.feedUrl)) return [];
 
     try {

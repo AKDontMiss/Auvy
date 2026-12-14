@@ -51,6 +51,7 @@ class AlarmService {
   static const String kTrackTitle = 'auvy_alarm_track_title';
   static const String kTrackArtist = 'auvy_alarm_track_artist';
   static const String kTrackAt = 'auvy_alarm_track_at';
+  static const String kTrackSource = 'auvy_alarm_track_source';
   static const String kPickedSong = 'auvy_alarm_picked_song';
   static const String kPickedCollection = 'auvy_alarm_picked_collection';
   static const String kBackground = 'auvy_alarm_background';
@@ -294,9 +295,13 @@ class AlarmService {
       dartWeekday == DateTime.sunday ? 1 : dartWeekday + 1;
 
   /// The next time the clock reads [hour]:[minute], today or tomorrow.
+  /// Uses calendar-day arithmetic rather than `+ Duration(days: 1)` so DST
+  /// spring-forward / fall-back days still land at exact wall-clock [hour]:[minute].
   static DateTime _nextOccurrence(DateTime now) {
     final today = DateTime(now.year, now.month, now.day, hour, minute);
-    return today.isAfter(now) ? today : today.add(const Duration(days: 1));
+    return today.isAfter(now)
+        ? today
+        : DateTime(now.year, now.month, now.day + 1, hour, minute);
   }
 
   /// False on iPhones before iOS 26, which can't ring an alarm from an app,
@@ -422,6 +427,13 @@ class AlarmService {
       final prefs = await SharedPreferences.getInstance();
       final haveId = prefs.getString(kTrackId);
       if (wantId != null && haveId != wantId) return true;
+      // Switching sources (e.g. 'liked' → 'top' or 'recent' or 'collection')
+      // invalidates the prepared track even within the 20-hour freshness window.
+      final expectedSource = source == 'collection'
+          ? 'collection:${pickedCollection ?? ''}'
+          : source;
+      final haveSource = prefs.getString(kTrackSource);
+      if (haveSource != expectedSource) return true;
       final at = prefs.getInt(kTrackAt) ?? 0;
       return DateTime.now().millisecondsSinceEpoch - at > _trackFreshFor.inMilliseconds;
     } catch (_) {
@@ -581,6 +593,10 @@ class AlarmService {
     await prefs.setString(kTrackTitle, song.title);
     await prefs.setString(kTrackArtist, song.artist);
     await prefs.setInt(kTrackAt, DateTime.now().millisecondsSinceEpoch);
+    await prefs.setString(
+      kTrackSource,
+      source == 'collection' ? 'collection:${pickedCollection ?? ''}' : source,
+    );
     // iOS: the system plays the alarm, from a clip of this file, so the alarm
     // is set again to pick up the new track.
     if (Platform.isIOS && enabled) await _apply();

@@ -133,7 +133,8 @@ class _Header extends StatelessWidget {
           IconButton(
             tooltip: 'Back',
             icon: const Icon(Icons.arrow_back_rounded, color: Colors.white, size: 24),
-            onPressed: () => Navigator.pop(context),
+            // maybePop: the page closes an open search before itself.
+            onPressed: () => Navigator.maybePop(context),
           ),
           Expanded(
             child: Column(

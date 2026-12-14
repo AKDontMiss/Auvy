@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/physics.dart';
 
+import 'package:auvy/services/performance_monitor.dart';
+
 /// Flow's queue pull-up (`QueuePullUpState` / `QueuePullUpSheet` in
 /// Flow-Tube/Flow): the queue is a sheet inside the player, not a separate
 /// modal. Its top rests [hiddenY] below the player's top while closed and at
@@ -33,8 +35,6 @@ class QueuePull {
   /// How far open, 0..1 (Flow's fraction()).
   double get fraction => (1 - offset.value).clamp(0.0, 1.0);
 
-  bool get isOpenish => shown.value && fraction > 0.05;
-
   // Flow: spring(DampingRatioNoBouncy, StiffnessMediumLow).
   static final SpringDescription _spring =
       SpringDescription.withDampingRatio(mass: 1, stiffness: 400, ratio: 1.0);
@@ -60,6 +60,10 @@ class QueuePull {
   void animateTo(double target, [double velocityPx = 0]) {
     target = target.clamp(0.0, 1.0);
     if (target < 1) shown.value = true;
+    // Diagnostics only (a no-op unless they're on): one frame summary per move.
+    PerformanceMonitor.instance.markMotion(
+        target >= 1 ? 'queue close' : (target > 0 ? 'queue half' : 'queue full'),
+        const Duration(milliseconds: 450));
     offset.stop();
     final sim = SpringSimulation(_spring, offset.value, target, velocityPx / hiddenY,
         tolerance: const Tolerance(distance: 0.0005, velocity: 0.005));
@@ -90,6 +94,27 @@ class QueuePull {
       target = [0.0, half, 1.0].reduce((a, b) => (o - a).abs() <= (o - b).abs() ? a : b);
     }
     animateTo(target, velocity);
+  }
+
+  // A drag that starts on the player above a part-open sheet (the scrim):
+  // down follows the finger and puts the queue away, up opens it further,
+  // the reverse of the pull that opened it.
+  double _scrimDrag = 0;
+
+  void scrimDragStart() {
+    _scrimDrag = 0;
+    claim();
+  }
+
+  void scrimDragUpdate(double dy) {
+    _scrimDrag += dy;
+    dragBy(dy);
+  }
+
+  void scrimDragEnd(double velocity) {
+    final d = _scrimDrag;
+    _scrimDrag = 0;
+    settle(velocity, d);
   }
 
   void dispose() {
@@ -142,6 +167,10 @@ class QueuePullSheet extends StatelessWidget {
                     child: GestureDetector(
                       behavior: HitTestBehavior.opaque,
                       onTap: pull.close,
+                      onVerticalDragStart: (_) => pull.scrimDragStart(),
+                      onVerticalDragUpdate: (d) => pull.scrimDragUpdate(d.primaryDelta ?? 0),
+                      onVerticalDragEnd: (d) => pull.scrimDragEnd(d.primaryVelocity ?? 0),
+                      onVerticalDragCancel: () => pull.scrimDragEnd(0),
                       child: ColoredBox(
                         color: showScrim
                             ? Colors.black.withValues(alpha: (0.28 * f).clamp(0.0, 0.28))

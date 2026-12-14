@@ -24,7 +24,7 @@ import 'package:auvy/services/listening_policy.dart';
 /// or a half-open cell handover, so code that waits for a reconnect EVENT also
 /// needs a timeout under it.
 
-enum DataSaverMode { off, wifi, always, mobileOnly }
+enum DataSaverMode { off, wifi, always }
 
 class ConnectivityState {
   final bool isConnected;
@@ -88,28 +88,13 @@ class ConnectivityState {
     return false;
   }
 
-  // How many search results to fetch.
-  int get maxSearchResults {
-    if (isOffline) return 0; // No search offline
-    if (dataSaverMode == DataSaverMode.always) return 8;
-    if (dataSaverMode == DataSaverMode.wifi && !isWifi) return 12;
-    return 20;
-  }
-
   bool get shouldPrefetch {
     if (isOffline) return false;
     if (dataSaverMode == DataSaverMode.always) return false;
-    if ((dataSaverMode == DataSaverMode.wifi || dataSaverMode == DataSaverMode.mobileOnly) && !isWifi) {
+    if (dataSaverMode == DataSaverMode.wifi && !isWifi) {
       return false;
     }
     return true;
-  }
-
-  int get maxPrefetchTracks {
-    if (!shouldPrefetch) return 0;
-    if (isWifi) return 5;
-    if (dataSaverMode == DataSaverMode.off) return 2;
-    return 0;
   }
 
   // How many home feed sections to build.
@@ -118,28 +103,6 @@ class ConnectivityState {
     if (dataSaverMode == DataSaverMode.always) return 30;
     if (dataSaverMode == DataSaverMode.wifi && !isWifi) return 40;
     return 50;
-  }
-
-  // Cache strategy
-  String get cacheStrategy {
-    if (isOffline) return 'offline-only';
-    if (dataSaverMode == DataSaverMode.always) return 'aggressive';
-    if (dataSaverMode == DataSaverMode.wifi && !isWifi) return 'balanced';
-    return 'performance';
-  }
-
-  // Download quality
-  String get downloadQuality {
-    if (dataSaverMode == DataSaverMode.always) return 'low';
-    if (dataSaverMode == DataSaverMode.wifi && !isWifi) return 'medium';
-    return 'high';
-  }
-
-  // Autoplay behavior
-  bool get allowAutoplay {
-    if (isOffline) return false;
-    if (dataSaverMode == DataSaverMode.always) return false;
-    return true;
   }
 }
 
@@ -172,11 +135,12 @@ class ConnectivityNotifier extends StateNotifier<ConnectivityState> {
     if (!mounted) return;
     final offline = prefs.getBool(kOfflineMode) ?? false;
     DevicePresenceService.setOfflineMode(offline);
-    ListeningPolicy.offlineMode = offline;
     state = state.copyWith(
-      dataSaverMode: DataSaverMode.values[savedMode],
+      dataSaverMode:
+          DataSaverMode.values[savedMode.clamp(0, DataSaverMode.values.length - 1)],
       isInOfflineMode: offline,
     );
+    ListeningPolicy.offlineMode = state.isOffline;
 
     // 2. Monitor connectivity changes. connectivity_plus v5+ emits a
     // List<ConnectivityResult> (one per active interface), not a single value.
@@ -209,6 +173,7 @@ class ConnectivityNotifier extends StateNotifier<ConnectivityState> {
         _offlineTimer = Timer(offlineGrace, () {
           if (!mounted || !state.isConnected) return;
           state = state.copyWith(isConnected: false, isWifi: false, lastDisconnected: DateTime.now());
+          ListeningPolicy.offlineMode = state.isOffline;
           print("WARN: Gone offline");
         });
         return;
@@ -218,6 +183,7 @@ class ConnectivityNotifier extends StateNotifier<ConnectivityState> {
       _offlineTimer = null;
       if (wasPendingOffline && state.isConnected && isWifi == state.isWifi) return; // a blip
       state = state.copyWith(isConnected: true, isWifi: isWifi);
+      ListeningPolicy.offlineMode = state.isOffline;
       print("Back online: ${isWifi ? 'WiFi' : 'Mobile Data'}");
     });
 
@@ -232,6 +198,7 @@ class ConnectivityNotifier extends StateNotifier<ConnectivityState> {
       isConnected: anyConnected(results),
       isWifi: anyWifi(results),
     );
+    ListeningPolicy.offlineMode = state.isOffline;
   }
 
   /// Online if any reported interface is live (see the note in the listener).
@@ -261,8 +228,8 @@ class ConnectivityNotifier extends StateNotifier<ConnectivityState> {
   Future<void> toggleOfflineMode() async {
     final next = !state.isInOfflineMode;
     DevicePresenceService.setOfflineMode(next);
-    ListeningPolicy.offlineMode = next;
     state = state.copyWith(isInOfflineMode: next);
+    ListeningPolicy.offlineMode = state.isOffline;
     print("Offline Mode: ${next ? 'ON' : 'OFF'}");
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(kOfflineMode, next);
@@ -288,6 +255,7 @@ class ConnectivityNotifier extends StateNotifier<ConnectivityState> {
       dataSaverMode: DataSaverMode.values[mode.clamp(0, DataSaverMode.values.length - 1)],
       isInOfflineMode: offline,
     );
+    ListeningPolicy.offlineMode = state.isOffline;
   }
 }
 

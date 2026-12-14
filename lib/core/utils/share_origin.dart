@@ -30,7 +30,7 @@ Rect shareOriginOf(BuildContext? context) {
 }
 
 Size _screenSize(BuildContext? context) {
-  if (context != null) {
+  if (context != null && context.mounted) {
     final FlutterView? view = View.maybeOf(context);
     if (view != null && view.physicalSize.width > 0) {
       return view.physicalSize / view.devicePixelRatio;

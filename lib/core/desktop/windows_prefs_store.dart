@@ -63,6 +63,8 @@ class WindowsPrefsStore extends SharedPreferencesStorePlatform {
     _writeTimer = Timer(_coalesce, () => unawaited(_write()));
   }
 
+  int _writeFailures = 0;
+
   /// One write at a time; changes made during a write are written after it.
   Future<void> _write() async {
     final running = _writing;
@@ -73,6 +75,7 @@ class WindowsPrefsStore extends SharedPreferencesStorePlatform {
     }
     if (!_dirty) return;
     _dirty = false;
+    var failed = false;
     final done = () async {
       try {
         final file = await _target();
@@ -80,14 +83,25 @@ class WindowsPrefsStore extends SharedPreferencesStorePlatform {
         final tmp = File('${file.path}.tmp');
         await tmp.writeAsString(json.encode(_cache ?? const {}), flush: true);
         await tmp.rename(file.path);
+        _writeFailures = 0;
       } catch (e) {
         _dirty = true;
+        failed = true;
+        _writeFailures++;
         print('WARN: prefs: could not write the preferences file ($e)');
       }
     }();
     _writing = done;
     await done;
     _writing = null;
+    // Retry transient Windows Defender / AV file locks with bounded backoff.
+    if (failed && _dirty && _writeFailures <= 3) {
+      _writeTimer?.cancel();
+      _writeTimer = Timer(
+        Duration(milliseconds: 500 * _writeFailures),
+        () => unawaited(_write()),
+      );
+    }
   }
 
   /// Writes any change still waiting.

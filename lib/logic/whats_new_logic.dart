@@ -134,6 +134,39 @@ String normalizeArtistName(String name) {
       .join(' ');
 }
 
+/// Whether [items] hold a release by [artistName] that came out, or that this
+/// phone first saw, after [sinceMs]: a page cached before then is missing it.
+/// Announced releases still to come don't count; the catalogue doesn't list
+/// them yet either.
+bool hasReleaseSince(
+    List<WhatsNewItem> items, String artistName, int sinceMs, int nowMs) {
+  final want = normalizeArtistName(artistName);
+  if (want.isEmpty) return false;
+  for (final i in items) {
+    if (i.kind != WhatsNewKind.release && i.kind != WhatsNewKind.suggested) continue;
+    if (i.dateMs > nowMs) continue;
+    final newest = i.foundMs > i.dateMs ? i.foundMs : i.dateMs;
+    if (newest <= sinceMs) continue;
+    if (normalizeArtistName(i.source) == want ||
+        normalizeArtistName(leadArtist(i.source)) == want) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// A release title without its decorations, for matching one catalogue's
+/// name against another's: bracketed parts ("[From GTAVI: Original Score]",
+/// "(feat. …)", "(Deluxe)") and a trailing " - Single"/" - EP" are dropped.
+/// Empty decorations-only titles fall back to the plain normalised title.
+String releaseTitleKey(String title) {
+  final bare = title
+      .replaceAll(RegExp(r'[\(\[][^\)\]]*[\)\]]'), ' ')
+      .replaceAll(RegExp(r'\s+-\s+(single|ep)\s*$', caseSensitive: false), ' ');
+  final key = normalizeArtistName(bare);
+  return key.isEmpty ? normalizeArtistName(title) : key;
+}
+
 /// The first artist of a credit ("mgk, blackbear" → "mgk"; "A feat. B" → "A").
 /// "&" is not split on: it is part of many names (Simon & Garfunkel).
 String leadArtist(String credit) => credit

@@ -4,8 +4,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../data/podcast_model.dart';
 import 'package:auvy/data/dummy_data.dart';
+import 'package:auvy/providers/connectivity_provider.dart';
 import 'package:auvy/providers/library_provider.dart';
-import 'package:auvy/services/catalog_api_clients.dart';
 import '../services/podcast_service.dart';
 
 final podcastServiceProvider = Provider((ref) => PodcastService());
@@ -26,7 +26,9 @@ Future<PodcastShow?> showForEpisodeSong(Song song, {PodcastService? service}) as
     orElse: () => shows.first,
   );
 }
-final podcastSearchQueryProvider = StateProvider<String>((ref) => ''); // Empty means "Auto-Discover"
+// Empty means the Podcasts home. autoDispose: leaving the page forgets the
+// search (it stayed, showing old results under an empty field).
+final podcastSearchQueryProvider = StateProvider.autoDispose<String>((ref) => '');
 
 /// Search results for the podcast search field. Empty query, no request: the
 /// hub shows the listener's own shows, charts and categories instead.
@@ -34,13 +36,15 @@ final podcastSearchQueryProvider = StateProvider<String>((ref) => ''); // Empty 
 /// (This used to build a "For You" list from five 200-result searches on every
 /// visit to the page, ~800 KB, whose results were only shown while searching.)
 final podcastShowsProvider = FutureProvider.autoDispose<List<PodcastShow>>((ref) async {
+  final offline = ref.watch(connectivityProvider.select((c) => c.isOffline));
+  if (offline) return const [];
   final query = ref.watch(podcastSearchQueryProvider).trim();
   if (query.isEmpty) return const [];
   return ref.read(podcastServiceProvider).searchPodcasts(query);
 });
 
 final podcastEpisodesProvider = FutureProvider.family.autoDispose<List<PodcastEpisode>, PodcastShow>((ref, show) async {
-
+  final offline = ref.watch(connectivityProvider.select((c) => c.isOffline));
   final link = ref.keepAlive();
   final timer = Timer(const Duration(hours: 24), () {
     link.close();
@@ -48,13 +52,20 @@ final podcastEpisodesProvider = FutureProvider.family.autoDispose<List<PodcastEp
 
   ref.onDispose(() => timer.cancel());
 
-  final episodes = await ref.read(podcastServiceProvider).getEpisodes(show);
+  final episodes = offline
+      ? const <PodcastEpisode>[]
+      : await ref.read(podcastServiceProvider).getEpisodes(show);
   if (episodes.isNotEmpty) return episodes;
   // Offline, or the feed is down: a followed show still has its newest episodes
   // in the library (see LibraryNotifier.podcastSnapshot). Not kept for the day
   // like a real fetch, so the next open tries the feed again.
   final snapshot = ref.read(libraryProvider).playlistSongs[show.collectionName];
-  if (snapshot == null || snapshot.isEmpty) return episodes;
+  if (snapshot == null || snapshot.isEmpty) {
+    // Do not pin an empty/offline failure in Riverpod's cache for 24h; release
+    // the keepAlive link so reopening the show retries the feed immediately.
+    link.close();
+    return episodes;
+  }
   link.close();
   return [
     for (final s in snapshot)
@@ -158,14 +169,13 @@ class PinnedPodcastsNotifier extends StateNotifier<List<PodcastShow>> {
 /// The Apple storefront for charts: the listener's country (resolved from the
 /// SIM or network, see ListeningPolicy.resolveAutoRegion), so "top" means top
 /// where they are.
-String podcastChartCountry() {
-  final c = CatalogApiClients.contentCountry.trim().toLowerCase();
-  return c.length == 2 ? c : 'us';
-}
+String podcastChartCountry() => PodcastService.storefront();
 
 /// Apple's top podcasts in the listener's country, once per session; the US
 /// chart where a country has none.
 final topPodcastsProvider = FutureProvider<List<ChartShow>>((ref) async {
+  final offline = ref.watch(connectivityProvider.select((c) => c.isOffline));
+  if (offline) return const [];
   final service = ref.read(podcastServiceProvider);
   final country = podcastChartCountry();
   final local = await service.getTopChart(country: country);
@@ -177,6 +187,8 @@ final topPodcastsProvider = FutureProvider<List<ChartShow>>((ref) async {
 /// kept while its page is open.
 final podcastCategoryProvider =
     FutureProvider.autoDispose.family<List<PodcastShow>, String>((ref, genre) async {
+  final offline = ref.watch(connectivityProvider.select((c) => c.isOffline));
+  if (offline) return const [];
   final service = ref.read(podcastServiceProvider);
   final country = podcastChartCountry();
   final local = await service.getTopByGenre(genre, country: country);

@@ -1,4 +1,5 @@
 import 'package:auvy/data/dummy_data.dart';
+import 'package:auvy/logic/podcast_ids.dart';
 
 /// A podcast series from an iTunes search or lookup.
 ///
@@ -90,6 +91,11 @@ class PodcastEpisode {
   /// find the episode's show without searching for it by name.
   final String feedUrl;
 
+  /// The item's `<guid>`: its permanent identity, unlike [streamUrl], which feeds
+  /// re-sign and re-prefix between refreshes. Keys the resume bookmark (see
+  /// bookmark_keys.dart). '' when the feed omits it.
+  final String guid;
+
   PodcastEpisode({
     required this.title,
     required this.streamUrl,
@@ -101,11 +107,15 @@ class PodcastEpisode {
     this.transcriptUrl = '',
     this.chaptersUrl = '',
     this.feedUrl = '',
+    this.guid = '',
   });
 
   Song toSong() {
     return Song(
-      id: streamUrl,
+      // A saved copy's id when the feed has since moved the episode's URL
+      // (see PodcastIds), so downloads, history and likes still match.
+      id: PodcastIds.idFor(
+          show: podcastName, guid: guid, title: title, date: pubDate, url: streamUrl),
       title: title,
       artist: podcastName,
       albumTitle: 'Podcast',
@@ -114,6 +124,7 @@ class PodcastEpisode {
       image: imageUrl,
       duration: duration,
       loudness: -14.0,
+      episodeGuid: guid,
     );
   }
 }

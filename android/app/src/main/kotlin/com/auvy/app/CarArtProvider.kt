@@ -31,7 +31,9 @@ class CarArtProvider : ContentProvider() {
 
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor {
         if (mode != "r") throw SecurityException("read-only")
-        val name = uri.pathSegments.singleOrNull()
+        val segments = uri.pathSegments
+        if (segments.size == 2 && segments[0] == "cover") return openCover(segments[1])
+        val name = segments.singleOrNull()
         if (name == null || !TILE.matches(name)) throw FileNotFoundException(uri.toString())
         val ctx = context ?: throw FileNotFoundException(uri.toString())
         try {
@@ -61,7 +63,24 @@ class CarArtProvider : ContentProvider() {
         }
     }
 
-    override fun getType(uri: Uri) = "image/webp"
+    /**
+     * A downloaded song's cover, `content://com.auvy.app.carart/cover/<file>`:
+     * the car can't read the app's private files, so without this a downloaded
+     * song had no picture in the car (Flow serves its art the same way). Only
+     * cover files of the audio cache, by name, read-only, and only to Android
+     * Auto: unlike the tiles these are the user's own (what they listen to).
+     */
+    private fun openCover(file: String): ParcelFileDescriptor {
+        if (!COVER.matches(file)) throw FileNotFoundException(file)
+        if (callingPackage !in COVER_READERS) throw SecurityException("not for ${callingPackage}")
+        val ctx = context ?: throw FileNotFoundException(file)
+        val cover = File(File(ctx.getDir("flutter", android.content.Context.MODE_PRIVATE), "audio_cache"), file)
+        if (!cover.isFile) throw FileNotFoundException(file)
+        return ParcelFileDescriptor.open(cover, ParcelFileDescriptor.MODE_READ_ONLY)
+    }
+
+    override fun getType(uri: Uri) =
+        if (uri.pathSegments.firstOrNull() == "cover") "image/jpeg" else "image/webp"
 
     override fun query(uri: Uri, projection: Array<String>?, selection: String?,
                        selectionArgs: Array<String>?, sortOrder: String?): Cursor? = null
@@ -75,6 +94,12 @@ class CarArtProvider : ContentProvider() {
 
     private companion object {
         /** The library's tiles (assets/images), in each accent's colour. */
+        /** A song's or a collection's cover in the audio cache. */
+        val COVER = Regex("(col)?cover_[A-Za-z0-9_-]{1,120}\\.jpg")
+
+        /** Android Auto (the phone app that draws the car's screens), and Auvy. */
+        val COVER_READERS = setOf("com.google.android.projection.gearhead", "com.auvy.app")
+
         val TILE = Regex("(liked_songs|top_50|weekly_discovery|download|cached|playlist)_(cyan|green|orange|pink|purple|red)")
     }
 }

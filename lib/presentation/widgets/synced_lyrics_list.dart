@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:auvy/presentation/widgets/snapshot_fade.dart';
 import 'dart:math' as math;
@@ -148,10 +147,13 @@ class _SyncedLyricsListState extends ConsumerState<SyncedLyricsList> {
   Set<RomanizableScript> _scriptsForCurrentLyric() {
     // Same identity the ScrollablePositionedList is keyed on — cheap, and it
     // changes exactly when the words do.
+    final scriptKeys =
+        (ListeningPolicy.romanizeScripts.map((s) => s.key).toList()..sort())
+            .join(',');
     final id = widget.linesToDisplay.isEmpty
         ? "empty"
         : '${widget.linesToDisplay.length}:${widget.linesToDisplay.first.words}'
-          ":${ListeningPolicy.romanizeScripts.length}";
+          ':$scriptKeys';
     final cached = _lyricScripts;
     if (cached != null && _lyricScriptsFor == id) return cached;
     final whole = widget.linesToDisplay.map((l) => l.words).join(" ");
@@ -391,7 +393,15 @@ class _SyncedLyricsListState extends ConsumerState<SyncedLyricsList> {
     final oldOffset = ref.read(podcastLyricsOffsetProvider);
     // Rendered time = original + oldOffset − 200ms advance; recover the
     // original, then pin it to the playhead.
-    final original = line.startTime - oldOffset + const Duration(milliseconds: 200);
+    // The line's own time when it can be had: the shown one is clamped at
+    // zero, so near the start it can't be worked back.
+    final source = ref.read(lyricsProvider).valueOrNull?.lines;
+    final original = (source != null &&
+            index >= 0 &&
+            index < source.length &&
+            source[index].words == line.words)
+        ? source[index].startTime
+        : line.startTime - oldOffset + const Duration(milliseconds: 200);
     final newOffset = pos - original;
     ref.read(podcastLyricsOffsetProvider.notifier).state = newOffset;
     // Remembered for this song, so the next listen starts in sync.

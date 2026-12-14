@@ -4,6 +4,7 @@
 #include <windows.h>
 
 #include <functional>
+#include <memory>
 #include <string>
 
 #include "media_session.h"
@@ -60,6 +61,9 @@ class TrayIcon {
   // The notification showing is an alert (Notify), not the first-hide hint,
   // so only an alert's click opens anything.
   bool alert_showing_ = false;
+  // Lifetime sentinel checked after nested modal loops (TrackPopupMenuEx) so
+  // destroying TrayIcon while the menu is open cannot use-after-free.
+  std::shared_ptr<bool> alive_ = std::make_shared<bool>(true);
 };
 
 #endif  // RUNNER_TRAY_ICON_H_

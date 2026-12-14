@@ -267,8 +267,8 @@ class _DensityBlock extends ConsumerWidget {
                               SizedBox(
                                   height: switch (d) {
                                     AppDensity.compact => 2.0,
-                                    AppDensity.comfortable => 4.0,
-                                    AppDensity.spacious => 6.5,
+                                    AppDensity.comfortable => 3.0,
+                                    AppDensity.spacious => 4.5,
                                   }),
                           ],
                           const SizedBox(height: 7),
@@ -420,7 +420,12 @@ class _MiniPreview extends StatelessWidget {
           height: h,
           clipBehavior: Clip.antiAlias,
           decoration: BoxDecoration(
-            color: onCover ? sample : Colors.white.withOpacity(0.10),
+            color: onCover
+                ? sample
+                : (m.surface == MiniSurface.lit
+                    ? Color.alphaBlend(accent.withOpacity(0.16),
+                        Colors.white.withOpacity(0.14))
+                    : Colors.white.withOpacity(0.10)),
             borderRadius: BorderRadius.circular(radius),
             border: Border.all(
                 color: m.surface == MiniSurface.lit
@@ -439,7 +444,7 @@ class _MiniPreview extends StatelessWidget {
                 ),
               Row(
                 children: [
-                  SizedBox(width: (h - art) / 2 + 0.5),
+                  if (!m.artFlush) SizedBox(width: (h - art) / 2 + 0.5),
                   Container(
                     width: art,
                     height: art,
@@ -554,7 +559,7 @@ class _ArtworkRoundnessBlockState
             activeColor: accent,
             inactiveColor: Colors.white.withOpacity(0.14),
             onChanged: (nv) {
-              setState(() => ListeningPolicy.artworkRoundness = nv);
+              setState(() => ListeningPolicy.previewArtworkRoundness(nv));
             },
             onChangeEnd: (nv) {
               HapticService.selection();

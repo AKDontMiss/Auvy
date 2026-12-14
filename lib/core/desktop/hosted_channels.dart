@@ -39,8 +39,6 @@ class HostedChannels {
   /// Makes [host] answer its channel from now on.
   static void register(ChannelHost host) => _hosts[host.name] = host;
 
-  static bool isHosted(String channel) => _hosts.containsKey(channel);
-
   /// Calls [method] on the app's handler for [channel], as a native side calls
   /// into Dart, and returns the handler's answer. Null when the app hasn't
   /// installed a handler yet (the call is dropped, as it would be natively).

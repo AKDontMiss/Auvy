@@ -1,4 +1,5 @@
-import 'dart:io' show InternetAddress, InternetAddressType;
+import 'dart:async' show unawaited;
+import 'dart:io' show HttpClient, HttpClientResponse, HttpStatus, InternetAddress, InternetAddressType;
 import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 
@@ -113,6 +114,37 @@ bool _isPrivateIpv4Bytes(int a, int b, int c, int d) {
 /// Validates the initial URL and every redirect hop with [isPublicHttpUrl] so
 /// a 3xx `Location` cannot pivot to loopback, RFC1918, or cloud metadata IPs.
 /// Returns `null` if status != 200 or the body exceeds [maxBytes].
+/// Whether [host] resolves only to public addresses.
+///
+/// [isPublicHttpUrl] reads the URL's text, so a name that resolves into the
+/// home network (`10.0.0.1.nip.io`, or any attacker's DNS record) passes it.
+/// This asks DNS too. A failed lookup is not a refusal: the request that
+/// follows fails the same way. Answers are remembered briefly, so a page of
+/// covers from one CDN costs one lookup. It narrows, but cannot close, DNS
+/// rebinding (the connection resolves again).
+Future<bool> hostResolvesPublic(String host) async {
+  final h = host.toLowerCase();
+  if (h.isEmpty) return false;
+  if (InternetAddress.tryParse(h.replaceAll(RegExp(r'^\[|\]$'), '')) != null) {
+    return !_isPrivateOrLocalHost(h); // a literal address: the text says it all
+  }
+  final now = DateTime.now().millisecondsSinceEpoch;
+  final hit = _resolvedHosts[h];
+  if (hit != null && now - hit.$2 < 5 * 60 * 1000) return hit.$1;
+  bool public = true;
+  try {
+    final addrs = await InternetAddress.lookup(h).timeout(const Duration(seconds: 5));
+    public = addrs.isNotEmpty && !addrs.any(_isPrivateIp);
+  } catch (_) {
+    return true;
+  }
+  if (_resolvedHosts.length > 256) _resolvedHosts.clear();
+  _resolvedHosts[h] = (public, now);
+  return public;
+}
+
+final Map<String, (bool, int)> _resolvedHosts = {};
+
 Future<Uint8List?> readHttpBytesBounded(
   http.Client client,
   Uri uri, {
@@ -124,8 +156,11 @@ Future<Uint8List?> readHttpBytesBounded(
   var current = uri;
   for (var hop = 0; hop <= maxRedirects; hop++) {
     if (!isPublicHttpUrl(current.toString())) return null;
+    if (!await hostResolvesPublic(current.host)) return null;
     final req = http.Request('GET', current)..followRedirects = false;
-    if (headers != null) req.headers.addAll(headers);
+    // Only to the host they were meant for: a redirect elsewhere must not
+    // receive a token or cookie meant for the first host.
+    if (headers != null && current.host == uri.host) req.headers.addAll(headers);
     final streamed = await client.send(req).timeout(timeout);
     if (streamed.statusCode >= 300 && streamed.statusCode < 400) {
       await streamed.stream.drain<void>().catchError((_) {});
@@ -209,4 +244,84 @@ bool isValidImageMagic(List<int> bytes) {
     return true;
   }
   return false;
+}
+
+
+/// Where a radio or direct stream really plays from, or null when it must not
+/// be played: the desktop player (mpv) follows redirects itself, unchecked, so
+/// they are followed here first, as Android's radio client does. Every hop must
+/// look public and resolve to public addresses; https may not hand off to
+/// plain http (http to https is fine). Nothing of a 200 body is read.
+/// Like [hostResolvesPublic], this narrows DNS rebinding but cannot close it:
+/// mpv resolves the final host again.
+Future<String?> resolvePublicStreamUrl(String url,
+    {String? userAgent, Future<String?> Function(Uri)? redirectOf}) async {
+  // Where a station's redirects led, for an hour: the walk waits for the
+  // server's first response (about a second for Icecast), so a station played
+  // again starts at once. Its host is still checked against DNS every time.
+  final now = DateTime.now().millisecondsSinceEpoch;
+  final hit = redirectOf == null ? _walkedStreams[url] : null;
+  if (hit != null && now - hit.$2 < 3600 * 1000) {
+    final end = Uri.tryParse(hit.$1);
+    return end != null && await hostResolvesPublic(end.host) ? hit.$1 : null;
+  }
+  final end = await _walkPublicStream(url, userAgent: userAgent, redirectOf: redirectOf);
+  if (end != null && redirectOf == null) {
+    if (_walkedStreams.length > 64) _walkedStreams.clear();
+    _walkedStreams[url] = (end, now);
+  }
+  return end;
+}
+
+/// Evicts cached redirect entries starting at or ending at [url] when playback
+/// fails (e.g. an expired signed CDN URL for a podcast or radio stream).
+void invalidateResolvedStreamUrl(String url) {
+  if (url.isEmpty) return;
+  _walkedStreams.removeWhere((k, v) => k == url || v.$1 == url);
+}
+
+final Map<String, (String, int)> _walkedStreams = {};
+
+Future<String?> _walkPublicStream(String url,
+    {String? userAgent, Future<String?> Function(Uri)? redirectOf}) async {
+  var current = Uri.tryParse(url);
+  if (current == null || !isPublicHttpUrl(url)) return null;
+  var startedHttps = current.scheme == 'https';
+  final client = HttpClient()..connectionTimeout = const Duration(seconds: 15);
+  try {
+    for (var hop = 0; hop <= 10; hop++) {
+      if (!await hostResolvesPublic(current!.host)) return null;
+      final location = await (redirectOf ?? (u) => _redirectOf(client, u, userAgent))(current);
+      // Not a redirect: the stream itself, handed to mpv without reading it.
+      if (location == null) return current.toString();
+      final next = current.resolve(location);
+      if (startedHttps && next.scheme != 'https') return null;
+      if (!isPublicHttpUrl(next.toString())) return null;
+      if (next.scheme == 'https') startedHttps = true;
+      current = next;
+    }
+    return null; // too many redirects
+  } catch (_) {
+    // Unreachable or too slow: refused, as on Android. Handing mpv the URL
+    // anyway would let it follow the redirects this couldn't check.
+    return null;
+  } finally {
+    client.close(force: true);
+  }
+}
+
+/// The Location of a redirect at [uri], or null when it answers otherwise.
+Future<String?> _redirectOf(HttpClient client, Uri uri, String? userAgent) async {
+  final req = await client.getUrl(uri).timeout(const Duration(seconds: 15));
+  req.followRedirects = false;
+  if (userAgent != null && userAgent.isNotEmpty) req.headers.set('User-Agent', userAgent);
+  final HttpClientResponse res = await req.close().timeout(const Duration(seconds: 15));
+  final location = res.headers.value('location');
+  // Neither a redirect's short body nor the stream is read here.
+  final sub = res.listen(null, onError: (_) {});
+  unawaited(sub.cancel().catchError((_) {}));
+  // Dart's HttpClientResponse.isRedirect covers 301/302/303/307 but omits
+  // 308 Permanent Redirect; treat 308 as a redirect too so it is checked.
+  final isRedir = res.isRedirect || res.statusCode == HttpStatus.permanentRedirect;
+  return isRedir ? location : null;
 }

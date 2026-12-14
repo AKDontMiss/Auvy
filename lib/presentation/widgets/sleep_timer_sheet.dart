@@ -11,6 +11,7 @@ import 'animated_toast.dart';
 import 'package:auvy/presentation/desktop/desktop_popup.dart';
 import 'package:auvy/presentation/theme/accent_tones.dart';
 import 'package:auvy/presentation/widgets/flow_sheet.dart';
+import 'package:auvy/presentation/theme/auvy_tokens.dart';
 
 /// The one sleep-timer UI, opened from both the player menu and Settings →
 /// Playback.
@@ -267,7 +268,7 @@ class _SleepTimerSheetState extends ConsumerState<_SleepTimerSheet> {
                 if (n != null && n >= 1 && n <= 1440) _minutes = n.clamp(5, 120).toDouble();
               });
             },
-            style: const TextStyle(color: Colors.white, fontSize: 16),
+            style: AuvyTokens.field(const TextStyle(color: Colors.white, fontSize: 16)),
             cursorColor: tones.primary,
             decoration: InputDecoration(
               labelText: 'Custom minutes',

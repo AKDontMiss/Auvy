@@ -89,7 +89,12 @@ final displayedLyricsProvider = Provider.autoDispose<List<LyricLine>?>((ref) {
             .toList());
   }).toList();
 
-  if (selectedLang == 'original') return originalLines;
+  final translationSongId = ref.watch(lyricsStateSongIdProvider);
+  final currentSongId = ref.watch(playerProvider.select((s) => s.currentSong?.id));
+
+  if (selectedLang == 'original' || translationSongId != currentSongId) {
+    return originalLines;
+  }
   
   // If translated, zip the new words back with the newly shifted timestamps
   final translatedWords = translatedCache[selectedLang];
@@ -108,50 +113,86 @@ final displayedLyricsProvider = Provider.autoDispose<List<LyricLine>?>((ref) {
 final activeLyricIndexProvider = StateProvider<int>((ref) => 0);
 final lyricsRefreshTriggerProvider = StateProvider<int>((ref) => 0);
 
+/// The refresh last acted on, per song. The trigger stays up until the song
+/// changes, so without this every later rebuild (reopening the player) forced
+/// another full scan: a different lyric each time and the network every time.
+({String id, int count})? _forcedRefresh;
+
+/// Tracks which song ID owns [translatedLyricsProvider],
+/// [currentLyricsLanguageProvider], [podcastLyricsOffsetProvider], and
+/// [lyricsRefreshTriggerProvider] so stale state never leaks across songs even
+/// when [lyricsProvider] was autoDisposed between tracks.
+final lyricsStateSongIdProvider = StateProvider<String?>((ref) => null);
+
 final lyricsProvider = FutureProvider.autoDispose<LyricsData?>((ref) async {
-  //  LISTEN for song changes to clear state safely outside the build cycle
-  ref.listen<String?>(playerProvider.select((s) => s.currentSong?.id), (prev, next) {
-  if (prev != next) {
-    ref.read(translatedLyricsProvider.notifier).state = {};
-    ref.read(currentLyricsLanguageProvider.notifier).state = 'original';
-    ref.read(lyricsTranslationLoadingProvider.notifier).state = false;
-    ref.read(podcastLyricsOffsetProvider.notifier).state = Duration.zero;
-    // Restore this song's remembered sync nudge (async; guard against the
-    // song changing again — or this autoDispose provider dying — meanwhile).
-    if (next != null) {
-      loadLyricOffsetForSong(next).then((d) {
-        if (d == Duration.zero) return;
-        try {
-          if (ref.read(playerProvider).currentSong?.id == next) {
-            ref.read(podcastLyricsOffsetProvider.notifier).state = d;
-          }
-        } catch (_) {/* provider disposed */}
-      });
-    }
-    // The manual-refetch flag belongs to the song it was pressed on. Left >0 it
-    // made EVERY later song fetch with forceRefresh, bypassing the RAM/disk
-    // caches for the rest of the session (slow lyrics + flaky "not found"s on
-    // songs that were already cached).
-    if (ref.read(lyricsRefreshTriggerProvider) != 0) {
-      ref.read(lyricsRefreshTriggerProvider.notifier).state = 0;
-    }
-    LyricsTranslationService().clearCache();
+  var disposed = false;
+  ref.onDispose(() => disposed = true);
+
+  void resetLyricsStateForSong(String? nextId) {
+    if (disposed) return;
+    try {
+      ref.read(lyricsStateSongIdProvider.notifier).state = nextId;
+      ref.read(translatedLyricsProvider.notifier).state = {};
+      ref.read(currentLyricsLanguageProvider.notifier).state = 'original';
+      ref.read(lyricsTranslationLoadingProvider.notifier).state = false;
+      ref.read(podcastLyricsOffsetProvider.notifier).state = Duration.zero;
+      if (ref.read(lyricsRefreshTriggerProvider) != 0) {
+        ref.read(lyricsRefreshTriggerProvider.notifier).state = 0;
+      }
+      LyricsTranslationService().clearCache();
+    } catch (_) {}
   }
-});
+
+  // LISTEN for song changes while lyricsProvider is alive.
+  ref.listen<String?>(playerProvider.select((s) => s.currentSong?.id), (prev, next) {
+    if (prev != next) {
+      resetLyricsStateForSong(next);
+      if (next != null) {
+        loadLyricOffsetForSong(next).then((d) {
+          if (disposed || d == Duration.zero) return;
+          try {
+            if (ref.read(playerProvider).currentSong?.id == next) {
+              ref.read(podcastLyricsOffsetProvider.notifier).state = d;
+            }
+          } catch (_) {/* provider disposed */}
+        });
+      }
+    }
+  });
 
   final currentSong = ref.watch(playerProvider.select((state) => state.currentSong));
   final refreshCount = ref.watch(lyricsRefreshTriggerProvider);
 
   if (currentSong == null) return null;
 
-  // Restore a persisted per-song sync nudge on initial open too (e.g. cold
-  // launch onto a restored track), not only when ref.listen sees a change.
-  if (ref.read(podcastLyricsOffsetProvider) == Duration.zero) {
+  // If the song changed while lyricsProvider was autoDisposed (e.g. lyrics view
+  // closed), reset stale translation/language/offset/refresh state before use.
+  final lastSongId = ref.read(lyricsStateSongIdProvider);
+  if (lastSongId != currentSong.id) {
     final savedOffset = await loadLyricOffsetForSong(currentSong.id);
-    if (savedOffset != Duration.zero &&
-        ref.read(playerProvider).currentSong?.id == currentSong.id &&
-        ref.read(podcastLyricsOffsetProvider) == Duration.zero) {
-      ref.read(podcastLyricsOffsetProvider.notifier).state = savedOffset;
+    if (disposed) return null;
+    try {
+      if (ref.read(playerProvider).currentSong?.id != currentSong.id) return null;
+      resetLyricsStateForSong(currentSong.id);
+      if (savedOffset != Duration.zero) {
+        ref.read(podcastLyricsOffsetProvider.notifier).state = savedOffset;
+      }
+    } catch (_) {
+      return null;
+    }
+  } else if (ref.read(podcastLyricsOffsetProvider) == Duration.zero) {
+    // Restore a persisted per-song sync nudge on initial open too (e.g. cold
+    // launch onto a restored track), not only when ref.listen sees a change.
+    final savedOffset = await loadLyricOffsetForSong(currentSong.id);
+    if (disposed) return null;
+    try {
+      if (savedOffset != Duration.zero &&
+          ref.read(playerProvider).currentSong?.id == currentSong.id &&
+          ref.read(podcastLyricsOffsetProvider) == Duration.zero) {
+        ref.read(podcastLyricsOffsetProvider.notifier).state = savedOffset;
+      }
+    } catch (_) {
+      return null;
     }
   }
 
@@ -198,13 +239,18 @@ final lyricsProvider = FutureProvider.autoDispose<LyricsData?>((ref) async {
       ? durationMs
       : LyricsService.durationMsFromDisplay(currentSong.duration);
 
+  final force = refreshCount > 0 &&
+      (_forcedRefresh?.id != currentSong.id ||
+          _forcedRefresh!.count < refreshCount);
+  if (force) _forcedRefresh = (id: currentSong.id, count: refreshCount);
+
   final service = LyricsService();
   final lyricsData = await service.getLyrics(
     currentSong.title,
     currentSong.artist,
     album: currentSong.albumTitle,
     songId: currentSong.id,
-    forceRefresh: refreshCount > 0,
+    forceRefresh: force,
     trackDurationMs: targetMs > 0 ? targetMs : null,
   );
 

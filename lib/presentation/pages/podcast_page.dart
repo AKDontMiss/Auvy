@@ -32,6 +32,7 @@ import 'package:auvy/services/haptic_service.dart';
 import 'package:auvy/core/app_navigation.dart';
 import 'package:auvy/presentation/widgets/hub_kit.dart';
 import 'package:auvy/data/dummy_data.dart';
+import 'package:auvy/logic/bookmark_keys.dart';
 import 'package:auvy/logic/whats_new_logic.dart';
 import 'package:auvy/providers/whats_new_provider.dart';
 
@@ -63,8 +64,10 @@ class EpisodeProgress {
 }
 
 /// Saved per-episode bookmarks, the same ledger the player writes (player_playback
-/// `auvy_podcast_positions`), keyed by `episode.id.hashCode` (a podcast Song's id is
-/// its streamUrl; see PodcastEpisode.toSong).
+/// `auvy_podcast_positions`), keyed as bookmark_keys.dart describes: the feed's
+/// guid, else a normalised enclosure URL, else (bookmarks saved before either)
+/// `episode.id.hashCode`, where a podcast Song's id is its streamUrl. Look
+/// entries up with findBookmark, never by indexing one key.
 ///
 /// Two formats: `{'p': ms, 'd': ms}` is current; a bare int is an older bookmark
 /// without a duration, read as a position with unknown length.
@@ -323,8 +326,19 @@ class _PodcastPageState extends ConsumerState<PodcastPage> {
   Widget build(BuildContext context) {
     final themeColor = ref.watch(themeProvider);
     final activeQuery = ref.watch(podcastSearchQueryProvider);
+    final searching = activeQuery.isNotEmpty || _searchController.text.isNotEmpty;
 
-    return BrowseHubScaffold(
+    // Back while searching closes the search, back to the Podcasts home, not
+    // the whole page (every platform's back goes through maybePop).
+    return PopScope(
+      canPop: !searching,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        _searchController.clear();
+        _searchFocusNode.unfocus();
+        _setQuery('');
+      },
+      child: BrowseHubScaffold(
       title: 'Podcasts',
       subtitle: 'Your shows, new episodes and the charts',
       accent: themeColor,
@@ -346,6 +360,7 @@ class _PodcastPageState extends ConsumerState<PodcastPage> {
         radius: 24,
         fontSize: 14.5,
         textInputAction: TextInputAction.search,
+        onChanged: (_) => setState(() {}),
         trailing: _searchController.text.isEmpty
             ? null
             : IconButton(
@@ -367,12 +382,16 @@ class _PodcastPageState extends ConsumerState<PodcastPage> {
         children: [
           _buildRecentPodcastSearches(themeColor),
           Expanded(
-            child: activeQuery.isNotEmpty
-                ? _SearchResults(themeColor: themeColor)
-                : _PodcastHome(themeColor: themeColor),
+            // Results arrive and leave with the app's page motion.
+            child: FlowContentSwitch(
+              showTop: activeQuery.isNotEmpty,
+              top: _SearchResults(themeColor: themeColor),
+              base: _PodcastHome(themeColor: themeColor),
+            ),
           ),
         ],
       ),
+    ),
     );
   }
 }
@@ -528,7 +547,10 @@ class _ContinueRail extends ConsumerWidget {
     final items = <(Song, EpisodeProgress)>[];
     for (final song in history) {
       if (song.albumTitle != 'Podcast' || !seen.add(song.id)) continue;
-      final p = positions[song.id.hashCode.toString()];
+      // Through the shared keys, so a feed that re-signed the URL since you
+      // paused does not drop the episode off this rail.
+      final p = findBookmark(positions, bookmarkKeysForSong(song),
+          stampOf: (e) => e.updatedAtMs);
       if (p == null || p.positionMs <= 0) continue;
       final left = p.remainingMs(_episodeDurationMs(song.duration));
       if (left != null && left < 60000) continue;
@@ -632,7 +654,10 @@ class _ContinueRail extends ConsumerWidget {
   }
 }
 
-class _NewEpisodeRow extends StatelessWidget {
+/// An episode in "New from your shows". The row opens the show at the
+/// episode; the button at its end plays it there and then, as Spotify's
+/// episode rows do (one tap used to only open the show).
+class _NewEpisodeRow extends ConsumerStatefulWidget {
   final String title;
   final PodcastShow show;
   final String image;
@@ -649,8 +674,63 @@ class _NewEpisodeRow extends StatelessWidget {
   });
 
   @override
+  ConsumerState<_NewEpisodeRow> createState() => _NewEpisodeRowState();
+}
+
+class _NewEpisodeRowState extends ConsumerState<_NewEpisodeRow> {
+  bool _starting = false;
+
+  bool _isThis(String? playing) {
+    if (playing == null) return false;
+    final a = playing.trim().toLowerCase();
+    final want = widget.title.trim().toLowerCase();
+    return a == want || _cleanPodcastTitle(playing).trim().toLowerCase() == _cleanPodcastTitle(widget.title).trim().toLowerCase();
+  }
+
+  /// The row only knows the episode's title: the feed (fetched once a day,
+  /// as the show page does) gives its audio. The player resumes a bookmark.
+  Future<void> _play() async {
+    final player = ref.read(playerProvider.notifier);
+    if (_isThis(ref.read(playerProvider).currentSong?.title)) {
+      player.togglePlay();
+      return;
+    }
+    if (_starting) return;
+    HapticService.medium();
+    setState(() => _starting = true);
+    PodcastEpisode? ep;
+    try {
+      final episodes = await ref.read(podcastEpisodesProvider(widget.show).future);
+      ep = episodes.where((e) => _isThis(e.title)).firstOrNull;
+    } catch (_) {}
+    if (!mounted) return;
+    setState(() => _starting = false);
+    if (ep == null) {
+      AnimatedToast.message("Couldn't load this episode");
+      return;
+    }
+    player.playSong(
+      ep.toSong(),
+      newQueue: [],
+      index: 0,
+      isManual: true,
+      source: "Podcast",
+      contextType: "podcast",
+      contextTitle: widget.show.collectionName,
+    );
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final days = DateTime.now().difference(DateTime.fromMillisecondsSinceEpoch(dateMs)).inDays;
+    final title = widget.title;
+    final show = widget.show;
+    final image = widget.image;
+    final unseen = widget.unseen;
+    final themeColor = widget.themeColor;
+    final days = DateTime.now().difference(DateTime.fromMillisecondsSinceEpoch(widget.dateMs)).inDays;
+    final current = ref.watch(playerProvider.select((p) => _isThis(p.currentSong?.title)));
+    final playing = current && ref.watch(playerProvider.select((p) => p.isPlaying));
+    final tones = AccentTones.of(themeColor);
     final when = days <= 0 ? 'Today' : days == 1 ? 'Yesterday' : '$days days ago';
     return InkWell(
       onTap: () {
@@ -692,6 +772,33 @@ class _NewEpisodeRow extends StatelessWidget {
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(color: Colors.white.withValues(alpha: 0.6), fontSize: 12)),
                 ],
+              ),
+            ),
+            const SizedBox(width: 8),
+            // 48 dp to tap, like every play button in the app.
+            Semantics(
+              button: true,
+              label: playing ? 'Pause' : 'Play episode',
+              child: InkResponse(
+                onTap: _play,
+                radius: 26,
+                child: SizedBox(
+                  width: 48,
+                  height: 48,
+                  child: Center(
+                    child: Container(
+                      width: 38,
+                      height: 38,
+                      decoration: BoxDecoration(color: tones.primary, shape: BoxShape.circle),
+                      child: _starting
+                          ? Padding(
+                              padding: const EdgeInsets.all(10),
+                              child: CircularProgressIndicator(strokeWidth: 2, color: tones.onPrimary))
+                          : Icon(playing ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                              color: tones.onPrimary, size: 22),
+                    ),
+                  ),
+                ),
               ),
             ),
           ],
@@ -955,8 +1062,16 @@ class _PodcastShowPageState extends ConsumerState<PodcastShowPage> {
     final progress = ref.watch(podcastPositionsProvider).asData?.value ??
         const <String, EpisodeProgress>{};
 
+    // The same keys the player files bookmarks under (bookmark_keys.dart), so
+    // an episode whose feed re-signed its URL since you paused still shows
+    // where you are.
     EpisodeProgress progressOf(PodcastEpisode ep) =>
-        progress[ep.streamUrl.hashCode.toString()] ?? EpisodeProgress.none;
+        findBookmark(
+            progress,
+            spokenWordBookmarkKeys(
+                id: ep.streamUrl, guid: ep.guid, show: ep.podcastName),
+            stampOf: (p) => p.updatedAtMs) ??
+        EpisodeProgress.none;
 
     // The shared backdrop, like every other page — a flat #0B0B0E Scaffold made
     // this the one page in the app with its own background.
@@ -1106,7 +1221,6 @@ class _PodcastShowPageState extends ConsumerState<PodcastShowPage> {
                       description: _notesOf(ep),
                       progress: progressOf(ep),
                       feedDurationMs: _episodeDurationMs(ep.duration),
-                      isNewest: index == 0 && q.isEmpty,
                       notesOpen: _openNotes.contains(ep.streamUrl),
                       themeColor: themeColor,
                       onToggleNotes: () => setState(() {
@@ -1311,8 +1425,10 @@ class _FollowButton extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final isFollowing = ref.watch(
-        libraryProvider.select((s) => s.likedAlbums.any((a) => a.title == show.collectionName)));
+    // A podcast, not a liked music album that happens to share the name
+    // (tapping "Following" on it unliked the album).
+    final isFollowing = ref.watch(libraryProvider.select((s) => s.likedAlbums
+        .any((a) => a.title == show.collectionName && a.recordType == 'podcast')));
 
     return InteractivePressable(
       scaleDown: 0.95,
@@ -1330,6 +1446,21 @@ class _FollowButton extends ConsumerWidget {
           AnimatedToast.show(context,
               text: "Unfollowed", icon: Icons.bookmark_border_rounded, color: themeColor);
         } else {
+          // Followed shows live under their name, beside playlists and
+          // albums: following one named like a playlist replaced the
+          // playlist's songs with episodes, and unfollowing deleted it.
+          final lib = ref.read(libraryProvider);
+          final taken = lib.allItems.any((i) =>
+                  i.title == show.collectionName && !i.isSystemFolder) ||
+              lib.likedAlbums.any((a) => a.title == show.collectionName);
+          if (taken) {
+            AnimatedToast.show(context,
+                text: "You have a playlist or album called "
+                    "\"${show.collectionName}\". Rename it to follow this show",
+                icon: Icons.info_outline_rounded,
+                color: themeColor);
+            return;
+          }
           notifier.toggleAlbumLike(dummyAlbum, show.artistName);
           AnimatedToast.show(context,
               text: "Following ${show.collectionName}",
@@ -1339,6 +1470,10 @@ class _FollowButton extends ConsumerWidget {
             // Only the newest few, like the background refresh: the library keeps a
             // snapshot for Android Auto and offline, not the whole feed.
             final episodes = await ref.read(podcastEpisodesProvider(show).future);
+            // Unfollowed while the feed loaded: no snapshot for it.
+            final still = ref.read(libraryProvider).likedAlbums.any((a) =>
+                a.title == show.collectionName && a.recordType == 'podcast');
+            if (!still) return;
             notifier.updateAlbumTracks(show.collectionName, [
               for (final e in episodes.take(LibraryNotifier.podcastSnapshot)) e.toSong()
             ]);
@@ -1516,7 +1651,6 @@ class _EpisodeCard extends ConsumerWidget {
   /// Length from the feed's `<itunes:duration>`, used only when the player has never
   /// reported a real one. See [EpisodeProgress].
   final int feedDurationMs;
-  final bool isNewest;
   final bool notesOpen;
   final Color themeColor;
   final VoidCallback onToggleNotes;
@@ -1532,7 +1666,6 @@ class _EpisodeCard extends ConsumerWidget {
     required this.description,
     required this.progress,
     required this.feedDurationMs,
-    required this.isNewest,
     required this.notesOpen,
     required this.themeColor,
     required this.onToggleNotes,

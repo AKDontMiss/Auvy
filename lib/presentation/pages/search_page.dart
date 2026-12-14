@@ -1,4 +1,6 @@
 import 'dart:io' show Platform;
+import 'package:auvy/presentation/widgets/search_back_scope.dart';
+import 'package:auvy/presentation/widgets/flow_motion.dart';
 import 'package:auvy/logic/music_link.dart';
 import 'package:auvy/presentation/desktop/desktop_wide.dart';
 import 'package:auvy/presentation/widgets/open_link_sheet.dart';
@@ -38,6 +40,7 @@ import 'package:auvy/providers/density_provider.dart';
 import 'package:auvy/services/haptic_service.dart'; // Phase 7
 import 'package:auvy/services/search_ranker.dart';
 import 'package:auvy/presentation/desktop/desktop_tokens.dart';
+import 'package:auvy/presentation/theme/auvy_tokens.dart';
 
 class SearchPage extends ConsumerStatefulWidget with DesktopWidePage {
   /// Words to search for as soon as the page opens, so other surfaces can hand free
@@ -56,7 +59,22 @@ class SearchPage extends ConsumerStatefulWidget with DesktopWidePage {
   ConsumerState<SearchPage> createState() => _SearchPageState();
 }
 
-class _SearchPageState extends ConsumerState<SearchPage> {
+class _SearchPageState extends ConsumerState<SearchPage> with SingleTickerProviderStateMixin {
+  /// Fades in what replaces the page's content when a search starts or is
+  /// cleared (the moods and the results), with the app's page fade.
+  late final AnimationController _swap =
+      AnimationController(vsync: this, duration: FlowMotion.duration, value: 1);
+  late final Animation<double> _swapFade = _swap.drive(
+      TweenSequence([TweenSequenceItem(tween: CurveTween(curve: Curves.fastOutSlowIn), weight: 250), TweenSequenceItem(tween: ConstantTween(1.0), weight: 100)]));
+  bool _wasEmpty = true;
+
+  void _onTextForMotion() {
+    final empty = _searchController.text.isEmpty;
+    if (empty == _wasEmpty) return;
+    _wasEmpty = empty;
+    _swap.forward(from: 0);
+  }
+
   late TextEditingController _searchController;
   /// Search scope, fixed at 'All': every search is a mixed search. Still a field
   /// because it gates the results builder; the scope-specific branches below are
@@ -82,6 +100,8 @@ class _SearchPageState extends ConsumerState<SearchPage> {
   void initState() {
     super.initState();
     _searchController = TextEditingController(text: widget.initialQuery ?? '');
+    _wasEmpty = _searchController.text.isEmpty;
+    _searchController.addListener(_onTextForMotion);
     // Arrived with words already: run them, so the page opens on results
     // rather than on a filled field the reader has to submit themselves.
     // Deferred by a frame because _onSearchChanged touches providers, which
@@ -116,6 +136,8 @@ class _SearchPageState extends ConsumerState<SearchPage> {
   void dispose() {
     _searchFocusNode.removeListener(_onFocusChanged);
     SearchPage._focusRequests.removeListener(_focusField);
+    _searchController.removeListener(_onTextForMotion);
+    _swap.dispose();
     _searchController.dispose();
     _searchFocusNode.dispose();
     super.dispose();
@@ -192,7 +214,20 @@ class _SearchPageState extends ConsumerState<SearchPage> {
           physics: const BouncingScrollPhysics(),
           keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
           slivers: [
-            SliverToBoxAdapter(child: _buildSearchBar(themeColor)),
+            // Back with results open returns to the Search page's moods.
+            SliverToBoxAdapter(
+              child: SearchBackScope(
+                active: _searchController.text.isNotEmpty,
+                onClear: () {
+                  _searchController.clear();
+                  _lastSearchText = '';
+                  _completionsOpen = false;
+                  ref.read(searchProvider.notifier).performSearch('');
+                  setState(() {});
+                },
+                child: _buildSearchBar(themeColor),
+              ),
+            ),
             if (_searchController.text.isNotEmpty)
               SliverToBoxAdapter(child: _filterChips()),
             // No scope filter chips: search always runs in "All" mode (`_selectedFilter`
@@ -205,22 +240,26 @@ class _SearchPageState extends ConsumerState<SearchPage> {
             if (_searchController.text.isEmpty)
               // A computer's focus moves with every click and key, which made
               // the page flick between the two: both, the recent ones first.
-              DesktopShell.computer(context)
+              SliverFadeTransition(opacity: _swapFade, sliver: DesktopShell.computer(context)
                   ? SliverMainAxisGroup(slivers: [
                       _buildRecentSearches(searchState, themeColor),
                       const MoodsBrowse(),
                     ])
                   : _searchFocusNode.hasFocus
                       ? _buildRecentSearches(searchState, themeColor)
-                      : const MoodsBrowse()
-            else ...[
+                      : const MoodsBrowse())
+            else
               // Completions sit ABOVE the results, not instead of them: results
               // for the previous query stay visible and usable while the user
               // keeps typing, which is what makes refining a search feel instant
               // rather than like starting over.
-              _buildSuggestions(themeColor),
-              ..._buildSliverResults(searchState, themeColor),
-            ],
+              SliverFadeTransition(
+                opacity: _swapFade,
+                sliver: SliverMainAxisGroup(slivers: [
+                  _buildSuggestions(themeColor),
+                  ..._buildSliverResults(searchState, themeColor),
+                ]),
+              ),
               
             SliverPadding(
               padding: EdgeInsets.only(bottom: keyboardHeight > 0 ? keyboardHeight + 20 : 120),
@@ -657,10 +696,13 @@ Widget _buildSwipeableAlbumTile(Song album, Color themeColor) {
       );
     },
     onQueue: (pos) async {
-      // Get album tracks and add to queue
-      final tracks = await ref.read(searchServiceProvider).getAlbumTracks(album.id.replaceFirst('album_', ''));
+      // Capture providers before awaiting so navigating away during the
+      // network lookup cannot throw "Cannot use ref after widget was disposed".
+      final search = ref.read(searchServiceProvider);
+      final player = ref.read(playerProvider.notifier);
+      final tracks = await search.getAlbumTracks(album.id.replaceFirst('album_', ''));
       if (tracks.isNotEmpty) {
-        ref.read(playerProvider.notifier).addListToQueue(tracks);
+        player.addListToQueue(tracks);
         // message(), not show(): this follows an await, and every argument
         // show() takes besides the text is discarded anyway. See the note on
         // AnimatedToast.show.
@@ -897,13 +939,13 @@ return TweenAnimationBuilder<double>(
               FocusScope.of(context).unfocus();
             }
           },
-          style: const TextStyle(color: Colors.white, fontSize: AuvyTokens.fontLg),
+          style: AuvyTokens.field(const TextStyle(color: Colors.white, fontSize: AuvyTokens.fontLg)),
           decoration: InputDecoration(
             // Says that a link works here too: a pasted Spotify, Apple Music or
             // YouTube link opens it (see _openIfMusicLink).
             hintText: "Search, or paste a music link",
             // Same size as the typed text, so neither jumps when one replaces the other.
-            hintStyle: const TextStyle(color: Colors.white60, fontSize: AuvyTokens.fontLg),
+            hintStyle: AuvyTokens.field(const TextStyle(color: Colors.white60, fontSize: AuvyTokens.fontLg)),
             hintMaxLines: 1,
             isDense: true,
             prefixIcon: const Icon(Icons.search_rounded, color: Colors.white38),
@@ -1219,8 +1261,11 @@ class _SwipeableSearchTile extends ConsumerWidget {
                   title: display.title,
                   artist: song.displayArtist,
                   duration: song.duration,
-                  size: 56,
-                  barSize: 12),
+                  barSize: 12,
+                  // The cover's own size and corners: a fixed box stuck out
+                  // past a density-scaled cover like a shadow.
+                  size: densityNow.artwork(56),
+                  borderRadius: ListeningPolicy.roundArtwork(8)),
             ],
           ),
           title: Row(

@@ -17,6 +17,8 @@ import 'package:auvy/providers/theme_provider.dart';
 import 'package:auvy/providers/mini_player_style_provider.dart';
 import 'package:auvy/core/app_colors.dart';
 import 'package:auvy/services/listening_policy.dart';
+import 'package:auvy/data/dummy_data.dart';
+import 'package:auvy/logic/media_kind.dart';
 import 'package:auvy/core/app_navigation.dart';
 import 'package:auvy/presentation/widgets/coach_marks.dart';
 import 'package:auvy/presentation/widgets/queue_fly_overlay.dart';
@@ -119,7 +121,8 @@ class _MiniPlayerState extends ConsumerState<MiniPlayer>
   }
 
   void _handleDragEnd(Velocity velocity) {
-    final isLiveRadio = _currentSongId?.startsWith('http') ?? false;
+    final isLiveRadio =
+        ref.read(playerProvider).currentSong?.mediaKind == MediaKind.liveStream;
 
     // 1. SWIPE UP -> Open Player
     if (_dragY < -(MediaQuery.of(context).size.height * 0.15) ||
@@ -158,9 +161,10 @@ class _MiniPlayerState extends ConsumerState<MiniPlayer>
     }
 
     // 4. Snap Back
-    _recenterAnimation =
-        Tween<Offset>(begin: Offset(_dragX, _dragY), end: Offset.zero).animate(
-            CurvedAnimation(parent: _recenterController, curve: Curves.elasticOut));
+    _recenterAnimation = _recenterController.drive(
+      Tween<Offset>(begin: Offset(_dragX, _dragY), end: Offset.zero)
+          .chain(CurveTween(curve: Curves.elasticOut)),
+    );
     _recenterController.reset();
     _recenterController.forward();
   }
@@ -202,22 +206,26 @@ class _MiniPlayerState extends ConsumerState<MiniPlayer>
   VelocityTracker? _pullVelocity;
   ui.PointerDataPacketCallback? _rawBefore;
   double? _rawLastY;
+  int? _rawDevice;
+  double _pullHeight = 800.0;
 
   void _startPull(PlayerRoute route, double distance) {
     HapticService.light();
     final h = MediaQuery.sizeOf(context).height;
+    _pullHeight = h > 0 ? h : 800.0;
     _pullDistance = distance;
     setState(() => _dragY = 0);
     ref.read(playerProvider.notifier).updateSwipeProgress(0.0);
     _pulling = route;
     _pullVelocity = VelocityTracker.withKind(PointerDeviceKind.touch);
     _rawLastY = null;
+    _rawDevice = null;
     final dispatcher = ui.PlatformDispatcher.instance;
     _rawBefore = dispatcher.onPointerDataPacket;
     dispatcher.onPointerDataPacket = _onRawPackets;
     Navigator.of(context).push(route);
     route.beginTracking();
-    route.track(_pullDistance / h);
+    route.track(_pullDistance / _pullHeight);
   }
 
   /// The raw touches during a pull: each move moves the sheet, the lift
@@ -228,8 +236,17 @@ class _MiniPlayerState extends ConsumerState<MiniPlayer>
     if (pulling != null && mounted) {
       final dpr = View.of(context).devicePixelRatio;
       final h = MediaQuery.sizeOf(context).height;
+      if (h > 0) _pullHeight = h;
       for (final d in packet.data) {
         if (d.signalKind != null && d.signalKind != ui.PointerSignalKind.none) continue;
+        // Lock onto the single dragging finger so a second touch on the screen
+        // cannot corrupt _rawLastY or prematurely end the pull on its own lift.
+        if (_rawDevice == null) {
+          if (d.change != ui.PointerChange.move) continue;
+          _rawDevice = d.device;
+        } else if (d.device != _rawDevice) {
+          continue;
+        }
         final y = d.physicalY / dpr;
         if (d.change == ui.PointerChange.move) {
           final last = _rawLastY;
@@ -237,7 +254,7 @@ class _MiniPlayerState extends ConsumerState<MiniPlayer>
           _pullVelocity?.addPosition(d.timeStamp, Offset(d.physicalX / dpr, y));
           if (last == null) continue;
           _pullDistance -= y - last;
-          pulling.track(_pullDistance / h);
+          pulling.track(_pullDistance / _pullHeight);
         } else if (d.change == ui.PointerChange.up) {
           _pullVelocity?.addPosition(d.timeStamp, Offset(d.physicalX / dpr, y));
           final v = _pullVelocity?.getVelocity().pixelsPerSecond.dy ?? 0;
@@ -260,6 +277,7 @@ class _MiniPlayerState extends ConsumerState<MiniPlayer>
     final before = _rawBefore;
     if (before != null) ui.PlatformDispatcher.instance.onPointerDataPacket = before;
     _rawBefore = null;
+    _rawDevice = null;
   }
 
   void _finishPull(double velocity) {
@@ -268,7 +286,9 @@ class _MiniPlayerState extends ConsumerState<MiniPlayer>
     _pulling = null;
     _pullVelocity = null;
     if (pulling == null) return;
-    final h = MediaQuery.sizeOf(context).height;
+    // _finishPull runs in a microtask and can fire after MiniPlayer unmounts
+    // (e.g. account eject/logout); never look up MediaQuery on a dead context.
+    final h = mounted ? MediaQuery.sizeOf(context).height : _pullHeight;
     // Flow's resolveMusicSheetDragTarget: moved more than 5 px, the sheet
     // settles the way the finger went; less, by a flick past 150 px/s; else
     // by which half it is in.
@@ -429,9 +449,11 @@ class _MiniPlayerState extends ConsumerState<MiniPlayer>
                           children: [
                             // The same inset on three sides, so the cover sits
                             // optically centred in the bar.
-                            SizedBox(width: (m.height - m.artwork) / 2),
-                            _buildArtwork(song, showSpinner, themeColor, m),
-                            const SizedBox(width: 12),
+                            if (!m.artFlush)
+                              SizedBox(width: (m.height - m.artwork) / 2),
+                            _buildArtwork(song, showSpinner, themeColor, m,
+                                fadeInto: cover),
+                            SizedBox(width: m.artFlush ? 10 : 12),
                             _buildMetadata(song),
                             _buildActions(song, isLiked, isPlaying, showSpinner, themeColor, m),
                           ],
@@ -509,7 +531,7 @@ class _MiniPlayerState extends ConsumerState<MiniPlayer>
   /// a pale cover gives a deep tint rather than a grey.
   static Color _coverSurface(Color c) {
     final hsl = HSLColor.fromColor(c);
-    return hsl.withLightness(hsl.lightness.clamp(0.10, 0.24)).toColor();
+    return hsl.withLightness(hsl.lightness.clamp(0.12, 0.26)).toColor();
   }
 
   BoxDecoration _surfaceDecoration(
@@ -522,11 +544,21 @@ class _MiniPlayerState extends ConsumerState<MiniPlayer>
       offset: const Offset(0, 8),
     );
     return switch (m.surface) {
+      // Raised above the page rather than matching it: a graphite a few
+      // steps lighter, washed with the accent from the top-left corner.
       MiniSurface.lit => BoxDecoration(
-          color: AppColors.matteBlack,
+          gradient: LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [
+              Color.alphaBlend(
+                  themeColor.withValues(alpha: 0.20), const Color(0xFF2A2A30)),
+              const Color(0xFF222227),
+            ],
+          ),
           borderRadius: radius,
           // A faintly tinted edge, so the border belongs to the glow beneath it.
-          border: Border.all(color: themeColor.withOpacity(0.22), width: 1.0),
+          border: Border.all(color: themeColor.withOpacity(0.28), width: 1.0),
           boxShadow: [
             // An accent-tinted shadow reads as LIGHT coming off the panel; a
             // black one only reads as height.
@@ -546,14 +578,20 @@ class _MiniPlayerState extends ConsumerState<MiniPlayer>
             ),
           ],
         ),
+      // The cover's colour, a touch deeper toward the controls so the white
+      // buttons sit on the darkest part.
       MiniSurface.cover => BoxDecoration(
-          color: cover ?? AppColors.matteBlack,
+          gradient: LinearGradient(colors: [
+            cover ?? AppColors.matteBlack,
+            Color.lerp(cover ?? AppColors.matteBlack, Colors.black, 0.28)!,
+          ]),
           borderRadius: radius,
-          border: Border.all(color: Colors.white.withOpacity(0.10), width: 1.0),
           boxShadow: [grounded],
         ),
+      // Flat and quiet, a step above the page, so the fill is the only
+      // thing that moves.
       MiniSurface.plain => BoxDecoration(
-          color: AppColors.matteBlack,
+          color: const Color(0xFF232328),
           borderRadius: radius,
           border: Border.all(color: AppColors.whiteFaded08, width: 1.0),
           boxShadow: [grounded],
@@ -573,7 +611,8 @@ class _MiniPlayerState extends ConsumerState<MiniPlayer>
   }
 
   Widget _buildArtwork(
-      dynamic song, bool showSpinner, Color themeColor, MiniPlayerMetrics m) {
+      Song song, bool showSpinner, Color themeColor, MiniPlayerMetrics m,
+      {Color? fadeInto}) {
     if (m.progress == MiniProgress.artRing) {
       return MiniRingArtwork(
         path: overriddenArtwork(ref, song),
@@ -589,12 +628,19 @@ class _MiniPlayerState extends ConsumerState<MiniPlayer>
       child: Stack(
         alignment: Alignment.center,
         children: [
-          ClipRRect(
-            // Scaled by the user's cover corners setting, like every other cover
-            // in the app. Clamped to half the size so the slider can never push
-            // a cover past a circle.
-            borderRadius: BorderRadius.circular(
-                ListeningPolicy.roundArtwork(m.artworkRadius).clamp(0.0, size / 2)),
+          ValueListenableBuilder<double>(
+            valueListenable: ListeningPolicy.artworkRoundnessNotifier,
+            builder: (_, __, child) => ClipRRect(
+              // Scaled by the user's cover corners setting, like every other cover
+              // in the app. Clamped to half the size so the slider can never push
+              // a cover past a circle.
+              // A flush cover is cut by the bar's own corners instead.
+              borderRadius: m.artFlush
+                  ? BorderRadius.zero
+                  : BorderRadius.circular(ListeningPolicy.roundArtwork(m.artworkRadius)
+                      .clamp(0.0, size / 2)),
+              child: child,
+            ),
             child: Stack(
               fit: StackFit.expand,
               children: [
@@ -612,6 +658,24 @@ class _MiniPlayerState extends ConsumerState<MiniPlayer>
                 // Plain dark tint only while loading — avoids a no-op
                 // ColorFiltered that forces an offscreen Impeller saveLayer on
                 // every mini-player repaint.
+                // A flush cover dissolves into the bar's colour on its right
+                // edge, so artwork and surface read as one piece.
+                if (m.artFlush)
+                  Positioned(
+                    top: 0,
+                    bottom: 0,
+                    right: 0,
+                    width: size * 0.45,
+                    child: AnimatedContainer(
+                      duration: const Duration(milliseconds: 350),
+                      decoration: BoxDecoration(
+                        gradient: LinearGradient(colors: [
+                          (fadeInto ?? AppColors.matteBlack).withValues(alpha: 0),
+                          fadeInto ?? AppColors.matteBlack,
+                        ]),
+                      ),
+                    ),
+                  ),
                 if (showSpinner) const ColoredBox(color: Color(0x80000000)),
               ],
             ),
@@ -630,7 +694,7 @@ class _MiniPlayerState extends ConsumerState<MiniPlayer>
     );
   }
 
-  Widget _buildMetadata(dynamic song) {
+  Widget _buildMetadata(Song song) {
     return Expanded(
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
@@ -654,9 +718,9 @@ class _MiniPlayerState extends ConsumerState<MiniPlayer>
     );
   }
 
-  Widget _buildActions(dynamic song, bool isLiked, bool isPlaying,
+  Widget _buildActions(Song song, bool isLiked, bool isPlaying,
       bool showSpinner, Color themeColor, MiniPlayerMetrics m) {
-    final isLiveRadio = song.id.startsWith('http');
+    final isLiveRadio = song.mediaKind == MediaKind.liveStream;
     // Tap targets run the full bar height, so there is no dead strip above or
     // below a button.
     final barHeight = m.height;
@@ -734,7 +798,13 @@ class _MiniPlayerState extends ConsumerState<MiniPlayer>
               height: barHeight,
               alignment: Alignment.center,
               child: m.progress == MiniProgress.ring
-                  ? _PlayRing(isPlaying: isPlaying, themeColor: themeColor, ref: ref)
+                  // White on a cover colour the accent might clash with.
+                  ? _PlayRing(
+                      isPlaying: isPlaying,
+                      themeColor: m.surface == MiniSurface.cover
+                          ? Colors.white
+                          : themeColor,
+                      ref: ref)
                   : Icon(
                       isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
                       color: Colors.white,
@@ -776,7 +846,7 @@ class _MiniPlayerState extends ConsumerState<MiniPlayer>
     final song = ref.watch(playerProvider.select((s) => s.currentSong));
     // Duration is watched live: it resolves about a second into each track.
     final duration = ref.watch(playerProvider.select((s) => s.duration));
-    final isLiveRadio = song?.id.startsWith('http') ?? false;
+    final isLiveRadio = song?.mediaKind == MediaKind.liveStream;
 
     if (isLiveRadio) return const SizedBox.shrink();
 
@@ -824,7 +894,7 @@ class _MiniPlayerState extends ConsumerState<MiniPlayer>
   Widget _buildProgressFill(Color themeColor) {
     final song = ref.watch(playerProvider.select((s) => s.currentSong));
     final duration = ref.watch(playerProvider.select((s) => s.duration));
-    if (song?.id.startsWith('http') ?? false) return const SizedBox.shrink();
+    if (song?.mediaKind == MediaKind.liveStream) return const SizedBox.shrink();
     return Positioned.fill(
       child: RepaintBoundary(
         child: ValueListenableBuilder<Duration>(
@@ -841,9 +911,15 @@ class _MiniPlayerState extends ConsumerState<MiniPlayer>
               child: DecoratedBox(
                 decoration: BoxDecoration(
                   gradient: LinearGradient(colors: [
-                    themeColor.withOpacity(0.14),
-                    themeColor.withOpacity(0.30),
+                    themeColor.withOpacity(0.16),
+                    themeColor.withOpacity(0.38),
                   ]),
+                  // A bright leading edge marks exactly where the song is.
+                  border: Border(
+                    right: BorderSide(
+                        color: themeColor.withOpacity(p > 0 ? 0.9 : 0),
+                        width: 2),
+                  ),
                 ),
               ),
             );

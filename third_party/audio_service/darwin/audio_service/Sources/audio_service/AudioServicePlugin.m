@@ -176,7 +176,7 @@ static NSMutableDictionary *nowPlayingInfo = nil;
         repeatMode = stateMap[@"repeatMode"];
         shuffleMode = stateMap[@"shuffleMode"];
         updateTime = [NSNumber numberWithLongLong: msSinceEpoch];
-        if (playing && !commandCenter) {
+        if ((playing || processingState != ApsIdle) && !commandCenter) {
 #if TARGET_OS_IPHONE
             [AVAudioSession sharedInstance];
 #endif
@@ -231,6 +231,7 @@ static NSMutableDictionary *nowPlayingInfo = nil;
         [commandCenter.changePlaybackRateCommand setEnabled:NO];
         [commandCenter.togglePlayPauseCommand setEnabled:NO];
         [commandCenter.togglePlayPauseCommand removeTarget:nil];
+        [nowPlayingInfo removeAllObjects];
         [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = nil;
         processingState = ApsIdle;
         actionBits = 0;
@@ -333,7 +334,9 @@ static NSMutableDictionary *nowPlayingInfo = nil;
     if (command == (id)[NSNull null]) return;
     // Shift the actionBits right until the least significant bit is the tested action bit, and AND that with a 1 at the same position.
     // All bytes become 0, other than the tested action bit, which will be 0 or 1 according to its status in the actionBits long.
-    BOOL enable = ((actionBits >> action) & 1);
+    BOOL enable = (action == APlayPause)
+        ? (((actionBits >> APlay) & 1) || ((actionBits >> APause) & 1) || ((actionBits >> APlayPause) & 1))
+        : ((actionBits >> action) & 1);
     if (_controlsUpdated && enable == command.enabled) return;
     //NSLog(@"## updateControl %@ enable=%@", @(action), @(enable));
     [command setEnabled:enable];

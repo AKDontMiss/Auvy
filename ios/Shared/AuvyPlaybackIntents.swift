@@ -108,12 +108,22 @@ struct AuvyToggleLikeIntent: AudioPlaybackIntent {
     static let isDiscoverable = false
     func perform() async throws -> some IntentResult {
         var state = AuvyNowPlayingStore.load()
+        let before = state.isLiked
         if state.hasSong {
             state.isLiked.toggle()
             AuvyNowPlayingStore.save(state)
             WidgetCenter.shared.reloadAllTimelines()
         }
-        _ = try await runPlayerCommand("toggleLike", from: "widget")
+        do {
+            _ = try await runPlayerCommand("toggleLike", from: "widget")
+        } catch {
+            if state.hasSong {
+                state.isLiked = before
+                AuvyNowPlayingStore.save(state)
+                WidgetCenter.shared.reloadAllTimelines()
+            }
+            throw error
+        }
         return .result()
     }
 }

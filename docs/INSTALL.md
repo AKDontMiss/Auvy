@@ -227,10 +227,10 @@ arrive after signing in.
 ### Updating
 
 Auvy updates automatically on Windows: when a new release is out, it downloads
-and verifies the installer silently in the background, updates in place with no
-wizard prompts, and restarts with an "Auvy updated" banner. Your library,
-sign-in and settings stay. You can also run a newer `app-release.exe` manually
-at any time.
+and verifies the installer's cryptographic signature silently in the background,
+updates in place with no wizard prompts, and restarts with an "Auvy updated"
+banner. Your library, sign-in and settings stay. You can also run a newer
+`app-release.exe` manually at any time.
 
 ### Uninstalling
 

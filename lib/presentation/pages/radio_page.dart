@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:auvy/presentation/widgets/flow_motion.dart';
 import 'package:auvy/presentation/desktop/desktop_wide.dart';
 import 'package:auvy/presentation/desktop/desktop_shell.dart';
 
@@ -83,7 +84,19 @@ class _RadioPageState extends ConsumerState<RadioPage> {
     final query = ref.watch(radioSearchQueryProvider);
     final searching = _nameController.text.trim().length >= 2;
 
-    return BrowseHubScaffold(
+    // Back while searching closes the search, back to the Live Radio home,
+    // not the whole page (every platform's back goes through maybePop).
+    return PopScope(
+      canPop: _nameController.text.isEmpty,
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) return;
+        _nameController.clear();
+        _debounce?.cancel();
+        FocusManager.instance.primaryFocus?.unfocus();
+        ref.read(radioSearchQueryProvider.notifier).state = '';
+        setState(() {});
+      },
+      child: BrowseHubScaffold(
       title: 'Live Radio',
       subtitle: 'Your stations, and what people are listening to now',
       accent: themeColor,
@@ -117,7 +130,13 @@ class _RadioPageState extends ConsumerState<RadioPage> {
                 },
               ),
       ),
-      body: searching ? _searchResults(themeColor) : _home(themeColor),
+      // Results arrive and leave with the app's page motion.
+      body: FlowContentSwitch(
+        showTop: searching,
+        top: searching ? _searchResults(themeColor) : const SizedBox.shrink(),
+        base: _home(themeColor),
+      ),
+    ),
     );
   }
 
@@ -128,6 +147,10 @@ class _RadioPageState extends ConsumerState<RadioPage> {
   }
 
   Widget _searchResults(Color themeColor) {
+    final committed = ref.watch(radioSearchQueryProvider);
+    if (_nameController.text.trim() != committed) {
+      return const HubRowsSkeleton(art: 44);
+    }
     final results = ref.watch(radioSearchResultsProvider);
     return results.when(
       skipLoadingOnReload: true,

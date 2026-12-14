@@ -167,14 +167,15 @@ class CatalogApiClient {
   static void clearCaches() {
     _metaCache.clear();
     _visitorData = null;
+    _visitorEpoch++;
     // Clear the persisted copy too, or _ensureVisitor reads it back on the next
     // request and signing in or out can't get a fresh anonymous session.
     _visitorRestoreTried = false;
-    SharedPreferences.getInstance().then((p) {
-      p.remove(_kVisitorPref);
-      p.remove(_kVisitorAtPref);
-      return true;
-    }).catchError((_) => false);
+    _visitorRestoreFuture = null;
+    _visitorClearFuture = SharedPreferences.getInstance().then((p) async {
+      await p.remove(_kVisitorPref);
+      await p.remove(_kVisitorAtPref);
+    }).catchError((_) {});
   }
 
   // Catalog: search / browse / next (WEB_REMIX @ music.youtube.com)
@@ -1463,6 +1464,9 @@ class CatalogApiClient {
   /// while guaranteeing an id cannot outlive its usefulness by days.
   static const Duration _visitorMaxAge = Duration(hours: 12);
   static bool _visitorRestoreTried = false;
+  static Future<void>? _visitorRestoreFuture;
+  static Future<void>? _visitorClearFuture;
+  static int _visitorEpoch = 0;
 
   void _rememberVisitor(String vd) {
     final replacing = _visitorStale && _visitorData != null && _visitorData != vd;
@@ -1517,29 +1521,45 @@ class CatalogApiClient {
   /// persisting it is safe.
   Future<void> _ensureVisitor() async {
     if (_visitorData != null && _visitorData!.isNotEmpty) return;
+    final inFlight = _visitorRestoreFuture;
+    if (inFlight != null) {
+      await inFlight;
+      return;
+    }
     if (_visitorRestoreTried) return;
-    _visitorRestoreTried = true;
-    try {
-      final p = await SharedPreferences.getInstance();
-      final v = p.getString(_kVisitorPref);
-      if (v == null || v.isEmpty) return;
-      final at = p.getInt(_kVisitorAtPref) ?? 0;
-      final age = DateTime.now().millisecondsSinceEpoch - at;
-      _visitorData = v;
-      // An old or undated id is kept and marked stale, never deleted. Ids saved before
-      // the timestamp existed are undated, and deleting them sent requests out bare,
-      // which is worse. A still-good id keeps working, and a dead one is replaced by
-      // the next response carrying a responseContext.
-      if (at == 0 || age > _visitorMaxAge.inMilliseconds) {
-        _visitorStale = true;
-        print('visitor id is '
-            '${at == 0 ? "undated" : "${(age / 3600000).round()}h old"} — '
-            'using it but letting the next response replace it');
-        return;
+    final epoch = _visitorEpoch;
+    final restore = () async {
+      try {
+        final pendingClear = _visitorClearFuture;
+        if (pendingClear != null) await pendingClear;
+        if (_visitorEpoch != epoch) return;
+        final p = await SharedPreferences.getInstance();
+        if (_visitorEpoch != epoch) return;
+        final v = p.getString(_kVisitorPref);
+        if (v == null || v.isEmpty) return;
+        final at = p.getInt(_kVisitorAtPref) ?? 0;
+        final age = DateTime.now().millisecondsSinceEpoch - at;
+        _visitorData = v;
+        // An old or undated id is kept and marked stale, never deleted.
+        if (at == 0 || age > _visitorMaxAge.inMilliseconds) {
+          _visitorStale = true;
+          print('visitor id is '
+              '${at == 0 ? "undated" : "${(age / 3600000).round()}h old"} — '
+              'using it but letting the next response replace it');
+          return;
+        }
+        print('visitor id restored (${(age / 60000).round()}m old)');
+      } catch (_) {
+        // No visitor id: YouTube assigns a fresh one with the next answer.
+      } finally {
+        if (_visitorEpoch == epoch) _visitorRestoreTried = true;
       }
-      print('visitor id restored (${(age / 60000).round()}m old)');
-    } catch (_) {
-      // No visitor id: YouTube assigns a fresh one with the next answer.
+    }();
+    _visitorRestoreFuture = restore;
+    try {
+      await restore;
+    } finally {
+      if (identical(_visitorRestoreFuture, restore)) _visitorRestoreFuture = null;
     }
   }
 

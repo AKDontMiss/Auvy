@@ -106,6 +106,54 @@ extension PlayerQueueController on PlayerNotifier {
 
   // Adds an album. If the album is already the playing context, its remaining
   // tracks replace the upcoming ones instead of being added twice.
+  /// Appends [songs] to the end of what is playing, while [contextId] is
+  /// still the context: the rest of a shared playlist, matched in the
+  /// background after the first few started. Songs already in the queue (or
+  /// playing) are skipped, the context keeps its type, shuffle shuffles the
+  /// new ones in, and nothing buzzes: this lands at an arbitrary moment.
+  Future<void> appendToContext(List<Song> songs, {required String contextId}) async {
+    // No id, no way to tell the link is still playing.
+    if (songs.isEmpty || contextId.isEmpty) return;
+    await _lockMutation(() async {
+      final prevNext = _upNextId();
+      try {
+        if (currentState.contextId != contextId) return;
+        final have = {
+          for (final s in currentState.queue) s.id,
+          if (currentState.currentSong != null) currentState.currentSong!.id,
+        };
+        final add = [
+          for (final s in songs)
+            if (have.add(s.id)) s,
+        ];
+        if (add.isEmpty) return;
+        final ordered = List<Song>.from(add);
+        if (currentState.isShuffle) add.shuffle();
+        final contextQueue = [...currentState.contextQueue, ...add];
+        final newQueue = [
+          if (currentState.currentSong != null) currentState.currentSong!,
+          ...currentState.userQueue,
+          ...contextQueue,
+          ...currentState.autoplayQueue,
+        ];
+        currentState = currentState.copyWith(
+          contextQueue: contextQueue,
+          queue: newQueue,
+          originalQueue: currentState.isShuffle
+              ? [...currentState.originalQueue, ...ordered]
+              : List.from(newQueue),
+        );
+        print('Appended ${add.length} track(s) to the playing context');
+      } catch (e) {
+        print('ERROR: appendToContext error: $e');
+      } finally {
+        resyncUpcomingIfChanged(prevNext);
+        _saveSettingsDebounced();
+        _processNextMutation();
+      }
+    });
+  }
+
   Future<void> addAlbumToQueue(List<Song> albumTracks, {String? albumId}) async {
     if (albumTracks.isEmpty) return;
     HapticService.selection();
@@ -119,7 +167,9 @@ extension PlayerQueueController on PlayerNotifier {
       final prevNext = _upNextId();
       try {
         final existingIds = currentState.queue.map((s) => s.id).toSet();
-        final isPlayingFromAlbum = currentState.contextId == albumId;
+        final isPlayingFromAlbum = albumId != null &&
+            albumId.isNotEmpty &&
+            currentState.contextId == albumId;
 
         List<Song> tracksToAdd;
 
@@ -243,8 +293,6 @@ extension PlayerQueueController on PlayerNotifier {
         print('ERROR: removeFromQueue error: $e');
       } finally {
         resyncUpcomingIfChanged(prevNext);
-        Future.delayed(const Duration(milliseconds: 300), () {
-        });
         _saveSettingsDebounced();
         _processNextMutation();
       }
@@ -362,8 +410,6 @@ extension PlayerQueueController on PlayerNotifier {
         print('ERROR: reorderQueue error: $e');
       } finally {
         resyncUpcomingIfChanged(prevNext);
-        Future.delayed(const Duration(milliseconds: 300), () {
-        });
         _saveSettingsDebounced();
         _processNextMutation();
       }
@@ -411,7 +457,15 @@ extension PlayerQueueController on PlayerNotifier {
     if (index < 0 || index >= currentState.queue.length) return;
 
     if (index == 0) {
-      NativeAudioEngine.seek(Duration.zero);
+      final cur = currentState.currentSong;
+      if (cur != null && _nativeLoadedSongId != cur.id) {
+        unawaited(_loadAndPlay(cur, playImmediately: true, startFrom: Duration.zero));
+        return;
+      }
+      seek(Duration.zero);
+      if (!currentState.isPlaying && !currentState.isLoading) {
+        togglePlay(haptic: false);
+      }
       return;
     }
 
@@ -467,9 +521,23 @@ extension PlayerQueueController on PlayerNotifier {
       NativeAudioEngine.setSpeed(jumpSpeed);
     } catch (_) {}
 
+    List<Song> nextHistory = currentState.history;
+    if (!ListeningPolicy.historyPaused && !jumpedSong.isSpokenWord && !_isLiveRadio(jumpedSong)) {
+      nextHistory = [
+        jumpedSong,
+        ...currentState.history.where((s) => s.id != jumpedSong.id),
+      ].take(_kHistoryCap).toList();
+      _historyPlayedAt[jumpedSong.id] = DateTime.now().millisecondsSinceEpoch;
+      final curDevice = DeviceInfoService.currentDeviceName;
+      if (curDevice.isNotEmpty) _historyPlayedDevice[jumpedSong.id] = curDevice;
+    }
+
     currentState = currentState.copyWith(
       currentSong:       jumpedSong,
       currentIndex:      0,
+      history:           nextHistory,
+      historyPlayedAt:   Map<String, int>.from(_historyPlayedAt),
+      historyPlayedDevice: Map<String, String>.from(_historyPlayedDevice),
       historyCursor:     0,
       position:          Duration.zero,
       duration:          Duration.zero,
@@ -485,9 +553,24 @@ extension PlayerQueueController on PlayerNotifier {
       userQueueEndIndex: newUser.length,
     );
 
-    _loadAndPlay(jumpedSong, playImmediately: true);
-    _preloadNextTrack();
+    if (jumpedSong.isSpokenWord) {
+      unawaited(() async {
+        final resume = await _getPodcastResumePosition(jumpedSong);
+        if (!mounted || currentState.currentSong?.id != jumpedSong.id) return;
+        final start =
+            (resume != null && resume > const Duration(seconds: 10)) ? resume : null;
+        await _loadAndPlay(jumpedSong, playImmediately: true, startFrom: start);
+        if (jumpedSong.mediaKind == MediaKind.podcast &&
+            mounted &&
+            currentState.currentSong?.id == jumpedSong.id) {
+          unawaited(_loadSponsorBreaks(jumpedSong));
+        }
+      }());
+    } else {
+      _loadAndPlay(jumpedSong, playImmediately: true);
+    }
     _startCacheTimer(jumpedSong);
+    _saveSettingsDebounced();
   }
 
   /// The genre this play should be credited to.
@@ -792,8 +875,20 @@ extension PlayerQueueController on PlayerNotifier {
           _pendingSeekTarget = null;
           _pendingSeekAt = null;
           currentPositionProvider.value = Duration.zero;
-          await NativeAudioEngine.seek(Duration.zero);
-          await NativeAudioEngine.resume();
+          final cur = currentState.currentSong;
+          if (cur != null && _nativeLoadedSongId != cur.id) {
+            // Native player was unloaded after 1h/3h idle or error — reload it.
+            await _loadAndPlay(cur, playImmediately: true, startFrom: Duration.zero);
+          } else {
+            await NativeAudioEngine.seek(Duration.zero);
+            await NativeAudioEngine.resume();
+            if (mounted) {
+              currentState = currentState.copyWith(
+                isPlaying: true,
+                position: Duration.zero,
+              );
+            }
+          }
         }
       } else {
         // Queue is empty at the end of a track. force:true because continuing playback
@@ -1016,6 +1111,11 @@ extension PlayerQueueController on PlayerNotifier {
   }
 
   void clearPlaybackHistory() {
+    // Remembered, and shared with the other devices through the history shard,
+    // so the plays they still hold don't merge back in (see mergeHistoryShards).
+    final clearedAt = DateTime.now().millisecondsSinceEpoch;
+    unawaited(SharedPreferences.getInstance().then(
+        (p) => p.setInt(kHistoryClearedAtKey, clearedAt)).catchError((_) => true));
     _navIndex = 0;
     _historyPlayedAt.clear();
     _historyPlayedDevice.clear();
@@ -1100,60 +1200,6 @@ extension PlayerQueueController on PlayerNotifier {
       }
     });
     return added;
-  }
-
-  /// Puts [songs] right after the current song, in their order, in one change
-  /// of the queue (an album or playlist's "Play next"); a song already queued
-  /// moves up rather than appearing twice. Returns how many were placed.
-  Future<int> playListNext(List<Song> songs) async {
-    if (songs.isEmpty) return 0;
-    if (currentState.queue.isEmpty) {
-      playSong(songs.first, newQueue: songs, source: 'Queue');
-      return songs.length;
-    }
-    var placed = 0;
-    await _lockMutation(() async {
-      final prevNext = _upNextId();
-      try {
-        final current = currentState.currentSong?.id;
-        final seen = <String>{};
-        final toPlace = [
-          for (final s in songs)
-            if (s.id != current && seen.add(s.id)) s,
-        ];
-        if (toPlace.isEmpty) return;
-        placed = toPlace.length;
-        final ids = toPlace.map((s) => s.id).toSet();
-        final newUser = [...toPlace, ...currentState.userQueue.where((s) => !ids.contains(s.id))];
-        final newContext = currentState.contextQueue.where((s) => !ids.contains(s.id)).toList();
-        final newAutoplay = currentState.autoplayQueue.where((s) => !ids.contains(s.id)).toList();
-        currentState = currentState.copyWith(
-          userQueue: newUser,
-          contextQueue: newContext,
-          autoplayQueue: newAutoplay,
-          queue: [
-            if (currentState.currentSong != null) currentState.currentSong!,
-            ...newUser,
-            ...newContext,
-            ...newAutoplay,
-          ],
-          originalQueue: [
-            if (currentState.currentSong != null) currentState.currentSong!,
-            ...toPlace,
-            ...currentState.originalQueue
-                .where((s) => !ids.contains(s.id) && s.id != current),
-          ],
-          userQueueEndIndex: newUser.length,
-        );
-      } catch (e) {
-        print('ERROR: playListNext error: $e');
-      } finally {
-        resyncUpcomingIfChanged(prevNext);
-        _saveSettingsDebounced();
-        _processNextMutation();
-      }
-    });
-    return placed;
   }
 
   /// Removes [songs] from the queue and returns how many were removed.
@@ -1350,12 +1396,29 @@ extension PlayerQueueController on PlayerNotifier {
           ...newContextQueue,
           ...newAutoplayQueue,
         ];
-        final newOriginalQueue = [
-          if (currentState.currentSong != null) currentState.currentSong!,
-          song,
-          ...currentState.originalQueue.where(
-              (s) => s.id != song.id && s.id != currentState.currentSong?.id),
-        ];
+        final List<Song> newOriginalQueue;
+        if (currentState.isShuffle && currentState.originalQueue.isNotEmpty) {
+          // Preserve currentSong's real position in originalQueue so turning
+          // Shuffle OFF continues after currentSong instead of jumping to #1.
+          final cleaned =
+              currentState.originalQueue.where((s) => s.id != song.id).toList();
+          final curId = currentState.currentSong?.id;
+          final curIdx =
+              curId == null ? -1 : cleaned.indexWhere((s) => s.id == curId);
+          if (curIdx >= 0) {
+            cleaned.insert(curIdx + 1, song);
+          } else {
+            cleaned.insert(0, song);
+          }
+          newOriginalQueue = cleaned;
+        } else {
+          newOriginalQueue = [
+            if (currentState.currentSong != null) currentState.currentSong!,
+            song,
+            ...currentState.originalQueue.where(
+                (s) => s.id != song.id && s.id != currentState.currentSong?.id),
+          ];
+        }
 
         currentState = currentState.copyWith(
           userQueue:         newUserQueue,

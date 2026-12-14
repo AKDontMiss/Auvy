@@ -42,6 +42,10 @@ final class AuvyWindowChannel: NSObject {
         }
     }
 
+    deinit {
+        _ = keepDisplayOn(false)
+    }
+
     private func keepDisplayOn(_ on: Bool) -> Bool {
         if on {
             if displayAssertion != 0 { return true }
@@ -172,7 +176,7 @@ final class AuvyMacUpdater: NSObject {
         if let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first {
             allowedBases.append(caches.resolvingSymlinksInPath().standardizedFileURL.path)
         }
-        let inUpdatesDir = allowedBases.contains { base in
+        let inUpdatesDir = canonDmg.hasPrefix("/") && allowedBases.contains { base in
             canonDmg.hasPrefix(base.hasSuffix("/") ? base : base + "/")
         } && canonDmg.contains("/updates/") && canonDmg.lowercased().hasSuffix(".dmg")
         guard inUpdatesDir else {
@@ -213,9 +217,11 @@ final class AuvyMacUpdater: NSObject {
             try? fm.removeItem(atPath: canonDmg)
         }
 
+        // Note: Apple's `hdiutil attach` rejects `--` as an unknown option;
+        // `canonDmg` is already verified above to start with `/`.
         let attachCode = runTool("/usr/bin/hdiutil", [
             "attach", "-nobrowse", "-readonly", "-noautoopen",
-            "-mountpoint", mountDir.path, "--", canonDmg,
+            "-mountpoint", mountDir.path, canonDmg,
         ])
         guard attachCode == 0 else {
             return "could not open the update disk image"

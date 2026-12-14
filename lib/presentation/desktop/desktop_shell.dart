@@ -1,6 +1,5 @@
 
 import 'package:auvy/core/desktop/desktop_platform.dart';
-import 'package:auvy/providers/library_provider.dart';
 import 'package:auvy/core/desktop/windows_media_session.dart';
 import 'package:auvy/logic/media_kind.dart';
 import 'package:auvy/presentation/desktop/desktop_wide.dart';
@@ -200,7 +199,11 @@ class DesktopShell {
     return shortcuts(
       ref,
       extra: {DesktopShell.cmd(LogicalKeyboardKey.keyF, includeRepeats: false): onSearch},
-      child: Focus(autofocus: true, child: child),
+      // FocusScope (not plain Focus): any descendant calling FocusScope.of(context).unfocus()
+      // (Search onSubmitted, History filter, Esc leaving a text field) lands on this scope
+      // INSIDE CallbackShortcuts & TransportShortcuts instead of escaping above them and
+      // silencing Esc, Space, and Cmd/Ctrl shortcuts on macOS and Windows.
+      child: FocusScope(autofocus: true, child: child),
     );
   }
 
@@ -279,8 +282,9 @@ class DesktopShell {
       n.setVolume((ref.read(playerProvider).volume - 0.05).clamp(0.0, 1.0));
     },
     DesktopShell.cmd(LogicalKeyboardKey.keyL, includeRepeats: false): () {
-      final song = ref.read(playerProvider).currentSong;
-      if (song != null) ref.read(libraryProvider.notifier).toggleSongLike(song);
+      if (ref.read(playerProvider).currentSong != null) {
+        ref.read(playerProvider.notifier).toggleLike();
+      }
     },
   };
 }
@@ -322,11 +326,13 @@ class DesktopControls {
     final state = ref.read(playerProvider);
     final song = state.currentSong;
     if (song != null && song.mediaKind == MediaKind.liveStream && !state.isPlaying) {
-      ref.read(playerProvider.notifier).playSong(song, isManual: true, source: 'Live Radio');
+      ref.read(playerProvider.notifier).goLiveRadio();
       return;
     }
     if (ref.read(listenTogetherProvider.notifier).scheduleToggle()) return;
-    ref.read(playerProvider.notifier).togglePlay(haptic: false);
+    // Deliberate user action (Space / play button): pass haptic:true so it can
+    // cancel an in-flight load and mark a manual pause (haptics are a no-op on desktop).
+    ref.read(playerProvider.notifier).togglePlay(haptic: true);
   }
 
   static void next(WidgetRef ref) {

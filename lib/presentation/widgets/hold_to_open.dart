@@ -1,6 +1,6 @@
 import 'dart:async';
 
-import 'package:flutter/gestures.dart' show PointerDeviceKind, kSecondaryMouseButton;
+import 'package:flutter/gestures.dart' show kSecondaryMouseButton;
 import 'package:flutter/material.dart';
 
 import 'package:auvy/core/desktop/desktop_platform.dart';
@@ -329,10 +329,9 @@ class _HoldToOpenState extends State<HoldToOpen>
     // slop test is done by hand below.
     return Listener(
       onPointerDown: (e) {
-        // Computers: a right-click opens the menu at once, as on a computer it
-        // should. The phones are left exactly as they were.
+        // Computers: any secondary-button press (mouse right-click or trackpad
+        // two-finger click) opens the menu once, immediately. Phones are untouched.
         if (DesktopPlatform.isComputer &&
-            e.kind == PointerDeviceKind.mouse &&
             e.buttons & kSecondaryMouseButton != 0) {
           widget.onHold?.call();
           return;

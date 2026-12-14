@@ -318,7 +318,7 @@ class _WrappedPageState extends ConsumerState<WrappedPage> {
         const SizedBox(height: 22),
         Container(
           decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(16),
+            borderRadius: BorderRadius.circular(ListeningPolicy.roundArtwork(16)),
             boxShadow: [
               BoxShadow(
                   color: theme.withOpacity(0.35),

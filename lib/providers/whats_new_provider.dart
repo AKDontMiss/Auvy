@@ -160,6 +160,7 @@ class WhatsNewNotifier extends StateNotifier<WhatsNewState> {
   Future<int>? _running;
   Timer? _timer;
   bool _signedOut = false;
+  int _sessionEpoch = 0;
 
   /// Set by MainLayout: opens the What's New page (a notification was tapped).
   static void Function()? onOpenRequested;
@@ -277,6 +278,7 @@ class WhatsNewNotifier extends StateNotifier<WhatsNewState> {
   /// Re-reads everything after a restore or an account switch (which wipes the
   /// key), and rewrites the background list for the library now on the phone.
   Future<void> reload() async {
+    _sessionEpoch++;
     _signedOut = false;
     await _load();
     if (!_signedOut) await _writeWatch();
@@ -287,6 +289,7 @@ class WhatsNewNotifier extends StateNotifier<WhatsNewState> {
   /// removes `whats_new/` disk files. Called on logout, device revocation,
   /// account switch, and account deletion.
   Future<void> stopAndReset() async {
+    _sessionEpoch++;
     _signedOut = true;
     _timer?.cancel();
     _timer = null;
@@ -337,10 +340,13 @@ class WhatsNewNotifier extends StateNotifier<WhatsNewState> {
   }
 
   Future<int> _check(Duration minGap, bool force, bool manual, bool allowNotify) async {
+    final epoch = _sessionEpoch;
+    bool stale() => !mounted || _signedOut || epoch != _sessionEpoch;
     await _ready;
-    if (!mounted || _signedOut) return -1;
+    if (stale()) return -1;
     final now = DateTime.now();
     await _mergeBackground(now);
+    if (stale()) return -1;
     if (now.millisecondsSinceEpoch - state.lastCheckMs < minGap.inMilliseconds) {
       return -1;
     }
@@ -357,28 +363,40 @@ class WhatsNewNotifier extends StateNotifier<WhatsNewState> {
       final podcasts = <FollowedPodcast>[];
       var matched = 0;
       for (final a in lib.subscribedArtists) {
+        if (stale()) return -1;
         final norm = normalizeArtistName(a.title);
         if (norm.isEmpty) continue;
         var known = _artistIds[norm];
         if ((known == null || (known[0] == 0 && _stale(known[1], now))) &&
             matched < _matchesPerCheck) {
           matched++;
-          known = [await _matchArtist(a.title, norm), now.millisecondsSinceEpoch];
-          _artistIds[norm] = known;
+          final resolved = await _matchArtist(a.title, norm);
+          if (stale()) return -1;
+          // Only cache genuine lookups (including 0 = confirmed no match);
+          // transient HTTP/network failures return null and must retry soon.
+          if (resolved != null) {
+            known = [resolved, now.millisecondsSinceEpoch];
+            _artistIds[norm] = known;
+          }
         }
         if (known != null && known[0] > 0) {
           artists.add(FollowedArtist(known[0], a.title, a.id));
         }
       }
       for (final p in lib.likedAlbums.where((a) => a.recordType == 'podcast')) {
+        if (stale()) return -1;
         final feed = p.id;
         if (feed.isEmpty) continue;
         var known = _podcastIds[feed];
         if ((known == null || (known[0] == 0 && _stale(known[1], now))) &&
             matched < _matchesPerCheck) {
           matched++;
-          known = [await _matchPodcast(p.title, feed), now.millisecondsSinceEpoch];
-          _podcastIds[feed] = known;
+          final resolved = await _matchPodcast(p.title, feed);
+          if (stale()) return -1;
+          if (resolved != null) {
+            known = [resolved, now.millisecondsSinceEpoch];
+            _podcastIds[feed] = known;
+          }
         }
         if (known != null && known[0] > 0) {
           podcasts.add(FollowedPodcast(known[0], p.title, feed));
@@ -389,18 +407,23 @@ class WhatsNewNotifier extends StateNotifier<WhatsNewState> {
       final byArtist = {for (final a in artists) a.catalogId: a};
       final ids = byArtist.keys.toList();
       for (var i = 0; i < ids.length; i += 15) {
+        if (stale()) return -1;
         final chunk = ids.sublist(i, i + 15 > ids.length ? ids.length : i + 15);
         final json = await _get('lookup?id=${chunk.join(',')}&entity=album&sort=recent&limit=15');
+        if (stale()) return -1;
         if (json != null) found.addAll(parseReleaseLookup(json, byArtist, now));
       }
       final byShow = {for (final p in podcasts) p.catalogId: p};
       final showIds = byShow.keys.toList();
       for (var i = 0; i < showIds.length; i += 10) {
+        if (stale()) return -1;
         final chunk = showIds.sublist(i, i + 10 > showIds.length ? showIds.length : i + 10);
         final json = await _get('lookup?id=${chunk.join(',')}&entity=podcastEpisode&limit=2');
+        if (stale()) return -1;
         if (json != null) found.addAll(parseEpisodeLookup(json, byShow, now));
       }
       found.addAll(await _appItems(now));
+      if (stale()) return -1;
 
       // The second source, YouTube Music's own pages, once a day.
       final pageGap = manual ? _pageGapAsked : _pageGap;
@@ -409,7 +432,8 @@ class WhatsNewNotifier extends StateNotifier<WhatsNewState> {
       var pageFound = 0;
       if (pagesDue) {
         final feedSoFar = mergeWhatsNew(state.items, found, now);
-        pageFound = await _pagePass(lib.subscribedArtists, feedSoFar, found, now);
+        pageFound = await _pagePass(lib.subscribedArtists, feedSoFar, found, now, epoch);
+        if (stale()) return -1;
         _pageCheckMs = now.millisecondsSinceEpoch;
       }
 
@@ -417,11 +441,12 @@ class WhatsNewNotifier extends StateNotifier<WhatsNewState> {
       // fans of their artists like, without following them.
       final suggestDue = manual ||
           now.millisecondsSinceEpoch - _suggestCheckMs > _suggestGap.inMilliseconds;
-      final suggested =
-          suggestDue ? await _suggestionPass(lib, now, matched) : const <WhatsNewItem>[];
+      final suggested = suggestDue
+          ? await _suggestionPass(lib, now, matched, epoch)
+          : const <WhatsNewItem>[];
+      if (stale()) return -1;
       if (suggestDue) _suggestCheckMs = now.millisecondsSinceEpoch;
       found.addAll(suggested);
-      if (!mounted) return -1;
 
       final items = _dedupeSources(mergeWhatsNew(state.items, found, now));
       state = state.copyWith(
@@ -430,7 +455,9 @@ class WhatsNewNotifier extends StateNotifier<WhatsNewState> {
           artists: artists.length,
           podcasts: podcasts.length);
       final posted = allowNotify ? await _notifyDue(now) : 0;
+      if (stale()) return -1;
       await _save();
+      if (stale()) return -1;
       await _writeWatch();
       final added = items.where((i) => !before.contains(i.key)).length;
       final unmatched = lib.subscribedArtists.length - artists.length;
@@ -453,14 +480,16 @@ class WhatsNewNotifier extends StateNotifier<WhatsNewState> {
   /// notes the artists their fans like, for suggestions. Returns how many it
   /// added to [found].
   Future<int> _pagePass(List<Song> followed, List<WhatsNewItem> feed,
-      List<WhatsNewItem> found, DateTime now) async {
+      List<WhatsNewItem> found, DateTime now, int epoch) async {
     final search = _ref.read(searchServiceProvider);
     final followedNorms = {for (final a in followed) normalizeArtistName(a.title)};
     final related = <String, List<String>>{};
     var added = 0;
     for (final a in followed.where((a) => a.id.startsWith('UC')).take(25)) {
+      if (!mounted || _signedOut || epoch != _sessionEpoch) return added;
       try {
         final page = await search.getArtistLatest(a.id);
+        if (!mounted || _signedOut || epoch != _sessionEpoch) return added;
         final result = pageReleaseItems(
           artist: FollowedArtist(0, a.title, a.id),
           releases: [for (final r in page.releases) PageRelease.fromAlbum(r)],
@@ -480,6 +509,7 @@ class WhatsNewNotifier extends StateNotifier<WhatsNewState> {
         print('WARN: whats new: page of ${a.title} unreadable ($e)');
       }
     }
+    if (!mounted || _signedOut || epoch != _sessionEpoch) return added;
     _pageSeen.removeWhere((id, _) => !followed.any((a) => a.id == id));
     if (related.isNotEmpty) _related = related;
     return added;
@@ -489,7 +519,7 @@ class WhatsNewNotifier extends StateNotifier<WhatsNewState> {
   /// play most, then the ones fans of their followed artists like. Their own
   /// releases from the last two weeks become suggestions.
   Future<List<WhatsNewItem>> _suggestionPass(
-      LibraryState lib, DateTime now, int matchedSoFar) async {
+      LibraryState lib, DateTime now, int matchedSoFar, int epoch) async {
     final followed = {for (final a in lib.subscribedArtists) normalizeArtistName(a.title)};
     final intel = _ref.read(intelligenceProvider);
     // An affinity key is a whole credit ("mgk, blackbear"): the credit is tried
@@ -517,12 +547,17 @@ class WhatsNewNotifier extends StateNotifier<WhatsNewState> {
     var matched = matchedSoFar;
     final byId = <int, FollowedArtist>{};
     Future<int> idFor(String name, String norm) async {
+      if (!mounted || _signedOut || epoch != _sessionEpoch) return 0;
       var known = _artistIds[norm];
       if ((known == null || (known[0] == 0 && _stale(known[1], now))) &&
           matched < _matchesPerCheck + 6) {
         matched++;
-        known = [await _matchArtist(name, norm), now.millisecondsSinceEpoch];
-        _artistIds[norm] = known;
+        final resolved = await _matchArtist(name, norm);
+        if (!mounted || _signedOut || epoch != _sessionEpoch) return 0;
+        if (resolved != null) {
+          known = [resolved, now.millisecondsSinceEpoch];
+          _artistIds[norm] = known;
+        }
       }
       return known?[0] ?? 0;
     }
@@ -594,16 +629,16 @@ class WhatsNewNotifier extends StateNotifier<WhatsNewState> {
   }
 
   /// The catalogue's id for an artist whose name matches exactly (loosely
-  /// compared), or 0. A near match is not taken: a wrong artist would mean
-  /// notifications about someone else's music. Two artists with the same name
-  /// (there are several "Aurora"s) are told apart by which one has the songs
-  /// the listener knows by that name.
-  Future<int> _matchArtist(String name, String norm) async {
+  /// compared), 0 when the catalogue responded cleanly with no match, or null
+  /// when the HTTP request itself failed (so callers do NOT negative-cache a
+  /// transient outage for 30 days).
+  Future<int?> _matchArtist(String name, String norm) async {
     final json = await _get('search?term=${Uri.encodeQueryComponent(name)}'
         '&entity=musicArtist&limit=8');
     await Future.delayed(const Duration(milliseconds: 600));
+    if (json == null) return null;
     final exact = <int>[
-      for (final r in (json?['results'] as List?) ?? const [])
+      for (final r in (json['results'] as List?) ?? const [])
         if (r is Map && normalizeArtistName((r['artistName'] as String?) ?? '') == norm)
           if ((r['artistId'] as num?)?.toInt() case final id?) id
     ];
@@ -615,8 +650,9 @@ class WhatsNewNotifier extends StateNotifier<WhatsNewState> {
     if (known.isEmpty) return 0;
     final songs = await _get('lookup?id=${exact.take(5).join(',')}&entity=song&limit=25');
     await Future.delayed(const Duration(milliseconds: 600));
+    if (songs == null) return null;
     final score = <int, int>{};
-    for (final r in (songs?['results'] as List?) ?? const []) {
+    for (final r in (songs['results'] as List?) ?? const []) {
       if (r is! Map || r['wrapperType'] != 'track') continue;
       final id = (r['artistId'] as num?)?.toInt();
       if (id == null || !exact.contains(id)) continue;
@@ -647,8 +683,8 @@ class WhatsNewNotifier extends StateNotifier<WhatsNewState> {
   }
 
   /// The catalogue's id for a podcast: the one with the same feed, else the
-  /// same title.
-  Future<int> _matchPodcast(String title, String feedUrl) async {
+  /// same title, 0 when cleanly unmatched, or null on transient network error.
+  Future<int?> _matchPodcast(String title, String feedUrl) async {
     String bare(String u) => u
         .toLowerCase()
         .replaceFirst(RegExp(r'^https?://'), '')
@@ -656,7 +692,8 @@ class WhatsNewNotifier extends StateNotifier<WhatsNewState> {
     final json = await _get('search?term=${Uri.encodeQueryComponent(title)}'
         '&media=podcast&limit=5');
     await Future.delayed(const Duration(milliseconds: 600));
-    final results = [for (final r in (json?['results'] as List?) ?? const []) if (r is Map) r];
+    if (json == null) return null;
+    final results = [for (final r in (json['results'] as List?) ?? const []) if (r is Map) r];
     for (final r in results) {
       if (bare((r['feedUrl'] as String?) ?? '') == bare(feedUrl)) {
         return (r['collectionId'] as num?)?.toInt() ?? 0;
@@ -808,14 +845,6 @@ class WhatsNewNotifier extends StateNotifier<WhatsNewState> {
     await _writeWatch();
     print('whats new: notifications on${ok ? '' : ' (waiting for the OS permission)'}');
     return ok;
-  }
-
-  Future<void> disableNotifications() async {
-    await _ready;
-    state = state.copyWith(notify: false);
-    await _save();
-    await _writeWatch();
-    print('whats new: notifications off');
   }
 
   /// MainLayout asks at launch and on resume: was a notification tapped?

@@ -14,6 +14,11 @@ import UIKit
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
   ) -> Bool {
+    // Install the notification delegate and action categories BEFORE
+    // didFinishLaunchingWithOptions returns so background taps (e.g.
+    // "I've refreshed" or What's New) are never missed by iOS.
+    AuvyNotificationDelegate.installIfNeeded()
+    AuvySystemChannels.registerSigningCategory()
     // What's New's check with Auvy closed. iOS needs the handler registered
     // before launch finishes, including a launch made only to run it.
     AuvyWhatsNewBackground.register()

@@ -6,10 +6,10 @@
 
 ### Music, podcasts, radio and audiobooks for Android, iPhone, Windows and Mac
 
-**~143k lines of Dart** across 270 files &middot; **26 Kotlin** files on media3/ExoPlayer
+**~151k lines of Dart** across 278 files &middot; **26 Kotlin** files on media3/ExoPlayer
 &middot; **13 Swift** files on AVFoundation, **5** more for the Mac &middot; **19 C++** files in the Windows runner
-&middot; a **4.8k-line Cloudflare Worker** in front of the third-party APIs
-&middot; **1,814 tests** in 188 files
+&middot; a **4.9k-line Cloudflare Worker** in front of the third-party APIs
+&middot; **2,028 tests** in 222 files
 
 <br/>
 
@@ -286,7 +286,7 @@ setting that had silently stopped syncing for weeks, a stream format refused
 because two code paths asked for it differently. None of them produced a crash
 or anything a user could have described.
 
-**Testing what a type cannot express.** There are over 1,800 tests. Some assert on the
+**Testing what a type cannot express.** There are over 2,000 tests. Some assert on the
 source text itself, because several rules here are conventions the compiler
 cannot check. A preference filed under the wrong type is silently skipped at
 backup time, so a test derives the correct grouping instead of trusting me to
@@ -317,7 +317,7 @@ instruction was wrong.
 | | |
 |---|---|
 | Music | YouTube Music's catalogue: songs, albums, artists, playlists |
-| Podcasts | Your shows and their new episodes, continue listening, charts and categories, resume positions, show notes. The player has back 10 s, forward 30 s and speed |
+| Podcasts | Your shows and their new episodes (with one-tap play), continue listening, charts and categories, resume positions, show notes and transcripts with timing sync. The player has back 10 s, forward 30 s and speed |
 | Radio | Thousands of live internet stations: popular in your country, trending, by genre or country, or by name |
 | Audiobooks | The whole LibriVox catalogue (about 21,600 free books): sort, language and genre, saved books, continue listening, chapter progress |
 
@@ -343,7 +343,7 @@ instruction was wrong.
 | Your ordering | Sort by recently added, recently played, A to Z or most songs, or arrange your own order; custom covers. Pinned items and built-in folders sit apart |
 | My Top 50 | Ranked by real listen counts |
 | Keep fresh | A playlist that swaps in new suggested songs weekly or daily; yours never leave |
-| Downloads | Offline, in a folder your file manager can see |
+| Downloads | Offline albums, playlists and tracks in a folder your file manager can see, auto-detected local files, and per-collection download removal |
 | Cache | Fills as you play, so replays cost no data |
 | Import | CSV, TSV, M3U/M3U8, JSON, or a backup from another player |
 | Cloud backup | Encrypted on the phone, opt-in. Two phones on one account stay in step |
@@ -353,9 +353,9 @@ instruction was wrong.
 | | |
 |---|---|
 | Home feed | Built from what you actually play, starting from the artists you pick when you sign up |
-| Autoplay | When the queue ends, a station from the song you chose: songs close to it, about a third from artists new to you, never one artist twice in a row. It keeps returning to your song instead of drifting off with its own picks |
+| Autoplay | When the queue ends, a station from the song you chose: songs close to it, about a third from artists new to you, never one artist twice in a row. It keeps returning to your song instead of drifting off with its own picks, and falls back to your downloads and cache offline |
 | Weekly Discovery | A new playlist every Monday of songs you haven't saved, sized to how much and how widely you listen |
-| What's New | New releases from artists you follow and new episodes of your podcasts, with optional notifications |
+| What's New | New releases from artists you follow (with a dedicated Albums, EPs & Singles grid from Home) and new episodes of your podcasts, with optional notifications |
 | Moods and genres | Picks for this time of day and the genres you play, then browse by feel |
 | Charts | What's big now |
 | Taste slider | How adventurous recommendations should be |
@@ -380,7 +380,7 @@ instruction was wrong.
 | Alarm | Wake to a song, not a ringtone (Android; iPhone on iOS 26 or newer) |
 | Scrobbling | Last.fm, ListenBrainz |
 | SideStore refresh | iPhone: SideStore refreshes Auvy by itself through a Shortcuts automation that Auvy walks you through, with a reminder if a renewal is missed |
-| Android Auto | Auvy's own look: the library's tiles in your colour. One-tap Home, your playlists, Library, Recent, search, and Like on the playing screen |
+| Android Auto | Flow's layout in the car: For You, Library, Playlists and Queue tabs, History, downloaded covers everywhere, search, and `+` add-to-playlist + Next on the playing screen |
 | Widgets | Now Playing in small, medium and large (with Up Next): where it's playing from, progress, play, skip and like; tap the song for its playlist or album. Your Mixes: four lists, one tap each. iPhone: lock screen and Control Center too |
 | Siri and Shortcuts | iPhone: "Shuffle my liked songs in Auvy", "Play Weekly Discovery in Auvy", any playlist by name, search and play |
 | Shortcuts on the icon | Long-press the icon for Liked Songs, Weekly Discovery, My Top 50 or Search. Android: pin any playlist to the home screen, and a Quick Settings play/pause tile |
@@ -404,8 +404,8 @@ instruction was wrong.
 |---|---|
 | Accent colour | Six of them, or follow each song's cover. The launcher icon follows your pick |
 | Pure black | For OLED |
-| Player | Cover shape, the glow around it (it can pulse with the music), the background, progress bar style (one draws the song's own waveform), controls colour |
-| Mini-player | Four styles: Card, Cover colour, Capsule, Fill |
+| Player | Live cover-corner shape, the glow around it (it can pulse with the music), the background, progress bar style (one draws the song's own waveform), controls colour |
+| Mini-player | Four styles: Flow, Card, Cover colour, Fill |
 | List spacing | Compact, comfortable or spacious |
 | Haptics | On or off |
 
@@ -451,10 +451,10 @@ It installs for your user account only, with no administrator prompt.
   Protect's prompt, that is about novelty, not a detection.
 - Signing in uses Microsoft Edge WebView2, which Windows 11 includes. On a
   Windows 10 PC without it, the installer offers Microsoft's download page.
-- **Updates are automatic:** Auvy checks on launch, verifies the new installer,
-  updates silently in place, and restarts with an "Auvy updated" banner. Your
-  library stays. Details, and where Auvy keeps its data, are in
-  [INSTALL.md](docs/INSTALL.md#windows).
+- **Updates are automatic:** Auvy checks on launch, verifies the installer's
+  cryptographic signature, updates silently in place, and restarts with an
+  "Auvy updated" banner. Your library stays. Details, and where Auvy keeps its
+  data, are in [INSTALL.md](docs/INSTALL.md#windows).
 
 ### Mac
 

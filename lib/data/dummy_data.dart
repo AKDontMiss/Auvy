@@ -49,6 +49,12 @@ class Song {
   // YouTube's MUSIC_VIDEO_TYPE_* ('' when unknown). ATV is an audio track;
   // OMV/UGC is a music video, which is swapped for the studio audio at play time.
   final String musicVideoType;
+  // A podcast episode's RSS <guid>, '' for everything else (and for episodes
+  // saved before it was carried). The episode's id is its enclosure URL, which
+  // feeds rotate; this is what lets its resume bookmark survive that. See
+  // bookmark_keys.dart. NOT an identity: id stays the URL so downloads,
+  // history and likes keep matching.
+  final String episodeGuid;
 
   Song({
     required this.id,
@@ -67,6 +73,7 @@ class Song {
     this.artists = const [],
     this.viewCount = '',
     this.musicVideoType = '',
+    this.episodeGuid = '',
   });
 
   /// True when this is a music video (OMV/UGC) rather than an audio track.
@@ -104,6 +111,7 @@ class Song {
     String? duration, int? popularity,
     double? loudness, bool? isExplicit, int? songCount,
     List<SongArtist>? artists, String? viewCount, String? musicVideoType,
+    String? episodeGuid,
   }) {
     return Song(
       id: id ?? this.id,
@@ -122,6 +130,7 @@ class Song {
       artists: artists ?? this.artists,
       viewCount: viewCount ?? this.viewCount,
       musicVideoType: musicVideoType ?? this.musicVideoType,
+      episodeGuid: episodeGuid ?? this.episodeGuid,
     );
   }
 
@@ -135,6 +144,9 @@ class Song {
     'artists': artists.map((a) => a.toMap()).toList(),
     'viewCount': viewCount,
     'musicVideoType': musicVideoType,
+    // Only when present: every music track would otherwise carry an empty
+    // field through the queue, the library and the cloud backup.
+    if (episodeGuid.isNotEmpty) 'episodeGuid': episodeGuid,
   };
 
   factory Song.fromMap(Map<String, dynamic> map) => Song(
@@ -156,6 +168,7 @@ class Song {
         .toList(),
     viewCount: (map['viewCount'] ?? '').toString(),
     musicVideoType: (map['musicVideoType'] ?? '').toString(),
+    episodeGuid: (map['episodeGuid'] ?? '').toString(),
   );
 }
 

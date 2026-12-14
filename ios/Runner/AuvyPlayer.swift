@@ -22,11 +22,20 @@ final class AuvyPlayer: NSObject {
     private static weak var shared: AuvyPlayer?
 
     private let channel: FlutterMethodChannel
-    private let player = AVQueuePlayer()
+    private var player = AVQueuePlayer()
+    private var notificationObserversRegistered = false
     private lazy var loader = AuvyStreamLoader(resolver: self)
 
+    /// Synchronises fields read from background fetch cancellation closures
+    /// (`playGeneration`, `currentVideoId`, `nextVideoId`).
+    private let stateLock = NSLock()
+
     /// The videoId of the item now playing, so callbacks can name it.
-    private var currentVideoId: String = ""
+    private var _currentVideoId: String = ""
+    private var currentVideoId: String {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _currentVideoId }
+        set { stateLock.lock(); _currentVideoId = newValue; stateLock.unlock() }
+    }
     /// The videoId of the item actually in the player. `currentVideoId` changes
     /// when a load starts, but the previous song stays in the player (and keeps
     /// ticking) until the new file is ready; position ticks name this one, so
@@ -50,7 +59,11 @@ final class AuvyPlayer: NSObject {
     private var prefetchedOrder: [String] = []
     /// The track Dart named as next (setUpcoming). A fetch ahead that finishes
     /// after Dart named another is kept, but not announced (onFetched).
-    private var nextVideoId = ""
+    private var _nextVideoId = ""
+    private var nextVideoId: String {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _nextVideoId }
+        set { stateLock.lock(); _nextVideoId = newValue; stateLock.unlock() }
+    }
 
 
     private var metadataOutput: (AVPlayerItem, AVPlayerItemMetadataOutput)?
@@ -120,15 +133,18 @@ final class AuvyPlayer: NSObject {
     /// recognition switches the session to `.playAndRecord` to reach the mic, and
     /// a session left in that category plays through the earpiece instead of the
     /// speaker.
-    private func activatePlaybackSession() {
+    @discardableResult
+    private func activatePlaybackSession() -> Bool {
         do {
             let session = AVAudioSession.sharedInstance()
             if session.category != .playback {
                 try session.setCategory(.playback, mode: .default, options: [])
             }
             try session.setActive(true)
+            return true
         } catch {
             note("audio session setup failed: \(error.localizedDescription)")
+            return false
         }
     }
 
@@ -177,12 +193,18 @@ final class AuvyPlayer: NSObject {
             if Thread.isMainThread { handleStatus() } else { DispatchQueue.main.async(execute: handleStatus) }
         }
 
-        NotificationCenter.default.addObserver(
-            self, selector: #selector(itemDidEnd(_:)),
-            name: .AVPlayerItemDidPlayToEndTime, object: nil)
-        NotificationCenter.default.addObserver(
-            self, selector: #selector(itemFailed(_:)),
-            name: .AVPlayerItemFailedToPlayToEndTime, object: nil)
+        if !notificationObserversRegistered {
+            notificationObserversRegistered = true
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(itemDidEnd(_:)),
+                name: .AVPlayerItemDidPlayToEndTime, object: nil)
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(itemFailed(_:)),
+                name: .AVPlayerItemFailedToPlayToEndTime, object: nil)
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(mediaServicesWereReset(_:)),
+                name: AVAudioSession.mediaServicesWereResetNotification, object: nil)
+        }
 
         // Media volume reaching zero, for the "pause when muted" setting. Only the
         // transition from >0 to 0 is sent, not repeats while already muted.
@@ -192,6 +214,48 @@ final class AuvyPlayer: NSObject {
             let curr = change.newValue ?? 1.0
             if prev > 0.0001 && curr <= 0.0001 { self?.send("onVolumeMuted", nil) }
         }
+    }
+
+    /// iOS `mediaserverd` restarted (after prolonged backgrounding, Bluetooth/CarPlay
+    /// glitches, or memory pressure). Existing `AVQueuePlayer` instances become
+    /// permanently invalid, so rebuild the player, re-attach observers and audio
+    /// session, and ask Dart to reload if playback was intended.
+    @objc private func mediaServicesWereReset(_ notification: Notification) {
+        let recover: () -> Void = { [weak self] in
+            guard let self = self else { return }
+            self.note("iOS media services were reset — rebuilding AVQueuePlayer")
+            let wantedPlay = self.playWhenReady
+            if let obs = self.timeObserver {
+                self.player.removeTimeObserver(obs)
+                self.timeObserver = nil
+            }
+            self.statusObservation = nil
+            self.bufferObservation = nil
+            self.itemStatusObservation = nil
+            self.durationObservation = nil
+            self.startSeekObservation = nil
+            self.volumeObservation = nil
+            self.metadataOutput = nil
+            self.awaitingItem = false
+            self.heldStartMs = 0
+            self.quietPause = false
+            self.lastIsPlaying = false
+            self.lastBuffering = false
+            self.playGeneration += 1
+            self.currentVideoId = ""
+            self.itemVideoId = ""
+            self.player = AVQueuePlayer()
+            self.configureAudioSession()
+            self.observePlayer()
+            self.send("onBuffering", ["buffering": false])
+            if wantedPlay {
+                self.send("onPlayerError", ["playWhenReady": true])
+            } else {
+                self.playWhenReady = false
+                self.send("onIsPlayingChanged", ["isPlaying": false, "playWhenReady": false])
+            }
+        }
+        if Thread.isMainThread { recover() } else { DispatchQueue.main.async(execute: recover) }
     }
 
     /// Deliberately empty: audio_service owns the remote commands on iOS
@@ -281,6 +345,27 @@ final class AuvyPlayer: NSObject {
                 // For the track still being fetched (see awaitingItem).
                 heldStartMs = ms
                 AuvyPlayer.log("seek \(ms)ms held until the track is ready")
+                result(nil)
+                return
+            }
+            // Remote HTTP streams (podcasts/audiobooks) start with status == .unknown;
+            // AVFoundation silently drops seeks issued before .readyToPlay, so hold
+            // and apply as soon as the item becomes ready.
+            if let item = player.currentItem, item.status == .unknown {
+                AuvyPlayer.log("seek \(ms)ms deferred until HTTP item is readyToPlay")
+                startSeekObservation = item.observe(\.status, options: [.initial, .new]) { [weak self] i, _ in
+                    guard i.status == .readyToPlay else { return }
+                    DispatchQueue.main.async {
+                        guard let self = self, self.player.currentItem === i,
+                              self.startSeekObservation != nil else { return }
+                        self.startSeekObservation = nil
+                        self.lastSeekUptime = ProcessInfo.processInfo.systemUptime
+                        i.seek(to: CMTime(value: ms, timescale: 1000),
+                               toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                            DispatchQueue.main.async { self?.emitPosition() }
+                        }
+                    }
+                }
                 result(nil)
                 return
             }
@@ -469,7 +554,11 @@ final class AuvyPlayer: NSObject {
 
     /// Bumped on every start, so a fetch that finishes after the user has moved
     /// on is discarded instead of hijacking the player.
-    private var playGeneration: Int = 0
+    private var _playGeneration: Int = 0
+    private var playGeneration: Int {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _playGeneration }
+        set { stateLock.lock(); _playGeneration = newValue; stateLock.unlock() }
+    }
 
     private func playVideo(_ args: [String: Any]) {
         let videoId = args["videoId"] as? String ?? ""
@@ -514,10 +603,25 @@ final class AuvyPlayer: NSObject {
             return
         }
         if videoId.hasPrefix("http") {
-            // Live radio or direct podcast URL: stream directly.
+            // Live radio or direct podcast URL: stream directly, once its
+            // redirects are walked and checked (AVPlayer follows them
+            // unchecked), as Android's radio client does.
             AuvyPlayer.log("playVideo \(videoId): direct stream")
-            send("onBuffering", ["buffering": false])
-            start(AVPlayerItem(url: src.url), autoPlay: autoPlay)
+            send("onBuffering", ["buffering": true])
+            let startURL = src.url
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let checked = AuvyPublicStream.resolve(startURL)
+                DispatchQueue.main.async {
+                    guard let self = self, self.playGeneration == generation else { return }
+                    self.send("onBuffering", ["buffering": false])
+                    guard let url = checked else {
+                        AuvyPlayer.log("playVideo \(videoId): refused, a hop is not public")
+                        self.send("onPlayerError", ["playWhenReady": autoPlay])
+                        return
+                    }
+                    self.start(AVPlayerItem(url: url), autoPlay: autoPlay)
+                }
+            }
             return
         }
         fetchThenPlay(videoId: videoId, source: src, generation: generation, autoPlay: autoPlay)
@@ -673,8 +777,12 @@ final class AuvyPlayer: NSObject {
                         DispatchQueue.main.async {
                             guard let self = self, self.player.currentItem === i else { return }
                             AuvyPlayer.log("held seek \(startAt)ms applied (finished=\(finished))")
+                            // Refused (a call is on): stay paused and say so, as
+                            // play() does, rather than show playing in silence.
+                            if self.playWhenReady && !self.activatePlaybackSession() {
+                                self.playWhenReady = false
+                            }
                             if self.playWhenReady {
-                                self.activatePlaybackSession()
                                 self.lastPlayUptime = ProcessInfo.processInfo.systemUptime
                                 self.player.playImmediately(atRate: self.currentSpeed)
                             }
@@ -690,7 +798,12 @@ final class AuvyPlayer: NSObject {
             // so the opening frames don't play unprocessed.
             AuvyAudioTap.shared.attachIfNeeded(to: item) { [weak self] in
                 guard let self = self, self.player.currentItem === item, self.playWhenReady else { return }
-                self.activatePlaybackSession()
+                // Refused (a call is on): paused, as play() does.
+                guard self.activatePlaybackSession() else {
+                    self.playWhenReady = false
+                    self.reassertState()
+                    return
+                }
                 self.lastPlayUptime = ProcessInfo.processInfo.systemUptime
                 self.player.playImmediately(atRate: self.currentSpeed)
             }
@@ -755,11 +868,18 @@ final class AuvyPlayer: NSObject {
             #endif
         }
         itemStatusObservation = item.observe(\.status, options: [.new]) { [weak self] i, _ in
-            guard let self = self, i.status == .failed else { return }
+            guard i.status == .failed else { return }
             let reason = i.error?.localizedDescription ?? "unknown"
-            AuvyPlayer.log("ITEM FAILED: \(reason)")
-            self.note("item failed: \(reason)")
-            self.send("onPlayerError", ["playWhenReady": self.playWhenReady])
+            let failedURL = (i.asset as? AVURLAsset)?.url
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, i === self.player.currentItem, i.status == .failed else { return }
+                if let url = failedURL, url.scheme?.hasPrefix("http") == true {
+                    AuvyPublicStream.invalidate(url)
+                }
+                AuvyPlayer.log("ITEM FAILED: \(reason)")
+                self.note("item failed: \(reason)")
+                self.send("onPlayerError", ["playWhenReady": self.playWhenReady])
+            }
         }
     }
 
@@ -791,7 +911,35 @@ final class AuvyPlayer: NSObject {
             reassertState()
             return
         }
-        activatePlaybackSession()
+        guard let item = player.currentItem else {
+            // Nothing loaded in AVQueuePlayer (e.g. after failed cold load or reset):
+            // notify Dart so it reloads cleanly instead of staying silent.
+            playWhenReady = false
+            reassertState()
+            send("onPlayerError", ["playWhenReady": true])
+            return
+        }
+        guard activatePlaybackSession() else {
+            playWhenReady = false
+            reassertState()
+            return
+        }
+        // If paused at EOF (e.g. queue ran dry with actionAtItemEnd = .pause),
+        // rewind to 0:00 before resuming so Play actually replays the track.
+        let dur = CMTimeGetSeconds(item.duration)
+        let pos = CMTimeGetSeconds(player.currentTime())
+        if dur.isFinite && dur > 0 && pos.isFinite && pos >= dur - 0.5 {
+            lastSeekUptime = ProcessInfo.processInfo.systemUptime
+            player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                DispatchQueue.main.async {
+                    guard let self = self, self.playWhenReady, self.player.currentItem === item else { return }
+                    self.lastPlayUptime = ProcessInfo.processInfo.systemUptime
+                    self.player.playImmediately(atRate: self.currentSpeed)
+                    self.reassertState()
+                }
+            }
+            return
+        }
         lastPlayUptime = ProcessInfo.processInfo.systemUptime
         player.playImmediately(atRate: currentSpeed)
         reassertState()
@@ -895,6 +1043,7 @@ final class AuvyPlayer: NSObject {
             "positionMs": Int(max(0, position.isFinite ? position : 0) * 1000),
             "durationMs": Int(max(0, duration.isFinite ? duration : 0) * 1000),
             "isPlaying": player.timeControlStatus == .playing,
+            "playWhenReady": playWhenReady,
             "videoId": itemVideoId,
         ])
     }
@@ -913,9 +1062,13 @@ final class AuvyPlayer: NSObject {
 
     @objc private func itemFailed(_ notification: Notification) {
         let failed = notification.object as? AVPlayerItem
+        let failedURL = (failed?.asset as? AVURLAsset)?.url
         let handleFail: () -> Void = { [weak self] in
             guard let self = self else { return }
             if let failed = failed, failed !== self.player.currentItem { return }
+            if let url = failedURL, url.scheme?.hasPrefix("http") == true {
+                AuvyPublicStream.invalidate(url)
+            }
             self.send("onPlayerError", ["playWhenReady": self.playWhenReady])
         }
         if Thread.isMainThread { handleFail() } else { DispatchQueue.main.async(execute: handleFail) }
@@ -1050,7 +1203,7 @@ final class AuvyPlayer: NSObject {
         #if DEBUG
         NSLog("[Auvy] %@", message)
         #else
-        FileHandle.standardError.write(Data("[Auvy] \(message)\n".utf8))
+        try? FileHandle.standardError.write(contentsOf: Data("[Auvy] \(message)\n".utf8))
         #endif
     }
 
@@ -1206,5 +1359,92 @@ extension AuvyPlayer: AVPlayerItemMetadataOutputPushDelegate {
             "genre": NSNull(),
             "bitrate": NSNull(),
         ])
+    }
+}
+
+
+/// Where a radio station or direct stream really plays from, or nil when it
+/// must not be played. AVPlayer follows redirects itself, unchecked, so they
+/// are followed here first: every hop must resolve to public addresses
+/// (getaddrinfo, any port), and https may not hand off to plain http. Nothing
+/// of the stream is read. Narrows DNS rebinding, can't close it: AVPlayer
+/// resolves the final host again. HLS segment hosts aren't checked (that would
+/// need an AVAssetResourceLoader). Blocks: call off the main thread.
+enum AuvyPublicStream {
+    private final class Probe: NSObject, URLSessionDataDelegate {
+        var location: URL?
+        var gotResponse = false
+        var done = DispatchSemaphore(value: 0)
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest,
+                        completionHandler: @escaping (URLRequest?) -> Void) {
+            location = request.url
+            completionHandler(nil) // checked by the caller before it is followed
+        }
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                        didReceive response: URLResponse,
+                        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+            gotResponse = true
+            completionHandler(.cancel) // the stream itself: not read here
+        }
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            done.signal()
+        }
+    }
+
+    /// Where a station's redirects led, for an hour: walking them waits for
+    /// the server's first response (about a second for Icecast), so a station
+    /// played again starts at once. The DNS check still runs every time.
+    private static var walked: [URL: (URL, Date)] = [:]
+    private static let walkedLock = NSLock()
+
+    /// Evicts cached redirect entries pointing to or starting at [url] when
+    /// playback fails (e.g. an expired signed CDN redirect for a podcast).
+    static func invalidate(_ url: URL) {
+        walkedLock.lock()
+        walked = walked.filter { $0.key != url && $0.value.0 != url }
+        walkedLock.unlock()
+    }
+
+    static func resolve(_ start: URL) -> URL? {
+        walkedLock.lock()
+        let hit = walked[start]
+        walkedLock.unlock()
+        if let (end, at) = hit, Date().timeIntervalSince(at) < 3600 {
+            return AuvySystemChannels.isPublicHttpURL(end, anyPort: true) ? end : nil
+        }
+        guard let end = walk(start) else { return nil }
+        walkedLock.lock()
+        if walked.count > 64 { walked.removeAll() }
+        walked[start] = (end, Date())
+        walkedLock.unlock()
+        return end
+    }
+
+    private static func walk(_ start: URL) -> URL? {
+        var current = start
+        var startedHttps = start.scheme?.lowercased() == "https"
+        for _ in 0...10 {
+            guard AuvySystemChannels.isPublicHttpURL(current, anyPort: true) else { return nil }
+            let probe = Probe()
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = 15
+            let session = URLSession(configuration: cfg, delegate: probe, delegateQueue: nil)
+            session.dataTask(with: current).resume()
+            let finished = probe.done.wait(timeout: .now() + 20) == .success
+            session.invalidateAndCancel()
+            // Unreachable, failed (TLS/DNS/connection error), or too slow: refused, as on Android.
+            guard finished else { return nil }
+            if let next = probe.location {
+                if startedHttps && next.scheme?.lowercased() != "https" { return nil }
+                if next.scheme?.lowercased() == "https" { startedHttps = true }
+                current = next
+                continue
+            }
+            guard probe.gotResponse else { return nil }
+            return current
+        }
+        return nil // too many redirects
     }
 }

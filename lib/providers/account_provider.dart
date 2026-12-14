@@ -1,5 +1,7 @@
 import 'dart:async' show TimeoutException, Completer;
 import 'package:auvy/logic/autoplay_heard.dart';
+import 'package:auvy/logic/podcast_ids.dart';
+import 'package:auvy/core/auvy_audio_handler.dart' show AuvyAudioHandler;
 import 'package:auvy/services/event_log.dart';
 import 'package:auvy/core/net/app_token.dart';
 import 'dart:convert';
@@ -294,8 +296,32 @@ class AccountNotifier extends StateNotifier<AccountState> {
   // different options is exactly what triggers the plugin's mismatch-wipe.
   final FlutterSecureStorage _secureStorage = appSecureStorage;
 
-  AccountNotifier(this._ref) : super(AccountState()) { 
+  int _authEpoch = 0;
+
+  AccountNotifier(this._ref) : super(AccountState()) {
+    CloudSyncService.onAuthSessionExpired = _recoverExpiredFirebaseSession;
     _loadSavedAccount();
+  }
+
+  @override
+  void dispose() {
+    if (CloudSyncService.onAuthSessionExpired == _recoverExpiredFirebaseSession) {
+      CloudSyncService.onAuthSessionExpired = null;
+    }
+    super.dispose();
+  }
+
+  /// Re-mints a fresh Firebase custom token via the Worker when a long-lived
+  /// Firestore listener (Listen Together / Device Presence / Cloud Sync) hits
+  /// `unauthenticated` or `permission-denied` and Firebase cannot refresh its
+  /// own ID token.
+  Future<bool> _recoverExpiredFirebaseSession() async {
+    if (!mounted) return false;
+    _forgetWorkerAnswer();
+    try {
+      await _forgetCloudCredential();
+    } catch (_) {}
+    return enableCloudBackup();
   }
 
   Future<void> _loadSavedAccount() async {
@@ -974,6 +1000,23 @@ class AccountNotifier extends StateNotifier<AccountState> {
           // distinction away — the probe had the text and dropped it.
           if (probed.detail != null) 'error': probed.detail,
         }, credentialed: false);
+        // Keep the 14-day offline-grace stamp fresh on every successful probe,
+        // just like the full Worker path below, so active online users never
+        // have their offline grace expire while on the probe path.
+        if (probed.status == 'approved') {
+          try {
+            final prefs = await SharedPreferences.getInstance();
+            await prefs.setBool(_everApprovedKey, true);
+            final who = await _accountFingerprint();
+            if (who == null) {
+              await prefs.remove(_approvedForKey);
+            } else {
+              await prefs.setString(_approvedForKey, who);
+            }
+            await prefs.setInt(
+                _lastApprovedMsKey, DateTime.now().millisecondsSinceEpoch);
+          } catch (_) {}
+        }
         return probed;
       } else {
         final inFlight = _workerInFlight;
@@ -1110,6 +1153,7 @@ class AccountNotifier extends StateNotifier<AccountState> {
   }
 
   Future<bool> _enableCloudBackup({bool interactive = false}) async {
+    final authEpoch = _authEpoch;
     // Wait for Firebase rather than testing it: this can run before main() finishes
     // `Firebase.initializeApp`, and testing a boolean then could disable backup for
     // the whole session. The timeout keeps "no Firebase project configured" fast.
@@ -1189,28 +1233,52 @@ class AccountNotifier extends StateNotifier<AccountState> {
         final remembered = (fbUser == null || refused)
             ? null
             : await _rememberedCloudCredential(cookie);
+        if (authEpoch != _authEpoch) return false;
         if (!refused &&
             fbUser != null &&
             remembered != null &&
             remembered.uid == fbUser.uid) {
-          CloudSyncService.instance.setBackupEncKey(remembered.encKey);
-          await _ensureLocalDataBelongsTo(remembered.uid,
-              sessionTag: _cookieTag(cookie));
-          final t0 = DateTime.now();
-          final restoredFast =
-              await CloudSyncService.instance.activateAndRestore(remembered.uid);
-          logEvent('cloud: reused the existing Firebase session — no token minted, '
-              'no daily sign-in used (activateAndRestore took '
-              '${DateTime.now().difference(t0).inMilliseconds}ms, '
-              'restored=$restoredFast)');
-          if (restoredFast) {
-            await _ref.read(intelligenceProvider.notifier).reloadFromStorage();
-            await _ref.read(artworkOverrideProvider.notifier).reloadFromStorage();
-            await _ref.read(libraryProvider.notifier).reloadFromStorage();
-            await _rebuildDerivedCollections();
-            await _applyRestoredSettings();
+          // Verify the cached Firebase Auth session can still mint a valid ID
+          // token when online; if revoked/expired, fall through to the Worker
+          // custom-token path instead of activating on a dead session.
+          var tokenHealthy = true;
+          try {
+            await fbUser.getIdToken(false);
+          } on fb_auth.FirebaseAuthException catch (e) {
+            logEvent('cloud: cached Firebase token rejected (${e.code}) — '
+                'falling back to Worker sign-in');
+            tokenHealthy = false;
+          } catch (_) {
+            // Transient offline hiccup: allow fast path to proceed locally.
           }
-          return true;
+          if (tokenHealthy) {
+            CloudSyncService.instance.setBackupEncKey(remembered.encKey);
+            await _ensureLocalDataBelongsTo(remembered.uid,
+                sessionTag: _cookieTag(cookie));
+            if (authEpoch != _authEpoch) return false;
+            final t0 = DateTime.now();
+            final restoredFast =
+                await CloudSyncService.instance.activateAndRestore(remembered.uid);
+            final errCode = CloudSyncService.lastRestoreErrorCode;
+            if (errCode == 'unauthenticated' || errCode == 'permission-denied') {
+              logEvent('cloud: fast-path restore rejected ($errCode) — '
+                  're-authenticating via Worker');
+              CloudSyncService.instance.deactivate();
+            } else {
+              logEvent('cloud: reused the existing Firebase session — no token minted, '
+                  'no daily sign-in used (activateAndRestore took '
+                  '${DateTime.now().difference(t0).inMilliseconds}ms, '
+                  'restored=$restoredFast)');
+              if (restoredFast) {
+                await _ref.read(intelligenceProvider.notifier).reloadFromStorage();
+                await _ref.read(artworkOverrideProvider.notifier).reloadFromStorage();
+                await _ref.read(libraryProvider.notifier).reloadFromStorage();
+                await _rebuildDerivedCollections();
+                await _applyRestoredSettings();
+              }
+              return true;
+            }
+          }
         }
 
         // A denial is reusable; a tokenless success isn't (see _workerAnswer).
@@ -1465,6 +1533,12 @@ class AccountNotifier extends StateNotifier<AccountState> {
     'auvy_user_queue_end', 'auvy_queue', 'auvy_original_queue',
     'auvy_current_song', 'auvy_position', 'auvy_history',
     'auvy_history_v2', 'auvy_handoff_v1', _deviceEmailKey,
+    // When this account's history was last cleared (cloud_sync_service).
+    'auvy_history_cleared_at_ms',
+    // Ids seen labelled as music videos: catalogue facts, but listening-derived.
+    'auvy_known_music_videos_v1',
+    // Which downloads already had details filled (library_provider).
+    'auvy_detected_downloads_enriched_v1',
     'auvy_ctx_id', 'auvy_ctx_type', 'auvy_ctx_title',
     'player_resume_song', 'player_resume_position_ms',
     'player_resume_source', 'player_resume_context_title',
@@ -1477,6 +1551,7 @@ class AccountNotifier extends StateNotifier<AccountState> {
     'auvy_artwork_overrides_v1',
     'auvy_artwork_overrides_v2',
     'auvy_view_counts_v1',
+    AuvyAudioHandler.carAddTargetKey,
     // Personalised home feed.
     'cached_home_data',
     // "This account has used Auvy before" flags — a genuinely new account must
@@ -1492,6 +1567,7 @@ class AccountNotifier extends StateNotifier<AccountState> {
     // over the incoming account's backup. After a wipe there's nothing local worth
     // keeping, so the marker goes too.
     'cloud_pending_since_ms',
+    CloudSyncService.pendingListeningOnlyKey,
     // The cross-device merge ledgers; all personal, and leaving any behind hands them
     // to the next account:
     //
@@ -1527,6 +1603,7 @@ class AccountNotifier extends StateNotifier<AccountState> {
     // (each calling scheduleBackup), and those writes are the wipe's own defaults, not
     // user work. The reset window stops them being treated as unpushed changes.
     CloudSyncService.instance.beginAccountReset();
+    try { _ref.read(intelligenceProvider.notifier).beginAccountReset(); } catch (_) {}
     // The Worker's cached answer is about the account being wiped. Keyed on the
     // cookie so it could not be misapplied anyway, but there is no reason to keep
     // a departing account's response body in memory.
@@ -1568,6 +1645,8 @@ class AccountNotifier extends StateNotifier<AccountState> {
       // Its prefs went with the intel_ keys; the copy in memory goes too, or
       // the next mark would save the previous account's songs back.
       AutoplayHeard.reset();
+      PodcastIds.reset();
+      AuvyAudioHandler.clearCarAddTarget();
       print('DIAG: _wipeLocalUserData - wiped ${doomed.length} keys '
           '(newAccount=$newAccount, wipeAudio=$wipeAudio)');
     } catch (e) {
@@ -1921,6 +2000,8 @@ class AccountNotifier extends StateNotifier<AccountState> {
       // MainActivity.onCreate, which already ran. Push it now so a restored
       // "block screenshots" doesn't wait for the next cold start.
       await ListeningPolicy.setBlockScreenshots(ListeningPolicy.blockScreenshots);
+      // Same for a restored "Keep screen on": set, but only applied at launch.
+      await ListeningPolicy.applyKeepScreenOn();
     } catch (e) {
       print('WARN: _applyRestoredSettings theme reload failed: $e');
     }
@@ -2317,6 +2398,8 @@ class AccountNotifier extends StateNotifier<AccountState> {
   }
 
   Future<void> logout() async {
+    _authEpoch++;
+    _enableChain = null;
     // FLUSH FIRST: pushes are debounced, so anything played in the last seconds
     // is still local-only. Back it up while the session is alive — the wipe
     // below is otherwise data loss for this account.
@@ -2342,6 +2425,14 @@ class AccountNotifier extends StateNotifier<AccountState> {
           }()
               .timeout(const Duration(seconds: 20));
         }
+        // Flush this device's shard too so recent PlayTally/SetLog/history
+        // reaches other devices before the local wipe clears them.
+        try {
+          final prefs = await SharedPreferences.getInstance();
+          await CloudSyncService.instance
+              .pushHistoryShard(prefs.getString('auvy_history_v2'))
+              .timeout(const Duration(seconds: 5));
+        } catch (_) {}
       } catch (e) {
         print('ALERT: LOGOUT: the final backup FAILED ($e). The wipe below will '
             'destroy anything played since the last successful push, and it '
@@ -2418,6 +2509,8 @@ class AccountNotifier extends StateNotifier<AccountState> {
   /// The data-owner stamps are kept: nothing is wiped here, so they're what lets the
   /// next sign-in notice a different account and clear the previous library.
   Future<void> resetDeviceSession() async {
+    _authEpoch++;
+    _enableChain = null;
     try { DevicePresenceService.instance.stop(); } catch (_) {}
     try {
       if (_ref.read(listenTogetherProvider).active) {
@@ -2474,7 +2567,9 @@ class AccountNotifier extends StateNotifier<AccountState> {
     if (!CloudSyncService.isAvailable) return false;
     await enableCloudBackup(interactive: true);
     if (CloudSyncService.instance.needsRemoteMerge) {
-      final restored = await restoreCloudBackup(force: true);
+      // Merge (NOT force: true) so local unpushed edits are preserved alongside
+      // the other device's newer backup before pushing the converged result.
+      final restored = await restoreCloudBackup();
       if (restored) {
         final ok = await CloudSyncService.instance.pushNow();
         return ok && CloudSyncService.lastPushError == null;
@@ -2494,7 +2589,11 @@ class AccountNotifier extends StateNotifier<AccountState> {
   Future<bool> restoreCloudBackup({bool force = false}) {
     final running = _restoreInFlight;
     if (running != null && !force) return running;
-    final run = _restoreCloudBackup(force: force);
+    final run = running != null
+        ? running
+            .catchError((_) => false)
+            .then((_) => _restoreCloudBackup(force: force))
+        : _restoreCloudBackup(force: force);
     _restoreInFlight = run;
     run.whenComplete(() {
       if (identical(_restoreInFlight, run)) _restoreInFlight = null;
@@ -2530,6 +2629,8 @@ class AccountNotifier extends StateNotifier<AccountState> {
   /// account starts fresh. The caller navigates to a fresh start (SplashScreen)
   /// afterwards.
   Future<bool> deleteAuvyAccount() async {
+    _authEpoch++;
+    _enableChain = null;
     // 1. Delete this account's cloud backup, with the key computed here: the backup is
     // keyed by a hash of the YouTube identity, which is the same after re-creating the
     // account, so a surviving copy would be restored on the next sign-in. Done first,
@@ -2619,6 +2720,10 @@ class AccountNotifier extends StateNotifier<AccountState> {
     } catch (_) {
       try { await _secureStorage.delete(key: _accountKey); } catch (_) {}
     }
+    // Clear cached AES encrypters in memory now that secure storage was wiped,
+    // so signing into a new account in the same process generates & saves a
+    // fresh key instead of encrypting cookies with the deleted key.
+    SessionCookieManager().resetInMemoryKey();
     final prefs = await SharedPreferences.getInstance();
     await prefs.clear();
     // Re-stamp yt_signed_out AFTER prefs.clear() so SessionAuthService.ensureSession()

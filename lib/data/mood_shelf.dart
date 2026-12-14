@@ -10,9 +10,6 @@ class MoodShelf {
   final List<MoodItem> items;
 
   const MoodShelf({required this.title, required this.items});
-
-  /// True when every item is a track, so the shelf can be played as a queue.
-  bool get isTrackShelf => items.isNotEmpty && items.every((i) => i.isTrack);
 }
 
 /// A single tile in a [MoodShelf]: either a playable track or a collection

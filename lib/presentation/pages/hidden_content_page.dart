@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:auvy/presentation/widgets/search_back_scope.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:auvy/data/dummy_data.dart';
 import 'package:auvy/presentation/widgets/animated_toast.dart';
@@ -133,10 +134,17 @@ class _HiddenContentPageState extends ConsumerState<HiddenContentPage> {
                   ],
                 ],
               ),
-              if (allHidden.length >= 6)
+              if (allHidden.length >= 6 || _query.isNotEmpty)
                 Padding(
                   padding: const EdgeInsets.fromLTRB(16, 4, 16, 6),
-                  child: AuvySearchField(
+                  // Back with text typed clears it first.
+                  child: SearchBackScope(
+                    active: _query.isNotEmpty,
+                    onClear: () {
+                      _searchCtrl.clear();
+                      setState(() => _query = '');
+                    },
+                    child: AuvySearchField(
                     controller: _searchCtrl,
                     hint: 'Search hidden songs',
                     onChanged: (v) => setState(() => _query = v),
@@ -150,6 +158,7 @@ class _HiddenContentPageState extends ConsumerState<HiddenContentPage> {
                               setState(() => _query = '');
                             },
                           ),
+                  ),
                   ),
                 ),
               Expanded(

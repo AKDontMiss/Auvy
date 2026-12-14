@@ -294,15 +294,87 @@ class HomeNotifier extends StateNotifier<HomeState> {
   }
 
 
+  /// Every write goes through here, so a song marked Not Interested is gone
+  /// from every rail: only Quick Picks and new feed sections filtered it, so it
+  /// stayed in Speed dial, the restored cache, mixes and shelves. Matched by
+  /// id and by title and artist, since the same song comes back under its
+  /// video id or another catalogue's id.
+  @override
+  set state(HomeState value) => super.state = _withoutHidden(value);
+
+  String _sig(Song s) =>
+      '${s.title.toLowerCase().trim()}|${s.artist.toLowerCase().trim()}';
+
+  bool Function(Song)? _hiddenTest() {
+    final intel = ref.read(intelligenceProvider);
+    final ids = intel.blacklistedIds;
+    if (ids.isEmpty) return null;
+    final sigs = <String>{
+      for (final id in ids)
+        if (intel.trackMetadata[id] case final Song m) _sig(m),
+    };
+    return (Song x) => ids.contains(x.id) || sigs.contains(_sig(x));
+  }
+
+  List<Song> _visible(List<Song> songs, [bool Function(Song)? hidden]) {
+    final h = hidden ?? _hiddenTest();
+    if (h == null || !songs.any(h)) return songs;
+    return songs.where((x) => !h(x)).toList();
+  }
+
+  HomeState _withoutHidden(HomeState s) {
+    final h = _hiddenTest();
+    if (h == null) return s;
+    var changed = false;
+    List<Song> f(List<Song> l) {
+      final out = _visible(l, h);
+      if (!identical(out, l)) changed = true;
+      return out;
+    }
+
+    final quickPicks = f(s.quickPicks);
+    final keepListening = f(s.keepListening);
+    final speedDial = f(s.speedDial);
+    final forgotten = f(s.forgottenFavorites);
+    final sections = [
+      for (final sec in s.feedSections)
+        if (sec.songs.any(h))
+          HomeSection(
+              title: sec.title,
+              songs: f(sec.songs),
+              type: sec.type,
+              sourceId: sec.sourceId)
+        else
+          sec,
+    ];
+    if (!changed) return s;
+    return s.copyWith(
+      quickPicks: quickPicks,
+      keepListening: keepListening,
+      speedDial: speedDial,
+      forgottenFavorites: forgotten,
+      feedSections: [
+        for (final sec in sections)
+          if (sec.songs.isNotEmpty) sec,
+      ],
+    );
+  }
+
   HomeNotifier(this.ref) : super(HomeState()) {
     _initHome();
+
+    // Hiding a song takes it off Home at once.
+    ref.listen(intelligenceProvider.select((s) => s.blacklistedIds),
+        (prev, next) {
+      if (mounted && prev != next) state = state;
+    });
 
     // fireImmediately is required: ref.listen only fires on a change, so without it
     // the "Jump back in" mosaic stayed empty until something new was played,
     // depending on whether history was restored before or after this listener
     // registered. Clearing history now also clears the mosaic.
     ref.listen(playerProvider.select((p) => p.history), (prev, next) {
-      final tiles = _uniqueSongs(next);
+      final tiles = _visible(_uniqueSongs(next));
       // Only publish when the TILES actually differ. History changes far more
       // often than the mosaic's content does — a replay, a reorder, or the same
       // track recorded again all produce an identical tile list, and assigning
@@ -317,6 +389,19 @@ class HomeNotifier extends StateNotifier<HomeState> {
     // manual refresh.
     ref.listen(playerProvider.select((p) => p.processVideosEnabled), (prev, next) {
       if (prev != null && prev != next) refreshHome();
+    });
+
+    // Offline → online recovery: clear hasReachedEnd (which fetchNextSection
+    // sets while offline) and load the feed if it is still empty.
+    ref.listen(connectivityProvider.select((c) => c.isOffline), (prev, next) {
+      if (prev == true && next == false) {
+        if (state.hasReachedEnd) {
+          state = state.copyWith(hasReachedEnd: false);
+        }
+        if (state.feedSections.isEmpty && !state.isLoading) {
+          _initHome(bypassCoalesce: true);
+        }
+      }
     });
   }
   SearchService get _searchService => ref.read(searchServiceProvider);
@@ -347,6 +432,10 @@ class HomeNotifier extends StateNotifier<HomeState> {
       await _initHome();
       return;
     }
+    // On a mood page, refresh that mood: loading All here put All's feed
+    // under the mood's chip.
+    final mood = state.currentMood;
+    if (mood != 'All') return setMood(mood);
     await _cacheService.clearHomeCache();
     await _initHome(forceRefresh: true);
   }
@@ -432,10 +521,18 @@ class HomeNotifier extends StateNotifier<HomeState> {
   /// FORCED (see forceRefresh) and always goes through.
   static const Duration _homeCoalesce = Duration(seconds: 8);
 
+  /// Sequence counter incremented on every mood change so an earlier slow
+  /// `setMood`/`fetchRandom` response cannot overwrite a newer mood selection.
+  int _moodSeq = 0;
+
   /// Coalesced: `_initHome` is called from the constructor, refreshHome's offline
   /// branch and setMood("All"), and overlapping calls would each parse the cache or
-  /// issue their own large browse requests. A forced refresh always runs.
-  Future<void> _initHome({bool forceRefresh = false}) async {
+  /// issue their own large browse requests. A forced refresh or explicit mood
+  /// switch back to "All" (`bypassCoalesce`) always runs.
+  Future<void> _initHome({
+    bool forceRefresh = false,
+    bool bypassCoalesce = false,
+  }) async {
     if (!forceRefresh) {
       // Nothing goes over the network before there's a user. This notifier is built
       // during boot, so on a fresh install it would build a home feed on the login
@@ -448,11 +545,16 @@ class HomeNotifier extends StateNotifier<HomeState> {
             '(sign-in calls refreshHome)');
         return;
       }
+      if (!mounted) return;
       final pending = _inFlightHome;
-      if (pending != null) return pending;
-      final last = _lastHomeLoadAt;
-      if (last != null && DateTime.now().difference(last) < _homeCoalesce) {
-        return;
+      // A switch back to "All" starts its own load: the one in flight is
+      // superseded by it (see the sequence check in _initHomeBody).
+      if (pending != null && !bypassCoalesce) return pending;
+      if (!bypassCoalesce) {
+        final last = _lastHomeLoadAt;
+        if (last != null && DateTime.now().difference(last) < _homeCoalesce) {
+          return;
+        }
       }
     }
     final run = _initHomeBody(forceRefresh: forceRefresh);
@@ -466,6 +568,15 @@ class HomeNotifier extends StateNotifier<HomeState> {
   }
 
   Future<void> _initHomeBody({bool forceRefresh = false}) async {
+    if (state.currentMood != 'All') return;
+    // Newest load wins. A mood switch, Random or another load bumps this, and
+    // this load stops before writing: a slow launch or pull-to-refresh used to
+    // land after the user picked Relax and replace its feed with All's.
+    final seq = ++_moodSeq;
+    // Only All shows this feed: a background load (sign-in, back online)
+    // finishing while a mood is open leaves the mood's page alone.
+    bool superseded() =>
+        !mounted || seq != _moodSeq || state.currentMood != 'All';
     //  CACHE: Try loading from cache first
     if (!forceRefresh) {
       // Offline, take the cache WHATEVER its age. The freshness rules exist to
@@ -476,6 +587,7 @@ class HomeNotifier extends StateNotifier<HomeState> {
       final bool offline = ref.read(connectivityProvider).isOffline;
       final cachedData =
           await _cacheService.getCachedHomeData(allowStale: offline);
+      if (superseded()) return;
       if (cachedData != null) {
         try {
           // Parse cached data
@@ -530,6 +642,16 @@ class HomeNotifier extends StateNotifier<HomeState> {
             // (e.g. audio vs music-video version) isn't listed twice.
             speedDial: _uniqueSongs(speedDial),
             forgottenFavorites: _uniqueSongs(forgottenFavorites),
+            // A fresh feed: a mood scrolled to its end left hasReachedEnd
+            // set, so All never loaded more; and new sections repeated what
+            // the restored rails already show.
+            hasReachedEnd: false,
+            isFetchingMore: false,
+            seenIds: _pruneSeenIds({
+              for (final s in quickPicks) s.id,
+              for (final sec in sections)
+                for (final s in sec.songs) s.id,
+            }),
           );
           return;
         } catch (e) {
@@ -539,6 +661,21 @@ class HomeNotifier extends StateNotifier<HomeState> {
       }
     }
     
+    // Offline cache miss: never fire 20+ network searches in Manual Offline Mode
+    // or while disconnected; surface local history/Right Now rails cleanly.
+    if (ref.read(connectivityProvider).isOffline) {
+      final history = ref.read(playerProvider).history;
+      state = state.copyWith(
+        isLoading: false,
+        keepListening: _uniqueSongs(history),
+        feedSections: state.feedSections.isNotEmpty
+            ? state.feedSections
+            : _rightNowSections(),
+        hasReachedEnd: true,
+      );
+      return;
+    }
+
     print("Fetching fresh home data");
     state = state.copyWith(isLoading: true, usedTopics: {});
 
@@ -559,13 +696,22 @@ class HomeNotifier extends StateNotifier<HomeState> {
     List<Song> picks = [];
     List<HomeSection> dailyMixes = [];
 
+    // Wait for the taste model BEFORE Daily Mixes and Quick Picks so cold starts
+    // don't skip Daily Mixes while IntelligenceNotifier is still reading prefs.
+    final intelNotifier = ref.read(intelligenceProvider.notifier);
+    if (!intelNotifier.isHydrated) {
+      await intelNotifier.hydrated
+          .timeout(const Duration(seconds: 6), onTimeout: () {});
+      if (superseded()) return;
+      intel = ref.read(intelligenceProvider); // re-read: it changed underneath
+    }
+
     // PRO FEATURE: Generate Daily Mixes from history
     if (intel.artistAffinities.isNotEmpty) {
       // Ranked as of TODAY — see IntelligenceNotifier.topArtistsNow. A mix named
       // after someone the listener has not played in a year is the clearest
       // possible symptom of a taste model that never forgets.
-      final topArtists =
-          ref.read(intelligenceProvider.notifier).topArtistsNow(limit: 8);
+      final topArtists = intelNotifier.topArtistsNow(limit: 8);
 
       // DAILY ROTATION (Discover-Weekly style): feature a DIFFERENT slice of the
       // user's favourites each day — shuffle the top-8 by a per-DAY seed so the
@@ -600,6 +746,7 @@ class HomeNotifier extends StateNotifier<HomeState> {
           return merged;
         })
       );
+      if (superseded()) return;
 
       for (int i = 0; i < mixArtists.length; i++) {
         if (mixResults[i].isNotEmpty) {
@@ -615,19 +762,6 @@ class HomeNotifier extends StateNotifier<HomeState> {
     List<Song> candidatesPool = [];
 
     try {
-      final intelNotifier = ref.read(intelligenceProvider.notifier);
-
-      // Wait for the taste model before judging it empty. IntelligenceNotifier starts
-      // with empty maps and loads asynchronously, so `artistAffinities.isEmpty` can't
-      // tell "new user" from "not loaded yet". Treating a loading profile as a new
-      // user sent established users generic "Top Hits" picks. Bounded, and completes
-      // on load failure too, so a corrupt store still reaches the real cold-start path.
-      if (!intelNotifier.isHydrated) {
-        await intelNotifier.hydrated
-            .timeout(const Duration(seconds: 6), onTimeout: () {});
-        intel = ref.read(intelligenceProvider); // re-read: it changed underneath
-      }
-
       if (intel.artistAffinities.isNotEmpty) {
         // The candidate pool decides what Quick Picks can show. Three sources, each
         // different in character:
@@ -731,10 +865,15 @@ class HomeNotifier extends StateNotifier<HomeState> {
       final scoredPicks = <({Song song, double score})>[];
       
       final seenCandidateIds = <String>{};
+      // Also by title and artist: a hit arrives as its video id from a chart
+      // and its audio id from top tracks, and both made the list (and counted
+      // twice toward the per-artist cap); one in "Jump back in" came back too.
+      final seenCandidateSigs = {for (final s in initialKeep) _sig(s)};
       for (var song in candidatesPool) {
         if (song.image.isEmpty || song.image.contains('lastfm')) continue;
         if (seenIds.contains(song.id) || intel.blacklistedIds.contains(song.id)) continue;
         if (seenCandidateIds.contains(song.id)) continue; // ← cross-artist dedup
+        if (!seenCandidateSigs.add(_sig(song))) continue;
         seenCandidateIds.add(song.id);
         
         // Score with the intelligence engine plus a small random nudge so pull-to-refresh
@@ -866,11 +1005,13 @@ class HomeNotifier extends StateNotifier<HomeState> {
         'sections': baseSections.map((s) => s.toJson()).toList(),
         'timestamp': DateTime.now().millisecondsSinceEpoch,
       };
+      if (superseded()) return;
       await _cacheService.cacheHomeData(cacheData);
     } catch (e) {
       print("WARN: Failed to cache home data: $e");
     }
 
+    if (superseded()) return;
     state = state.copyWith(
       // Dedup by id AND title+artist so the same song under different video ids
       // doesn't appear twice in any of these rails.
@@ -889,6 +1030,12 @@ class HomeNotifier extends StateNotifier<HomeState> {
   }
 
   Future<void> fetchRandom() async {
+    if (ref.read(connectivityProvider).isOffline) {
+      state = state.copyWith(isLoading: false, currentMood: "Random");
+      return;
+    }
+    final seq = ++_moodSeq;
+    _lastHomeLoadAt = null;
     state = state.copyWith(isLoading: true, currentMood: "Random", usedTopics: {});
     
     List<HomeSection> randomSections = [];
@@ -902,6 +1049,7 @@ class HomeNotifier extends StateNotifier<HomeState> {
     
     try {
       final resultsList = await Future.wait(futures);
+      if (!mounted || seq != _moodSeq) return;
   
       for (int i = 0; i < resultsList.length; i++) {
         final topic = selectedTopics[i];
@@ -921,6 +1069,7 @@ class HomeNotifier extends StateNotifier<HomeState> {
       }
     } catch (_) {}
     
+    if (!mounted || seq != _moodSeq) return;
     state = state.copyWith(
       isLoading: false,
       feedSections: randomSections,
@@ -932,17 +1081,24 @@ class HomeNotifier extends StateNotifier<HomeState> {
 
   Future<void> setMood(String mood) async {
     if (mood == "All") {
+      ++_moodSeq;
       // Cache-first: switching back to "All" restores the cached home
       // instantly instead of clearing the cache and re-fetching everything.
       state = state.copyWith(currentMood: "All", usedTopics: {});
-      await _initHome();
+      await _initHome(bypassCoalesce: true);
       return;
     }
     if (mood == "Random") {
       await fetchRandom();
       return;
     }
+    if (ref.read(connectivityProvider).isOffline) {
+      state = state.copyWith(currentMood: mood, isLoading: false);
+      return;
+    }
 
+    final seq = ++_moodSeq;
+    _lastHomeLoadAt = null;
     state = state.copyWith(currentMood: mood, isLoading: true, usedTopics: {});
     
     final moodTopics = _moodTopics(mood);
@@ -965,6 +1121,7 @@ class HomeNotifier extends StateNotifier<HomeState> {
       // PARALLEL FETCH: Much faster than sequential
       final futures = selectedTopics.map((query) => _searchService.search(query, 'track'));
       final resultsList = await Future.wait(futures);
+      if (!mounted || seq != _moodSeq) return;
 
       for (int i = 0; i < resultsList.length; i++) {
         final query = selectedTopics[i];
@@ -996,15 +1153,18 @@ class HomeNotifier extends StateNotifier<HomeState> {
         }
       }
 
+      if (!mounted || seq != _moodSeq) return;
       state = state.copyWith(
         isLoading: false, 
         feedSections: newSections,
         hasReachedEnd: false, 
-        seenIds: updatedSeenIds,
+        seenIds: _pruneSeenIds(updatedSeenIds),
         usedTopics: updatedTopics,
       );
     } catch (e) {
-      state = state.copyWith(isLoading: false);
+      if (mounted && seq == _moodSeq) {
+        state = state.copyWith(isLoading: false);
+      }
     }
   }
 
@@ -1025,6 +1185,9 @@ class HomeNotifier extends StateNotifier<HomeState> {
   }
 
   state = state.copyWith(isFetchingMore: true);
+  // The feed this fetch is for. A mood switch or a reload replaces it, and
+  // a shelf fetched for the old one must not be appended to the new one.
+  final feedSeq = _moodSeq;
 
   //  STRICT FILTERING: Only show Genre sections if the user is in a specific mood filter!
   final isFiltered = state.currentMood != "All" && state.currentMood != "Random";
@@ -1116,6 +1279,8 @@ class HomeNotifier extends StateNotifier<HomeState> {
     }
 
      if (uniqueTracks.isNotEmpty) {
+      if (!mounted) return;
+      if (_feedStale(feedSeq)) return;
       final newSection = HomeSection(
         title: isArtist ? "For You: $query" : "Best of ${_formatGenreLabel(query)}",
         songs: uniqueTracks,
@@ -1128,6 +1293,8 @@ class HomeNotifier extends StateNotifier<HomeState> {
         isFetchingMore: false,
       );
     } else {
+      if (!mounted) return;
+      if (_feedStale(feedSeq)) return;
       // No unique tracks for this topic — mark it used and try up to 2
       // more topics in the SAME call rather than recursing
       final exhaustedTopics = {...state.usedTopics, query};
@@ -1158,6 +1325,8 @@ class HomeNotifier extends StateNotifier<HomeState> {
         } catch (_) {
           fallbackResults = [];
         }
+        if (!mounted) return;
+        if (_feedStale(feedSeq)) return;
         
         // Scrubbed before processing
         fallbackResults = scrubSongs(fallbackResults);
@@ -1203,7 +1372,7 @@ class HomeNotifier extends StateNotifier<HomeState> {
             usedTopics: {...state.usedTopics, fallbackQuery});
       }
  
-      if (!found) {
+      if (!found && mounted) {
         state = state.copyWith(
           isFetchingMore: false,
           hasReachedEnd: remaining.isEmpty,
@@ -1211,8 +1380,21 @@ class HomeNotifier extends StateNotifier<HomeState> {
       }
     }
   } catch (e) {
-    state = state.copyWith(isFetchingMore: false);
+    // The topic is spent for this feed even when it failed: kept, the same
+    // top-weighted topic was retried on every scroll near the bottom.
+    if (mounted && !_feedStale(feedSeq)) {
+      state = state.copyWith(
+          isFetchingMore: false, usedTopics: {...state.usedTopics, query});
+    }
   }
+  }
+
+  /// True when the feed changed under a fetch; clears the fetching flag, which
+  /// the new feed would otherwise inherit and never load more.
+  bool _feedStale(int feedSeq) {
+    if (feedSeq == _moodSeq) return false;
+    if (state.isFetchingMore) state = state.copyWith(isFetchingMore: false);
+    return true;
   }
   static String _formatGenreLabel(String raw) {
     final trimmed = raw.trim();

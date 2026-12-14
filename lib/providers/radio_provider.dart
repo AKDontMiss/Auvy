@@ -8,7 +8,8 @@ import '../services/radio_service.dart';
 
 final radioServiceProvider = Provider((ref) => RadioService());
 
-final radioSearchQueryProvider = StateProvider<String>((ref) => '');
+// autoDispose: leaving Live Radio forgets the search, so it opens on its home.
+final radioSearchQueryProvider = StateProvider.autoDispose<String>((ref) => '');
 
 /// The country directory: every country radio-browser knows, with its real
 /// station count, from the country index (a few KB). Each country's stations are
@@ -53,7 +54,7 @@ final radioByTagProvider =
 /// whole database). The page debounces typing, so a word is one search, not one
 /// per letter (each is two requests of up to 300 stations).
 final radioSearchResultsProvider =
-    FutureProvider<List<RadioStation>>((ref) async {
+    FutureProvider.autoDispose<List<RadioStation>>((ref) async {
   if (ref.watch(connectivityProvider.select((c) => c.isOffline))) return const [];
   final q = ref.watch(radioSearchQueryProvider).trim();
   if (q.length < 2) return const [];

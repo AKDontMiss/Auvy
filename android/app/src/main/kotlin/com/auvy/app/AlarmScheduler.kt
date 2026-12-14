@@ -39,13 +39,37 @@ object AlarmScheduler {
     }
 
     /**
+     * Activity PendingIntent shown when the user taps the OS alarm-clock chip
+     * in the status bar or Quick Settings. Passing the firing [AlarmReceiver]
+     * broadcast PendingIntent as [AlarmManager.AlarmClockInfo.showIntent] would
+     * immediately trigger the alarm when tapped!
+     */
+    internal fun showPendingIntent(context: Context): PendingIntent {
+        val launch = Intent(context, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        }
+        return PendingIntent.getActivity(
+            context,
+            8899,
+            launch,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+    }
+
+    /**
      * (Re)schedule the alarm. [days] holds `Calendar.MONDAY`…`Calendar.SUNDAY`
      * values; an EMPTY set means "once, at the next occurrence".
      *
      * Always cancels everything first, so this is idempotent — calling it twice
      * can't leave a stale alarm from a previous time behind.
      */
-    fun schedule(context: Context, hour: Int, minute: Int, days: Set<Int>) {
+    fun schedule(
+        context: Context,
+        hour: Int,
+        minute: Int,
+        days: Set<Int>,
+        minLeadMs: Long = 0L,
+    ) {
         // Not the snooze. See [cancel]. Rescheduling happens on every settings
         // save, and a snooze in flight is not part of the schedule.
         cancel(context, includeSnooze = false)
@@ -58,16 +82,17 @@ object AlarmScheduler {
             am.canScheduleExactAlarms()
         } else true
 
+        val showPi = showPendingIntent(context)
         val targets = if (days.isEmpty()) setOf(-1) else days
         for (day in targets) {
-            val trigger = nextTrigger(hour, minute, day)
+            val trigger = nextTrigger(hour, minute, day, minLeadMs = minLeadMs)
             val pi = pendingIntent(context, if (day == -1) 0 else day, mutable = false)
             try {
                 if (canExact) {
                     // setAlarmClock: the strongest guarantee Android offers — exempt
                     // from Doze batching AND surfaced in the status bar so the user
                     // can see an alarm is armed.
-                    am.setAlarmClock(AlarmManager.AlarmClockInfo(trigger, pi), pi)
+                    am.setAlarmClock(AlarmManager.AlarmClockInfo(trigger, showPi), pi)
                 } else {
                     am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, trigger, pi)
                 }
@@ -113,9 +138,22 @@ object AlarmScheduler {
     /**
      * Next epoch-ms for [hour]:[minute]. [weekday] is a `Calendar` day, or -1 for
      * "the next time this clock time comes round".
+     *
+     * [minLeadMs] is added to "now" when deciding whether today's occurrence has
+     * already passed — used by [AlarmReceiver.reArmRepeats] so an exact alarm
+     * delivered a few milliseconds early never re-arms itself for today and
+     * double-fires.
      */
-    private fun nextTrigger(hour: Int, minute: Int, weekday: Int): Long {
-        val now = Calendar.getInstance()
+    /** When a one-off alarm for [hour]:[minute] next rings (epoch ms). */
+    fun nextOneOffTrigger(hour: Int, minute: Int): Long = nextTrigger(hour, minute, -1)
+
+    private fun nextTrigger(
+        hour: Int,
+        minute: Int,
+        weekday: Int,
+        minLeadMs: Long = 0L,
+    ): Long {
+        val thresholdMs = System.currentTimeMillis() + minLeadMs
         val c = Calendar.getInstance().apply {
             set(Calendar.HOUR_OF_DAY, hour)
             set(Calendar.MINUTE, minute)
@@ -125,10 +163,10 @@ object AlarmScheduler {
         if (weekday in Calendar.SUNDAY..Calendar.SATURDAY) {
             // Walk forward to the requested weekday; if that lands in the past
             // (today, already gone), take next week's.
-            var delta = (weekday - c.get(Calendar.DAY_OF_WEEK) + 7) % 7
+            val delta = (weekday - c.get(Calendar.DAY_OF_WEEK) + 7) % 7
             c.add(Calendar.DAY_OF_YEAR, delta)
-            if (c.timeInMillis <= now.timeInMillis) c.add(Calendar.DAY_OF_YEAR, 7)
-        } else if (c.timeInMillis <= now.timeInMillis) {
+            if (c.timeInMillis <= thresholdMs) c.add(Calendar.DAY_OF_YEAR, 7)
+        } else if (c.timeInMillis <= thresholdMs) {
             c.add(Calendar.DAY_OF_YEAR, 1)
         }
         return c.timeInMillis
@@ -175,9 +213,19 @@ class AlarmReceiver : BroadcastReceiver() {
                 // below, because it is wrong whether or not the alarm is enabled.
                 // A clock change keeps the snooze: it is a span from when it was
                 // set, not a time of day, and its alarm is still armed.
+                // A reboot drops the snooze's alarm too: arm it again for its time,
+                // or ring now if it came due while the phone was off (up to ten
+                // minutes late; older than that, the moment has passed).
                 if (rebooted) {
-                    prefs.edit()
-                        .remove("flutter.${AlarmAudioService.PREF_SNOOZE_AT}").apply()
+                    val key = "flutter.${AlarmAudioService.PREF_SNOOZE_AT}"
+                    val snoozeAt = try { prefs.getLong(key, 0L) } catch (_: Exception) { 0L }
+                    val now = System.currentTimeMillis()
+                    when {
+                        snoozeAt > now -> AlarmAudioService.armSnoozeAt(context, snoozeAt)
+                        snoozeAt > now - 10 * 60_000L ->
+                            AlarmAudioService.armSnoozeAt(context, now + 5_000L)
+                        else -> prefs.edit().remove(key).apply()
+                    }
                 }
                 val enabled = prefs.getBoolean("flutter.auvy_alarm_enabled", false)
                 if (!enabled) return
@@ -185,7 +233,30 @@ class AlarmReceiver : BroadcastReceiver() {
                 val minute = prefs.getLong("flutter.auvy_alarm_minute", 30L).toInt()
                 val daysCsv = prefs.getString("flutter.auvy_alarm_days", "") ?: ""
                 val days = parseDartDaysToCalendarDays(daysCsv)
+                // A one-off alarm whose scheduled time has already passed must
+                // NOT be re-armed for tomorrow on reboot or time-zone change.
+                if (days.isEmpty()) {
+                    val onceAt = prefs.getLong("flutter.auvy_alarm_once_at", 0L)
+                    if (onceAt in 1L..System.currentTimeMillis()) {
+                        prefs.edit()
+                            .putBoolean("flutter.auvy_alarm_enabled", false)
+                            .remove("flutter.auvy_alarm_once_at")
+                            .apply()
+                        Log.i("AuvyAlarm", "one-off alarm already passed — cleared instead of re-arming")
+                        return
+                    }
+                }
                 AlarmScheduler.schedule(context, hour, minute, days)
+                // A one-off alarm now rings at its local time on the new clock:
+                // record that moment, or the app (which switches a one-off off
+                // once its recorded time has passed) would show it off while it
+                // is still armed for later.
+                if (days.isEmpty()) {
+                    prefs.edit()
+                        .putLong("flutter.auvy_alarm_once_at",
+                            AlarmScheduler.nextOneOffTrigger(hour, minute))
+                        .apply()
+                }
                 Log.i("AuvyAlarm", if (rebooted) "re-armed after boot" else "re-armed for the new clock")
             } catch (e: Exception) {
                 Log.w("AuvyAlarm", "boot re-arm failed: ${e.message}")
@@ -240,10 +311,20 @@ class AlarmReceiver : BroadcastReceiver() {
             if (!prefs.getBoolean("flutter.auvy_alarm_enabled", false)) return
             val daysCsv = prefs.getString("flutter.auvy_alarm_days", "") ?: ""
             val days = parseDartDaysToCalendarDays(daysCsv)
-            if (days.isEmpty()) return // one-shot: nothing to repeat
+            if (days.isEmpty()) {
+                // One-shot alarm has fired: turn it off in prefs immediately so
+                // a reboot or clock/timezone change never resurrects it tomorrow.
+                prefs.edit()
+                    .putBoolean("flutter.auvy_alarm_enabled", false)
+                    .remove("flutter.auvy_alarm_once_at")
+                    .apply()
+                return
+            }
             val hour = prefs.getLong("flutter.auvy_alarm_hour", 7L).toInt()
             val minute = prefs.getLong("flutter.auvy_alarm_minute", 30L).toInt()
-            AlarmScheduler.schedule(context, hour, minute, days)
+            // 60 s safety margin: if Android delivered this alarm a few ms
+            // before :00.000, advance to next week instead of double-firing today.
+            AlarmScheduler.schedule(context, hour, minute, days, minLeadMs = 60_000L)
             Log.i("AuvyAlarm", "re-armed ${days.size} repeating day(s) after firing")
         } catch (e: Exception) {
             Log.w("AuvyAlarm", "re-arm after firing FAILED: ${e.message} — this alarm will not ring again on this day until the app is opened")

@@ -63,6 +63,10 @@ class MiniPlayerMetrics {
   /// A next button beside play. Swiping still skips in every style.
   final bool showNext;
 
+  /// The cover runs flush to the bar's left edge at full height instead of
+  /// sitting inset as a small tile (Cover colour).
+  final bool artFlush;
+
   const MiniPlayerMetrics({
     required this.height,
     required this.horizontalMargin,
@@ -74,6 +78,7 @@ class MiniPlayerMetrics {
     this.pill = false,
     this.showLike = true,
     this.showNext = false,
+    this.artFlush = false,
   });
 
   static MiniPlayerMetrics of(MiniPlayerStyle s) => switch (s) {
@@ -91,35 +96,42 @@ class MiniPlayerMetrics {
             progress: MiniProgress.artRing,
             showLike: false,
             showNext: true),
-        // CARD: a floating panel lit by the accent.
+        // CARD: a raised panel, lighter than the page, washed with the accent
+        // and lit from beneath. Inset cover, heart and play, hairline progress.
         MiniPlayerStyle.card => const MiniPlayerMetrics(
-            height: 64,
-            horizontalMargin: 12,
-            radius: 18,
+            height: 66,
+            horizontalMargin: 14,
+            radius: 20,
             artwork: 46,
             artworkRadius: 10,
             surface: MiniSurface.lit,
             progress: MiniProgress.bottomLine),
-        // COVER COLOUR: the card's shape in the colour of what is playing, so
-        // the bar changes with every song.
+        // COVER COLOUR: the artwork runs flush down the left edge and bleeds
+        // into a surface of its own colour; progress rings the play button.
+        // Changes with every song.
         MiniPlayerStyle.cover => const MiniPlayerMetrics(
             height: 64,
             horizontalMargin: 12,
-            radius: 18,
-            artwork: 46,
-            artworkRadius: 10,
+            radius: 16,
+            artwork: 64,
+            artworkRadius: 0,
             surface: MiniSurface.cover,
-            progress: MiniProgress.bottomLine),
-        // PROGRESS FILL: the card's shape, with the accent filling the whole
-        // bar as the song plays instead of a hairline.
+            progress: MiniProgress.ring,
+            showLike: false,
+            showNext: true,
+            artFlush: true),
+        // PROGRESS FILL: a slim, flat strip that fills with the accent as the
+        // song plays, a bright edge marking where it is.
         MiniPlayerStyle.fill => const MiniPlayerMetrics(
-            height: 64,
-            horizontalMargin: 12,
-            radius: 18,
-            artwork: 46,
-            artworkRadius: 10,
+            height: 56,
+            horizontalMargin: 10,
+            radius: 12,
+            artwork: 40,
+            artworkRadius: 8,
             surface: MiniSurface.plain,
-            progress: MiniProgress.fill),
+            progress: MiniProgress.fill,
+            showLike: false,
+            showNext: true),
       };
 }
 
@@ -133,9 +145,9 @@ extension MiniPlayerStyleLabel on MiniPlayerStyle {
 
   String get blurb => switch (this) {
         MiniPlayerStyle.flow => 'Round, with the progress around the cover',
-        MiniPlayerStyle.card => 'A floating panel with a glow in your accent',
-        MiniPlayerStyle.cover => "Takes the colour of each song's cover",
-        MiniPlayerStyle.fill => 'The whole bar fills up as the song plays',
+        MiniPlayerStyle.card => 'A raised panel with a glow in your accent',
+        MiniPlayerStyle.cover => "The cover bleeds into its own colour",
+        MiniPlayerStyle.fill => 'A slim strip that fills up as the song plays',
       };
 }
 

@@ -124,12 +124,15 @@ class _HomePageState extends ConsumerState<HomePage> with TickerProviderStateMix
     });
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _container = ProviderScope.containerOf(context, listen: false);
       ref.read(homeScrollControlProvider.notifier).state = _scrollToTop;
       // Second tap on the active Home tab → refresh the feed (see
       // MainLayout._onItemTapped). Same work as pull-to-refresh.
       ref.read(tabReloadControlProvider.notifier).update((m) => {
             ...m,
             0: () async {
+              if (!mounted) return;
               _scrollToTop();
               await ref.read(homeProvider.notifier).refreshHome();
             },
@@ -153,7 +156,7 @@ class _HomePageState extends ConsumerState<HomePage> with TickerProviderStateMix
 
   void _rollDie() {
     HapticService.light();
-    _dieCtrl.forward(from: 0.0).then((_) {
+    _dieCtrl.forward(from: 0.0).orCancel.then((_) {
       if (!mounted) return;
       final home = ref.read(homeProvider);
 
@@ -178,10 +181,11 @@ class _HomePageState extends ConsumerState<HomePage> with TickerProviderStateMix
       ref
           .read(playerProvider.notifier)
           .playSong(pool[Random().nextInt(pool.length)], source: "Dice");
-    });
+    }, onError: (_) {});
   }
 
   void _scrollToTop() {
+    if (!mounted) return;
     if (_scrollController.hasClients) {
       _scrollController.animateTo(
         0,
@@ -248,8 +252,23 @@ class _HomePageState extends ConsumerState<HomePage> with TickerProviderStateMix
   }
 
 
+  ProviderContainer? _container;
+
   @override
   void dispose() {
+    final container = _container;
+    _container = null;
+    if (container != null) {
+      try {
+        if (container.read(homeScrollControlProvider) == _scrollToTop) {
+          container.read(homeScrollControlProvider.notifier).state = null;
+        }
+        container.read(tabReloadControlProvider.notifier).update((m) {
+          if (!m.containsKey(0)) return m;
+          return {...m}..remove(0);
+        });
+      } catch (_) {}
+    }
     _scrollController.dispose();
     _dieCtrl.dispose();
     super.dispose();
@@ -1661,9 +1680,8 @@ class _NewReleasesShelf extends ConsumerWidget {
     return HubRail(
       title: 'New releases',
       accent: ref.watch(themeProvider),
-      // Opens every release's tracks as one list, as a mix opens.
       onSeeAll: () => AppNavigation.push(
-          context, NewReleasesPage(releases: releases.take(12).toList()),
+          context, NewReleasesPage(releases: releases),
           name: 'new-releases'),
       items: [
         for (final r in releases.take(12))

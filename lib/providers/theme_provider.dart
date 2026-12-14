@@ -9,6 +9,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:auvy/core/image_cache_manager.dart';
 import 'package:auvy/data/dummy_data.dart';
+import 'package:auvy/logic/media_kind.dart';
 import 'package:auvy/logic/audio_cache_manager.dart';
 import 'package:auvy/presentation/widgets/auvy_image.dart';
 import 'package:auvy/providers/connectivity_provider.dart';
@@ -225,7 +226,7 @@ class PlayerColorNotifier extends StateNotifier<Color> {
 
   void _updateForSong(Song song) {
     String path = song.image;
-    if (song.id.startsWith('http') || song.albumTitle == 'RADIO') {
+    if (song.mediaKind == MediaKind.liveStream) {
       final schedule = RadioScheduleService.getScheduleForStation(song);
       final liveProg = schedule.firstWhere(
         (p) => p.isLiveNow,

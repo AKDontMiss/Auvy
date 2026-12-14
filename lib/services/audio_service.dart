@@ -5,6 +5,7 @@
 // (`getStreamWithFallback`, `markVideoAsFailed`, `dispose`).
 
 import 'package:auvy/services/catalog_api_client.dart';
+import 'package:auvy/logic/podcast_ids.dart';
 import 'package:auvy/services/stream_resolver.dart';
 import 'package:auvy/services/search_service.dart';
 import 'package:auvy/core/native_audio_engine.dart';
@@ -64,7 +65,9 @@ class AudioService {
       // A real UA, not '' — the native layer sets the header verbatim and some
       // icecast/podcast CDNs reject requests with a blank User-Agent.
       return {
-        'url': id,
+        // A podcast episode keeps its first URL as its id; the feed may have
+        // moved it since (see PodcastIds).
+        'url': PodcastIds.streamUrl(id),
         'user_agent':
             'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
         'source': 'direct',

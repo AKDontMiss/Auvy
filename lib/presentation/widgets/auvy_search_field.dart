@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:auvy/presentation/theme/auvy_tokens.dart';
 
 /// The app's search pill, one implementation so the text is vertically centred on
 /// every page.
@@ -129,12 +130,12 @@ class _AuvySearchFieldState extends State<AuvySearchField> {
                   onChanged: widget.onChanged,
                   onSubmitted: widget.onSubmitted,
                   onTap: widget.onTap,
-                  style: TextStyle(color: Colors.white, fontSize: 16),
+                  style: AuvyTokens.field(TextStyle(color: Colors.white, fontSize: 16)),
                   decoration: InputDecoration(
                     hintText: widget.hint,
-                    hintStyle: TextStyle(
+                    hintStyle: AuvyTokens.field(TextStyle(
                         color: Colors.white54,
-                        fontSize: 16),
+                        fontSize: 16)),
                     border: InputBorder.none,
                     // The one line that makes the centring work. See the class
                     // doc. Do not swap this for isDense + contentPadding.

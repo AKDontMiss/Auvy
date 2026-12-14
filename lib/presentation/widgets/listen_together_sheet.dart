@@ -12,6 +12,7 @@ import 'package:auvy/services/haptic_service.dart';
 import 'package:auvy/core/app_colors.dart';
 import 'package:auvy/presentation/desktop/desktop_popup.dart';
 import 'package:auvy/presentation/widgets/flow_sheet_route.dart';
+import 'package:auvy/presentation/theme/auvy_tokens.dart';
 
 /// Listen Together sheet: start a session, join with a code, and while live see the
 /// code, invite people, and see who's listening.
@@ -356,11 +357,11 @@ class _ListenTogetherSheetState extends ConsumerState<ListenTogetherSheet>
       // onSubmitted joins, so label the key for it.
       textInputAction: TextInputAction.go,
       maxLength: _codeLength,
-      style: const TextStyle(
+      style: AuvyTokens.field(const TextStyle(
           color: Colors.white,
           fontSize: 24,
           fontWeight: FontWeight.w600,
-          letterSpacing: 8),
+          letterSpacing: 8)),
       inputFormatters: [
         FilteringTextInputFormatter.allow(RegExp(r'[a-zA-Z0-9]')),
         UpperCaseTextFormatter(),
@@ -372,8 +373,8 @@ class _ListenTogetherSheetState extends ConsumerState<ListenTogetherSheet>
         hintText: 'ABC123',
         // Not dimmed to placeholder grey: the hint carries real information, so it needs
         // normal contrast.
-        hintStyle: TextStyle(
-            color: Colors.white.withValues(alpha: 0.55), letterSpacing: 8),
+        hintStyle: AuvyTokens.field(TextStyle(
+            color: Colors.white.withValues(alpha: 0.55), letterSpacing: 8)),
         filled: true,
         fillColor: Colors.white.withValues(alpha: 0.05),
         contentPadding: const EdgeInsets.symmetric(vertical: 13),

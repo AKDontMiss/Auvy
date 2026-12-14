@@ -6,6 +6,7 @@ import 'package:auvy/presentation/pages/playlist_page.dart';
 import 'package:auvy/presentation/main_layout.dart';
 import 'package:auvy/presentation/widgets/browse_hub_scaffold.dart';
 import 'package:auvy/presentation/widgets/hub_kit.dart';
+import 'package:auvy/providers/connectivity_provider.dart';
 import 'package:auvy/providers/intelligence_provider.dart';
 import 'package:auvy/presentation/widgets/flow_track_lanes.dart';
 import 'package:auvy/providers/player_provider.dart';
@@ -16,8 +17,12 @@ import 'package:auvy/services/haptic_service.dart';
 /// YouTube Music's mood and genre categories (`FEmusic_moods_and_genres`),
 /// fetched once and kept for the session. Empty when they could not be
 /// loaded; invalidating it tries again.
-final moodCategoriesProvider = FutureProvider<List<Map<String, dynamic>>>(
-    (ref) => ref.read(searchServiceProvider).getMoodCategories());
+final moodCategoriesProvider = FutureProvider<List<Map<String, dynamic>>>((ref) async {
+  if (ref.watch(connectivityProvider.select((c) => c.isOffline))) {
+    return const [];
+  }
+  return ref.read(searchServiceProvider).getMoodCategories();
+});
 
 /// YouTube Music's own mood & genre browser, shown where the Search page has
 /// nothing typed: its real categories, in its colours, each opening its curated
@@ -183,6 +188,10 @@ class _MoodCategoryPageState extends ConsumerState<_MoodCategoryPage> {
 
   Future<void> _load() async {
     if (_failed) setState(() => _failed = false);
+    if (ref.read(connectivityProvider).isOffline) {
+      if (mounted) setState(() => _failed = true);
+      return;
+    }
     try {
       final s = await ref.read(searchServiceProvider).getMoodCategoryShelves(
           widget.browseId, widget.params,
@@ -233,6 +242,7 @@ class _MoodCategoryPageState extends ConsumerState<_MoodCategoryPage> {
         itemCount: shelves.length,
         itemBuilder: (context, i) {
           final shelf = shelves[i];
+          if (shelf.items.isEmpty) return const SizedBox.shrink();
           if (shelf.items.every((e) => e.isTrack)) {
             return Column(
               crossAxisAlignment: CrossAxisAlignment.start,

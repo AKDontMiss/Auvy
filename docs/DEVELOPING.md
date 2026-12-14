@@ -72,7 +72,7 @@ channel), and `android/.../NativePlayerManager.kt` or
 You need:
 
 - **Flutter** (Dart SDK 3.10 or newer).
-- **Android:** Android SDK 36 and a JDK 17. The app runs on Android 8.0+.
+- **Android:** Android SDK 37 and a JDK 17. The app runs on Android 8.0+.
 - **iOS:** a Mac with Xcode, CocoaPods and a Rust toolchain (see
   [ios/README.md](../ios/README.md)). The app runs on iOS 15+. `pod install`
   also brings in **libwebp**: iOS can read WebP but not write it, and custom
@@ -164,7 +164,7 @@ Notes:
 - Bump `version:` in `pubspec.yaml` **and** `versionCode` / `versionName` in
   `android/app/build.gradle.kts`. `versionCode` must only ever increase: Android
   won't install a lower one over a higher one.
-- Tag GitHub releases with the version, e.g. `v1.4.0`, and raise the version
+- Tag GitHub releases with the version, e.g. `v1.5.3`, and raise the version
   for every release: the in-app updater compares versions, and a tag without a
   build reads as build 0, so a rebuild under the same version is not offered.
 - A release carries `app-release.apk` (Android), `app-release.ipa` (signed ad
@@ -173,6 +173,16 @@ Notes:
   `app-release.dmg` (Mac), along with optional `.sha256` sidecars. Windows and
   Mac take their version from `pubspec.yaml` and auto-update silently in place
   on launch.
+- Sign the Windows setup before uploading it: `./tool/sign_update.sh <setup.exe>`
+  writes `<setup.exe>.sig`, which goes up next to it. The Windows app installs
+  an update only when that signature is made by the release key and checks
+  against the public key built into the app
+  (`lib/services/update_signature.dart`); a release without it stays
+  uninstalled. The key is made once with `./tool/make_update_signing_key.sh`
+  (encrypted under `~/Library/Application Support/AuvyRelease`, passphrase in
+  the login keychain); back both up, because a lost key means installed
+  copies can no longer update themselves. The Mac app checks its own pinned
+  certificate instead.
 - Build published files with the release scripts, not the everyday ones:
   on a Mac, `./tool/release_ios.sh <version>` (the `.ipa` and `source.json`),
   `./tool/release_macos.sh <version>` (the `.dmg`) and
@@ -212,7 +222,7 @@ Notes:
 
 ## Tests
 
-The test suite (over 1,800 tests) lives in the private development
+The test suite (over 2,000 tests) lives in the private development
 repository and is not part of this source release; nothing here needs it to
 build, run or change the app. Run `flutter analyze` before building a change.
 

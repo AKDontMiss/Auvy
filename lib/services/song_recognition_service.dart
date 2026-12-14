@@ -120,7 +120,10 @@ class SongRecognitionService {
   static const String _userAgent =
       'Dalvik/2.1.0 (Linux; U; Android 13; Pixel 7 Build/TQ3A.230805.001)';
 
-  final AudioRecorder _recorder = AudioRecorder();
+  /// Created on first use: identifying captured PCM (the tile) never records,
+  /// and each recorder registers a native instance until disposed.
+  AudioRecorder? _rec;
+  AudioRecorder get _recorder => _rec ??= AudioRecorder();
   final Random _random = Random.secure();
   bool _cancelled = false;
 
@@ -197,11 +200,16 @@ class SongRecognitionService {
     }
   }
 
-  /// Cancels an in-flight recognition (stops recording early).
+  void Function()? _activeWake;
+
+  /// Cancels an in-flight recognition (stops recording early and wakes any
+  /// pending buffer waiter immediately instead of blocking for the timeout).
   Future<void> cancel() async {
     _cancelled = true;
+    _activeWake?.call();
     try {
-      if (await _recorder.isRecording()) await _recorder.stop();
+      final rec = _rec;
+      if (rec != null && await rec.isRecording()) await rec.stop();
     } catch (_) {}
   }
 
@@ -209,7 +217,7 @@ class SongRecognitionService {
     _disposed = true;
     level.dispose();
     try {
-      await _recorder.dispose();
+      await _rec?.dispose();
     } catch (_) {}
   }
 
@@ -263,6 +271,7 @@ class SongRecognitionService {
       void wake() {
         if (waiter != null && !waiter.isCompleted) waiter.complete();
       }
+      _activeWake = wake;
 
       sub = stream.listen(
         (chunk) {
@@ -291,10 +300,10 @@ class SongRecognitionService {
             _recordingSampleRate * 2 * _checkpointsSec[i]; // 16-bit mono
 
         // Wait until enough audio has arrived (or the stream ends / stalls).
+        var timedOut = false;
         if (builder.length < targetBytes && !streamDone) {
           waitTargetBytes = targetBytes;
           waiter = Completer<void>();
-          var timedOut = false;
           await waiter.future.timeout(
               _recordDuration + const Duration(seconds: 3),
               // Log a microphone that delivered nothing, so it isn't mistaken for "song not
@@ -319,7 +328,7 @@ class SongRecognitionService {
 
         final snapshot = builder.toBytes();
         if (snapshot.length < _recordingSampleRate * 2) {
-          if (streamDone) {
+          if (streamDone || timedOut) {
             return RecognitionOutcome.error('Not enough audio was captured.');
           }
           continue; // keep listening
@@ -348,8 +357,12 @@ class SongRecognitionService {
         if (outcome.isSuccess) return outcome;
         lastOutcome = outcome;
 
-        // No more audio will arrive — no point escalating further.
-        if (streamDone) break;
+        // Do not keep hammering Shazam after an explicit error (e.g. HTTP 429
+        // rate-limit or 5xx/offline error), and do not keep retrying on a
+        // stalled or ended mic stream.
+        if (outcome.state == RecognitionState.error || streamDone || timedOut) {
+          break;
+        }
         onPhase?.call(RecognitionPhase.listening); // keep the animation alive
       }
       return lastOutcome;
@@ -357,6 +370,7 @@ class SongRecognitionService {
       print('[$_tag] recognize failed: $e');
       return RecognitionOutcome.error('Recognition failed. Please try again.');
     } finally {
+      _activeWake = null;
       await sub?.cancel();
       // The mic is closing: no reading, so the meter goes away rather than
       // freezing on the last level.
@@ -524,15 +538,26 @@ class SongRecognitionService {
     );
   }
 
+  static final RegExp _videoIdRe = RegExp(r'^[A-Za-z0-9_-]{11}$');
+
   String? _extractVideoId(String? uri) {
     if (uri == null || uri.isEmpty) return null;
-    final afterV = uri.split('v=');
-    if (afterV.length > 1 && afterV.last.isNotEmpty) {
-      // Trim any trailing params.
-      return afterV.last.split('&').first;
+    final parsed = Uri.tryParse(uri);
+    if (parsed != null) {
+      final v = parsed.queryParameters['v'];
+      if (v != null && _videoIdRe.hasMatch(v)) return v;
+      final host = parsed.host.toLowerCase();
+      if ((host == 'youtu.be' || host == 'www.youtu.be') &&
+          parsed.pathSegments.isNotEmpty) {
+        final seg = parsed.pathSegments.first;
+        if (_videoIdRe.hasMatch(seg)) return seg;
+      }
+      if (parsed.pathSegments.isNotEmpty) {
+        final last = parsed.pathSegments.last;
+        if (_videoIdRe.hasMatch(last)) return last;
+      }
     }
-    final lastSeg = uri.split('/').last;
-    return lastSeg.length == 11 ? lastSeg : null;
+    return null;
   }
 
   String _uuidV4() {

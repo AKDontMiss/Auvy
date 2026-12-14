@@ -1,7 +1,6 @@
 import 'dart:async';
 
 import 'package:auvy/core/desktop/desktop_platform.dart';
-import 'package:flutter/foundation.dart';
 import 'package:flutter/scheduler.dart';
 
 /// Detects moments when the main isolate freezes ("the UI froze for a second
@@ -137,8 +136,3 @@ class StallWatchdog {
     }
   }
 }
-
-/// True when diagnostic logging is on, for guarding extra reporting.
-bool get auvyDiagnosticsOn =>
-    const bool.fromEnvironment('AUVY_DEBUG_LOG', defaultValue: false) ||
-    !kReleaseMode;

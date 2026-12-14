@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'dart:convert';
 import 'dart:io';
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/services.dart' show MethodChannel;
 import 'package:flutter/widgets.dart' show FileImage;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -59,13 +60,13 @@ class ArtworkOverrideNotifier extends StateNotifier<Map<String, String>> {
   /// id → base64 PNG. The durable truth; [state] is the id → path view of it.
   Map<String, String> _bytes = {};
 
-  /// Re-reads the store from prefs and rebuilds missing files. Must be called
-  /// after a cloud restore: this notifier loads once at construction, before the
-  /// restore writes `auvy_artwork_overrides_v2`, so without a reload restored
-  /// covers (playlist covers included) wouldn't appear.
-  Future<void> reloadFromStorage() => _load();
+  /// Re-reads the store from prefs and rebuilds missing or changed files. Must
+  /// be called after a cloud or file restore: this notifier loads once at
+  /// construction, before the restore writes `auvy_artwork_overrides_v2`, so
+  /// without a reload restored covers (playlist covers included) wouldn't appear.
+  Future<void> reloadFromStorage() => _load(forceRewrite: true);
 
-  Future<void> _load() async {
+  Future<void> _load({bool forceRewrite = false}) async {
     try {
       final prefs = await SharedPreferences.getInstance();
       final dir = await _ensureDir();
@@ -105,24 +106,48 @@ class ArtworkOverrideNotifier extends StateNotifier<Map<String, String>> {
         var rebuilt = 0, reused = 0;
         // Iterate a snapshot: this loop awaits a file write per entry, and other paths
         // may change [_bytes] meanwhile.
+        final stamp = DateTime.now().millisecondsSinceEpoch;
         for (final e in _bytes.entries.toList()) {
           try {
             final existing = onDisk[_safe(e.key)];
-            if (existing != null && existing.existsSync()) {
+            if (!forceRewrite && existing != null && existing.existsSync()) {
               paths[e.key] = existing.path;
               reused++;
               continue;
             }
-            // Nothing on disk for this key — a restore, or a wipe. Materialise
-            // it from the backed-up bytes under the deterministic name after
-            // enforcing a size cap and verifying image magic bytes.
+            // Enforce a size cap and verify image magic bytes before writing.
             if (e.value.length > 14 * 1024 * 1024) continue;
             final decoded = base64Decode(e.value);
             if (decoded.length > 10 * 1024 * 1024 || !isValidImageMagic(decoded)) {
               continue;
             }
+            if (existing != null && existing.existsSync()) {
+              try {
+                if (existing.lengthSync() == decoded.length &&
+                    listEquals(await existing.readAsBytes(), decoded)) {
+                  paths[e.key] = existing.path;
+                  reused++;
+                  continue;
+                }
+              } catch (_) {}
+              // Bytes changed (e.g. restored a backup with different artwork for
+              // the same track/playlist): write under a fresh versioned path so
+              // Flutter's FileImage cache immediately picks up the new image.
+              final f = File('${dir.path}/${_safe(e.key)}_$stamp.png');
+              await f.writeAsBytes(decoded, flush: true);
+              try {
+                await FileImage(existing).evict();
+                auvyImageForgetFile(existing.path);
+                if (existing.path != f.path && existing.existsSync()) {
+                  await existing.delete();
+                }
+              } catch (_) {}
+              paths[e.key] = f.path;
+              rebuilt++;
+              continue;
+            }
             final f = File('${dir.path}/${_safe(e.key)}.png');
-            await f.writeAsBytes(decoded);
+            await f.writeAsBytes(decoded, flush: true);
             paths[e.key] = f.path;
             rebuilt++;
           } catch (_) {
@@ -419,8 +444,6 @@ class ArtworkOverrideNotifier extends StateNotifier<Map<String, String>> {
     } catch (_) {}
     auvyImageForgetFile(path);
   }
-
-  bool hasOverride(String songId) => state.containsKey(songId);
 
   /// Reset all overrides and purge files on disk (used on logout/account reset).
   Future<void> clearAll() async {

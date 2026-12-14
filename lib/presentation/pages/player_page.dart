@@ -150,12 +150,42 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
     final offset = _swipe.value;
     final threshold = _artSide * 0.3;
     final notifier = ref.read(playerProvider.notifier);
+    final beforeId = ref.read(playerProvider).currentSong?.id;
+    void springBackIfUnchanged() {
+      Future.delayed(const Duration(milliseconds: 450), () {
+        if (!mounted || _swiping || _swipe.value == 0) return;
+        if (ref.read(playerProvider).currentSong?.id == beforeId) {
+          _swipe.animateWith(SpringSimulation(
+            SpringDescription.withDampingRatio(mass: 1, stiffness: 1500, ratio: 0.5),
+            _swipe.value,
+            0,
+            0,
+          ));
+        }
+      });
+    }
     if (offset < -threshold && _swipeNext != null) {
-      await _swipe.animateTo(-_artSide, duration: const Duration(milliseconds: 200), curve: Curves.fastOutSlowIn);
+      try {
+        await _swipe
+            .animateTo(-_artSide, duration: const Duration(milliseconds: 200), curve: Curves.fastOutSlowIn)
+            .orCancel;
+      } on TickerCanceled {
+        return;
+      }
+      if (!mounted) return;
       notifier.playNext();
+      springBackIfUnchanged();
     } else if (offset > threshold && _swipePrev != null) {
-      await _swipe.animateTo(_artSide, duration: const Duration(milliseconds: 200), curve: Curves.fastOutSlowIn);
+      try {
+        await _swipe
+            .animateTo(_artSide, duration: const Duration(milliseconds: 200), curve: Curves.fastOutSlowIn)
+            .orCancel;
+      } on TickerCanceled {
+        return;
+      }
+      if (!mounted) return;
       notifier.playPrevious(restartFirst: false);
+      springBackIfUnchanged();
     } else {
       // Medium-bouncy spring back, as Flow's.
       _swipe.animateWith(SpringSimulation(
@@ -503,8 +533,10 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
       // costliest kind of frame there is (the stutters in the perf log), while
       // a slide only moves an already drawn page.
       transitionsBuilder: (_, animation, __, child) => SlideTransition(
-        position: Tween(begin: const Offset(0, 1), end: Offset.zero).animate(CurvedAnimation(
-            parent: animation, curve: Curves.easeOutCubic, reverseCurve: Curves.easeInCubic)),
+        position: animation.drive(
+          Tween(begin: const Offset(0, 1), end: Offset.zero)
+              .chain(CurveTween(curve: Curves.easeOutCubic)),
+        ),
         child: RepaintBoundary(child: child),
       ),
     ));
@@ -1314,7 +1346,17 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
               return Transform.scale(
                 scale: scale,
                 alignment: Alignment.topCenter,
-                child: child,
+                // Under a fully open queue the player can't be seen, so it isn't
+                // painted (its seek bar and meter otherwise redraw it every frame
+                // while the queue scrolls). Kept mounted and sized, so nothing
+                // restarts when the sheet comes down.
+                child: Visibility(
+                  visible: f < 0.999,
+                  maintainState: true,
+                  maintainAnimation: true,
+                  maintainSize: true,
+                  child: child!,
+                ),
               );
             },
           ),
@@ -1853,6 +1895,19 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
   /// a wide play pill whose corners round further while paused. Every gesture
   /// of the old row is kept: a tap skips (through Listen Together when in a
   /// session), a double tap seeks, a hold plays at 0.5× or 2×.
+  bool _prevPulse = false;
+  bool _nextPulse = false;
+
+  /// The brief morph on a skip tap; see the side buttons in
+  /// [_buildFlowTransport].
+  void _pulseSkip(bool next) {
+    setState(() => next ? _nextPulse = true : _prevPulse = true);
+    Future.delayed(const Duration(milliseconds: 220), () {
+      if (!mounted) return;
+      setState(() => next ? _nextPulse = false : _prevPulse = false);
+    });
+  }
+
   Widget _buildFlowTransport(
       BuildContext context,
       Song song,
@@ -1881,6 +1936,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
               key: key,
               onTap: () {
                 HapticService.light();
+                _pulseSkip(next);
                 if (ref.read(listenTogetherProvider.notifier).requestSkip(next: next)) {
                   return;
                 }
@@ -1910,16 +1966,34 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
                 }
               },
               child: DesktopHover(
-                builder: (context, hovered) => AnimatedContainer(
-                  duration: const Duration(milliseconds: 160),
-                  height: btnH,
-                  alignment: Alignment.center,
-                  decoration: BoxDecoration(
-                    color: hovered ? peripheral.withValues(alpha: 0.22) : tonal,
-                    borderRadius: BorderRadius.circular(roundR),
-                  ),
-                  child: child,
-                ),
+                builder: (context, hovered) {
+                  // In action (just tapped, or held to scrub) the pill morphs
+                  // to a rounded square and springs back, the way play does
+                  // between play and pause.
+                  final active = (next ? _nextPulse : _prevPulse) ||
+                      (next ? _isSpeedingUp : _isSlowingDown);
+                  return AnimatedContainer(
+                    duration: const Duration(milliseconds: 240),
+                    curve: Curves.easeOutBack,
+                    height: btnH,
+                    alignment: Alignment.center,
+                    decoration: BoxDecoration(
+                      color: active
+                          ? peripheral.withValues(alpha: 0.26)
+                          : (hovered ? peripheral.withValues(alpha: 0.22) : tonal),
+                      borderRadius: BorderRadius.circular(
+                          active ? (isComputer ? 16 : 18) : roundR),
+                    ),
+                    child: AnimatedSlide(
+                      duration: const Duration(milliseconds: 240),
+                      curve: Curves.easeOutBack,
+                      offset: Offset(
+                          (next ? _nextPulse : _prevPulse) ? (next ? 0.08 : -0.08) : 0,
+                          0),
+                      child: child,
+                    ),
+                  );
+                },
               ),
             );
             return isComputer ? Tooltip(message: tooltip, child: button) : button;
@@ -3453,6 +3527,7 @@ class _FlowLyricsPage extends ConsumerStatefulWidget {
 class _FlowLyricsPageState extends ConsumerState<_FlowLyricsPage> {
   /// The sync row at the bottom ("Adjust sync" in the menu).
   bool _showSync = false;
+  bool _autoPopping = false;
 
   /// Pinged to start choosing lines to share ("Share lyrics" in the menu).
   final ValueNotifier<int> _share = ValueNotifier(0);
@@ -3472,7 +3547,17 @@ class _FlowLyricsPageState extends ConsumerState<_FlowLyricsPage> {
   @override
   Widget build(BuildContext context) {
     final song = ref.watch(playerProvider.select((s) => s.currentSong));
-    if (song == null) return const ColoredBox(color: Colors.black);
+    if (song == null) {
+      if (!_autoPopping) {
+        _autoPopping = true;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && Navigator.of(context).canPop()) {
+            Navigator.of(context).pop();
+          }
+        });
+      }
+      return const ColoredBox(color: Colors.black);
+    }
     final lyricsAsync = ref.watch(lyricsProvider);
     final notifier = ref.read(playerProvider.notifier);
     final tones = AccentTones.of(ref.watch(playerColorProvider));
@@ -3544,6 +3629,18 @@ class _FlowLyricsPageState extends ConsumerState<_FlowLyricsPage> {
                     error: (_, _) => NoLyricsView(song: song, fetchFailed: true),
                   ),
                 ),
+                // A transcript says it may be wrong; the sync row, when open,
+                // says it itself.
+                if (transcript &&
+                    !_showSync &&
+                    (lyricsAsync.asData?.value?.lines.isNotEmpty ?? false))
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(28, 0, 28, 4),
+                    child: _TranscriptNote(
+                      hint: 'Tap here to line it up.',
+                      onTap: () => setState(() => _showSync = true),
+                    ),
+                  ),
                 // Flow's sync row, opened from the menu.
                 AnimatedSize(
                   duration: const Duration(milliseconds: 220),
@@ -3554,7 +3651,9 @@ class _FlowLyricsPageState extends ConsumerState<_FlowLyricsPage> {
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
-                              Text('Tap the line being sung to sync it, or nudge',
+                              Text(transcript
+                                      ? 'Tap the line being said to sync it, or nudge'
+                                      : 'Tap the line being sung to sync it, or nudge',
                                   textAlign: TextAlign.center,
                                   style: TextStyle(color: Colors.white.withValues(alpha: 0.7), fontSize: 12)),
                               const SizedBox(height: 6),
@@ -4507,24 +4606,6 @@ class StardustParticle {
   void update() { position += velocity; velocity += const Offset(0, 0.005); life -= 0.005; size *= 0.99; }
 }
 
-class StardustPainter extends CustomPainter {
-  final List<StardustParticle> particles;
-  StardustPainter(this.particles);
-  
-  @override
-  void paint(Canvas canvas, Size size) {
-    for (var p in particles) { 
-      final paint = Paint()
-        ..color = p.color.withOpacity(p.life.clamp(0.0, 1.0)); 
-      
-      canvas.drawCircle(p.position, p.size, paint); 
-    }
-  }
-  
-  @override
-  bool shouldRepaint(covariant StardustPainter oldDelegate) => true;
-}
-
 class AuvyBounce extends StatefulWidget {
   final Widget child;
   final VoidCallback? onTap;
@@ -4619,6 +4700,35 @@ class _AuvyBounceState extends State<AuvyBounce> with SingleTickerProviderStateM
             child: widget.child,
           ),
         ),
+      ),
+    );
+  }
+}
+
+/// Said plainly wherever a podcast transcript shows: it is the show's own
+/// file, often wrong, and ads put into the audio after it was made push it out
+/// of step, so it may need lining up by hand.
+class _TranscriptNote extends StatelessWidget {
+  final String hint;
+  final VoidCallback? onTap;
+  const _TranscriptNote({required this.hint, this.onTap});
+
+  @override
+  Widget build(BuildContext context) {
+    final text = Text(
+      "The show's own transcript: it can be inaccurate, and is often out of "
+      'step with the audio (ads added later shift it). $hint',
+      key: const ValueKey('transcript-disclaimer'),
+      textAlign: TextAlign.center,
+      style: AuvyTokens.rowMeta.copyWith(fontSize: 11.5),
+    );
+    if (onTap == null) return text;
+    return Semantics(
+      button: true,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onTap,
+        child: Padding(padding: const EdgeInsets.symmetric(vertical: 6), child: text),
       ),
     );
   }
@@ -4739,24 +4849,37 @@ class _LyricSyncBar extends ConsumerWidget {
       );
     }
 
+    final bar = Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        chip(minusLabel, -tapMs, -longMs),
+        const SizedBox(width: 10),
+        AuvyBounce(
+          onTap: () => apply(Duration.zero),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
+            child: Text(label, style: AuvyTokens.rowMeta),
+          ),
+        ),
+        const SizedBox(width: 10),
+        chip(plusLabel, tapMs, longMs),
+      ],
+    );
+
     return Padding(
       padding: const EdgeInsets.fromLTRB(14, 10, 14, 2),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          chip(minusLabel, -tapMs, -longMs),
-          const SizedBox(width: 10),
-          AuvyBounce(
-            onTap: () => apply(Duration.zero),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 6),
-              child: Text(label, style: AuvyTokens.rowMeta),
-            ),
-          ),
-          const SizedBox(width: 10),
-          chip(plusLabel, tapMs, longMs),
-        ],
-      ),
+      child: transcript
+          // Said plainly, beside the fix: a show's transcript is often wrong,
+          // and ads put into the audio after it was made push it out of step.
+          ? Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                bar,
+                const SizedBox(height: 6),
+                const _TranscriptNote(hint: 'Use −5s / +5s to line it up.'),
+              ],
+            )
+          : bar,
     );
   }
 }
@@ -5648,36 +5771,6 @@ class PlayerLinks {
   }
 }
 
-/// The lyrics sync stepper, for the computer layout's lyrics pane.
-class LyricSyncBar extends StatelessWidget {
-  const LyricSyncBar({super.key, this.transcript = false, this.compact = false});
-  final bool transcript;
-  final bool compact;
-
-  @override
-  Widget build(BuildContext context) =>
-      _LyricSyncBar(transcript: transcript, compact: compact);
-}
-
-/// The audio output button, for the computer layout's now-playing view.
-class AudioOutputButton extends StatelessWidget {
-  const AudioOutputButton({super.key});
-
-  @override
-  Widget build(BuildContext context) => const _AudioOutputButton();
-}
-
-/// A station's schedule card, for the computer layout's now-playing view.
-class RadioScheduleCard extends StatelessWidget {
-  const RadioScheduleCard({super.key, required this.song, required this.themeColor});
-  final Song song;
-  final Color themeColor;
-
-  @override
-  Widget build(BuildContext context) =>
-      _RadioScheduleCard(song: song, themeColor: themeColor);
-}
-
 /// Opens Flow's full lyrics view (see the player's lyrics page).
 void openFlowLyrics(BuildContext context) => _PlayerPageState.openFlowLyrics(context);
 
@@ -5778,6 +5871,28 @@ class _BakedBlurState extends State<_BakedBlur> {
   // snapshot; turned on once AuvyImage paints real decoded pixels.
   final _controller = SnapshotController(allowSnapshotting: false);
 
+  /// Freezes the blur even when the cover never paints (no cover, a missing
+  /// file, a failed load). Waiting for a cover that never comes left the blur
+  /// live, and the whole player redrew it on every frame the queue sheet moved:
+  /// 50 to 200 ms a frame on a Galaxy S24+. A cover that arrives later still
+  /// replaces the snapshot (see [_onCoverReady]).
+  Timer? _fallback;
+
+  @override
+  void initState() {
+    super.initState();
+    _armFallback();
+  }
+
+  void _armFallback() {
+    _fallback?.cancel();
+    _fallback = Timer(const Duration(milliseconds: 1500), () {
+      if (mounted && !_controller.allowSnapshotting) {
+        _controller.allowSnapshotting = true;
+      }
+    });
+  }
+
   @override
   void didUpdateWidget(covariant _BakedBlur oldWidget) {
     super.didUpdateWidget(oldWidget);
@@ -5787,23 +5902,29 @@ class _BakedBlurState extends State<_BakedBlur> {
         oldWidget.decodeWidth != widget.decodeWidth) {
       _controller.allowSnapshotting = false;
       _controller.clear();
+      _armFallback();
     }
   }
 
   void _onCoverReady() {
     if (!mounted) return;
+    _fallback?.cancel();
     _controller.clear();
     _controller.allowSnapshotting = true;
   }
 
   @override
   void dispose() {
+    _fallback?.cancel();
     _controller.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    // Nothing to blur: a blurred placeholder is a flat tone, and the page's
+    // own background is already behind this.
+    if (widget.path.trim().isEmpty) return const SizedBox.expand();
     const k = _BakedBlur._scale;
     return ClipRect(
       child: LayoutBuilder(builder: (context, c) {

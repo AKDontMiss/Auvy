@@ -63,7 +63,7 @@ Future<T?> showDesktopPopup<T>(
   bool atPointer = false,
   Offset? anchor,
 }) {
-  final resolvedAnchor = anchor ?? (atPointer ? DesktopPointer.lastDown : null);
+  final resolvedAnchor = anchor ?? (atPointer ? DesktopPointer.recentAnchor() : null);
   final radius = BorderRadius.circular(atPointer ? 14 : 18);
   final geometry = PopoverAnchorGeometry();
   const shadowPad = EdgeInsets.fromLTRB(20, 14, 20, 26);

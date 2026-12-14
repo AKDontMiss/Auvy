@@ -72,6 +72,7 @@ class _PrivacyPageState extends ConsumerState<PrivacyPage> {
     )) {
       return;
     }
+    if (!mounted) return;
     // The same two calls the History page's own clear button makes — reused
     // rather than reimplemented so the two entry points can never drift apart.
     ref.read(intelligenceProvider.notifier).clearListeningHistory();
@@ -98,6 +99,7 @@ class _PrivacyPageState extends ConsumerState<PrivacyPage> {
     )) {
       return;
     }
+    if (!mounted) return;
     await ref.read(searchProvider.notifier).clearHistory();
     HapticService.medium();
     AnimatedToast.message('Search history cleared');

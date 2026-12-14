@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'package:auvy/core/utils/html_entities.dart';
 import 'package:auvy/core/utils/safe_network.dart';
 import 'package:auvy/services/http_pool.dart';
+import 'package:auvy/services/listening_policy.dart';
 import 'package:auvy/data/podcast_model.dart';
 import 'package:auvy/data/lyrics_model.dart';
 
@@ -12,8 +13,15 @@ import 'package:auvy/data/lyrics_model.dart';
 /// JSON, or "(00:02:12) Sponsors: …" in the notes) can be marked. Dynamically
 /// inserted ads move between downloads, so feed data can't locate them.
 class PodcastExtrasService {
+  // "Ad", "promo" and "commercial" only as the whole title or a lead-in
+  // ("Ads: …", "Ad break", "Commercial break"): anywhere in a title they
+  // skipped real chapters ("Rome after 476 AD", "Commercial real estate",
+  // "Promo code talk").
   static final RegExp _adTitle = RegExp(
-      r'\bsponsors?\b|\badvertis|\bads?\b|\bad break\b|\bpromo\b|\bcommercial\b',
+      r'\bsponsor(s|ed|ship)?\b|\badvertis'
+      r'|\bad (break|read|spot|segment)s?\b|\bcommercial breaks?\b'
+      r'|^\W*(ads?|promos?|commercials?)\W*\d*\W*$'
+      r'|^\W*(ads?|promos?)\s*[:\-\u2013\u2014]',
       caseSensitive: false);
 
   bool _titleIsAd(String title) => _adTitle.hasMatch(title);
@@ -33,7 +41,7 @@ class PodcastExtrasService {
   /// Podcast Index chapters format:
   /// `{"chapters":[{"startTime":123.0,"title":"...","endTime":...}, ...]}`.
   Future<List<PodcastChapter>> _fetchChaptersJson(String url) async {
-    if (!isPublicHttpUrl(url)) return [];
+    if (ListeningPolicy.offlineMode || !isPublicHttpUrl(url)) return [];
     try {
       final bytes = await readHttpBytesBounded(
         HttpPool().getClient(),
@@ -130,7 +138,7 @@ class PodcastExtrasService {
   /// Downloads and parses a `<podcast:transcript>` file into timed lines.
   /// Handles SRT, WebVTT and the Podcast Index JSON transcript format.
   Future<List<LyricLine>> fetchTranscript(String url) async {
-    if (!isPublicHttpUrl(url)) return [];
+    if (ListeningPolicy.offlineMode || !isPublicHttpUrl(url)) return [];
     try {
       final bytes = await readHttpBytesBounded(
         HttpPool().getClient(),
@@ -145,7 +153,7 @@ class PodcastExtrasService {
       if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
         return _parseJsonTranscript(trimmed);
       }
-      return _parseSrtVtt(body);
+      return parseSrtVtt(body);
     } catch (_) {
       return [];
     }
@@ -162,7 +170,7 @@ class PodcastExtrasService {
         if (s is! Map) continue;
         final start = (s['startTime'] as num?)?.toDouble();
         final text = (s['body'] ?? '').toString().trim();
-        if (start == null || text.isEmpty) continue;
+        if (start == null || !start.isFinite || start < 0 || text.isEmpty) continue;
         lines.add(LyricLine(
             startTime: Duration(milliseconds: (start * 1000).round()),
             words: text));
@@ -224,8 +232,6 @@ class PodcastExtrasService {
     flush();
     return _mergeShortLines(lines);
   }
-
-  List<LyricLine> _parseSrtVtt(String body) => parseSrtVtt(body);
 
   /// Speech-recognition transcripts often come word by word or in tiny
   /// fragments, which are unreadable as scrolling lines, so merge them into

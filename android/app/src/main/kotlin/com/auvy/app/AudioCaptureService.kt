@@ -149,6 +149,11 @@ class AudioCaptureService : Service() {
     @Volatile
     private var resultShowing = false
 
+    /// True once the live Flutter engine accepted the mic capture handoff, so
+    /// service teardown does not delete the pending PCM file out from under it.
+    @Volatile
+    private var handedOffToLive = false
+
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -205,15 +210,16 @@ class AudioCaptureService : Service() {
                     Log.w(TAG, "mic capture ignored — already capturing")
                 } else {
                     val seconds = intent?.getDoubleExtra(EXTRA_SECONDS, 8.0) ?: 8.0
+                    handedOffToLive = false
                     isCapturing = true
                     Thread { micToFile(seconds) }.start()
                 }
             }
             else -> {
-                val code = intent!!.getIntExtra(EXTRA_RESULT_CODE, 0)
+                val code = intent?.getIntExtra(EXTRA_RESULT_CODE, 0) ?: 0
                 @Suppress("DEPRECATION")
-                val data = intent.getParcelableExtra<Intent>(EXTRA_RESULT_DATA)
-                val seconds = intent.getDoubleExtra(EXTRA_SECONDS, 8.0)
+                val data = intent?.getParcelableExtra<Intent>(EXTRA_RESULT_DATA)
+                val seconds = intent?.getDoubleExtra(EXTRA_SECONDS, 8.0) ?: 8.0
                 if (data == null || !acquireProjection(code, data)) {
                     finishOneShot(null)
                 } else {
@@ -311,7 +317,10 @@ class AudioCaptureService : Service() {
                             mainHandler.removeCallbacks(fallback)
                             if (ok) {
                                 Log.i(TAG, "handoff accepted by the live engine")
+                                handedOffToLive = true
                                 headlessPending = false
+                                try { stopForeground(STOP_FOREGROUND_DETACH) } catch (_: Exception) {}
+                                stopSelf()
                             } else {
                                 Log.w(TAG, "engine refused the handoff - going headless")
                                 runHeadlessRecognition()
@@ -373,6 +382,7 @@ class AudioCaptureService : Service() {
             Log.i(TAG, "headless recognition already running")
             return
         }
+        lastHeadlessPhase = PHASE_NONE
         try {
             val loader = io.flutter.FlutterInjector.instance().flutterLoader()
             if (!loader.initialized()) loader.startInitialization(applicationContext)
@@ -517,12 +527,13 @@ class AudioCaptureService : Service() {
         // Uses a separate Handler rather than `mainHandler`: stopSelf() leads to
         // onDestroy(), which clears mainHandler's callbacks and would cancel this.
         android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-            if (onCaptureReady == null && !appHasVisibleUi()) {
+            if (onCaptureReady == null && !appHasVisibleUi() &&
+                !NativePlayerManager.isPlayerActive()) {
                 Log.i(TAG, "headless work finished — retiring this process so the " +
                     "next launch starts clean")
                 android.os.Process.killProcess(android.os.Process.myPid())
             } else {
-                Log.i(TAG, "app came up while finishing — leaving the process alone")
+                Log.i(TAG, "app or playback active while finishing — leaving the process alone")
             }
         }, PROCESS_RETIRE_DELAY_MS)
     }
@@ -841,7 +852,7 @@ class AudioCaptureService : Service() {
 
     override fun onDestroy() {
         cancelled = true
-        clearPendingCaptureFile()
+        if (!handedOffToLive) clearPendingCaptureFile()
         // Any waiting one-shot call must still be answered or the sheet hangs.
         onResult?.let { cb ->
             onResult = null

@@ -314,3 +314,64 @@ class BackgroundVeil extends StatelessWidget {
     );
   }
 }
+
+/// Flow's page motion for content that changes in place: a page's search
+/// results over its own home (Podcasts, Live Radio, Audiobooks). [top] arrives as
+/// a pushed page does (fades in, travels the last 6 % from the side) and
+/// leaves as a popped one (fades out, travels away), while [base] fades under
+/// it: going back to a hub's home from its results looks like Back anywhere
+/// else in the app, not a cut.
+class FlowContentSwitch extends StatelessWidget {
+  const FlowContentSwitch({
+    super.key,
+    required this.showTop,
+    required this.base,
+    required this.top,
+  });
+
+  final bool showTop;
+  final Widget base;
+  final Widget top;
+
+  static const _topKey = ValueKey('flow-content-top');
+  static const _baseKey = ValueKey('flow-content-base');
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedSwitcher(
+      duration: FlowMotion.duration,
+      layoutBuilder: (current, previous) => Stack(
+        fit: StackFit.expand,
+        children: [...previous, if (current != null) current],
+      ),
+      transitionBuilder: (child, animation) {
+        final isTop = child.key == _topKey;
+        final rtl = Directionality.of(context) == TextDirection.rtl;
+        return AnimatedBuilder(
+          animation: animation,
+          child: RepaintBoundary(child: child),
+          builder: (context, child) {
+            double alpha = 1;
+            double dx = 0;
+            final e = FlowMotion.elapsed(animation);
+            if (animation.status == AnimationStatus.forward) {
+              alpha = FlowMotion.fadeIn(e);
+              if (isTop) dx = FlowMotion.travel * (1 - FlowMotion.spring(e));
+            } else if (animation.status == AnimationStatus.reverse) {
+              alpha = FlowMotion.fadeOut(e);
+              if (isTop) dx = FlowMotion.travel * FlowMotion.spring(e);
+            }
+            if (FlowMotion.reduce) dx = 0;
+            return FractionalTranslation(
+              translation: Offset(rtl ? -dx : dx, 0),
+              child: Opacity(opacity: alpha, child: child),
+            );
+          },
+        );
+      },
+      child: showTop
+          ? KeyedSubtree(key: _topKey, child: top)
+          : KeyedSubtree(key: _baseKey, child: base),
+    );
+  }
+}

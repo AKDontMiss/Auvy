@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:auvy/data/dummy_data.dart';
+import 'package:auvy/logic/media_kind.dart';
 import 'package:auvy/presentation/theme/auvy_tokens.dart';
 import 'package:auvy/providers/lyrics_provider.dart';
 import 'package:auvy/services/lyrics_service.dart';
@@ -63,7 +64,12 @@ class _NoLyricsViewState extends ConsumerState<NoLyricsView> {
           ),
           const SizedBox(height: 16),
           Text(
-            failed ? "Couldn't retrieve lyrics" : 'This track is instrumental',
+            // A podcast's words are its transcript, which most shows don't publish.
+            !failed
+                ? 'This track is instrumental'
+                : widget.song.mediaKind == MediaKind.podcast
+                    ? 'No transcript for this episode'
+                    : "Couldn't retrieve lyrics",
             style: AuvyTokens.message,
           ),
           if (failed) ...[

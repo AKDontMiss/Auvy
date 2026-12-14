@@ -136,6 +136,8 @@ class ArtistInfoService {
       }
     }
 
+    if (ListeningPolicy.offlineMode) return null;
+
     WikiBio? bio;
     try {
       // Primary: Last.fm — music-specific, no disambiguation problem.

@@ -280,6 +280,37 @@ final class AuvyLoginController: UIViewController, WKNavigationDelegate {
 
     // Checked on both callbacks, because some flows park on a youtube page and
     // never navigate again — waiting only for a navigation would hang there.
+    /// Google's and YouTube's own hosts, over https: where sign-in happens.
+    /// The same list as Android's LoginActivity.isSignInHost.
+    static func isSignInHost(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https", let host = url.host?.lowercased() else { return false }
+        let suffixes = ["youtube.com", "gstatic.com", "googleusercontent.com", "googleapis.com",
+                        "ggpht.com", "google.com", "withgoogle.com", "googlesource.com"]
+        if suffixes.contains(where: { host == $0 || host.hasSuffix("." + $0) }) { return true }
+        // Country sites (accounts.google.co.uk, google.de …).
+        return host.range(of: "(^|\\.)google\\.[a-z]{2,3}(\\.[a-z]{2})?$", options: .regularExpression) != nil
+    }
+
+    /// The sign-in view stays on sign-in pages: a help, privacy or other link
+    /// in Google's pages opens in the browser instead of inside the view that
+    /// holds the session (Android does the same).
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
+                 decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        guard let url = navigationAction.request.url,
+              navigationAction.targetFrame?.isMainFrame ?? true else {
+            decisionHandler(.allow) // frames inside a sign-in page
+            return
+        }
+        if Self.isSignInHost(url) || url.absoluteString == "about:blank" {
+            decisionHandler(.allow)
+            return
+        }
+        decisionHandler(.cancel)
+        if let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" {
+            UIApplication.shared.open(url)
+        }
+    }
+
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         checkForSession(webView.url)
     }

@@ -254,6 +254,8 @@ try {
     Write-Host "  checked : no folder under this user in any file packed, nor in the installer's own header"
     if ($Keep) { Write-Host "  kept    : $release" }
     Write-Host "  tag     : v$Version   <- the same release as the phone files"
+    Write-Host "  next    : on the release Mac, ./tool/sign_update.sh Auvy-Setup-$Version.exe" -ForegroundColor Yellow
+    Write-Host "            and upload the .sig with it: installed copies refuse an unsigned update"
 } finally {
     $env:FIREBASE_CPP_SDK_DIR = $oldSdk
     Set-Location $root

@@ -36,7 +36,6 @@ class AuvyNavBar extends ConsumerStatefulWidget {
   /// The capsule's geometry, shared with anything that aims at a tab (the
   /// "added to Library" flight).
   static const double barHeight = 64;
-  static const double capsuleHeight = 58;
   static const double sideMargin = 22;
   static const double inset = 4;
 

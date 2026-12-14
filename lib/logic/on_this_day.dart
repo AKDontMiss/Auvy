@@ -35,12 +35,14 @@ List<Anniversary> anniversariesFor({
 }) {
   final out = <Anniversary>[];
 
-  firstPlayTimestamps.forEach((id, ms) {
-    if (ms <= 0) return;
+  firstPlayTimestamps.forEach((id, rawMs) {
+    if (rawMs <= 0) return;
     final song = trackMetadata[id];
     // No metadata, nothing to show.
     if (song == null) return;
 
+    // Older/imported timestamps may be stored in epoch seconds (10 digits).
+    final ms = rawMs < 10000000000 ? rawMs * 1000 : rawMs;
     final first = DateTime.fromMillisecondsSinceEpoch(ms);
 
     // Check last year, this year and next year for the nearest match, so dates

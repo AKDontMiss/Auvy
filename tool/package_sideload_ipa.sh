@@ -134,6 +134,42 @@ if grep -rlaqF "$HOME/" "$STAGED"; then
   echo "Build releases with ./tool/release_ios.sh <version>." >&2
   fail=1
 fi
+# Nor the team, the git email or any block= pattern from tool/.identity.local,
+# as release_macos.sh and release_android.sh refuse. A block pattern inside a
+# value the app is built to carry (the .env defines, Firebase's client
+# settings) is expected there.
+SHIPPED=""
+if [[ -f .env ]]; then
+  SHIPPED+=$(sed -e 's/\r$//' -e '/^[[:space:]]*#/d' -e '/=/!d' -e 's/^[^=]*=//' .env)$'\n'
+fi
+if [[ -f ios/Runner/GoogleService-Info.plist ]]; then
+  SHIPPED+=$(plutil -convert json -o - ios/Runner/GoogleService-Info.plist \
+    | python3 -c 'import json,sys; print("\n".join(str(v) for v in json.load(sys.stdin).values()))')
+fi
+LEAKS=()
+IDENTITY="${AUVY_IDENTITY_FILE:-tool/.identity.local}"
+if [[ -f "$IDENTITY" ]]; then
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    case "$line" in
+      team=*) v="${line#*=}"; v="${v// /}"; [[ -n "$v" ]] && LEAKS+=("$v") ;;
+      block=*)
+        v="${line#*=}"; v="${v// /}"
+        [[ -z "$v" ]] && continue
+        grep -qF -- "$v" <<<"$SHIPPED" || LEAKS+=("$v") ;;
+    esac
+  done < "$IDENTITY"
+fi
+EMAIL=$(git config user.email || true)
+[[ -n "$EMAIL" ]] && LEAKS+=("$EMAIL")
+for pat in ${LEAKS[@]+"${LEAKS[@]}"}; do
+  if grep -rlaqF -- "$pat" "$STAGED"; then
+    # The pattern itself is not printed: this output may be pasted somewhere.
+    echo "REFUSING — the app contains an identifying string in:" >&2
+    grep -rlaF -- "$pat" "$STAGED" | sed "s#^$STAGED/#  #" | head -10 >&2
+    fail=1
+  fi
+done
 [[ $fail -eq 0 ]] || exit 1
 
 rm -f "$IPA"

@@ -42,8 +42,6 @@ final class AuvySystemChannels: NSObject {
     private var backgroundObserver: NSObjectProtocol?
     /// The earlier of the two icon-swap moments. See observeBackgroundForIconSwap.
     private var resignObserver: NSObjectProtocol?
-    /// Held here because the notification center keeps its delegate weakly.
-    private let notificationDelegate = AuvyNotificationDelegate()
     /// What's New: the channel and its notifications (see AuvyWhatsNew).
     private var whatsNew: AuvyWhatsNew?
 
@@ -74,8 +72,9 @@ final class AuvySystemChannels: NSObject {
         observeBackgroundForIconSwap()
         // The reminders are delivered by iOS whether Auvy is running or not;
         // this also shows them while Auvy is open, which iOS otherwise doesn't.
-        notificationDelegate.previous = UNUserNotificationCenter.current().delegate
-        UNUserNotificationCenter.current().delegate = notificationDelegate
+        // AppDelegate installs this during didFinishLaunchingWithOptions, and
+        // calling installIfNeeded() here keeps it idempotent.
+        AuvyNotificationDelegate.installIfNeeded()
         AuvySystemChannels.registerSigningCategory()
         AuvyDocumentPicker.sweepTempFiles()
         whatsNew = AuvyWhatsNew(messenger: messenger)
@@ -212,10 +211,6 @@ final class AuvySystemChannels: NSObject {
             let wanted = AuvySystemChannels.iconVariants.contains(variant) ? variant : ""
             UserDefaults.standard.set(wanted, forKey: AuvySystemChannels.pendingIconKey)
             result(UIApplication.shared.supportsAlternateIcons)
-
-        case "currentIcon":
-            let name = UIApplication.shared.alternateIconName ?? ""
-            result(name.hasPrefix("AppIcon-") ? String(name.dropFirst("AppIcon-".count)) : "")
 
         default:
             result(FlutterMethodNotImplemented)
@@ -486,10 +481,11 @@ final class AuvySystemChannels: NSObject {
         return true
     }
 
-    private static func isPublicHttpURL(_ url: URL) -> Bool {
+    /// [anyPort]: radio streams often use their own port (Icecast's 8000).
+    static func isPublicHttpURL(_ url: URL, anyPort: Bool = false) -> Bool {
         guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" else { return false }
         if url.user != nil || url.password != nil { return false }
-        if let port = url.port, port != 80 && port != 443 { return false }
+        if !anyPort, let port = url.port, port != 80 && port != 443 { return false }
         guard let rawHost = url.host?.lowercased(), !rawHost.isEmpty else { return false }
         let h = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "."))
         if h.isEmpty || h == "localhost" || h.hasSuffix(".localhost") || h == "0.0.0.0" { return false }
@@ -558,17 +554,26 @@ final class AuvySystemChannels: NSObject {
         defer { session.finishTasksAndInvalidate() }
 
         let sem = DispatchSemaphore(value: 0)
+        let dataLock = NSLock()
         var resultData: Data?
         let task = session.dataTask(with: startURL) { data, resp, err in
             defer { sem.signal() }
             guard err == nil,
                   let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
                   let data = data, data.count <= maxBytes else { return }
+            dataLock.lock()
             resultData = data
+            dataLock.unlock()
         }
         task.resume()
-        _ = sem.wait(timeout: .now() + 12)
-        return resultData
+        if sem.wait(timeout: .now() + 12) == .timedOut {
+            task.cancel()
+            return nil
+        }
+        dataLock.lock()
+        let out = resultData
+        dataLock.unlock()
+        return out
     }
 
     /// Downsample directly via ImageIO before cropping to square so huge/malicious
@@ -778,6 +783,8 @@ final class AuvySystemChannels: NSObject {
             center.getDeliveredNotifications { delivered in
                 center.removeDeliveredNotifications(
                     withIdentifiers: delivered.map(\.request.identifier).filter { $0.hasPrefix(prefix) })
+                let group = DispatchGroup()
+                let countLock = NSLock()
                 var added = 0
                 for item in items {
                     // Already due: the in-app card says it instead.
@@ -791,12 +798,24 @@ final class AuvySystemChannels: NSObject {
                         content.interruptionLevel = item.quiet ? .passive : .active
                     }
                     content.categoryIdentifier = signingCategory
+                    group.enter()
                     center.add(UNNotificationRequest(
                         identifier: prefix + item.id, content: content,
-                        trigger: UNTimeIntervalNotificationTrigger(timeInterval: interval, repeats: false)))
-                    added += 1
+                        trigger: UNTimeIntervalNotificationTrigger(timeInterval: interval, repeats: false))) { err in
+                        if err == nil {
+                            countLock.lock()
+                            added += 1
+                            countLock.unlock()
+                        }
+                        group.leave()
+                    }
                 }
-                completion(added)
+                group.notify(queue: .main) {
+                    countLock.lock()
+                    let finalAdded = added
+                    countLock.unlock()
+                    completion(finalAdded)
+                }
             }
         }
     }
@@ -1141,6 +1160,18 @@ final class AuvyDocumentPicker: NSObject, UIDocumentPickerDelegate {
 /// notification from the app that is open unless its delegate asks), and
 /// passes everything else to the delegate that was there before, if any.
 final class AuvyNotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
+    /// Held strongly for the process lifetime because UNUserNotificationCenter
+    /// keeps its delegate weakly.
+    static let shared = AuvyNotificationDelegate()
+
+    static func installIfNeeded() {
+        let center = UNUserNotificationCenter.current()
+        if center.delegate !== shared {
+            shared.previous = center.delegate
+            center.delegate = shared
+        }
+    }
+
     weak var previous: UNUserNotificationCenterDelegate?
 
     func userNotificationCenter(_ center: UNUserNotificationCenter,
@@ -1378,8 +1409,13 @@ enum AuvyWhatsNewBackground {
         let session = URLSession(configuration: config, delegate: noRedirect, delegateQueue: nil)
         defer { session.finishTasksAndInvalidate() }
 
-        var notified = Set((watch["notified"] as? [String]) ?? [])
-        notified.formUnion((previous["notified"] as? [String]) ?? [])
+        var notifiedOrder: [String] = []
+        var notified = Set<String>()
+        func markNotified(_ key: String) {
+            if notified.insert(key).inserted { notifiedOrder.append(key) }
+        }
+        for key in (watch["notified"] as? [String]) ?? [] { markNotified(key) }
+        for key in (previous["notified"] as? [String]) ?? [] { markNotified(key) }
         let from = nowMs - 3 * 24 * 3600 * 1000
         var due: [Found] = []
         let iso = ISO8601DateFormatter()
@@ -1449,7 +1485,7 @@ enum AuvyWhatsNewBackground {
                     label = l
                 }
                 let dupe = "\(normalize(artist.name))|\(normalize(title))|\(label)"
-                notified.insert("rel:\(cid)")
+                markNotified("rel:\(cid)")
                 if !seenReleaseKeys.insert(dupe).inserted { continue }
                 due.append(Found(key: "rel:\(cid)", kind: "release", title: title,
                                  source: artist.name, label: label,
@@ -1477,7 +1513,7 @@ enum AuvyWhatsNewBackground {
                       let title = r["trackName"] as? String, !title.isEmpty,
                       let date = ms(r["releaseDate"]), date >= from, date <= nowMs,
                       !notified.contains("ep:\(tid)") else { continue }
-                notified.insert("ep:\(tid)")
+                markNotified("ep:\(tid)")
                 due.append(Found(key: "ep:\(tid)", kind: "episode", title: title, source: show.name,
                                  label: "Episode",
                                  image: large(r["artworkUrl600"] as? String ?? ""),
@@ -1511,8 +1547,7 @@ enum AuvyWhatsNewBackground {
                           "foundMs": nowMs, "target": f.target])
         }
         if found.count > 50 { found.removeFirst(found.count - 50) }
-        var keep = Array(notified)
-        if keep.count > 400 { keep = Array(keep.suffix(400)) }
+        let keep = notifiedOrder.count > 400 ? Array(notifiedOrder.suffix(400)) : notifiedOrder
         let line = "\(byId.count) artist(s), \(shows.count) podcast(s), \(due.count) new"
         let out: [String: Any] = ["notified": keep, "found": found, "checkedMs": nowMs,
                                   "line": line]

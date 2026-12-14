@@ -34,7 +34,7 @@ Future<void> showFullScreenArtwork(
     transitionDuration: const Duration(milliseconds: 220),
     pageBuilder: (_, __, ___) => _FullScreenArtwork(path: path, caption: caption),
     transitionBuilder: (_, anim, __, child) => FadeTransition(
-      opacity: CurvedAnimation(parent: anim, curve: Curves.easeOut),
+      opacity: anim.drive(CurveTween(curve: Curves.easeOut)),
       child: child,
     ),
   );
@@ -83,8 +83,9 @@ class _FullScreenArtworkState extends State<_FullScreenArtwork>
 
   /// Ease the transform to [target].
   void _animateZoomTo(Matrix4 target) {
-    _zoomTween = Matrix4Tween(begin: _zoom.value, end: target).animate(
-      CurvedAnimation(parent: _zoomAnim, curve: Curves.easeOutCubic),
+    _zoomTween = _zoomAnim.drive(
+      Matrix4Tween(begin: _zoom.value, end: target)
+          .chain(CurveTween(curve: Curves.easeOutCubic)),
     );
     _zoomAnim.forward(from: 0);
   }

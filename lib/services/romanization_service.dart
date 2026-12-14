@@ -137,13 +137,24 @@ class RomanizationService {
             continue;
           }
         }
+        // Katakana prolonged sound mark (ー): repeats the preceding vowel
+        // (ラーメン → raamen, コーヒー → koohii).
+        if (c == 0x30FC) {
+          final emitted = sb.toString();
+          if (emitted.isNotEmpty) {
+            final last = emitted[emitted.length - 1];
+            if (_isVowel(last)) sb.write(last);
+          }
+          continue;
+        }
         // Small tsu doubles the NEXT consonant (きって → kitte). Emitting a
-        // literal "tsu" here is the classic wrong answer.
+        // literal "tsu" here is the classic wrong answer. Only double an actual
+        // ASCII consonant from a following kana so "あっ!" never emits "a!!".
         if (c == 0x3063 || c == 0x30C3) {
-          final next = i + 1 < units.length
-              ? _romanizeSingleKana(units[i + 1], units, i + 1, kana)
-              : '';
-          if (next.isNotEmpty && !_isVowel(next[0])) sb.write(next[0]);
+          if (i + 1 < units.length && _isKana(units[i + 1])) {
+            final next = _romanizeSingleKana(units[i + 1], units, i + 1, kana);
+            if (next.isNotEmpty && _isAsciiConsonant(next[0])) sb.write(next[0]);
+          }
           continue;
         }
         sb.write(_romanizeSingleKana(c, units, i, kana));
@@ -156,6 +167,11 @@ class RomanizationService {
   }
 
   static bool _isVowel(String ch) => 'aeiou'.contains(ch.toLowerCase());
+
+  static bool _isAsciiConsonant(String ch) {
+    final code = ch.toLowerCase().codeUnitAt(0);
+    return code >= 0x61 && code <= 0x7A && !_isVowel(ch);
+  }
 
   static String _romanizeSingleKana(
       int c, List<int> units, int i, KanaSystem system) {

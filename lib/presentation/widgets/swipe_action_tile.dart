@@ -97,13 +97,12 @@ class _SwipeActionTileState extends ConsumerState<SwipeActionTile>
   /// buttons (a swipe is awkward with a mouse).
   bool _hover = false;
 
-  Animation<double> _settleAnim = const AlwaysStoppedAnimation(0.0);
-  
-  // 1. Remove the inline initialization
-  late final AnimationController _settle;
-
   bool _hasTriggeredHaptic = false;
   bool _isDragging = false;
+
+  /// Monotonic gesture generation incremented on every new drag start or reset
+  /// so an interrupted swipe-out animation never still commits `action.onTap`.
+  int _gestureGen = 0;
 
   /// The phone's swipe (Flow's, after Material's swipe-to-dismiss): an
   /// unbounded controller the row's offset follows, the finger's speed
@@ -114,6 +113,7 @@ class _SwipeActionTileState extends ConsumerState<SwipeActionTile>
   static const double _flowTrigger = 56;
 
   void _flowStart() {
+    _gestureGen++;
     _isDragging = true;
     _flow.stop();
   }
@@ -136,6 +136,7 @@ class _SwipeActionTileState extends ConsumerState<SwipeActionTile>
 
   Future<void> _flowEnd(DragEndDetails d) async {
     _isDragging = false;
+    final gen = _gestureGen;
     final x = _flow.value;
     final v = d.primaryVelocity ?? 0;
     // Material's thresholds: past 56 px, or a flick of 125 px/s the same way.
@@ -150,7 +151,7 @@ class _SwipeActionTileState extends ConsumerState<SwipeActionTile>
     // Off it goes with the swipe, then the action runs.
     await _flow.animateTo(toRight ? _width : -_width,
         duration: const Duration(milliseconds: 180), curve: Curves.easeOut);
-    if (!mounted) return;
+    if (!mounted || _isDragging || gen != _gestureGen) return;
     final box = context.findRenderObject() as RenderBox?;
     final pos = (box != null && box.attached)
         ? box.localToGlobal(Offset(toRight ? 54 : box.size.width - 54, box.size.height / 2))
@@ -162,7 +163,7 @@ class _SwipeActionTileState extends ConsumerState<SwipeActionTile>
     // A removed row leaves the list with the swipe; anything else swings back.
     if (action.tone == SwipeTone.remove) {
       await Future<void>.delayed(const Duration(milliseconds: 350));
-      if (!mounted) return;
+      if (!mounted || _isDragging || gen != _gestureGen) return;
     }
     _flowBack(0);
     _releaseIfOwner();
@@ -170,6 +171,7 @@ class _SwipeActionTileState extends ConsumerState<SwipeActionTile>
 
   /// Back to rest on Material's default spring.
   void _flowBack(double velocity) {
+    _gestureGen++;
     _hasTriggeredHaptic = false;
     _flow.animateWith(SpringSimulation(
       SpringDescription.withDampingRatio(mass: 1, stiffness: 400, ratio: 1),
@@ -179,20 +181,9 @@ class _SwipeActionTileState extends ConsumerState<SwipeActionTile>
     ));
   }
 
-  // 2. Add initState to initialize the controller safely before the widget builds
-  @override
-  void initState() {
-    super.initState();
-    _settle = AnimationController(
-      vsync: this,
-      duration: const Duration(milliseconds: 220),
-    )..addListener(() => _dragExtent.value = _settleAnim.value);
-  }
-
   @override
   void dispose() {
     _flow.dispose();
-    _settle.dispose();
     _dragExtent.dispose();
     super.dispose();
   }
@@ -259,9 +250,9 @@ class _SwipeActionTileState extends ConsumerState<SwipeActionTile>
           if (_isDragging) return;
           widget.onTap?.call();
         },
-        onSecondaryTapUp: (computer && widget.onLongPress != null)
-            ? (_) => widget.onLongPress!()
-            : null,
+        // Desktop right-click is handled by the inner HoldToOpen Listener;
+        // registering onSecondaryTapUp here as well fired widget.onLongPress
+        // twice per right-click (two stacked duplicate menus).
         child: HoldToOpen(
           onHold: widget.onLongPress,
           borderRadius: BorderRadius.circular(12),

@@ -395,6 +395,8 @@ class _Win32 {
     final pathPtr = path.toNativeUtf16();
     final handlePtr = calloc<Uint32>();
     Pointer<Uint8>? buf;
+    Pointer<Pointer<Void>>? valPtr;
+    Pointer<Uint32>? lenPtr;
     try {
       final size = _getFileVersionInfoSize(pathPtr, handlePtr);
       if (size <= 0) return null;
@@ -406,8 +408,8 @@ class _Win32 {
       String product = '';
 
       final rootKey = r'\'.toNativeUtf16();
-      final valPtr = calloc<Pointer<Void>>();
-      final lenPtr = calloc<Uint32>();
+      valPtr = calloc<Pointer<Void>>();
+      lenPtr = calloc<Uint32>();
       try {
         if (_verQueryValue(buf.cast(), rootKey, valPtr, lenPtr) != 0 &&
             valPtr.value != nullptr &&
@@ -421,7 +423,10 @@ class _Win32 {
             final major = (ms >> 16) & 0xFFFF;
             final minor = ms & 0xFFFF;
             final patch = (ls >> 16) & 0xFFFF;
-            version = '$major.$minor.$patch';
+            final build = ls & 0xFFFF;
+            version = build > 0
+                ? '$major.$minor.$patch+$build'
+                : '$major.$minor.$patch';
           }
         }
       } finally {
@@ -447,7 +452,7 @@ class _Win32 {
       String readStr(String field) {
         final q = '\\StringFileInfo\\$langCodepage\\$field'.toNativeUtf16();
         try {
-          if (_verQueryValue(buf!.cast(), q, valPtr, lenPtr) != 0 &&
+          if (_verQueryValue(buf!.cast(), q, valPtr!, lenPtr!) != 0 &&
               valPtr.value != nullptr &&
               lenPtr.value > 0) {
             return valPtr.value.cast<Utf16>().toDartString();
@@ -460,8 +465,6 @@ class _Win32 {
 
       description = readStr('FileDescription');
       product = readStr('ProductName');
-      calloc.free(valPtr);
-      calloc.free(lenPtr);
       return {
         'version': version,
         'description': description,
@@ -472,6 +475,8 @@ class _Win32 {
     } finally {
       calloc.free(pathPtr);
       calloc.free(handlePtr);
+      if (valPtr != null) calloc.free(valPtr);
+      if (lenPtr != null) calloc.free(lenPtr);
       if (buf != null) calloc.free(buf);
     }
   }

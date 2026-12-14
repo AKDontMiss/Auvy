@@ -33,16 +33,18 @@ object SafeNativeNet {
         ) return false
         // Reject literal IP addresses in private/loopback/link-local ranges syntactically.
         val unbracketed = host.removePrefix("[").removeSuffix("]")
+        val isIpv6Literal = unbracketed.contains(':')
         if (unbracketed == "::1" || unbracketed == "::" ||
             unbracketed.startsWith("127.") || unbracketed.startsWith("10.") ||
             unbracketed.startsWith("192.168.") || unbracketed.startsWith("169.254.") ||
             unbracketed.startsWith("0.") ||
             Regex("^172\\.(1[6-9]|2\\d|3[01])\\.").containsMatchIn(unbracketed) ||
             Regex("^100\\.(6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.").containsMatchIn(unbracketed) ||
-            unbracketed.startsWith("fc") || unbracketed.startsWith("fd") ||
-            unbracketed.startsWith("fe8") || unbracketed.startsWith("fe9") ||
-            unbracketed.startsWith("fea") || unbracketed.startsWith("feb") ||
-            unbracketed.startsWith("::ffff:")
+            (isIpv6Literal && (
+                unbracketed.startsWith("fc") || unbracketed.startsWith("fd") ||
+                unbracketed.startsWith("fe8") || unbracketed.startsWith("fe9") ||
+                unbracketed.startsWith("fea") || unbracketed.startsWith("feb") ||
+                unbracketed.startsWith("::ffff:")))
         ) return false
         return true
     }
@@ -60,7 +62,7 @@ object SafeNativeNet {
         return true
     }
 
-    private fun isPublicAddress(addr: InetAddress): Boolean {
+    fun isPublicAddress(addr: InetAddress): Boolean {
         if (addr.isAnyLocalAddress || addr.isLoopbackAddress ||
             addr.isLinkLocalAddress || addr.isSiteLocalAddress ||
             addr.isMulticastAddress

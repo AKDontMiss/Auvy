@@ -1,4 +1,5 @@
 import 'package:auvy/services/listening_policy.dart';
+import 'package:auvy/providers/keep_for.dart';
 import 'package:auvy/presentation/widgets/flow_menu.dart';
 import 'package:auvy/presentation/widgets/collection_menu_rows.dart';
 import 'package:auvy/presentation/desktop/desktop_wide.dart';
@@ -33,6 +34,7 @@ import 'package:auvy/presentation/pages/artist_page.dart';
 import 'package:auvy/services/page_cache_service.dart';
 import 'package:auvy/presentation/widgets/now_playing_row.dart';
 import 'package:auvy/logic/audio_cache_manager.dart';
+import 'package:auvy/logic/download_folder_adoption.dart';
 import 'package:auvy/presentation/widgets/auvy_image.dart';
 import 'package:auvy/presentation/widgets/track_download_overlay.dart'; 
 import 'package:auvy/presentation/widgets/animated_toast.dart';
@@ -105,10 +107,47 @@ class AlbumQuery {
   int get hashCode => Object.hash(id, title, artist, isSingle, expectTrackTitle);
 }
 
-final albumTracksProvider = FutureProvider.family<List<Song>, AlbumQuery>((ref, q) async {
+bool _albumTrackDownloadedOnDisk(Song song, AudioCacheManager cache) {
+  if (cache.isExplicitlyDownloaded(song.id) &&
+      cache.downloadedFileExists(song.id)) {
+    return true;
+  }
+  final twin = SearchService.peekConformedAudio(song.id);
+  return twin != null &&
+      cache.isExplicitlyDownloaded(twin.id) &&
+      cache.downloadedFileExists(twin.id);
+}
+
+List<Song>? _savedLibraryAlbumTracks(Ref ref, String title) {
+  final map = ref.read(libraryProvider).playlistSongs;
+  final direct = map[title];
+  if (direct != null && direct.isNotEmpty) return direct;
+  final lower = title.trim().toLowerCase();
+  for (final e in map.entries) {
+    if (e.key.trim().toLowerCase() == lower && e.value.isNotEmpty) {
+      return e.value;
+    }
+  }
+  return null;
+}
+
+/// [_fetchAlbumTracks], with each track whose downloaded copy has another id
+/// (a file copied in by hand) pointed at that copy. See [withDownloadedTwins].
+final albumTracksProvider = FutureProvider.autoDispose.family<List<Song>, AlbumQuery>((ref, q) async {
+  keepFor(ref, kPageKeepAlive);
+  final tracks = await _fetchAlbumTracks(ref, q);
+  final cache = AudioCacheManager();
+  return withDownloadedTwins(tracks, _savedLibraryAlbumTracks(ref, q.title),
+      onDisk: (id) =>
+          cache.isExplicitlyDownloaded(id) && cache.downloadedFileExists(id));
+});
+
+Future<List<Song>> _fetchAlbumTracks(Ref ref, AlbumQuery q) async {
   final service = ref.read(searchServiceProvider);
   final cacheService = PageCacheService();
-  final offline = ref.read(connectivityProvider).isOffline;
+  // Watch connectivity so opening an album offline doesn't permanently cache
+  // an empty/stale result once the user goes back online.
+  final offline = ref.watch(connectivityProvider.select((c) => c.isOffline));
 
   //  CACHE: Try loading from cache first (keyed so resolved-by-name albums stick).
   //  Offline, a stale entry beats the guaranteed network failure.
@@ -130,20 +169,38 @@ final albumTracksProvider = FutureProvider.family<List<Song>, AlbumQuery>((ref, 
     }
   }
 
+  // Offline: serve saved/downloaded album tracks from the library (never hit
+  // network in Manual Offline Mode or when disconnected).
+  if (offline) {
+    final saved = _savedLibraryAlbumTracks(ref, q.title);
+    if (saved != null && saved.isNotEmpty) return saved;
+    return const [];
+  }
+
   print("Fetching fresh album tracks for ${q.title} (id=${q.id}, single=${q.isSingle})");
   final List<Song> tracks;
   try {
     tracks = await service.getAlbumTracksSmart(q.id, q.title, q.artist,
         isSingle: q.isSingle, expectTrackTitle: q.expectTrackTitle);
   } catch (e) {
-    // Failed fetch (offline / flaky network): any cached copy, however old,
-    // beats the error page.
+    // Failed fetch (offline / flaky network): any cached copy or saved library
+    // snapshot beats the error page.
     final stale = await cacheService.getCachedAlbumTracks(q.cacheKey, allowStale: true);
     if (stale != null && stale.isNotEmpty) {
       print("Album fetch failed, serving stale cache for ${q.title}");
       return stale;
     }
+    final saved = _savedLibraryAlbumTracks(ref, q.title);
+    if (saved != null && saved.isNotEmpty) {
+      print("Album fetch failed, serving saved library tracks for ${q.title}");
+      return saved;
+    }
     rethrow;
+  }
+
+  if (tracks.isEmpty) {
+    final saved = _savedLibraryAlbumTracks(ref, q.title);
+    if (saved != null && saved.isNotEmpty) return saved;
   }
 
   if (tracks.isNotEmpty) {
@@ -157,7 +214,7 @@ final albumTracksProvider = FutureProvider.family<List<Song>, AlbumQuery>((ref, 
     }
   }
   return tracks;
-});
+}
 
 /// Other editions of the album being viewed (e.g. the deluxe beside the
 /// standard).
@@ -167,10 +224,11 @@ final albumTracksProvider = FutureProvider.family<List<Song>, AlbumQuery>((ref, 
 /// the tracklist's persistent cache and TTL, so both parts of the page load
 /// together.
 final albumOtherVersionsProvider =
-    FutureProvider.family<List<Album>, String>((ref, albumId) async {
+    FutureProvider.autoDispose.family<List<Album>, String>((ref, albumId) async {
+  keepFor(ref, kPageKeepAlive);
   if (albumId.isEmpty) return const [];
   final cacheService = PageCacheService();
-  final offline = ref.read(connectivityProvider).isOffline;
+  final offline = ref.watch(connectivityProvider.select((c) => c.isOffline));
   final key = 'album_versions:$albumId';
 
   final cached = await cacheService.getCachedSection(key, allowStale: offline);
@@ -180,6 +238,7 @@ final albumOtherVersionsProvider =
         .map((m) => Album.fromMap(Map<String, dynamic>.from(m)))
         .toList();
   }
+  if (offline) return const [];
 
   try {
     final versions =
@@ -318,13 +377,87 @@ class _AlbumPageState extends ConsumerState<AlbumPage> {
   }
 
   /// The tracks to actually display: the browsed album tracks, or — when the
-  /// album browse yields nothing and this was opened from a single — the single
-  /// track itself, so the page never shows an empty "0 songs".
+  /// album browse yields nothing — saved library tracks (e.g. offline downloaded
+  /// album) or the originating single track, so the page never shows "0 songs".
   List<Song> _effective(List<Song> tracks) {
-    if (tracks.isEmpty && widget.fallbackTrack != null) {
+    if (tracks.isNotEmpty) return tracks;
+    final saved = ref.read(libraryProvider).playlistSongs[widget.album.title];
+    if (saved != null && saved.isNotEmpty) return saved;
+    if (widget.fallbackTrack != null) {
       return [widget.fallbackTrack!];
     }
     return tracks;
+  }
+
+  /// Offline: a cover for this album that is on this device, from its
+  /// collection cover or any saved track of it. Null when there is none.
+  String? _offlineAlbumArt(String resolvedTitle) {
+    final cache = AudioCacheManager();
+    final img = widget.album.image;
+    if (img.isNotEmpty && !img.startsWith('http')) return img;
+    final byUrl = img.isEmpty ? null : cache.getLocalPathFromUrl(img);
+    if (byUrl != null) return byUrl;
+    for (final t in [resolvedTitle, widget.album.title]) {
+      final a = cache.getAlbumCoverArt(t);
+      if (a != null && !a.startsWith('http')) return a;
+    }
+    return null;
+  }
+
+  /// The header cover offline: the album's own, else one saved on this device.
+  String _headerArtOffline(String resolvedTitle) =>
+      _offlineAlbumArt(resolvedTitle) ?? widget.album.image;
+
+  /// Normalises tracks with fallback album cover, real album title, and albumId
+  /// so display, likes, downloads, and playback queue all see identical metadata.
+  List<Song> _toFullTracks(List<Song> tracks, String resolvedTitle) {
+    return tracks.map((song) {
+      final bool songHasArt = song.image.isNotEmpty &&
+          !song.image.contains('avatar_ambient_background');
+      // A copy, not a new Song: rebuilding one field by field dropped the rest,
+      // musicVideoType among them, so a music-video row played (and downloaded)
+      // as the video instead of being swapped for its audio version.
+      return song.copyWith(
+        image: songHasArt
+            ? song.image
+            : (widget.album.image.isNotEmpty ? widget.album.image : ''),
+        albumTitle: song.albumTitle.trim().isNotEmpty
+            ? song.albumTitle
+            : resolvedTitle,
+        albumId: song.albumId.isNotEmpty ? song.albumId : widget.album.id,
+      );
+    }).toList();
+  }
+
+  Future<void> _confirmRemoveDownloads(String albumTitle) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Remove downloads?',
+            style: TextStyle(color: Colors.white)),
+        content: Text(
+          'Remove downloaded tracks for "$albumTitle" from this device? Tracks also in other downloaded collections will be kept.',
+          style: const TextStyle(color: Colors.white70),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Remove',
+                style: TextStyle(color: Colors.redAccent)),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    await ref
+        .read(libraryProvider.notifier)
+        .removeCollectionDownloads(albumTitle, isPlaylist: false);
+    if (!mounted) return;
+    AnimatedToast.message('Downloads removed');
   }
 
   /// "1 hr 12 min" / "43 min" summed from the tracks' duration strings
@@ -472,54 +605,65 @@ class _AlbumPageState extends ConsumerState<AlbumPage> {
   }
 
 
+  bool _openingArtist = false;
+
   /// Open the artist this album is credited to.
   ///
   /// Delegates to [ContentMenus], which handles joined credits ("A & B") with a
   /// picker, resolves the channel, and falls back to opening the artist page by
   /// name when no channel id is found.
   Future<void> _goToArtistPage(BuildContext context) async {
-    final track = widget.fallbackTrack;
-    if (track != null) {
-      final chosen = await ContentMenus.pickArtist(context, track);
-      if (chosen == null || !context.mounted) return;
-      final targetId = await ContentMenus.resolveArtistTarget(ref, track, chosen);
-      if (!context.mounted) return;
-      final target = Song(
-        id: targetId,
-        title: chosen,
-        artist: chosen,
-        image: '',
-        duration: '',
-      );
-      AppNavigation.push(context, ArtistPage(artist: target),
-          name: AppNavigation.artistTag(target));
-      return;
-    }
-
-    // No entry track (opened from the library): resolve by name. Still never a
-    // dead end — an unresolved name opens the page, which searches for itself.
-    final service = ref.read(searchServiceProvider);
-    final results = await service.search(widget.artistName, 'artist');
-    // Not results.first. Search ranks by popularity, not identity, so the top
-    // hit for a name can be a tribute act or a bigger artist with a similar one.
-    final match =
-        SearchService.pickArtistMatch(results, widget.artistName, (s) => s.title);
-    if (!context.mounted) return;
-    if (match == null) {
-      print('WARN: album artist "${widget.artistName}" matched none of '
-          '${results.length} result(s) — opening the page by name: '
-          '${results.take(4).map((s) => s.title).join(" | ")}');
-    }
-    final target = match ??
-        Song(
-          id: widget.artistName,
-          title: widget.artistName,
-          artist: widget.artistName,
+    if (_openingArtist) return;
+    _openingArtist = true;
+    try {
+      final track = widget.fallbackTrack;
+      if (track != null) {
+        final chosen = await ContentMenus.pickArtist(context, track);
+        if (chosen == null || !context.mounted) return;
+        final targetId = await ContentMenus.resolveArtistTarget(ref, track, chosen);
+        if (!context.mounted) return;
+        final target = Song(
+          id: targetId,
+          title: chosen,
+          artist: chosen,
           image: '',
           duration: '',
         );
-    AppNavigation.push(context, ArtistPage(artist: target),
-        name: AppNavigation.artistTag(target));
+        AppNavigation.push(context, ArtistPage(artist: target),
+            name: AppNavigation.artistTag(target));
+        return;
+      }
+
+      // No entry track (opened from the library): resolve by name. Still never a
+      // dead end — an unresolved name opens the page, which searches for itself.
+      final service = ref.read(searchServiceProvider);
+      List<Song> results = const [];
+      try {
+        results = await service.search(widget.artistName, 'artist');
+      } catch (_) {}
+      // Not results.first. Search ranks by popularity, not identity, so the top
+      // hit for a name can be a tribute act or a bigger artist with a similar one.
+      final match =
+          SearchService.pickArtistMatch(results, widget.artistName, (s) => s.title);
+      if (!context.mounted) return;
+      if (match == null) {
+        print('WARN: album artist "${widget.artistName}" matched none of '
+            '${results.length} result(s) — opening the page by name: '
+            '${results.take(4).map((s) => s.title).join(" | ")}');
+      }
+      final target = match ??
+          Song(
+            id: widget.artistName,
+            title: widget.artistName,
+            artist: widget.artistName,
+            image: '',
+            duration: '',
+          );
+      AppNavigation.push(context, ArtistPage(artist: target),
+          name: AppNavigation.artistTag(target));
+    } finally {
+      _openingArtist = false;
+    }
   }
 
   @override
@@ -546,12 +690,21 @@ class _AlbumPageState extends ConsumerState<AlbumPage> {
       final tracks = next.value;
       if (tracks == null || tracks.isEmpty) return;
       final lib = ref.read(libraryProvider);
-      if (!lib.likedAlbums.any((a) => a.title == widget.album.title)) return;
-      if ((lib.playlistSongs[widget.album.title]?.length ?? -1) == tracks.length) return;
-      ref.read(libraryProvider.notifier).updateAlbumTracks(widget.album.title, tracks);
+      final titleToMatch = tracks.first.albumTitle.trim().isNotEmpty
+          ? tracks.first.albumTitle.trim()
+          : widget.album.title;
+      final likedTitle = lib.likedAlbums.any((a) => a.title == titleToMatch)
+          ? titleToMatch
+          : (lib.likedAlbums.any((a) => a.title == widget.album.title)
+              ? widget.album.title
+              : null);
+      if (likedTitle == null) return;
+      if ((lib.playlistSongs[likedTitle]?.length ?? -1) == tracks.length) return;
+      ref.read(libraryProvider.notifier).updateAlbumTracks(
+          likedTitle, _toFullTracks(tracks, likedTitle));
     });
-    final isLiked = ref.watch(libraryProvider.select((s) => s.likedAlbums.any((a) => a.title == widget.album.title)));
     final themeColor = ref.watch(themeProvider);
+    final offline = ref.watch(connectivityProvider.select((c) => c.isOffline));
 
     // The album name to DISPLAY. widget.album.title is often just the track name
     // the page was navigated with (used only to resolve the album by name), so
@@ -564,6 +717,8 @@ class _AlbumPageState extends ConsumerState<AlbumPage> {
             resolvedTracks.first.albumTitle.trim().isNotEmpty)
         ? resolvedTracks.first.albumTitle.trim()
         : widget.album.title;
+    final isLiked = ref.watch(libraryProvider.select((s) => s.likedAlbums
+        .any((a) => a.title == resolvedTitle || a.title == widget.album.title)));
 
     // The title is unconfirmed until the tracklist loads: [resolvedTitle]
     // prefers the album name from the resolved tracks, and before that it may be
@@ -669,7 +824,11 @@ class _AlbumPageState extends ConsumerState<AlbumPage> {
                       tooltip: 'More',
                       icon: const Icon(Icons.more_vert_rounded, color: Colors.white, size: 22),
                       onPressed: () {
-                        final tracks = _effective(tracksAsync.value ?? []);
+                        final tracks = _toFullTracks(
+                            _effective(tracksAsync.value ?? []), resolvedTitle);
+                        final cache = AudioCacheManager();
+                        final hasAnyDownloaded = tracks
+                            .any((s) => _albumTrackDownloadedOnDisk(s, cache));
                         showFlowMenu<void>(context, builder: (sheet) => Column(
                               mainAxisSize: MainAxisSize.min,
                               crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -692,6 +851,19 @@ class _AlbumPageState extends ConsumerState<AlbumPage> {
                                           ? 'https://music.youtube.com/browse/$id'
                                           : null;
                                     }()),
+                                if (hasAnyDownloaded)
+                                  FlowMenuGroup(title: 'Downloads', rows: [
+                                    FlowMenuRow(
+                                      icon: Icons.delete_outline_rounded,
+                                      title: 'Remove downloads',
+                                      supporting: 'Delete downloaded audio from device',
+                                      destructive: true,
+                                      onTap: () {
+                                        Navigator.pop(sheet);
+                                        _confirmRemoveDownloads(resolvedTitle);
+                                      },
+                                    ),
+                                  ]),
                               ],
                             ));
                       },
@@ -722,7 +894,11 @@ class _AlbumPageState extends ConsumerState<AlbumPage> {
                                   width: coverSize,
                                   height: coverSize,
                                   decoration: BoxDecoration(
-                                    borderRadius: BorderRadius.circular(20),
+                                    // The same radius as the clip below: a fixed one left the
+                                    // outline and shadow on the old corner when the artwork
+                                    // roundness setting was changed.
+                                    borderRadius: BorderRadius.circular(
+                                        ListeningPolicy.roundArtwork(20)),
                                     border: Border.all(color: Colors.white.withOpacity(0.08)),
                                     boxShadow: [
                                       BoxShadow(
@@ -744,10 +920,16 @@ class _AlbumPageState extends ConsumerState<AlbumPage> {
                                       );
                                     },
                                     child: ClipRRect(
+                                      // Inset by the 1px frame border so the clipped artwork sits
+                                      // concentric with the outer outline instead of leaving a
+                                      // corner gap.
                                       borderRadius: BorderRadius.circular(
-                                          ListeningPolicy.roundArtwork(20)),
+                                          (ListeningPolicy.roundArtwork(20) - 1)
+                                              .clamp(0.0, double.infinity)),
                                       child: AuvyImage(
-                                          path: widget.album.image,
+                                          path: offline
+                                              ? _headerArtOffline(resolvedTitle)
+                                              : widget.album.image,
                                           width: coverSize,
                                           height: coverSize,
                                           fit: BoxFit.cover),
@@ -1000,11 +1182,12 @@ class _AlbumPageState extends ConsumerState<AlbumPage> {
                         onTap: () {
                           HapticService.selection();
                           final lib = ref.read(libraryProvider.notifier);
+                          final likeTitle = resolvedTitle;
                           // Store WITH the artist so the library can
                           // resolve/open this album later.
                           final stamped = Album(
                             id: widget.album.id,
-                            title: widget.album.title,
+                            title: likeTitle,
                             image: widget.album.image,
                             releaseDate: widget.album.releaseDate,
                             recordType: widget.album.recordType,
@@ -1012,9 +1195,10 @@ class _AlbumPageState extends ConsumerState<AlbumPage> {
                             artist: widget.artistName,
                           );
                           final nowLiked = lib.toggleAlbumLike(stamped, widget.artistName);
-                          final tracks = _effective(tracksAsync.value ?? []);
+                          final tracks = _toFullTracks(
+                              _effective(tracksAsync.value ?? []), likeTitle);
                           if (nowLiked && tracks.isNotEmpty) {
-                            lib.updateAlbumTracks(widget.album.title, tracks);
+                            lib.updateAlbumTracks(likeTitle, tracks);
                           }
                         },
                       ),
@@ -1022,21 +1206,25 @@ class _AlbumPageState extends ConsumerState<AlbumPage> {
                       ValueListenableBuilder<int>(
                         valueListenable: AudioCacheManager.cacheEpoch,
                         builder: (context, _, __) {
+                        final cache = AudioCacheManager();
                         final albumFullyDownloaded = _dlTracks.isNotEmpty &&
                             _dlTracks.every((s) =>
-                                AudioCacheManager().isExplicitlyDownloaded(s.id));
+                                _albumTrackDownloadedOnDisk(s, cache));
                         return _circleAction(
-                        // Fully downloaded → inert "downloaded" checkmark.
                         icon: albumFullyDownloaded
                             ? Icons.download_done_rounded
                             : Icons.download_rounded,
                         color: albumFullyDownloaded ? themeColor : null,
-                        disabled: albumFullyDownloaded,
                         onTap: () async {
+                          if (albumFullyDownloaded) {
+                            await _confirmRemoveDownloads(resolvedTitle);
+                            return;
+                          }
                           // Download must NOT start playback (this stray
                           // playSong of the first track was a copy-paste from
                           // the Play button).
-                          final tracks = _effective(tracksAsync.value ?? []);
+                          final tracks = _toFullTracks(
+                              _effective(tracksAsync.value ?? []), resolvedTitle);
                           if (tracks.isEmpty) return;
                           final widgetRef = ref;
                           if (!mounted) return;
@@ -1070,6 +1258,7 @@ class _AlbumPageState extends ConsumerState<AlbumPage> {
                             image: widget.album.image,
                             releaseDate: widget.album.releaseDate,
                             recordType: widget.album.recordType,
+                            artist: widget.artistName,
                           );
                           await widgetRef.read(libraryProvider.notifier).downloadAlbumAsPlaylist(
                             album,
@@ -1103,33 +1292,8 @@ class _AlbumPageState extends ConsumerState<AlbumPage> {
               tracksAsync.when(
                 data: (rawTracks) {
                   final tracks = _effective(rawTracks);
-                  // One shared mapping for display AND the playback queue.
-                  // A track's image can be the ambient-background placeholder
-                  // (getHighResImage substitutes it for missing art), so treat
-                  // that like "no art" and fall back to the album cover.
-                  final fullTracks = tracks.map((song) {
-                    final bool songHasArt = song.image.isNotEmpty &&
-                        !song.image.contains('avatar_ambient_background');
-                    return Song(
-                      id: song.id,
-                      title: song.title,
-                      artist: song.artist,
-                      image: songHasArt ? song.image : (widget.album.image.isNotEmpty ? widget.album.image : ''),
-                      audioUrl: song.audioUrl,
-                      // Use the real album name (not the track-name fallback the
-                      // page was navigated with) so played tracks carry it onward.
-                      albumTitle: song.albumTitle.trim().isNotEmpty ? song.albumTitle : resolvedTitle,
-                      // Prefer the RESOLVED id the browse stamped on the track —
-                      // widget.album.id is empty for name-resolved albums, and
-                      // carrying the exact id is what lets "View album" later
-                      // reopen THIS edition (deluxe vs standard) precisely.
-                      albumId: song.albumId.isNotEmpty ? song.albumId : widget.album.id,
-                      isExplicit: song.isExplicit,
-                      viewCount: song.viewCount,
-                      duration: song.duration,
-                      releaseDate: song.releaseDate,
-                    );
-                  }).toList();
+                  final fullTracks = _toFullTracks(tracks, resolvedTitle);
+                  final rowOfflineArt = offline ? _offlineAlbumArt(resolvedTitle) : null;
                   return SliverList(
                   delegate: SliverChildBuilderDelegate(
                     (context, index) {
@@ -1144,6 +1308,7 @@ class _AlbumPageState extends ConsumerState<AlbumPage> {
                           index: index,
                           song: fullSong,
                           duration: tracks[index].duration,
+                          offlineArt: rowOfflineArt,
                           // Tapping a row plays only that track; the queue then fills the normal way.
                           // The Play button is what queues the whole album.
                           //
@@ -1326,7 +1491,31 @@ class _SwipeableAlbumTrackTile extends ConsumerWidget {
   /// The track's length, for the computer layout's row.
   final String duration;
 
-  const _SwipeableAlbumTrackTile({required this.index, required this.song, required this.onTap, required this.onQueue, required this.onPlaylist, this.duration = ''});
+  /// Offline only: the album's saved cover, for a row whose own cover was never
+  /// saved to this device (it would draw a blank otherwise).
+  final String? offlineArt;
+
+  const _SwipeableAlbumTrackTile({required this.index, required this.song, required this.onTap, required this.onQueue, required this.onPlaylist, this.duration = '', this.offlineArt});
+
+  String _rowArt(Song display) {
+    // While a video row waits for its audio match its cover is blanked (see
+    // conformedForDisplay); on an album page the album's own cover is already
+    // right, so it shows that.
+    var path = display.image.isEmpty &&
+            song.image.isNotEmpty &&
+            !song.image.contains('ytimg.com/vi')
+        ? song.image
+        : display.image;
+    final fallback = offlineArt;
+    if (fallback != null &&
+        fallback.isNotEmpty &&
+        (path.isEmpty ||
+            (path.startsWith('http') &&
+                AudioCacheManager().getLocalPathFromUrl(path) == null))) {
+      path = fallback;
+    }
+    return path;
+  }
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -1408,7 +1597,7 @@ class _SwipeableAlbumTrackTile extends ConsumerWidget {
               Stack(
                 children: [
                   AuvyImage(
-                      path: display.image,
+                      path: _rowArt(display),
                       width: densityNow.artwork(48),
                       height: densityNow.artwork(48),
                       borderRadius: 8),
@@ -1420,7 +1609,11 @@ class _SwipeableAlbumTrackTile extends ConsumerWidget {
                       altId: display.id,
                       title: display.title,
                       artist: song.displayArtist,
-                      duration: song.duration),
+                      duration: song.duration,
+                      // The cover's own size and corners: a fixed box
+                      // stuck out past a density-scaled cover like a shadow.
+                      size: densityNow.artwork(48),
+                      borderRadius: ListeningPolicy.roundArtwork(8)),
                 ],
               ),
             ],
@@ -1429,7 +1622,10 @@ class _SwipeableAlbumTrackTile extends ConsumerWidget {
             children: [
               ValueListenableBuilder<int>(
                 valueListenable: AudioCacheManager.cacheEpoch,
-                builder: (_, __, ___) => cacheManager.isExplicitlyDownloaded(song.id)
+                builder: (_, __, ___) => (_albumTrackDownloadedOnDisk(song, cacheManager) ||
+                        (display.id != song.id &&
+                            cacheManager.isExplicitlyDownloaded(display.id) &&
+                            cacheManager.downloadedFileExists(display.id)))
                     ? const Padding(
                         padding: EdgeInsets.only(right: 4),
                         child: Icon(Icons.download_done, color: Colors.grey, size: 16))

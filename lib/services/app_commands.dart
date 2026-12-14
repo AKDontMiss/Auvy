@@ -110,6 +110,15 @@ class AppCommands {
     }
   }
 
+  /// An Activity attached to an engine that started without one (Android
+  /// Auto, no screen): the command channel exists only now, so the earlier
+  /// "ready" failed and native kept every widget, tile, shortcut and shared
+  /// link command waiting for good. Says ready again.
+  static Future<void> reannounce() async {
+    final h = _playback;
+    if (h != null) await attachPlayback(h);
+  }
+
   /// Called by the main layout once there is a screen to open things on.
   static void attachScreen(
       Future<String?> Function(String name, Map<String, dynamic> args) handler) {

@@ -1,4 +1,5 @@
 import 'package:auvy/core/desktop/desktop_platform.dart';
+import 'package:auvy/presentation/widgets/search_back_scope.dart';
 import 'package:auvy/providers/artist_image_provider.dart';
 import 'package:auvy/presentation/desktop/desktop_wide.dart';
 import 'package:auvy/presentation/widgets/item_transfer_overlay.dart';
@@ -23,11 +24,13 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:auvy/providers/theme_provider.dart'; 
 import 'package:auvy/presentation/pages/artist_page.dart'; 
 import 'package:auvy/services/haptic_service.dart';
+import 'package:auvy/services/listening_policy.dart';
 import 'package:auvy/presentation/widgets/content_menus.dart';
 import 'package:auvy/presentation/pages/album_page.dart'; 
 import 'package:auvy/presentation/pages/playlist_page.dart'; 
 import 'package:auvy/data/artist_model.dart'; 
 import 'package:auvy/presentation/widgets/auvy_image.dart';
+import 'package:auvy/presentation/widgets/animated_toast.dart';
 import 'package:auvy/providers/account_provider.dart';
 import 'package:auvy/providers/player_provider.dart';
 import 'package:auvy/presentation/pages/settings_page.dart';
@@ -42,6 +45,7 @@ import 'package:auvy/presentation/pages/alarm_settings_page.dart';
 import 'package:auvy/services/alarm_service.dart';
 import 'package:auvy/presentation/widgets/splash_screen.dart';
 import 'package:auvy/logic/audio_cache_manager.dart';
+import 'package:auvy/services/search_service.dart';
 import 'package:auvy/presentation/widgets/undo_toast.dart';
 import 'package:auvy/data/podcast_model.dart';
 import 'package:auvy/presentation/pages/podcast_page.dart';
@@ -50,6 +54,7 @@ import 'package:auvy/providers/connectivity_provider.dart';
 import 'package:auvy/presentation/widgets/hold_to_open.dart';
 import 'package:auvy/providers/density_provider.dart';
 import 'package:auvy/presentation/desktop/desktop_tokens.dart';
+import 'package:auvy/presentation/theme/auvy_tokens.dart';
 
 
 String _getThemedIcon(String originalPath, String title, String suffix) {
@@ -235,11 +240,6 @@ class LibraryPage extends ConsumerStatefulWidget with DesktopWidePage {
   @override
   ConsumerState<LibraryPage> createState() => _LibraryPageState();
 }
-
-/// The sign-out confirmation the account panel shows, for the computer
-/// layout's account panel, which signs out the same way.
-Future<bool?> confirmLogout(BuildContext context, String? displayName) =>
-    _LibraryPageState._confirmLogout(context, displayName);
 
 /// Confirms, signs out and starts over at the splash screen: the Library's
 /// account menu on a phone, the sidebar's account on a computer.
@@ -551,7 +551,7 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
     int savedPlaylistCount = 0;
     if (showPlaylistOriginFilters) {
       for (final i in libState.filteredItems) {
-        if (i.isSystemFolder) continue;
+        if (i.isSystemFolder || i.subtitle.startsWith('Podcast • ')) continue;
         if (savedPlaylistTitles.contains(i.title)) {
           savedPlaylistCount++;
         } else {
@@ -569,6 +569,7 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
       // The Albums and Playlists pages hold their own kind only: Auvy's
       // folders live on the Library menu.
       if (widget.collections && i.isSystemFolder) continue;
+      if (showPlaylistOriginFilters && i.subtitle.startsWith('Podcast • ')) continue;
       if (showPlaylistOriginFilters) {
         final isSaved = savedPlaylistTitles.contains(i.title);
         if (_playlistFilter == _PlaylistOriginFilter.created && isSaved) continue;
@@ -603,9 +604,23 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
             bottom: false,
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
-              child: AnimatedSwitcher(
-                duration: const Duration(milliseconds: 200),
-                child: _isSearching ? _buildSearchBar(notifier) : _buildDefaultHeader(notifier),
+              // Back with the search open closes it first (the Library tab's
+              // root takes Back before MainLayout switches tabs). Kept outside
+              // AnimatedSwitcher so the outgoing bar does not hold Back active
+              // during the 200 ms fade-out.
+              child: SearchBackScope(
+                active: _isSearching,
+                onClear: () {
+                  setState(() => _isSearching = false);
+                  _searchController.clear();
+                  notifier.setSearchQuery('');
+                },
+                child: AnimatedSwitcher(
+                  duration: const Duration(milliseconds: 200),
+                  child: _isSearching
+                      ? _buildSearchBar(notifier)
+                      : _buildDefaultHeader(notifier),
+                ),
               ),
             ),
           ),
@@ -834,6 +849,7 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
         .where((i) =>
             i.category == LibraryCategory.playlist &&
             !i.isSystemFolder &&
+            !i.subtitle.startsWith('Podcast • ') &&
             !followedPodcastTitles.contains(i.title))
         .length;
     final likedAlbumTitles = {
@@ -1263,10 +1279,7 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
           ? Icons.album_rounded
           : Icons.playlist_remove_rounded,
       onUndo: () => notifier.restoreItem(snapshot),
-      onExpire: () async {
-        await AudioCacheManager().deleteCollectionLocally(item.title);
-        notifier.refreshDownloadsFolder();
-      },
+      onExpire: () => notifier.commitDeletedCollection(item),
     );
   }
 
@@ -1327,10 +1340,10 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                           onSubmitted: (_) => create(),
                           onChanged: (_) => setLocal(() {}),
                           cursorColor: tones.primary,
-                          style: const TextStyle(color: Colors.white, fontSize: AuvyTokens.fontLg),
+                          style: AuvyTokens.field(const TextStyle(color: Colors.white, fontSize: AuvyTokens.fontLg)),
                           decoration: InputDecoration(
                             hintText: 'Playlist name',
-                            hintStyle: const TextStyle(color: Colors.white54),
+                            hintStyle: AuvyTokens.field(const TextStyle(color: Colors.white54)),
                             filled: true,
                             fillColor: Colors.white.withValues(alpha: 0.08),
                             contentPadding:
@@ -1613,6 +1626,21 @@ class _FolderPageState extends ConsumerState<_FolderPage> {
     super.dispose();
   }
 
+  /// A track counts by its own id or by its audio version's: a music video is
+  /// downloaded (and cached) as its audio twin, under the twin's id.
+  bool _trackDownloaded(Song t, AudioCacheManager cache) {
+    bool on(String id) => cache.isExplicitlyDownloaded(id) && cache.downloadedFileExists(id);
+    if (on(t.id)) return true;
+    final twin = SearchService.peekConformedAudio(t.id);
+    return twin != null && twin.id != t.id && on(twin.id);
+  }
+
+  bool _trackOffline(Song t, AudioCacheManager cache) {
+    if (_trackDownloaded(t, cache) || cache.isCached(t.id)) return true;
+    final twin = SearchService.peekConformedAudio(t.id);
+    return twin != null && twin.id != t.id && cache.isCached(twin.id);
+  }
+
   bool _isAlbumDownloaded(
     String albumTitle,
     LibraryState libState,
@@ -1620,7 +1648,7 @@ class _FolderPageState extends ConsumerState<_FolderPage> {
   ) {
     final albumTracks = libState.playlistSongs[albumTitle] ?? const <Song>[];
     if (albumTracks.isEmpty) return false;
-    return albumTracks.every((t) => cacheManager.isExplicitlyDownloaded(t.id));
+    return albumTracks.every((t) => _trackDownloaded(t, cacheManager));
   }
 
   bool _hasAnyDownloadedTrack(
@@ -1629,7 +1657,7 @@ class _FolderPageState extends ConsumerState<_FolderPage> {
     AudioCacheManager cacheManager,
   ) {
     final albumTracks = libState.playlistSongs[albumTitle] ?? const <Song>[];
-    return albumTracks.any((t) => cacheManager.isExplicitlyDownloaded(t.id));
+    return albumTracks.any((t) => _trackDownloaded(t, cacheManager));
   }
 
   bool _isAlbumCached(
@@ -1639,12 +1667,72 @@ class _FolderPageState extends ConsumerState<_FolderPage> {
   ) {
     final albumTracks = libState.playlistSongs[albumTitle] ?? const <Song>[];
     if (albumTracks.isEmpty) return false;
-    return albumTracks.every((t) =>
-        cacheManager.isExplicitlyDownloaded(t.id) || cacheManager.isCached(t.id));
+    return albumTracks.every((t) => _trackOffline(t, cacheManager));
+  }
+
+  Future<void> _showAlbumRowMenu(
+    BuildContext context, {
+    required String albumTitle,
+    required String artistName,
+    required String imageUrl,
+    required bool isLiked,
+    required bool hasDownloads,
+    Album? likedAlbum,
+  }) async {
+    HapticService.selection();
+    final picked = await showFlowMenu<String>(context, builder: (sheet) {
+      void pick(String v) => Navigator.pop(sheet, v);
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          FlowMenuHeader(
+            title: albumTitle,
+            subtitle: artistName.isNotEmpty ? artistName : 'Album',
+            artwork: imageUrl.isNotEmpty
+                ? AuvyImage(path: imageUrl, width: 56, height: 56, fit: BoxFit.cover)
+                : null,
+          ),
+          FlowMenuGroup(title: 'Manage', rows: [
+            if (hasDownloads)
+              FlowMenuRow(
+                icon: Icons.delete_outline_rounded,
+                title: 'Remove downloads',
+                supporting: 'Delete downloaded audio from device',
+                destructive: true,
+                onTap: () => pick('remove_downloads'),
+              ),
+            if (isLiked && likedAlbum != null)
+              FlowMenuRow(
+                icon: Icons.heart_broken_outlined,
+                title: 'Remove from Liked Albums',
+                destructive: true,
+                onTap: () => pick('unlike'),
+              ),
+          ]),
+        ],
+      );
+    });
+    if (!mounted || picked == null) return;
+    final notifier = ref.read(libraryProvider.notifier);
+    if (picked == 'remove_downloads') {
+      await notifier.removeCollectionDownloads(albumTitle, isPlaylist: false);
+      if (mounted) AnimatedToast.message('Downloads removed');
+    } else if (picked == 'unlike' && likedAlbum != null) {
+      notifier.toggleAlbumLike(likedAlbum, artistName);
+      if (mounted) AnimatedToast.message('Removed from Liked Albums');
+    }
   }
 
   @override
   Widget build(BuildContext context) {
+    return ValueListenableBuilder<int>(
+      valueListenable: AudioCacheManager.cacheEpoch,
+      builder: (context, _, __) => _buildContent(context),
+    );
+  }
+
+  Widget _buildContent(BuildContext context) {
     final title = widget.title;
     final type = widget.type;
     final libState = ref.watch(libraryProvider);
@@ -1840,10 +1928,17 @@ class _FolderPageState extends ConsumerState<_FolderPage> {
       ),
       body: Column(
         children: [
-          if (isFollowingFolder && totalUnfilteredCount >= 5)
+          if (isFollowingFolder && (totalUnfilteredCount >= 5 || _query.isNotEmpty))
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
-              child: AuvySearchField(
+              // Back with text typed clears it first.
+              child: SearchBackScope(
+                active: _query.isNotEmpty,
+                onClear: () {
+                  _searchCtrl.clear();
+                  setState(() => _query = '');
+                },
+                child: AuvySearchField(
                 controller: _searchCtrl,
                 hint: type == 'podcast' ? 'Filter podcasts' : 'Filter artists',
                 onChanged: (v) => setState(() => _query = v),
@@ -1857,6 +1952,7 @@ class _FolderPageState extends ConsumerState<_FolderPage> {
                           setState(() => _query = '');
                         },
                       ),
+              ),
               ),
             ),
           if (showAlbumFilters)
@@ -2009,10 +2105,13 @@ class _FolderPageState extends ConsumerState<_FolderPage> {
                                                     : BoxShape.rectangle,
                                                 borderRadius: isArtist
                                                     ? null
-                                                    : BorderRadius.circular(14),
-                                                border: Border.all(
-                                                  color: Colors.white.withOpacity(0.07),
-                                                ),
+                                                    : BorderRadius.circular(
+                                                        ListeningPolicy.roundArtwork(14)),
+                                                border: artworkPath.startsWith('assets/images/')
+                                                    ? null
+                                                    : Border.all(
+                                                        color: Colors.white.withOpacity(0.07),
+                                                      ),
                                               ),
                                               clipBehavior: Clip.antiAlias,
                                               child: AuvyImage(
@@ -2089,11 +2188,13 @@ class _FolderPageState extends ConsumerState<_FolderPage> {
                         final allDl = _isAlbumDownloaded(item.title, libState, cacheManager);
                         final anyDl = allDl || _hasAnyDownloadedTrack(item.title, libState, cacheManager);
                         final allOff = allDl || _isAlbumCached(item.title, libState, cacheManager);
-                        isDownloaded = anyDl;
-                        isCached = !anyDl && allOff;
+                        isDownloaded = allDl;
+                        isCached = !allDl && (anyDl || allOff);
                         final statusTag = type == 'podcast'
                             ? null
-                            : (anyDl ? 'Liked · Downloaded' : 'Liked');
+                            : (allDl
+                                ? 'Liked · Downloaded'
+                                : (anyDl ? 'Liked · Partially downloaded' : 'Liked'));
                         subtitleText = [
                           if (item.artist.isNotEmpty) item.artist else kind,
                           if (statusTag != null) statusTag,
@@ -2106,12 +2207,15 @@ class _FolderPageState extends ConsumerState<_FolderPage> {
                           final allDl = _isAlbumDownloaded(item.title, libState, cacheManager);
                           final anyDl = allDl || _hasAnyDownloadedTrack(item.title, libState, cacheManager);
                           final allOff = allDl || _isAlbumCached(item.title, libState, cacheManager);
-                          isDownloaded = anyDl;
-                          isCached = !anyDl && allOff;
+                          isDownloaded = allDl;
+                          isCached = !allDl && (anyDl || allOff);
                           final parts = item.subtitle.split('•').map((p) => p.trim()).toList();
                           final artistPart = parts.length >= 2 ? parts[1] : 'Album';
-                          final statusTag = anyDl
-                              ? (isLikedEntry ? 'Liked · Downloaded' : 'Downloaded')
+                          final dlLabel = allDl
+                              ? 'Downloaded'
+                              : (anyDl ? 'Partially downloaded' : null);
+                          final statusTag = dlLabel != null
+                              ? (isLikedEntry ? 'Liked · $dlLabel' : dlLabel)
                               : (isLikedEntry ? 'Liked' : 'Saved');
                           subtitleText = '$artistPart • $statusTag';
                         } else {
@@ -2131,12 +2235,42 @@ class _FolderPageState extends ConsumerState<_FolderPage> {
                               : imageUrl)
                           : imageUrl;
 
+                      final isAlbumEntry = (type == 'album' || type == 'album_liked') &&
+                          (item is Album || item is LibraryItem);
                       final tile = HoldToOpen(
                         borderRadius: BorderRadius.circular(14),
                         ripple: false,
                         onHold: item is Song && type != 'artist'
                             ? () => ContentMenus.showSongMenu(context, item, ref)
-                            : null,
+                            : (isAlbumEntry
+                                ? () {
+                                    final likedAlbumObj = item is Album
+                                        ? item
+                                        : libState.likedAlbums
+                                            .cast<Album?>()
+                                            .firstWhere(
+                                              (a) =>
+                                                  a?.recordType != 'podcast' &&
+                                                  a?.title == titleText,
+                                              orElse: () => null,
+                                            );
+                                    final artist = item is Album
+                                        ? item.artist
+                                        : (subtitleText.split('•').first.trim());
+                                    final hasDl = _hasAnyDownloadedTrack(
+                                        titleText, libState, cacheManager);
+                                    if (!hasDl && likedAlbumObj == null) return;
+                                    _showAlbumRowMenu(
+                                      context,
+                                      albumTitle: titleText,
+                                      artistName: artist,
+                                      imageUrl: imageUrl,
+                                      isLiked: likedAlbumObj != null,
+                                      hasDownloads: hasDl,
+                                      likedAlbum: likedAlbumObj,
+                                    );
+                                  }
+                                : null),
                         child: ListTile(
                         leading: Stack(
                           clipBehavior: Clip.none,
@@ -2641,8 +2775,11 @@ class _LibraryGridItem extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final themeColor = ref.watch(themeProvider);
     
-    // Check if there is a local cached image for this album/playlist title
-    final String? localArt = AudioCacheManager().getAlbumCoverArt(item.title);
+    // Only fall back to album-track cover art for albums or items without their
+    // own cover, so a custom playlist cover isn't overridden by a same-named album.
+    final String? localArt = (item.category == LibraryCategory.album || item.image.isEmpty)
+        ? AudioCacheManager().getAlbumCoverArt(item.title)
+        : null;
     
     // Resolve path: Local Art > Themed Icon > Original Item Image
     final String displayPath = localArt ?? _getThemedIcon(item.image, item.title, suffix);

@@ -53,6 +53,11 @@ class UpdateState {
       (await SharedPreferences.getInstance())
           .setString(_kLastNotifiedTag, tag.trim());
 
+  /// Allows a release dismissed via "Later" to remind again on a future launch
+  /// (unlike "Skip", which silences the tag permanently).
+  static Future<void> clearLastNotifiedTag() async =>
+      (await SharedPreferences.getInstance()).remove(_kLastNotifiedTag);
+
   static Future<String> lastSeenTag() async =>
       (await SharedPreferences.getInstance()).getString(_kLastSeenTag) ?? '';
 

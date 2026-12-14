@@ -1,4 +1,6 @@
 import 'package:auvy/services/app_commands.dart';
+import 'package:auvy/presentation/widgets/search_back_scope.dart';
+import 'package:auvy/providers/keep_for.dart';
 import 'package:auvy/presentation/widgets/collection_menu_rows.dart';
 import 'package:auvy/presentation/desktop/desktop_wide.dart';
 import 'package:auvy/presentation/widgets/flow_motion.dart';
@@ -17,7 +19,6 @@ import 'package:auvy/presentation/widgets/flow_menu.dart';
 import 'package:auvy/presentation/widgets/flow_row_surface.dart';
 import 'package:auvy/presentation/widgets/header_metrics.dart';
 import 'package:auvy/presentation/widgets/auvy_pill.dart';
-import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import 'package:auvy/presentation/widgets/cover_picker_sheet.dart';
 import 'package:auvy/logic/download_helper.dart';
@@ -43,6 +44,7 @@ import 'package:auvy/presentation/widgets/undo_toast.dart';
 import 'package:auvy/providers/intelligence_provider.dart';
 import 'package:auvy/presentation/widgets/now_playing_row.dart'; 
 import 'package:auvy/logic/audio_cache_manager.dart';
+import 'package:auvy/services/http_pool.dart';
 import 'package:auvy/providers/player_provider.dart';
 import 'package:auvy/providers/listen_together_provider.dart';
 import 'package:auvy/services/external_catalog_service.dart';
@@ -59,11 +61,14 @@ import 'package:auvy/presentation/widgets/content_menus.dart';
 import 'package:auvy/core/app_colors.dart';
 import 'package:auvy/presentation/widgets/auvy_search_field.dart';
 import 'package:auvy/providers/download_provider.dart';
+import 'package:auvy/providers/connectivity_provider.dart';
+import 'package:auvy/services/search_service.dart';
 import 'package:auvy/providers/density_provider.dart';
 import 'package:auvy/presentation/desktop/desktop_hover.dart';
 import 'package:auvy/presentation/desktop/desktop_shell.dart';
 import 'package:auvy/presentation/desktop/desktop_tokens.dart';
 import 'package:auvy/presentation/desktop/desktop_popup.dart';
+import 'package:auvy/presentation/theme/auvy_tokens.dart';
 
 String getThemedIcon(String originalPath, String title, Color themeColor) {
   if (!originalPath.startsWith('assets/')) return originalPath;
@@ -89,7 +94,24 @@ String getThemedIcon(String originalPath, String title, Color themeColor) {
   return "assets/images/playlist_$suffix.webp";
 }
 
-final playlistTracksProvider = FutureProvider.family<List<Song>, String>((ref, id) async {
+bool _playlistTrackDownloadedOnDisk(Song song, AudioCacheManager cache) {
+  if (cache.isExplicitlyDownloaded(song.id) &&
+      cache.downloadedFileExists(song.id)) {
+    return true;
+  }
+  final twin = SearchService.peekConformedAudio(song.id);
+  return twin != null &&
+      cache.isExplicitlyDownloaded(twin.id) &&
+      cache.downloadedFileExists(twin.id);
+}
+
+final playlistTracksProvider = FutureProvider.autoDispose.family<List<Song>, String>((ref, id) async {
+  keepFor(ref, kPageKeepAlive);
+  // Watch connectivity so opening an external playlist offline does not hit
+  // network or permanently cache an empty result once back online.
+  final offline = ref.watch(connectivityProvider.select((c) => c.isOffline));
+  if (offline) return const [];
+
   // YouTube ids are the common case, so browse them first.
   final ytTracks = await ref.read(searchServiceProvider).getPlaylistTracks(id);
   if (ytTracks.isNotEmpty) return ytTracks;
@@ -207,7 +229,10 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
   /// underneath, and indices would silently point at different tracks.
   final Set<String> _selectedIds = {};
 
-  void _exitEditMode() {
+  void _exitEditMode([String? commitTitle]) {
+    if (commitTitle != null && _pendingCoverPath != null) {
+      _commitPendingCover(commitTitle);
+    }
     setState(() {
       _editMode = false;
       _selectedIds.clear();
@@ -282,9 +307,10 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
       if (item.isSystemFolder || item.subtitle.toLowerCase().contains('podcast')) {
         return;
       }
+      final effectiveTitle = _renamedTitle ?? item.title;
       entry = RecentPlaylist(
-        libraryTitle: item.title,
-        title: item.title,
+        libraryTitle: effectiveTitle,
+        title: effectiveTitle,
         image: item.image,
         subtitle: item.subtitle,
         playedAt: now,
@@ -322,12 +348,12 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
           // `onSubmitted` below already saves, so the action key needs to say
           // "done" rather than offering a newline in a one-line name field.
           textInputAction: TextInputAction.done,
-          style: const TextStyle(color: Colors.white),
+          style: AuvyTokens.field(const TextStyle(color: Colors.white)),
           maxLength: 60,
           decoration: InputDecoration(
             counterStyle: const TextStyle(color: Colors.white54, fontSize: AuvyTokens.fontXs),
             hintText: "Playlist name",
-            hintStyle: const TextStyle(color: Colors.white54),
+            hintStyle: AuvyTokens.field(const TextStyle(color: Colors.white54)),
             focusedBorder: UnderlineInputBorder(
                 borderSide: BorderSide(color: themeColor, width: 2)),
             enabledBorder: const UnderlineInputBorder(
@@ -391,6 +417,9 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
         : 0;
     final canSelect = isEditable || title == "Liked Songs";
     final canPin = Platform.isAndroid && title != 'Cached';
+    final cache = AudioCacheManager();
+    final canRemoveDownloads = isEditable &&
+        tracks.any((s) => _playlistTrackDownloadedOnDisk(s, cache));
     final picked = await showFlowMenu<String>(context, builder: (sheet) {
       void pick(String v) => Navigator.pop(sheet, v);
       return Column(
@@ -437,14 +466,23 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
                 onTap: () => pick('select'),
               ),
           ]),
-          if (canPin)
+          if (canPin || canRemoveDownloads)
             FlowMenuGroup(title: 'More', rows: [
-              FlowMenuRow(
-                icon: Icons.add_to_home_screen_rounded,
-                title: 'Add to home screen',
-                supporting: 'One tap plays it',
-                onTap: () => pick('pin'),
-              ),
+              if (canPin)
+                FlowMenuRow(
+                  icon: Icons.add_to_home_screen_rounded,
+                  title: 'Add to home screen',
+                  supporting: 'One tap plays it',
+                  onTap: () => pick('pin'),
+                ),
+              if (canRemoveDownloads)
+                FlowMenuRow(
+                  icon: Icons.delete_outline_rounded,
+                  title: 'Remove downloads',
+                  supporting: 'Keep playlist, delete offline audio',
+                  destructive: true,
+                  onTap: () => pick('remove_downloads'),
+                ),
             ]),
         ],
       );
@@ -467,7 +505,41 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
         setState(() => _editMode = true);
       case 'pin':
         await _pinToHomeScreen(title, image);
+      case 'remove_downloads':
+        await _confirmRemoveDownloads(title);
     }
+  }
+
+  Future<void> _confirmRemoveDownloads(String title) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Remove downloads?',
+            style: TextStyle(color: Colors.white)),
+        content: Text(
+          'Remove downloaded tracks for "$title" from this device? The playlist itself stays in your library, and tracks shared with other downloaded collections are kept.',
+          style: const TextStyle(color: Colors.white70),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Remove',
+                style: TextStyle(color: Colors.redAccent)),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    await ref.read(libraryProvider.notifier).removeCollectionDownloads(
+          title,
+          isPlaylist: !widget.isAlbumView,
+        );
+    if (!mounted) return;
+    AnimatedToast.message('Downloads removed');
   }
 
   Widget _buildDuplicateBanner(String title, Color themeColor) {
@@ -578,14 +650,21 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
       if (!isPublicHttpUrl(url)) throw Exception('blocked url');
       final uri = Uri.parse(url);
       final isWorker = uri.host == UpdaterService.updateHost;
-      final res = await http
-          .get(uri, headers: isWorker ? AuvyAppToken.header : const {})
-          .timeout(const Duration(seconds: 20));
-      if (res.statusCode != 200) throw Exception(res.statusCode);
+      // Bounded, and every redirect hop checked: the URL comes from library
+      // data (imported backups, Listen Together tracks), so it is not trusted
+      // to stay on a public host or to end.
+      final bytes = await readHttpBytesBounded(
+        HttpPool().getClient(),
+        uri,
+        maxBytes: 10 * 1024 * 1024,
+        headers: isWorker ? AuvyAppToken.header : null,
+        timeout: const Duration(seconds: 20),
+      );
+      if (bytes == null || bytes.isEmpty) throw Exception('cover download failed');
 
       final tmp = File(
           '${(await getTemporaryDirectory()).path}/cover_${DateTime.now().millisecondsSinceEpoch}.webp');
-      await tmp.writeAsBytes(res.bodyBytes);
+      await tmp.writeAsBytes(bytes);
       if (!mounted) {
         try { await tmp.delete(); } catch (_) {}
         return;
@@ -653,15 +732,16 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
     try {
       final key = 'playlist:$title';
       final notifier = ref.read(artworkOverrideProvider.notifier);
+      final libraryNotifier = ref.read(libraryProvider.notifier);
       final ok = await notifier.setOverride(key, source);
-      final durable = ref.read(artworkOverrideProvider)[key];
       try {
         final f = File(source);
         if (f.existsSync()) await f.delete();
       } catch (_) {}
-      if (!ok || durable == null) throw Exception("could not store cover");
-      ref.read(libraryProvider.notifier).updatePlaylistImage(title, durable);
       if (!mounted) return;
+      final durable = ref.read(artworkOverrideProvider)[key];
+      if (!ok || durable == null) throw Exception("could not store cover");
+      libraryNotifier.updatePlaylistImage(title, durable);
       AnimatedToast.show(context,
           text: 'Cover art updated',
           icon: Icons.image,
@@ -962,6 +1042,7 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
                   isEditable || title == "Liked Songs")
             else
               _buildPremiumActionRow(themeColor, filteredTracks, isShuffleOn, title, isExternal, image, subtitle, showDownload,
+                  allTracks: tracks,
                   canKeepFresh: isEditable, freshOn: freshEntry != null),
 
             // Offered only when there is something to remove, and it says how
@@ -981,8 +1062,8 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
             if (!isRemote && !isPodcast)
               if (title == "Liked Playlists")
                 _buildPlaylistSuggestionsSection(title, themeColor)
-              else if (filteredTracks.isNotEmpty && title != "Downloads" && title != "Cached" && title != "My Top 50" && title != kWeeklyDiscoveryTitle)
-                _buildSuggestionsSection(filteredTracks, title, themeColor),
+              else if (tracks.isNotEmpty && title != "Downloads" && title != "Cached" && title != "My Top 50" && title != kWeeklyDiscoveryTitle)
+                _buildSuggestionsSection(tracks, title, themeColor),
 
             SliverToBoxAdapter(
               child: SizedBox(
@@ -1288,37 +1369,68 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
                                       caption: title,
                                     );
                                   },
-                                  child: Container(
-                                  width: coverSize,
-                                  height: coverSize,
-                                  decoration: BoxDecoration(
-                                    // Rounder than the album's 20. An album cover
-                                    // is a reproduction of a physical sleeve, so
-                                    // it wants to stay square-ish; a playlist
-                                    // cover is a soft container label, and the
-                                    // extra curvature is a quiet way to tell the
-                                    // two apart at a glance.
-                                    borderRadius: BorderRadius.circular(28),
-                                    border: Border.all(
-                                        color: Colors.white.withOpacity(0.08)),
-                                    boxShadow: [
-                                      BoxShadow(
-                                          color: Colors.black.withOpacity(0.5),
-                                          blurRadius: 24,
-                                          offset: const Offset(0, 10)),
-                                    ],
-                                  ),
-                                  child: ClipRRect(
-                                    borderRadius: BorderRadius.circular(ListeningPolicy.roundArtwork(28)),
-                                    child: AuvyImage(
-                                       // The staged pick previews in place
-                                       // of the saved cover until it is confirmed.
-                                       path: _pendingCoverPath ?? imagePath,
+                                  child: () {
+                                    // The staged pick previews in place
+                                    // of the saved cover until it is confirmed.
+                                    final cover = _pendingCoverPath ?? imagePath;
+                                    // Bundled system covers (My Top 50, Liked Songs, etc.)
+                                    // already have curved transparent corners baked into the
+                                    // artwork itself; omit the rectangular outline/shadow box
+                                    // so no static line floats outside the cover's curvature.
+                                    if (cover.startsWith('assets/images/')) {
+                                      return SizedBox(
                                         width: coverSize,
                                         height: coverSize,
-                                        fit: BoxFit.cover),
-                                  ),
-                                  ),
+                                        child: ClipRRect(
+                                          borderRadius: BorderRadius.circular(
+                                              ListeningPolicy.roundArtwork(28)),
+                                          child: AuvyImage(
+                                              path: cover,
+                                              width: coverSize,
+                                              height: coverSize,
+                                              fit: BoxFit.cover),
+                                        ),
+                                      );
+                                    }
+                                    return Container(
+                                      width: coverSize,
+                                      height: coverSize,
+                                      decoration: BoxDecoration(
+                                        // Rounder than the album's 20. An album cover
+                                        // is a reproduction of a physical sleeve, so
+                                        // it wants to stay square-ish; a playlist
+                                        // cover is a soft container label, and the
+                                        // extra curvature is a quiet way to tell the
+                                        // two apart at a glance.
+                                        // The same radius as the clip below: a fixed one left the
+                                        // outline and shadow on the old corner when the artwork
+                                        // roundness setting was changed.
+                                        borderRadius: BorderRadius.circular(
+                                            ListeningPolicy.roundArtwork(28)),
+                                        border: Border.all(
+                                            color: Colors.white.withOpacity(0.08)),
+                                        boxShadow: [
+                                          BoxShadow(
+                                              color: Colors.black.withOpacity(0.5),
+                                              blurRadius: 24,
+                                              offset: const Offset(0, 10)),
+                                        ],
+                                      ),
+                                      child: ClipRRect(
+                                        // Inset by the 1px frame border so the clipped artwork sits
+                                        // concentric with the outer outline instead of leaving a
+                                        // corner gap.
+                                        borderRadius: BorderRadius.circular(
+                                            (ListeningPolicy.roundArtwork(28) - 1)
+                                                .clamp(0.0, double.infinity)),
+                                        child: AuvyImage(
+                                            path: cover,
+                                            width: coverSize,
+                                            height: coverSize,
+                                            fit: BoxFit.cover),
+                                      ),
+                                    );
+                                  }(),
                                 ),
                                 // Editing the cover is edit-mode only, like rename and reorder, so a stray tap
                                 // while browsing can't open the cover picker.
@@ -1471,7 +1583,7 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
     final n = selected.length;
     final allSelected = n > 0 && n == filteredTracks.length;
 
-    void done() => _exitEditMode();
+    void done() => _exitEditMode(title);
 
     return SliverToBoxAdapter(
       child: Padding(
@@ -1557,7 +1669,7 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
                     // One picker for the whole selection, then add each — the
                     // shared sheet is single-track, so the pick happens here.
                     final target = await _pickPlaylistForBatch(themeColor);
-                    if (target == null) return;
+                    if (target == null || !mounted) return;
                     var added = 0;
                     for (final s in selected) {
                       if (ref
@@ -1579,12 +1691,35 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
                   disabled: n == 0,
                   onTap: () {
                     HapticService.medium();
+                    final running = ref.read(downloadProvider);
+                    if (running.isDownloading) {
+                      AnimatedToast.show(context,
+                          text: 'Already downloading ${running.currentItemName}',
+                          icon: Icons.downloading_rounded,
+                          color: themeColor);
+                      return;
+                    }
                     AnimatedToast.message('Downloading $n…');
+                    final isLikedSystem = title == 'Liked Songs';
+                    final dlType = isLikedSystem
+                        ? 'Single'
+                        : (widget.isAlbumView ? 'Album' : 'Playlist');
+                    final colName = isLikedSystem ? null : title;
+                    final dl = ref.read(downloadProvider.notifier);
+                    dl.startDownload(selected.length, title, kind: dlType);
+                    dl.beginTransfer(selected.length);
                     DownloadHelper.downloadCollection(
                       selected,
-                      downloadType: widget.isAlbumView ? 'Album' : 'Playlist',
-                      collectionName: title,
-                    ).then((r) => AnimatedToast.message(r.summary));
+                      downloadType: dlType,
+                      collectionName: colName,
+                      onProgress: (done, total) => dl.updateProgress(done, total: total),
+                    ).then((r) {
+                      dl.finishDownload(failed: r.failures.length);
+                      AnimatedToast.message(r.summary);
+                    }).catchError((Object _) {
+                      dl.finishDownload();
+                      AnimatedToast.message('Download failed');
+                    });
                     done();
                   },
                 ),
@@ -1717,7 +1852,8 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
   }
 
   Widget _buildPremiumActionRow(Color themeColor, List<Song> filteredTracks, bool isShuffleOn, String title, bool isExternal, String image, String subtitle, bool showDownload,
-      {bool canKeepFresh = false, bool freshOn = false}) {
+      {List<Song>? allTracks, bool canKeepFresh = false, bool freshOn = false}) {
+    final downloadTracks = allTracks ?? filteredTracks;
     // select(), so this row doesn't rebuild on every PlayerState write.
     // Match against locationName / contextTitle as well as playbackSource
     // (playSong sets source: "Playlist", locationName: title).
@@ -1954,8 +2090,9 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
                   valueListenable: AudioCacheManager.cacheEpoch,
                   builder: (context, _, __) {
                 final cache = AudioCacheManager();
-                final fullyDownloaded = filteredTracks.isNotEmpty &&
-                    filteredTracks.every((s) => cache.isExplicitlyDownloaded(s.id));
+                final fullyDownloaded = downloadTracks.isNotEmpty &&
+                    downloadTracks.every((s) =>
+                        _playlistTrackDownloadedOnDisk(s, cache));
                 return _ActionIcon(
                   icon: fullyDownloaded
                       ? Icons.download_done_rounded
@@ -1963,9 +2100,13 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
                   color: fullyDownloaded
                       ? themeColor
                       : Colors.white.withOpacity(0.85),
-                  disabled: fullyDownloaded,
-                  onTap: () {
-                    if (filteredTracks.isNotEmpty) {
+                  onTap: () async {
+                    if (fullyDownloaded) {
+                      HapticService.selection();
+                      await _confirmRemoveDownloads(title);
+                      return;
+                    }
+                    if (downloadTracks.isNotEmpty) {
                       HapticService.selection();
                       // One bulk download at a time — the progress banner has a
                       // single set of counters, and two runs driving it reset
@@ -1980,27 +2121,36 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
                         return;
                       }
                       if (isExternal) {
+                        final widgetRef = ref;
+                        AnimatedToast.show(context, text: "Saving & Downloading", icon: Icons.downloading, color: themeColor);
                         // downloadFullPlaylist drives the banner itself.
-                        ref.read(libraryProvider.notifier).downloadFullPlaylist(
+                        await widgetRef.read(libraryProvider.notifier).downloadFullPlaylist(
                           LibraryItem(title: title, subtitle: subtitle, image: image, category: LibraryCategory.playlist, dateAdded: DateTime.now()),
-                          filteredTracks,
+                          downloadTracks,
                           fromExternal: true,
                         );
-                        AnimatedToast.show(context, text: "Saving & Downloading", icon: Icons.downloading, color: themeColor);
+                        if (!mounted) return;
+                        final failed = widgetRef.read(downloadProvider).failedTracks;
+                        AnimatedToast.message(failed == 0
+                            ? 'Downloaded to Library'
+                            : '${downloadTracks.length - failed} of ${downloadTracks.length} saved — retrying the rest');
                       } else {
                         AnimatedToast.show(context, text: "Downloading tracks", icon: Icons.downloading, color: themeColor);
+                        if (image.startsWith('http')) {
+                          AudioCacheManager().cacheCoverUrl(image);
+                        }
                         // Awaited and reported. Declared as a playlist so files go to Playlists/<name>
                         // with numbered names. Drives the progress banner, since this path downloads one
                         // track at a time.
                         final dl = ref.read(downloadProvider.notifier);
-                        dl.startDownload(filteredTracks.length, title,
+                        dl.startDownload(downloadTracks.length, title,
                             kind: widget.isAlbumView ? 'Album' : 'Playlist');
-                        dl.beginTransfer(filteredTracks.length);
+                        dl.beginTransfer(downloadTracks.length);
                         DownloadHelper.downloadCollection(
-                          filteredTracks,
+                          downloadTracks,
                           downloadType: widget.isAlbumView ? 'Album' : 'Playlist',
                           collectionName: title,
-                          onProgress: (done, total) => dl.updateProgress(done),
+                          onProgress: (done, total) => dl.updateProgress(done, total: total),
                         ).then((r) {
                           dl.finishDownload(failed: r.failures.length);
                           AnimatedToast.message(r.summary);
@@ -2117,7 +2267,17 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
           children: [
             Expanded(
               // Shared search pill (see [AuvySearchField]).
-              child: AuvySearchField(
+              // Back with the search open closes it first.
+              child: SearchBackScope(
+                active: _searchOpen || _searchQuery.isNotEmpty,
+                onClear: () {
+                  _searchController.clear();
+                  setState(() {
+                    _searchOpen = false;
+                    _searchQuery = '';
+                  });
+                },
+                child: AuvySearchField(
                 controller: _searchController,
                 autofocus: _searchOpen && _searchQuery.isEmpty,
                 hint: "Find in playlist",
@@ -2154,6 +2314,7 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
                           ),
                         ),
                     ),
+              ),
               ),
             ),
             if (sortHere) ...[
@@ -2478,11 +2639,14 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
   Widget _buildTracksList(List<Song> filteredTracks, String title, bool isExternal, AsyncValue<List<Song>>? externalTracksAsync, bool isPodcast) {
     final bool isDownloadFolder = !isExternal && title == "Downloads";
     final bool isCachedFolder = !isExternal && title == "Cached";
-    // _editMode is the gate. See the field. Everything downstream (the
-    // SliverReorderableList and the per-row drag handle) already keys off this
-    // one flag, so there is nothing else to switch.
-    final bool canReorder =
-        _editMode && !isExternal && !isCachedFolder && title != "My Top 50";
+    // Reordering writes raw indices into the underlying playlist order, so it
+    // is only valid when the view is unfiltered and in default order.
+    final bool canReorder = _editMode &&
+        !isExternal &&
+        !isCachedFolder &&
+        title != "My Top 50" &&
+        _searchQuery.isEmpty &&
+        _currentSort == _kDefaultSort;
 
     if (isExternal && externalTracksAsync != null) {
       return externalTracksAsync.when(
@@ -2566,34 +2730,56 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
       }
     }
 
+    // Only enable drag-reordering when every row in displayList corresponds 1:1
+    // to an unfiltered, default-sorted track in downloadedSongs; otherwise
+    // displayList indices would scramble or range-error the underlying list.
+    final bool canReorderDownloads = _editMode &&
+        _searchQuery.isEmpty &&
+        _currentSort == _kDefaultSort &&
+        displayList.length == tracks.length;
+
+    Widget buildEntry(BuildContext context, int index) {
+      final item = displayList[index];
+      if (item is Song) {
+        return _buildTrackTile(context, ref, item, index, "Downloads", canReorderDownloads, isPodcast, queue: tracks);
+      } else {
+        final entry = item as MapEntry<String, List<Song>>;
+        final albumCoverArt = AudioCacheManager().getAlbumCoverArt(entry.key);
+        final tile = Material(
+          key: ValueKey('folder_${entry.key}'),
+          color: Colors.transparent,
+          child: ExpansionTile(
+            leading: albumCoverArt != null
+                ? AuvyImage(path: albumCoverArt, width: 50, height: 50, borderRadius: 8, fit: BoxFit.cover)
+                : Container(width: 50, height: 50, decoration: BoxDecoration(color: Colors.grey[900], borderRadius: BorderRadius.circular(8)), child: const Icon(Icons.album, color: Colors.white24)),
+            title: Text(entry.key, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600), maxLines: 1, overflow: TextOverflow.ellipsis),
+            subtitle: Text("${entry.value.length} tracks", style: const TextStyle(color: Colors.grey, fontSize: AuvyTokens.fontXs)),
+            trailing: canReorderDownloads ? const Icon(Icons.drag_handle, color: Colors.white24) : null,
+            children: entry.value.asMap().entries.map((e) => _buildTrackTile(context, ref, e.value, tracks.indexOf(e.value), "Downloads", false, isPodcast, queue: tracks)).toList(),
+          ),
+        );
+        if (!canReorderDownloads) return tile;
+        return ReorderableDelayedDragStartListener(
+          key: ValueKey('folder_${entry.key}'),
+          index: index,
+          child: tile,
+        );
+      }
+    }
+
+    if (!canReorderDownloads) {
+      return SliverList(
+        delegate: SliverChildBuilderDelegate(
+          buildEntry,
+          childCount: displayList.length,
+        ),
+      );
+    }
+
     return SliverReorderableList(
       itemCount: displayList.length,
       onReorder: (oldIdx, newIdx) => ref.read(libraryProvider.notifier).reorderDownloadedTracks(oldIdx, newIdx),
-      itemBuilder: (context, index) {
-        final item = displayList[index];
-        if (item is Song) {
-          return _buildTrackTile(context, ref, item, index, "Downloads", true, isPodcast, queue: tracks);
-        } else {
-          final entry = item as MapEntry<String, List<Song>>;
-          final albumCoverArt = AudioCacheManager().getAlbumCoverArt(entry.key);
-          return ReorderableDelayedDragStartListener(
-            key: ValueKey('folder_${entry.key}'),
-            index: index,
-            child: Material(
-              color: Colors.transparent,
-              child: ExpansionTile(
-                leading: albumCoverArt != null
-                    ? AuvyImage(path: albumCoverArt, width: 50, height: 50, borderRadius: 8, fit: BoxFit.cover)
-                    : Container(width: 50, height: 50, decoration: BoxDecoration(color: Colors.grey[900], borderRadius: BorderRadius.circular(8)), child: const Icon(Icons.album, color: Colors.white24)),
-                title: Text(entry.key, style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w600), maxLines: 1, overflow: TextOverflow.ellipsis),
-                subtitle: Text("${entry.value.length} tracks", style: const TextStyle(color: Colors.grey, fontSize: AuvyTokens.fontXs)),
-                trailing: const Icon(Icons.drag_handle, color: Colors.white24),
-                children: entry.value.asMap().entries.map((e) => _buildTrackTile(context, ref, e.value, tracks.indexOf(e.value), "Downloads", false, isPodcast, queue: tracks)).toList(),
-              ),
-            ),
-          );
-        }
-      },
+      itemBuilder: buildEntry,
     );
   }
 
@@ -2765,7 +2951,6 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
           : null,
       key: ValueKey('tile_${playlistTitle}_${song.id}_$index'),
       index: index,
-      collectionTitle: playlistTitle,
       song: song.copyWith(image: displayImage),
       canReorder: canReorder,
       isInfoOnly: playlistTitle == "My Top 50" || isPodcast || widget.externalId != null,
@@ -2811,19 +2996,25 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
             context,
             text: "Removed from Liked Songs",
             onUndo: () =>
-                libraryNotifier.toggleSongLike(song, restoreAt: likedIdx),
+                libraryNotifier.relikeSong(song, restoreAt: likedIdx),
           );
         }
         else if (playlistTitle == "Downloads" || playlistTitle == "Cached") {
           if (playlistTitle == "Downloads") {
-            // Hide from UI immediately, but defer actual disk wipe!
+            // Hide from disk-backed refreshes AND UI immediately, deferring
+            // actual disk wipe until Undo expires so onCacheUpdated can't
+            // re-insert the track during the Undo window.
+            AudioCacheManager().hidePendingDelete(song.id);
             final removedIdx =
                 libraryNotifier.removeSongFromPlaylist("Downloads", song.id);
             UndoToast.show(
               context,
               text: "Removed from Downloads",
-              onUndo: () => libraryNotifier.addSongToPlaylist("Downloads", song,
-                  atIndex: removedIdx),
+              onUndo: () {
+                AudioCacheManager().restorePendingDelete(song.id);
+                libraryNotifier.addSongToPlaylist("Downloads", song,
+                    atIndex: removedIdx);
+              },
               onExpire: () => AudioCacheManager().removeFromCache(song.id), // Wipes disk ONLY if timer expires
             );
           } else {
@@ -2841,15 +3032,15 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
         } 
         else {
           // Standard Custom Playlist — Undo returns the song to its old slot.
-          final removedIdx =
-              libraryNotifier.removeSongFromPlaylist(playlistTitle, song.id);
+          final removedIdx = libraryNotifier
+              .removeSongFromPlaylist(playlistTitle, song.id, at: index);
           ItemTransferOverlay.discard(context,
               imageUrl: song.image, origin: deleteOrigin);
           UndoToast.show(
             context,
             text: "Removed from Playlist",
             onUndo: () => libraryNotifier.addSongToPlaylist(playlistTitle, song,
-                atIndex: removedIdx),
+                atIndex: removedIdx, restore: true),
           );
         }
       },
@@ -3172,11 +3363,7 @@ class _SwipeablePlaylistTile extends ConsumerWidget {
   /// Set when Keep fresh added this song; tapping its sparkle keeps it.
   final VoidCallback? onKeepSuggestion;
 
-  /// The playlist's name. Some saved tracks carry it as their album, which
-  /// the computer layout's album column leaves blank rather than repeat.
-  final String collectionTitle;
-
-  const _SwipeablePlaylistTile({super.key, required this.index, required this.song, required this.onTap, required this.onDelete, required this.onQueue, required this.onInfo, this.isInfoOnly = false, this.canReorder = true, this.selectable = false, this.selected = false, this.onToggleSelect, this.onKeepSuggestion, this.collectionTitle = ''});
+  const _SwipeablePlaylistTile({super.key, required this.index, required this.song, required this.onTap, required this.onDelete, required this.onQueue, required this.onInfo, this.isInfoOnly = false, this.canReorder = true, this.selectable = false, this.selected = false, this.onToggleSelect, this.onKeepSuggestion});
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -3295,7 +3482,11 @@ class _SwipeablePlaylistTile extends ConsumerWidget {
                         title: display.title,
                         artist: song.displayArtist,
                         duration: song.duration,
-                        barSize: 12),
+                        barSize: 12,
+                      // The cover's own size and corners: a fixed box
+                      // stuck out past a density-scaled cover like a shadow.
+                      size: densityNow.artwork(48),
+                      borderRadius: ListeningPolicy.roundArtwork(8)),
                   ],
                 ),
               ],
@@ -3349,7 +3540,7 @@ class _SwipeablePlaylistTile extends ConsumerWidget {
                   valueListenable: AudioCacheManager.cacheEpoch,
                   builder: (_, __, ___) {
                     final cm = AudioCacheManager();
-                    final dl = cm.isExplicitlyDownloaded(song.id);
+                    final dl = _playlistTrackDownloadedOnDisk(song, cm);
                     final ac = cm.isCached(song.id) && !dl;
                     if (!dl && !ac) return const SizedBox.shrink();
                     return Padding(padding: const EdgeInsets.only(right: 8), child: Icon(dl ? Icons.download_done_outlined : Icons.offline_bolt_outlined, color: Colors.white24, size: 18));

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:auvy/presentation/widgets/search_back_scope.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:auvy/data/dummy_data.dart';
@@ -272,10 +273,17 @@ class _RecognitionHistoryPageState extends ConsumerState<RecognitionHistoryPage>
                   ],
                 ],
               ),
-              if (allEntries != null && allEntries.length >= 6)
+              if (allEntries != null && (allEntries.length >= 6 || _query.isNotEmpty))
                 Padding(
                   padding: const EdgeInsets.fromLTRB(16, 4, 16, 6),
-                  child: AuvySearchField(
+                  // Back with text typed clears it first.
+                  child: SearchBackScope(
+                    active: _query.isNotEmpty,
+                    onClear: () {
+                      _searchCtrl.clear();
+                      setState(() => _query = '');
+                    },
+                    child: AuvySearchField(
                     controller: _searchCtrl,
                     hint: 'Search recognised songs',
                     onChanged: (v) => setState(() => _query = v),
@@ -289,6 +297,7 @@ class _RecognitionHistoryPageState extends ConsumerState<RecognitionHistoryPage>
                               setState(() => _query = '');
                             },
                           ),
+                  ),
                   ),
                 ),
               Expanded(

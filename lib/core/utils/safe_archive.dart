@@ -66,7 +66,7 @@ class BoundedOutputMemoryStream extends OutputMemoryStream {
 
 /// Decompresses [entry] into memory while enforcing a hard cap of [maxBytes]
 /// on the actual inflated output. Returns `null` if the header or actual stream
-/// exceeds [maxBytes].
+/// exceeds [maxBytes], or the entry can't be inflated.
 Uint8List? readArchiveFileBounded(ArchiveFile entry, {required int maxBytes}) {
   if (maxBytes <= 0) return null;
   // Fast reject when the header already claims more than allowed.
@@ -79,6 +79,12 @@ Uint8List? readArchiveFileBounded(ArchiveFile entry, {required int maxBytes}) {
     entry.writeContent(out);
     return out.getBytes();
   } on ArchiveSizeLimitException {
+    return null;
+  } catch (e) {
+    // A corrupt entry, or one that inflates past its own header (the archive
+    // package's own limit): skip it like an oversized one. Rethrown, it failed
+    // a whole multi-file import over one bad entry.
+    print('WARN: archive entry "${entry.name}" unreadable: $e');
     return null;
   }
 }

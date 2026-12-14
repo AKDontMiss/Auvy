@@ -37,7 +37,10 @@ fi
 # certificate), so a release needs no Apple account at all. Signing the build
 # with the project's team would also fail: the ids the app ships under
 # (com.auvy.app and its widget) can't be registered to that team.
-( cd "$WT" && ./tool/build_ios.sh release --no-codesign && ./tool/package_sideload_ipa.sh "$VERSION" )
+# The packaging's leak check reads tool/.identity.local, which git doesn't
+# carry either: it is pointed at this checkout's copy rather than copied.
+( cd "$WT" && ./tool/build_ios.sh release --no-codesign \
+    && AUVY_IDENTITY_FILE="$PWD/tool/.identity.local" ./tool/package_sideload_ipa.sh "$VERSION" )
 
 mkdir -p build/sideload
 cp "$WT/build/sideload/app-release.ipa" "$WT/build/sideload/source.json" build/sideload/

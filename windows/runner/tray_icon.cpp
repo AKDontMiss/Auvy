@@ -226,7 +226,11 @@ void TrayIcon::ShowMenu(int x, int y) {
     ::AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, MenuText(Shorten(Tip(), 48)).c_str());
     ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
   }
-  ::AppendMenuW(menu, enabled(now_.has_song), kPlayPause, now_.playing ? L"Pause" : L"Play");
+  // What the Play/Pause item says is what it does: the song can start or stop
+  // while the menu is open (a media key, the song ending), and reading the
+  // state again after the click then did the opposite of the label.
+  const bool shown_playing = now_.playing;
+  ::AppendMenuW(menu, enabled(now_.has_song), kPlayPause, shown_playing ? L"Pause" : L"Play");
   ::AppendMenuW(menu, enabled(now_.has_song && now_.can_next), kNext, L"Next");
   ::AppendMenuW(menu, enabled(now_.has_song && now_.can_previous), kPrevious, L"Previous");
   ::AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
@@ -236,17 +240,23 @@ void TrayIcon::ShowMenu(int x, int y) {
 
   // A tray menu only closes on a click elsewhere when its window is in front,
   // and the WM_NULL after it lets a second right-click open it again.
-  ::SetForegroundWindow(window_);
+  // TrackPopupMenuEx runs a nested Win32 modal loop during which the main
+  // window (and this TrayIcon) can be destroyed; check `alive` before touching
+  // any member afterwards.
+  std::weak_ptr<bool> alive = alive_;
+  HWND hwnd = window_;
+  ::SetForegroundWindow(hwnd);
   const UINT align = ::GetSystemMetrics(SM_MENUDROPALIGNMENT) ? TPM_RIGHTALIGN : TPM_LEFTALIGN;
   const UINT command = ::TrackPopupMenuEx(
       menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY | TPM_BOTTOMALIGN | align, x, y,
-      window_, nullptr);
-  ::PostMessageW(window_, WM_NULL, 0, 0);
+      hwnd, nullptr);
   ::DestroyMenu(menu);
+  if (alive.expired()) return;
+  ::PostMessageW(hwnd, WM_NULL, 0, 0);
 
   switch (command) {
     case kPlayPause:
-      if (actions_.button) actions_.button(now_.playing ? "pause" : "play");
+      if (actions_.button) actions_.button(shown_playing ? "pause" : "play");
       break;
     case kNext:
       if (actions_.button) actions_.button("next");

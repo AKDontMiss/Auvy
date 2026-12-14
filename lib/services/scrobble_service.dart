@@ -28,14 +28,32 @@ class ScrobbleService {
 
   String? _token;
   bool _loaded = false;
+  Future<void>? _loadFuture;
+  int _tokenGen = 0;
 
   Future<void> ensureLoaded() async {
     if (_loaded) return;
-    _loaded = true;
+    final existing = _loadFuture;
+    if (existing != null) {
+      await existing;
+      return;
+    }
+    final gen = _tokenGen;
+    final load = () async {
+      try {
+        final stored = await appSecureStorage.read(key: _kToken);
+        if (_tokenGen == gen) _token = stored;
+      } catch (_) {
+        if (_tokenGen == gen) _token = null;
+      } finally {
+        _loaded = true;
+      }
+    }();
+    _loadFuture = load;
     try {
-      _token = await appSecureStorage.read(key: _kToken);
-    } catch (_) {
-      _token = null;
+      await load;
+    } finally {
+      if (identical(_loadFuture, load)) _loadFuture = null;
     }
   }
 
@@ -47,6 +65,7 @@ class ScrobbleService {
   }
 
   Future<void> setToken(String? token) async {
+    _tokenGen++;
     final t = token?.trim();
     _token = (t == null || t.isEmpty) ? null : t;
     _loaded = true;
@@ -62,11 +81,15 @@ class ScrobbleService {
   static final RegExp _ytVideoIdRe = RegExp(r'^[A-Za-z0-9_-]{11}$');
 
   /// Check a token before saving it, so a typo surfaces immediately instead of
-  /// silently dropping every listen. Returns the user name on success.
-  Future<String?> validate(String token) async {
+  /// silently dropping every listen. [user] is the user name when the token is
+  /// valid. [reached] says ListenBrainz answered: offline, a timeout or a
+  /// server error is not a rejection, and must not be reported as one.
+  Future<({String? user, bool reached})> validate(String token) async {
     final clean = token.trim();
-    if (clean.isEmpty || clean.contains('\r') || clean.contains('\n')) return null;
-    if (ListeningPolicy.offlineMode) return null;
+    if (clean.isEmpty || clean.contains('\r') || clean.contains('\n')) {
+      return (user: null, reached: true);
+    }
+    if (ListeningPolicy.offlineMode) return (user: null, reached: false);
     try {
       final req = http.Request('GET', Uri.parse(_validate))
         ..followRedirects = false
@@ -74,15 +97,19 @@ class ScrobbleService {
       final streamed = await HttpPool().getClient().send(req).timeout(const Duration(seconds: 8));
       if (streamed.statusCode != 200) {
         await streamed.stream.drain<void>().catchError((_) {});
-        return null;
+        // 4xx is ListenBrainz saying no; anything else is it not answering.
+        final said = streamed.statusCode >= 400 && streamed.statusCode < 500;
+        return (user: null, reached: said);
       }
       final bytes = await readStreamedBytesBounded(streamed, maxBytes: 256 * 1024);
-      if (bytes == null) return null;
+      if (bytes == null) return (user: null, reached: false);
       final j = jsonDecode(utf8.decode(bytes, allowMalformed: true)) as Map<String, dynamic>;
-      if (j['valid'] == true) return (j['user_name'] ?? '').toString();
-      return null;
+      if (j['valid'] == true) {
+        return (user: (j['user_name'] ?? '').toString(), reached: true);
+      }
+      return (user: null, reached: true);
     } catch (_) {
-      return null;
+      return (user: null, reached: false);
     }
   }
 

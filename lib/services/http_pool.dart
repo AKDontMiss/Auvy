@@ -8,13 +8,6 @@ import 'package:auvy/providers/data_usage_provider.dart';
 import 'package:auvy/core/net/app_token.dart';
 import 'package:auvy/core/backend_config.dart';
 
-/// The pooled client, for call sites that would otherwise use the package's
-/// one-shot `http.get` / `http.post`. Those create and close a whole client per
-/// call (a fresh TCP + TLS handshake each time), and their traffic bypasses
-/// [DataTrackingHttpClient]. `pooledClient.get(...)` is a drop-in replacement.
-/// Don't close it; it's shared for the life of the process.
-http.Client get pooledClient => HttpPool().getClient();
-
 class HttpPool {
   static final HttpPool _instance = HttpPool._internal();
   factory HttpPool() => _instance;

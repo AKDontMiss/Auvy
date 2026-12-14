@@ -338,6 +338,14 @@ class FlowPopoverRoute<T> extends PopupRoute<T> {
   final Color? _scrim;
 
   final PopoverAnchorGeometry _geometry = PopoverAnchorGeometry();
+  CurvedAnimation? _barrierCurve;
+
+  @override
+  void dispose() {
+    _barrierCurve?.dispose();
+    _barrierCurve = null;
+    super.dispose();
+  }
 
   // Transparent shadow pad inside SnapshotWidget so the soft drop shadow is
   // baked into the single GPU texture during motion with zero clipping.
@@ -361,15 +369,20 @@ class FlowPopoverRoute<T> extends PopupRoute<T> {
   @override
   Widget buildModalBarrier() {
     final color = barrierColor ?? Colors.black38;
+    final parent = animation!;
+    if (_barrierCurve == null || _barrierCurve!.parent != parent) {
+      _barrierCurve?.dispose();
+      _barrierCurve = CurvedAnimation(
+        parent: parent,
+        curve: Curves.easeOut,
+        reverseCurve: Curves.easeIn,
+      );
+    }
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
       onTap: () => navigator?.maybePop(),
       child: FadeTransition(
-        opacity: CurvedAnimation(
-          parent: animation!,
-          curve: Curves.easeOut,
-          reverseCurve: Curves.easeIn,
-        ),
+        opacity: _barrierCurve!,
         child: ColoredBox(
           color: color,
           child: const SizedBox.expand(),
@@ -660,10 +673,6 @@ class FlowSheetRoute<T> extends PopupRoute<T> {
       ),
     );
   }
-
-  /// Kept for compatibility; compact popups now expand directly from their
-  /// anchor icon ([showFlowPopover]) and bottom sheets dock to the bottom edge.
-  static double bottomReserve(BuildContext context) => 0;
 
   @override
   Widget buildModalBarrier() {

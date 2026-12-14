@@ -45,11 +45,6 @@ class ResolvedMusicLink {
     this.queries = const [],
   });
 
-  bool get isCollection =>
-      link.kind == MusicLinkKind.album ||
-      link.kind == MusicLinkKind.playlist ||
-      link.kind == MusicLinkKind.artist;
-
   int get trackCount => queries.isNotEmpty ? queries.length : songs.length;
 }
 
@@ -491,9 +486,12 @@ class MusicLinkPlayer {
     if (rest.isEmpty) return true;
     final more = await _library.resolveQueriesToSongs(rest, SearchService(),
         onProgress: (done, total) => onProgress?.call(next + done, order.length));
-    // Only while the link is still what's playing: the listener may have moved on.
-    if (_player.currentState.contextId == link.contextId && more.songs.isNotEmpty) {
-      await _player.addAlbumToQueue([...first, ...more.songs], albumId: link.contextId);
+    // Only while the link is still what's playing: the listener may have moved
+    // on. Appended, not "replace upcoming": by now the first songs may all
+    // have played, and replacing re-queued them and relabelled the playlist
+    // as an album.
+    if (more.songs.isNotEmpty) {
+      await _player.appendToContext(more.songs, contextId: link.contextId);
     }
     print('open link: ${first.length + more.songs.length} of ${order.length} song(s) matched');
     return true;

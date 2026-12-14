@@ -24,8 +24,6 @@ import android.view.View
 import android.widget.RemoteViews
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
-import java.net.URL
-import kotlin.concurrent.thread
 
 /**
  * Bridge between the Flutter engine and the home-screen player widget.
@@ -410,16 +408,27 @@ class PlayerWidgetProvider : AppWidgetProvider() {
                 views.setViewVisibility(R.id.widget_next1, View.VISIBLE)
             }
 
-            views.setOnClickPendingIntent(R.id.widget_prev, broadcast(context, ACTION_PREV, 1))
-            // With Auvy running, play/pause is a command to it. With Auvy closed, the
-            // button opens the app and carries on where it stopped: a media key into a
-            // closed app would start only a screenless engine that can't play.
+            // With Auvy running, transport/like route straight to Dart via
+            // AuvyCommands (never MediaButtonReceiver, avoiding 5s FGS crashes
+            // when paused/closed). With Auvy closed, direct Activity PendingIntents
+            // bypass Android 10+ Background Activity Launch restrictions.
+            val live = AuvyCommands.isLive && hasSong
+            views.setOnClickPendingIntent(
+                R.id.widget_prev,
+                if (live) broadcast(context, ACTION_PREV, 1)
+                else AuvyCommands.commandPendingIntent(context, 41, "previous", "from" to "widget"))
             views.setOnClickPendingIntent(
                 R.id.widget_play,
-                if (AuvyCommands.isLive && hasSong) broadcast(context, ACTION_TOGGLE, 2)
+                if (live) broadcast(context, ACTION_TOGGLE, 2)
                 else AuvyCommands.commandPendingIntent(context, 42, "play", "from" to "widget"))
-            views.setOnClickPendingIntent(R.id.widget_next, broadcast(context, ACTION_NEXT, 3))
-            views.setOnClickPendingIntent(R.id.widget_like, broadcast(context, ACTION_LIKE, 4))
+            views.setOnClickPendingIntent(
+                R.id.widget_next,
+                if (live) broadcast(context, ACTION_NEXT, 3)
+                else AuvyCommands.commandPendingIntent(context, 45, "next", "from" to "widget"))
+            views.setOnClickPendingIntent(
+                R.id.widget_like,
+                if (live) broadcast(context, ACTION_LIKE, 4)
+                else AuvyCommands.commandPendingIntent(context, 46, "toggleLike", "from" to "widget"))
 
             // Artwork and text open where the song is playing from: its playlist,
             // or its album (the main layout decides). With no song, just the app.
@@ -555,37 +564,52 @@ class PlayerWidgetProvider : AppWidgetProvider() {
  * are minted by this app and carry its identity.
  */
 class WidgetActionReceiver : android.content.BroadcastReceiver() {
+    private fun launchClosedWidget(context: Context, command: String, vararg extras: Pair<String, Any>) {
+        // Re-render widgets immediately so their PendingIntents switch to direct
+        // Activity launches (immune to Android 10+ BAL restrictions) if the
+        // process was killed in the background.
+        try { PlayerWidgetProvider.renderAll(context) } catch (_: Exception) {}
+        try { MixesWidgetProvider.renderAll(context) } catch (_: Exception) {}
+        try {
+            context.startActivity(AuvyCommands.commandIntent(context, command, *extras))
+        } catch (_: Exception) {}
+    }
+
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
             PlayerWidgetProvider.ACTION_PREV ->
-                PlayerWidgetProvider.sendMediaKey(context, KeyEvent.KEYCODE_MEDIA_PREVIOUS)
+                if (AuvyCommands.isLive) {
+                    AuvyCommands.run("previous", mapOf("from" to "widget"), trusted = true)
+                } else {
+                    launchClosedWidget(context, "previous", "from" to "widget")
+                }
             PlayerWidgetProvider.ACTION_TOGGLE ->
                 if (AuvyCommands.isLive) {
                     // This receiver isn't exported: only Auvy's own widget buttons reach it.
                     AuvyCommands.run("togglePlay", mapOf("from" to "widget"), trusted = true)
                 } else {
-                    // Rendered while Auvy was running, tapped after it closed. Opening
-                    // the app is the only way to really play; if the system won't let a
-                    // background receiver open it, the old media key is the fallback.
-                    try {
-                        context.startActivity(AuvyCommands.commandIntent(context, "play", "from" to "widget"))
-                    } catch (_: Exception) {
-                        PlayerWidgetProvider.sendMediaKey(context, KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
-                    }
+                    launchClosedWidget(context, "play", "from" to "widget")
                 }
             PlayerWidgetProvider.ACTION_NEXT ->
-                PlayerWidgetProvider.sendMediaKey(context, KeyEvent.KEYCODE_MEDIA_NEXT)
-            PlayerWidgetProvider.ACTION_LIKE -> WidgetBridge.invokeToggleLike()
+                if (AuvyCommands.isLive) {
+                    AuvyCommands.run("next", mapOf("from" to "widget"), trusted = true)
+                } else {
+                    launchClosedWidget(context, "next", "from" to "widget")
+                }
+            PlayerWidgetProvider.ACTION_LIKE ->
+                if (AuvyCommands.isLive) {
+                    WidgetBridge.invokeToggleLike()
+                } else {
+                    launchClosedWidget(context, "toggleLike", "from" to "widget")
+                }
             MixesWidgetProvider.ACTION_MIX -> {
                 val mix = intent.getStringExtra(MixesWidgetProvider.EXTRA_MIX) ?: return
                 val shuffle = intent.getBooleanExtra(MixesWidgetProvider.EXTRA_SHUFFLE, false)
                 if (AuvyCommands.isLive) {
                     AuvyCommands.run("playCollection", mapOf("id" to mix, "shuffle" to shuffle, "from" to "widget"), trusted = true)
                 } else {
-                    try {
-                        context.startActivity(AuvyCommands.commandIntent(
-                            context, "playCollection", "id" to mix, "shuffle" to shuffle, "from" to "widget"))
-                    } catch (_: Exception) {}
+                    launchClosedWidget(
+                        context, "playCollection", "id" to mix, "shuffle" to shuffle, "from" to "widget")
                 }
             }
         }

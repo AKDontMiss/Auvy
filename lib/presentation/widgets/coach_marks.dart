@@ -128,9 +128,17 @@ class CoachTour {
   static set armed(bool v) => armedSignal.value = v;
 
   static bool _running = false;
+  static VoidCallback? _dismissActive;
 
   /// True while a tour is on screen (so nothing else tries to start a second).
   static bool get isRunning => _running;
+
+  /// Dismisses any currently visible coach tour overlay (e.g. when MainLayout
+  /// unmounts on logout/account ejection) so the root OverlayEntry never
+  /// outlives its host screen and holds stale closures.
+  static void dismiss() {
+    _dismissActive?.call();
+  }
 
   /// Show [steps] over the current screen. Completes when the tour ends.
   static Future<void> run(
@@ -146,18 +154,21 @@ class CoachTour {
 
     late OverlayEntry entry;
     final done = <void>[];
+    void finish() {
+      if (done.isEmpty) {
+        done.add(null);
+        if (_dismissActive == finish) _dismissActive = null;
+        if (entry.mounted) entry.remove();
+        _running = false;
+      }
+    }
+    _dismissActive = finish;
     entry = OverlayEntry(
       builder: (_) => _CoachOverlay(
         steps: steps,
         accent: accent,
         onTab: onTab,
-        onFinish: () {
-          if (done.isEmpty) {
-            done.add(null);
-            entry.remove();
-            _running = false;
-          }
-        },
+        onFinish: finish,
       ),
     );
     overlay.insert(entry);

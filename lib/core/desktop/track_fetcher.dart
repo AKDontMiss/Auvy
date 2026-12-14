@@ -257,10 +257,9 @@ class TrackFetcher {
     // right after fetch() finds it.
     final progress = FetchProgress();
     _live[videoId] = progress;
-    _download(videoId, seed, progress).whenComplete(() {
+    _download(videoId, seed, progress).then((outcome) {
       if (!progress.whole) progress._markEnded();
       if (identical(_live[videoId], progress)) _live.remove(videoId);
-    }).then((outcome) {
       final waiters = _inFlight.remove(videoId) ?? const <_Waiter>[];
       if (outcome.dropped) {
         // Wanted again after the fetch decided to stop: fetched afresh for
@@ -277,6 +276,13 @@ class TrackFetcher {
       }
       for (final w in waiters) {
         w.done.complete(outcome.file);
+      }
+    }, onError: (_) {
+      if (!progress.whole) progress._markEnded();
+      if (identical(_live[videoId], progress)) _live.remove(videoId);
+      final waiters = _inFlight.remove(videoId) ?? const <_Waiter>[];
+      for (final w in waiters) {
+        if (!w.done.isCompleted) w.done.complete(null);
       }
     });
   }
@@ -527,8 +533,11 @@ class TrackFetcher {
         range: 'bytes=0-1',
         userAgent: src.userAgent,
       );
-      await res.drain<void>();
       final range = res.headers.value(HttpHeaders.contentRangeHeader) ?? '';
+      // Abort the body stream instead of draining unboundedly in case a server
+      // ignores Range: bytes=0-1 and sends an HTTP 200 full body.
+      final sub = res.listen((_) {});
+      await sub.cancel();
       final slash = range.lastIndexOf('/');
       return slash < 0 ? 0 : int.tryParse(range.substring(slash + 1).trim()) ?? 0;
     } catch (_) {

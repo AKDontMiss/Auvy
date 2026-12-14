@@ -21,6 +21,7 @@ class QueueFlyOverlay {
   /// closed). Returns false when nothing flew (no mini-player to land on), so the
   /// caller can show a toast instead.
   static bool flyFrom(BuildContext context, {String? imageUrl, Color? accent}) {
+    if (!context.mounted) return false;
     Offset from;
     final ro = context.findRenderObject();
     if (ro is RenderBox && ro.attached && ro.hasSize && ro.size.height < 200) {
@@ -36,6 +37,7 @@ class QueueFlyOverlay {
 
   static bool fly(BuildContext context,
       {required Offset from, String? imageUrl, Color? accent}) {
+    if (!context.mounted) return false;
     final container = ProviderScope.containerOf(context, listen: false);
     final player = container.read(playerProvider);
     // No mini-player on screen (no song, dismissed, or covered by the keyboard):
@@ -43,7 +45,8 @@ class QueueFlyOverlay {
     if (player.currentSong == null || !player.miniPlayerVisible) return false;
     if (MediaQuery.of(context).viewInsets.bottom > 0) return false;
 
-    final overlay = Overlay.of(context, rootOverlay: true);
+    final overlay = Overlay.maybeOf(context, rootOverlay: true);
+    if (overlay == null) return false;
     // Measure from the root overlay so nested scaffolds can't skew the insets.
     final media = MediaQuery.of(overlay.context);
 

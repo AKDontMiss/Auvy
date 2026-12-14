@@ -108,6 +108,16 @@ class TrackListFileParser {
       final existing = byName[g.name];
       if (existing == null) {
         byName[g.name] = g;
+      } else if (existing.playCounts != null && g.playCounts != null) {
+        final summed = Map<String, int>.from(existing.playCounts!);
+        g.playCounts!.forEach((q, n) => summed[q] = (summed[q] ?? 0) + n);
+        byName[g.name] = ParsedGroup(
+          name: g.name,
+          kind: existing.kind,
+          queries: const [],
+          playCounts: summed,
+          cap: existing.cap ?? g.cap,
+        );
       } else {
         byName[g.name] = ParsedGroup(
           name: g.name,
@@ -115,6 +125,19 @@ class TrackListFileParser {
           queries: [...existing.queries, ...g.queries],
         );
       }
+    }
+    // Ranked groups: re-rank on the summed counts and cut once.
+    for (final e in byName.entries.toList()) {
+      final g = e.value;
+      final counts = g.playCounts;
+      if (counts == null) continue;
+      final ranked = counts.entries.toList()
+        ..sort((a, b) => b.value.compareTo(a.value));
+      byName[e.key] = ParsedGroup(
+        name: g.name,
+        kind: g.kind,
+        queries: [for (final r in ranked.take(g.cap ?? ranked.length)) r.key],
+      );
     }
     // Deduplicate within each group while keeping order: playlist order matters,
     // and a Spotify export lists a re-added track twice.
@@ -130,7 +153,15 @@ class TrackListFileParser {
 
   static String? _decodeUtf8(List<int> bytes) {
     try {
-      var text = utf8.decode(bytes, allowMalformed: true);
+      String text;
+      try {
+        text = utf8.decode(bytes);
+      } on FormatException {
+        // Not UTF-8: classic .m3u from Winamp or foobar and CSV from Excel
+        // are Windows-1252, whose letters are Latin-1's. Decoding them as
+        // UTF-8 turned "Beyoncé" into "Beyonc\uFFFD" and the search missed.
+        text = latin1.decode(bytes, allowInvalid: true);
+      }
       if (text.startsWith('\uFEFF')) {
         text = text.substring(1);
       }
@@ -171,7 +202,11 @@ class TrackListFileParser {
       if (trackDesc.isEmpty) {
         // Split on both `/` and `\` so Windows-exported M3U paths parse cleanly
         // on macOS/iOS/Android (and vice versa), and strip URL query/fragments.
-        var cleaned = line.split('#').first.split('?').first;
+        // Only a URL has a query or fragment; in a file path (`Song #2.mp3`)
+        // `#` and `?` are part of the name.
+        final isUrl =
+            RegExp(r'^[a-z][a-z0-9+.-]*://', caseSensitive: false).hasMatch(line);
+        var cleaned = isUrl ? line.split('#').first.split('?').first : line;
         var base = cleaned.split(RegExp(r'[/\\]')).last;
         try {
           base = Uri.decodeComponent(base);
@@ -311,8 +346,11 @@ class TrackListFileParser {
             name: 'Spotify Most Played',
             kind: GroupKind.playlist,
             // Capped: this is a "here is your history as a playlist" nicety, and
-            // every entry costs a search to resolve.
+            // every entry costs a search to resolve. The counts travel with it,
+            // so an export split over many files is ranked as one (see _merge).
             queries: [for (final e in ranked.take(100)) e.key],
+            playCounts: counts,
+            cap: 100,
           ),
         ]);
       }
@@ -531,11 +569,12 @@ class TrackListFileParser {
   }
 
   /// "Title Artist" — the shape [resolveQueriesToSongs] expects. Null when there
-  /// is not enough to search for: a one-character title would match anything.
+  /// is not enough to search for: a bare one-character title with no artist
+  /// would match anything, while "i Kendrick Lamar" / "9 Drake" is specific.
   static String? _query(String title, String artist) {
     final t = _stripQuotes(title);
-    if (t.length < 2) return null;
     final a = _stripQuotes(artist);
+    if (t.isEmpty || (t.length < 2 && a.isEmpty)) return null;
     return a.isEmpty ? t : '$t $a';
   }
 
@@ -549,8 +588,19 @@ class ParsedGroup {
   final String name;
   final GroupKind kind;
   final List<String> queries;
+
+  /// For a ranked group (Spotify's most played): every query's play count,
+  /// so groups from several history files are ranked together, then cut to
+  /// [cap] once, rather than each file contributing its own top [cap].
+  final Map<String, int>? playCounts;
+  final int? cap;
+
   const ParsedGroup(
-      {required this.name, required this.kind, required this.queries});
+      {required this.name,
+      required this.kind,
+      required this.queries,
+      this.playCounts,
+      this.cap});
 }
 
 class ParsedTrackFile {

@@ -16,13 +16,16 @@ import 'package:auvy/providers/theme_provider.dart';
 Future<bool> openSpokenWordSource(WidgetRef ref, Song song) async {
   switch (song.mediaKind) {
     case MediaKind.podcast:
+      // Capture themeColor before awaiting: callers like PlayerMenuSheet and
+      // ContentMenus pop their sheet before awaiting this, disposing `ref`.
+      final themeColor = ref.read(themeProvider);
       final show = await showForEpisodeSong(song);
       if (show == null) {
         AnimatedToast.message("Couldn't find this show");
         return true;
       }
       AppNavigation.pushOnActiveTab(
-          PodcastShowPage(show: show, themeColor: ref.read(themeProvider)),
+          PodcastShowPage(show: show, themeColor: themeColor),
           name: 'podcast-show:${show.collectionName}');
       return true;
     case MediaKind.audiobook:

@@ -4,6 +4,7 @@ import 'package:auvy/presentation/theme/auvy_tokens.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:auvy/services/lyrics_translation_service.dart';
 import 'package:auvy/providers/lyrics_provider.dart';
+import 'package:auvy/providers/player_provider.dart';
 import 'package:auvy/providers/theme_provider.dart';
 import 'package:auvy/core/app_colors.dart';
 import 'package:auvy/data/lyrics_model.dart';
@@ -19,20 +20,35 @@ class LyricsTranslationSelector extends ConsumerWidget {
 
   const LyricsTranslationSelector({super.key, this.trailing});
 
-  void _translateLanguage(WidgetRef ref, String langKey, bool isCached, LyricsData lyricsData) async {
+  Future<void> _translateLanguage(
+    ProviderContainer container,
+    String langKey,
+    bool isCached,
+    LyricsData lyricsData,
+  ) async {
+    final songId = container.read(playerProvider).currentSong?.id;
     if (isCached || langKey == 'original') {
-      ref.read(currentLyricsLanguageProvider.notifier).state = langKey;
-    } else {
-      ref.read(currentLyricsLanguageProvider.notifier).state = langKey;
-      ref.read(lyricsTranslationLoadingProvider.notifier).state = true;
-      
+      container.read(lyricsStateSongIdProvider.notifier).state = songId;
+      container.read(currentLyricsLanguageProvider.notifier).state = langKey;
+      return;
+    }
+    container.read(lyricsStateSongIdProvider.notifier).state = songId;
+    container.read(currentLyricsLanguageProvider.notifier).state = langKey;
+    container.read(lyricsTranslationLoadingProvider.notifier).state = true;
+    try {
       final lines = lyricsData.lines.map((l) => l.words).toList();
       final translated = await LyricsTranslationService().translateLyricsBatch(lines, langKey);
-      
-      if (translated != null) {
-        ref.read(translatedLyricsProvider.notifier).update((s) => {...s, langKey: translated});
+      // Only commit if the user is still on the same song (never overwrite
+      // Song B with Song A's translation).
+      if (translated != null &&
+          container.read(playerProvider).currentSong?.id == songId) {
+        container.read(lyricsStateSongIdProvider.notifier).state = songId;
+        container.read(translatedLyricsProvider.notifier).update((s) => {...s, langKey: translated});
       }
-      ref.read(lyricsTranslationLoadingProvider.notifier).state = false;
+    } finally {
+      if (container.read(playerProvider).currentSong?.id == songId) {
+        container.read(lyricsTranslationLoadingProvider.notifier).state = false;
+      }
     }
   }
 
@@ -119,8 +135,9 @@ class LyricsTranslationSelector extends ConsumerWidget {
                         clipBehavior: Clip.antiAlias,
                         child: InkWell(
                           onTap: () {
+                            final container = ProviderScope.containerOf(context, listen: false);
                             Navigator.pop(context);
-                            _translateLanguage(ref, lang.key, isCached, lyricsData);
+                            _translateLanguage(container, lang.key, isCached, lyricsData);
                           },
                           child: Padding(
                             padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 15),

@@ -118,11 +118,12 @@ class ActivityLog {
     // otherwise credentials that aren't `key=value` or plain hex (or are hex plus a
     // signature) slip through.
 
-    // The Worker's app token: `<64 hex uid>.<expiry>.<signature>`. The hex rule
-    // below would shorten the uid and leave the SIGNATURE, which is the part
-    // that makes it a working bearer credential.
+    // The Worker's app token: `<64 hex uid>[.<deviceId>].<expiry>.<signature>`.
+    // Matches both legacy 3-part tokens and 4-part device-bound tokens so the
+    // signature and device ID never leak into exported logs.
     s = s.replaceAll(
-        RegExp(r'\b[0-9a-f]{64}\.\d{9,11}\.[A-Za-z0-9_-]{20,}', caseSensitive: false),
+        RegExp(r'\b[0-9a-f]{64}(?:\.[A-Za-z0-9_-]{8,64})?\.\d{9,11}\.[A-Za-z0-9_-]{20,}',
+            caseSensitive: false),
         '[app token redacted]');
 
     // JWTs — Firebase ID and custom tokens.

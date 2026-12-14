@@ -64,6 +64,8 @@ import 'package:auvy/logic/music_link.dart';
 import 'package:auvy/presentation/widgets/open_link_sheet.dart';
 import 'package:auvy/services/app_commands.dart';
 import 'package:auvy/presentation/desktop/desktop_shell.dart';
+import 'package:auvy/logic/audio_cache_manager.dart';
+import 'package:auvy/services/recognition_history.dart';
 import 'package:auvy/presentation/theme/auvy_tokens.dart';
 
 class MainLayout extends ConsumerStatefulWidget {
@@ -209,6 +211,11 @@ class _MainLayoutState extends ConsumerState<MainLayout>
     // anchored popovers expand smoothly out of the icon that opened them.
     DesktopPointer.listen();
     WidgetsBinding.instance.addObserver(this);
+    if (DesktopPlatform.isComputer) {
+      DesktopPlatform.beforeExit
+        ..remove(_saveBeforeExit)
+        ..add(_saveBeforeExit);
+    }
     CoachTour.armedSignal.addListener(_maybeStartTour);
     accessRevokedProvider.addListener(_onRevokedSignal);
     // Tells the performance sampler what the app was doing: without it, screen-off
@@ -285,8 +292,20 @@ class _MainLayoutState extends ConsumerState<MainLayout>
     });
   }
 
+  /// What leaving the app saves (see the paused branch), for a quit that
+  /// never reports leaving (DesktopPlatform.beforeExit).
+  Future<void> _saveBeforeExit() async {
+    if (!mounted) return;
+    await Future.wait([
+      ref.read(playerProvider.notifier).persistPositionNow(),
+      ref.read(libraryProvider.notifier).flushPendingLibrarySave(),
+      ref.read(intelligenceProvider.notifier).flushPendingSave(),
+    ]);
+  }
+
   @override
   void dispose() {
+    DesktopPlatform.beforeExit.remove(_saveBeforeExit);
     _nav.dispose();
     WidgetsBinding.instance.removeObserver(this);
     // Static callbacks, so they must not outlive this State.
@@ -294,6 +313,10 @@ class _MainLayoutState extends ConsumerState<MainLayout>
       WhatsNewNotifier.onOpenRequested = null;
     }
     if (CloudSyncService.onHeld == _onBackupHeld) CloudSyncService.onHeld = null;
+    if (AudioCaptureService.onPendingReady == _maybeIdentifyPendingCapture) {
+      AudioCaptureService.onPendingReady = null;
+    }
+    CoachTour.dismiss();
     AppCommands.detachScreen(_runScreenCommand);
     CoachTour.armedSignal.removeListener(_maybeStartTour);
     accessRevokedProvider.removeListener(_onRevokedSignal);
@@ -386,6 +409,7 @@ class _MainLayoutState extends ConsumerState<MainLayout>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    _keepKeyboardAcrossSwitch(state);
     // Re-check for a pending alarm on every resume: `onNewIntent` sets the native flag
     // when an alarm arrives while Auvy is already running in the background.
     // `consumePendingAlarm` is read-and-clear natively, so it can't fire twice.
@@ -410,9 +434,43 @@ class _MainLayoutState extends ConsumerState<MainLayout>
       // The position is saved every 15-30 s while playing; leaving the app saves
       // it exactly, in case the system ends the process.
       ref.read(playerProvider.notifier).persistPositionNow();
+      // Cache index writes are coalesced; put the latest on disk now.
+      AudioCacheManager().flushIndex();
     }
   }
 
+
+  /// Whether the keyboard was up, over a focused field, when the user left.
+  bool _keyboardUpOnLeave = false;
+
+  /// Leaving for another app and coming straight back left the field focused
+  /// but the keyboard gone: Android hides it when the app goes to the
+  /// background and Flutter does not ask for it again. Noted while still
+  /// [AppLifecycleState.inactive] (the keyboard is still measured then) and
+  /// shown again on return if the same field still has focus. Only on phones.
+  void _keepKeyboardAcrossSwitch(AppLifecycleState state) {
+    if (!(Platform.isAndroid || Platform.isIOS)) return;
+    if (state == AppLifecycleState.inactive) {
+      // inactive also comes on the way back; only the first one counts.
+      if (_keyboardUpOnLeave) return;
+      final view = WidgetsBinding.instance.platformDispatcher.views.firstOrNull;
+      _keyboardUpOnLeave = DesktopShell.textFieldFocused() &&
+          (view?.viewInsets.bottom ?? 0) > 0;
+    } else if (state == AppLifecycleState.resumed) {
+      if (!_keyboardUpOnLeave) return;
+      _keyboardUpOnLeave = false;
+      // After the window has focus again, or the request is dropped.
+      Future.delayed(const Duration(milliseconds: 150), () {
+        if (!mounted) return;
+        final ctx = FocusManager.instance.primaryFocus?.context;
+        if (ctx == null) return;
+        final field = (ctx is StatefulElement && ctx.state is EditableTextState)
+            ? ctx.state as EditableTextState
+            : ctx.findAncestorStateOfType<EditableTextState>();
+        field?.requestKeyboard();
+      });
+    }
+  }
 
   /// Revocation mid-session: the approval check also runs on every resume
   /// (throttled), so an account blocked or put back in the queue doesn't keep using an
@@ -460,26 +518,37 @@ class _MainLayoutState extends ConsumerState<MainLayout>
   /// Stop playback, drop the session, and replace the whole stack with the
   /// sign-in page carrying the verdict.
   Future<void> _ejectTo(String status, String? identity) async {
+    CoachTour.dismiss();
     // Stop the audio first, so the login page isn't shown with music still playing.
     try {
       ref.read(playerProvider.notifier).stopAndDismiss();
     } catch (_) {}
-    // Drop the session so the sign-in page offers the account chooser again
-    // rather than silently re-signing the account that was just refused.
-    try {
-      await SessionCookieManager().clearCookies();
-    } catch (_) {}
-    if (status == 'device_revoked') {
+    if (status == 'device_revoked' || status == 'blocked' || status == 'closed') {
+      // Fully tear down CloudSync, Firebase Auth, DevicePresence, Listen
+      // Together, and cookies so a revoked/blocked/closed account cannot keep
+      // syncing or streaming in the background.
       try {
         await ref.read(accountProvider.notifier).resetDeviceSession();
       } catch (_) {}
+    } else if (status != 'pending') {
+      // Drop the session so the sign-in page offers the account chooser again;
+      // keep cookies intact for 'pending' so _resumeIfApproved() can re-check
+      // automatically once approved.
+      try {
+        await SessionCookieManager().clearCookies();
+      } catch (_) {}
     }
+    var hasOnboarded = false;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      hasOnboarded = prefs.getBool('has_onboarded') ?? false;
+    } catch (_) {}
     if (!mounted) return;
 
     Navigator.of(context, rootNavigator: true).pushAndRemoveUntil(
       MaterialPageRoute(
         builder: (_) => LoginGatePage(
-          hasOnboarded: true,
+          hasOnboarded: hasOnboarded,
           initialStatus: status,
           initialIdentity: identity,
         ),
@@ -749,10 +818,23 @@ class _MainLayoutState extends ConsumerState<MainLayout>
     // Never discard a capture already taken (the take is destructive): off screen,
     // identify here so the notification can carry the answer.
     print('identify: not on screen — recognising here for the notification');
+    final svc = SongRecognitionService();
     try {
-      final outcome = await SongRecognitionService().recognizeFromPcm(pcm);
+      final outcome = await svc.recognizeFromPcm(pcm);
       final r = outcome.result;
       if (r != null) {
+        // Kept in Recognised songs like the sheet and the closed-app path do;
+        // otherwise the answer is gone once the notification is swiped.
+        if (!ListeningPolicy.historyPaused) {
+          try {
+            await RecognitionHistory.add(RecognitionEntry(
+              title: r.title,
+              artist: r.artist,
+              coverArtUrl: r.bestCoverArt,
+              at: DateTime.now(),
+            ));
+          } catch (_) {}
+        }
         await AudioCaptureService.notifyFound(r.title, r.artist);
       } else {
         // Say what happened. A silent failure looks identical to a tile that does
@@ -766,6 +848,8 @@ class _MainLayoutState extends ConsumerState<MainLayout>
       await AudioCaptureService.notifyFound(
           'Could not identify', 'Something went wrong listening.',
           found: false);
+    } finally {
+      await svc.dispose();
     }
   }
 
@@ -862,7 +946,7 @@ class _MainLayoutState extends ConsumerState<MainLayout>
     // Leave nothing behind: booting Flutter for the alarm screen also brings up the
     // media session, so tear the player down afterwards (only if nothing was playing
     // before the alarm).
-    if (ref.read(playerProvider).currentSong == null) {
+    if (mounted && ref.read(playerProvider).currentSong == null) {
       try {
         ref.read(playerProvider.notifier).stopAndDismiss();
       } catch (_) {}
@@ -1083,11 +1167,27 @@ class _MainLayoutState extends ConsumerState<MainLayout>
         // 1) Inside the current tab: step back one page, retracing the path within this
         //    tab.
         final currentNavigator = _navigatorKeys[_selectedIndex]?.currentState;
+        // maybePop, not pop: a page can take Back itself first (Search,
+        // Podcasts, Radio and Audiobooks close an open search to their home).
         if (currentNavigator != null && currentNavigator.canPop()) {
-          currentNavigator.pop();
+          currentNavigator.maybePop();
           return;
         }
+        // A tab's own root page can take it too (Search with results open):
+        // maybePop reports whether it did; if not, on to the steps below.
+        if (currentNavigator != null) {
+          final tab = _selectedIndex;
+          currentNavigator.maybePop().then((handled) {
+            if (!handled && mounted && _selectedIndex == tab) _backPastTabRoot();
+          });
+          return;
+        }
+        _backPastTabRoot();
+  }
 
+  /// Back at the root of a tab that didn't take it: to Home, then (Android)
+  /// press again to exit.
+  void _backPastTabRoot() {
         // 2) At the root of a NON-Home tab → return to Home. Reset the Home tab
         //    to its root first so the user always lands on a CLEAN home screen
         //    (never a leftover Album/Artist page) — that's the single, defined
@@ -1284,9 +1384,19 @@ class _MainLayoutState extends ConsumerState<MainLayout>
                                     // sitting at zero. DownloadState.fraction
                                     // returns null in that stage; this uses the
                                     // resolve ratio so the bar always moves.
-                                    final progress = downloadState.totalTracks > 0
+                                    // One bar for both stages, only ever
+                                    // moving forward: finding the streams fills
+                                    // the first 15%, saving the files the rest.
+                                    // Each stage filling the whole bar made it
+                                    // run to the end and drop back to empty,
+                                    // which read as the download starting over.
+                                    final ratio = downloadState.totalTracks > 0
                                         ? (downloadState.downloadedTracks / downloadState.totalTracks).clamp(0.0, 1.0)
                                         : 0.0;
+                                    const prepShare = 0.15;
+                                    final progress = downloadState.phase == DownloadPhase.preparing
+                                        ? prepShare * ratio
+                                        : prepShare + (1 - prepShare) * ratio;
                                     return Container(
                                       height: 3, width: constraints.maxWidth, color: Colors.white.withOpacity(0.05), alignment: Alignment.centerLeft,
                                       child: AnimatedContainer(
@@ -1424,8 +1534,14 @@ class _MainLayoutState extends ConsumerState<MainLayout>
       },
       child: CallbackShortcuts(
         bindings: {
-          const SingleActivator(LogicalKeyboardKey.escape): _handleBack,
-          DesktopShell.cmd(LogicalKeyboardKey.slash): () =>
+          const SingleActivator(LogicalKeyboardKey.escape, includeRepeats: false): () {
+            if (DesktopShell.textFieldFocused()) {
+              FocusManager.instance.primaryFocus?.unfocus();
+            } else {
+              _handleBack();
+            }
+          },
+          DesktopShell.cmd(LogicalKeyboardKey.slash, includeRepeats: false): () =>
               showKeyboardShortcuts(context),
         },
         child: DesktopShell.keyboard(

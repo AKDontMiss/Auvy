@@ -9,6 +9,7 @@
 
 #include <WebView2.h>
 
+#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -33,6 +34,10 @@ class AuvyLogin {
 
   AuvyLogin(const AuvyLogin&) = delete;
   AuvyLogin& operator=(const AuvyLogin&) = delete;
+
+  // Auvy is quitting: an open sign-in ends unsigned and its window closes on
+  // the next turn of the message loop, ahead of anything posted after this.
+  void Cancel();
 
  private:
   using Result = std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>;
@@ -66,6 +71,10 @@ class AuvyLogin {
   Result pending_;
   bool finished_ = true;
   bool checking_ = false;
+  // Monotonic login-attempt token incremented on every OpenLogin/CloseWindow so
+  // stale WebView2 async callbacks from a cancelled attempt never hijack a new
+  // login window or fail it.
+  uint64_t attempt_id_ = 0;
   // Which user agent of the ladder this attempt uses (see kUserAgents).
   size_t ua_index_ = 0;
   // The cookies captured when the session appeared, for getCookies.
