@@ -266,10 +266,10 @@ class PlayerColorNotifier extends StateNotifier<Color> {
         );
       }
 
-      // 2. Check local file cache first (AudioCacheManager)
+      // 2. Check local file cache first (AudioCacheManager verifies existence via _onDisk)
       try {
         final localPath = AudioCacheManager().getLocalPathFromUrl(trimmed);
-        if (localPath != null && File(localPath).existsSync()) {
+        if (localPath != null) {
           return FileImage(File(localPath));
         }
       } catch (_) {}

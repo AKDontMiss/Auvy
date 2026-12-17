@@ -99,7 +99,8 @@ class EqualizerAudioProcessor : BaseAudioProcessor() {
             FLAT
         } else {
             val gains = DoubleArray(CENTRES_HZ.size) { i ->
-                bandsDb.getOrElse(i) { 0f }.toDouble()
+                val raw = bandsDb.getOrElse(i) { 0f }
+                if (raw.isFinite()) raw.coerceIn(-12f, 12f).toDouble() else 0.0
             }
             Settings(gains, preGainFor(gains))
         }

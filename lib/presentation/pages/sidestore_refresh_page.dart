@@ -25,7 +25,7 @@ class SideStoreRefreshPage extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final s = ref.watch(signingReminderProvider);
     final notifier = ref.read(signingReminderProvider.notifier);
-    final blocked = s.enabled == true && s.permission == 'denied';
+    final blocked = s.enabled != false && s.permission == 'denied';
     return SettingsSubPage(
       title: 'SideStore refresh',
       header: Padding(
@@ -57,9 +57,9 @@ class SideStoreRefreshPage extends ConsumerWidget {
               title: "Remind me if it isn't refreshed",
               subtitle: blocked
                   ? 'Notifications are off for Auvy in iOS Settings; tap to open them.'
-                  : 'A quiet notification a day before it runs out, and one 3 hours before. '
+                  : 'Notifications 2 days, 1 day and 3 hours before it runs out. '
                       'While the shortcut works, they never come.',
-              value: s.enabled == true && !blocked,
+              value: s.enabled != false && s.permission == 'granted',
               onChanged: (v) async {
                 if (blocked) {
                   await notifier.openSettings();
@@ -114,7 +114,7 @@ String sideStoreRefreshSummary(BuildContext context, SigningReminderState s) {
   if (at != null && shortcutIsWorking(s, now)) {
     return '$signed Your shortcut last refreshed it ${_ago(now.difference(at))}.';
   }
-  if (s.enabled == true && s.permission == 'granted') {
+  if (s.enabled != false && s.permission == 'granted') {
     return '$signed You get a reminder before it runs out.';
   }
   return '$signed Set it to refresh by itself, or get a reminder.';

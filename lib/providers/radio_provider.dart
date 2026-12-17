@@ -4,6 +4,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../data/radio_station_model.dart';
 import '../data/dummy_data.dart' show Song;
 import '../providers/connectivity_provider.dart';
+import '../providers/keep_for.dart';
 import '../services/radio_service.dart';
 
 final radioServiceProvider = Provider((ref) => RadioService());
@@ -19,12 +20,13 @@ final radioCountriesProvider = FutureProvider<List<RadioCountry>>((ref) async {
   return ref.read(radioServiceProvider).getCountries();
 });
 
-/// Stations for ONE country, fetched on demand and cached for the session.
-///
-/// `keepAlive` deliberately: collapsing a section and reopening it should not
-/// re-hit the network, and the payload is small.
+/// Stations for ONE country, fetched on demand and kept for a few minutes
+/// after leaving so collapsing and reopening a section does not re-hit the
+/// network, while unvisited countries are freed instead of pinning memory for
+/// the whole session.
 final radioByCountryProvider =
-    FutureProvider.family<List<RadioStation>, String>((ref, country) async {
+    FutureProvider.autoDispose.family<List<RadioStation>, String>((ref, country) async {
+  keepFor(ref, kPageKeepAlive);
   if (ref.watch(connectivityProvider.select((c) => c.isOffline))) return const [];
   return ref.read(radioServiceProvider).getByCountry(country, limit: 150);
 });
@@ -38,7 +40,8 @@ final radioTrendingProvider = FutureProvider<List<RadioStation>>((ref) async {
 
 /// What is popular now in a country, by ISO code (the listener's, on the hub).
 final radioHotInCountryProvider =
-    FutureProvider.family<List<RadioStation>, String>((ref, code) async {
+    FutureProvider.autoDispose.family<List<RadioStation>, String>((ref, code) async {
+  keepFor(ref, kPageKeepAlive);
   if (ref.watch(connectivityProvider.select((c) => c.isOffline))) return const [];
   return ref.read(radioServiceProvider).getHotInCountryCode(code);
 });

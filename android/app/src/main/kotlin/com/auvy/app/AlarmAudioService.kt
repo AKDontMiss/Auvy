@@ -8,6 +8,7 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
@@ -53,6 +54,9 @@ class AlarmAudioService : Service() {
     private var fadeMs = FADE_MS_DEFAULT
     private var usingFallback = false
     private var playingId: String? = null
+    private var playingTitle: String? = null
+    private var playingArtist: String? = null
+    private var playingImage: String? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -83,7 +87,12 @@ class AlarmAudioService : Service() {
         val prefs = getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
         val title = prefs.getString("flutter.$PREF_TITLE", null) ?: "Wake up"
         val artist = prefs.getString("flutter.$PREF_ARTIST", null) ?: "Auvy alarm"
-        startForeground(NOTIF_ID, buildNotification(title, artist))
+        val notif = buildNotification(title, artist)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+        } else {
+            startForeground(NOTIF_ID, notif)
+        }
 
         // The alarm is ringing, so any snooze has been consumed — drop its banner
         // and its recorded time, or the app would keep offering to cancel a snooze
@@ -98,6 +107,10 @@ class AlarmAudioService : Service() {
 
         val path = prefs.getString("flutter.$PREF_PATH", null)
         playingId = prefs.getString("flutter.$PREF_ID", null)
+        playingTitle = prefs.getString("flutter.$PREF_TITLE", null)
+        playingArtist = prefs.getString("flutter.$PREF_ARTIST", null)
+        playingImage = prefs.getString("flutter.$PREF_IMAGE", null)
+        try { onStartedListener?.invoke() } catch (_: Exception) {}
         val fadeIn = prefs.getBoolean("flutter.$PREF_FADE", true)
         // The user's alarm loudness, beneath the system ALARM stream volume.
         // An INT PERCENT, because a Dart int lands here as a Java Long — the same
@@ -133,6 +146,9 @@ class AlarmAudioService : Service() {
         } else {
             usingFallback = true
             playingId = null
+            playingTitle = null
+            playingArtist = null
+            playingImage = null
             Log.w(TAG, "no pre-cached alarm track — falling back to the system alarm tone")
             RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
                 ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
@@ -187,6 +203,7 @@ class AlarmAudioService : Service() {
                     it.setVolume(targetVolume, targetVolume)
                 }
                 it.start()
+                releaseBootWakeLock()
                 Log.i(TAG, "alarm ringing (fallback=$usingFallback fade=$fadeIn)")
             }
             mp.prepareAsync()
@@ -291,9 +308,13 @@ class AlarmAudioService : Service() {
         }
 
         val open = PendingIntent.getActivity(
-            this, 8899,
-            Intent(this, MainActivity::class.java).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+            this, 8908,
+            Intent(this, AlarmActivity::class.java).apply {
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_NO_USER_ACTION,
+                )
                 putExtra(AlarmScheduler.EXTRA_ALARM, true)
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
@@ -309,6 +330,8 @@ class AlarmAudioService : Service() {
             .setContentText(artist)
             .setPriority(androidx.core.app.NotificationCompat.PRIORITY_MAX)
             .setCategory(androidx.core.app.NotificationCompat.CATEGORY_ALARM)
+            .setVisibility(androidx.core.app.NotificationCompat.VISIBILITY_PUBLIC)
+            .setDefaults(0)
             .setOngoing(true)
             .setContentIntent(open)
             // Still offered so a locked phone can show the app over the
@@ -346,6 +369,7 @@ class AlarmAudioService : Service() {
         } catch (_: Exception) {}
         releasePlayer()
         abandonFocus()
+        releaseBootWakeLock()
         isRinging = false
         // Tell Dart the alarm is over, whatever ended it (the 15-minute cap, the
         // notification's Stop action, or the system stopping the service), so the
@@ -548,6 +572,7 @@ class AlarmAudioService : Service() {
         const val PREF_ID = "auvy_alarm_track_id"
         const val PREF_TITLE = "auvy_alarm_track_title"
         const val PREF_ARTIST = "auvy_alarm_track_artist"
+        const val PREF_IMAGE = "auvy_alarm_track_image"
         const val PREF_FADE = "auvy_alarm_fade_in"
         const val PREF_SNOOZE_MIN = "auvy_alarm_snooze_min"
         /** Written HERE, not by Dart: the epoch-ms a pending snooze fires at. */
@@ -578,24 +603,158 @@ class AlarmAudioService : Service() {
         @Volatile
         private var instance: AlarmAudioService? = null
 
+        private val wakeLockMonitor = Any()
+        private var bootWakeLock: PowerManager.WakeLock? = null
+
+        /** Holds a short CPU wake lock across the BroadcastReceiver → Service start gap. */
+        fun acquireBootWakeLock(context: Context) {
+            synchronized(wakeLockMonitor) {
+                try {
+                    val pm = context.applicationContext.getSystemService(Context.POWER_SERVICE) as PowerManager
+                    val wl = bootWakeLock ?: pm.newWakeLock(
+                        PowerManager.PARTIAL_WAKE_LOCK,
+                        "Auvy:AlarmBootWakeLock",
+                    ).apply { setReferenceCounted(false) }.also { bootWakeLock = it }
+                    wl.acquire(20_000L)
+                } catch (e: Exception) {
+                    Log.w(TAG, "boot wake lock acquire failed: ${e.message}")
+                }
+            }
+        }
+
+        fun releaseBootWakeLock() {
+            synchronized(wakeLockMonitor) {
+                try {
+                    if (bootWakeLock?.isHeld == true) bootWakeLock?.release()
+                } catch (_: Exception) {}
+            }
+        }
+
+        /// Invoked when the alarm begins ringing so an already-open Activity can
+        /// immediately present the ringing screen without waiting for onResume.
+        @Volatile
+        var onStartedListener: (() -> Unit)? = null
+
         /// Invoked when the alarm stops for ANY reason. Set by MainActivity so the
         /// ringing screen can close itself; see the note in onDestroy.
         @Volatile
         var onStoppedListener: (() -> Unit)? = null
 
         /**
-         * What is ringing and where it has got to, so Dart can continue the same
-         * track at the same position instead of restarting it.
+         * What is ringing and where it has got to, so Dart can render the alarm
+         * screen immediately (even on cold start before the library loads).
          */
         fun snapshot(): Map<String, Any?> {
             val svc = instance
             val pos = try { svc?.player?.currentPosition?.toLong() ?: 0L } catch (_: Exception) { 0L }
             return mapOf(
                 "active" to isRinging,
+                "live" to alarmIsLive(),
                 "videoId" to svc?.playingId,
+                "title" to svc?.playingTitle,
+                "artist" to svc?.playingArtist,
+                "image" to svc?.playingImage,
                 "positionMs" to pos,
                 "fallback" to (svc?.usingFallback ?: false),
             )
+        }
+
+        /**
+         * Rich snapshot for standalone [AlarmActivity]: combines live ringing
+         * metadata with the user's Flow appearance preferences from
+         * `FlutterSharedPreferences` so the alarm window renders without
+         * loading SharedPreferences/Riverpod plugins.
+         */
+        fun uiSnapshot(context: Context): Map<String, Any?> {
+            val base = snapshot().toMutableMap()
+            val prefs = context.applicationContext
+                .getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+            val accentColor = try {
+                prefs.getLong("flutter.app_theme_color", 0xFF8AB4F8L)
+            } catch (_: Exception) {
+                0xFF8AB4F8L
+            }
+            val pureBlack = try {
+                prefs.getBoolean("flutter.auvy_pure_black", false)
+            } catch (_: Exception) {
+                false
+            }
+            val background = try {
+                prefs.getString("flutter.auvy_alarm_background", "accent") ?: "accent"
+            } catch (_: Exception) {
+                "accent"
+            }
+            val pulse = try {
+                prefs.getBoolean("flutter.auvy_alarm_pulse", true)
+            } catch (_: Exception) {
+                true
+            }
+            val snoozeMin = try {
+                prefs.getLong("flutter.$PREF_SNOOZE_MIN", SNOOZE_MINUTES_DEFAULT.toLong())
+                    .toInt().coerceIn(1, 60)
+            } catch (_: Exception) {
+                SNOOZE_MINUTES_DEFAULT
+            }
+            val roundness = readFlutterDouble(prefs, "flutter.auvy_artwork_roundness", 1.0)
+                .coerceIn(0.0, 2.0)
+
+            base["accentColor"] = accentColor
+            base["pureBlack"] = pureBlack
+            base["background"] = background
+            base["pulse"] = pulse
+            base["snoozeMinutes"] = snoozeMin
+            base["artworkRoundness"] = roundness
+            // Fallback to stored prefs if the service is still preparing on millisecond 0.
+            if ((base["title"] as? String).isNullOrEmpty() && base["fallback"] != true) {
+                base["title"] = prefs.getString("flutter.$PREF_TITLE", null)
+                base["artist"] = prefs.getString("flutter.$PREF_ARTIST", null)
+                base["image"] = prefs.getString("flutter.$PREF_IMAGE", null)
+            }
+            return base
+        }
+
+        private const val DOUBLE_PREFIX = "VGhpcyBpcyB0aGUgcHJlZml4IGZvciBEb3VibGUu"
+
+        private fun readFlutterDouble(
+            prefs: android.content.SharedPreferences,
+            key: String,
+            fallback: Double,
+        ): Double {
+            return try {
+                val raw = prefs.all[key] ?: return fallback
+                when (raw) {
+                    is Double -> raw
+                    is Float -> raw.toDouble()
+                    is Number -> raw.toDouble()
+                    is String -> {
+                        val s = if (raw.startsWith(DOUBLE_PREFIX)) {
+                            raw.removePrefix(DOUBLE_PREFIX)
+                        } else {
+                            raw
+                        }
+                        s.toDoubleOrNull() ?: fallback
+                    }
+                    else -> fallback
+                }
+            } catch (_: Exception) {
+                fallback
+            }
+        }
+
+        /** Arms a snooze and stops the ringing service (used by hardware volume keys). */
+        fun snoozeAndStop(context: Context) {
+            try {
+                val app = context.applicationContext
+                val prefs = app.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+                val mins = prefs
+                    .getLong("flutter.$PREF_SNOOZE_MIN", SNOOZE_MINUTES_DEFAULT.toLong()).toInt()
+                    .coerceIn(1, 60)
+                armSnoozeAt(app, System.currentTimeMillis() + mins * 60_000L)
+                Log.i(TAG, "snoozed $mins min via hardware key")
+            } catch (e: Exception) {
+                Log.w(TAG, "hardware-key snooze failed: ${e.message}")
+            }
+            stop(context)
         }
 
         fun start(context: Context) {

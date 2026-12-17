@@ -1297,10 +1297,16 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                                 android.util.Log.i("AuvyPlayer", "playing LOCAL cached file ($videoId)")
                             }
                             playGeneration++
+                            val prevA = awaitingVideo
+                            val prevS = streamingVideo
+                            val prevU = upcomingWanted
                             awaitingVideo = null
                             streamingVideo = null
                             upcomingWanted = null
                             upcomingToFetch = null
+                            if (prevA != null && prevA != videoId) TrackFetcher.abortIfUnwanted(prevA)
+                            if (prevS != null && prevS != videoId) TrackFetcher.abortIfUnwanted(prevS)
+                            if (prevU != null && prevU != videoId) TrackFetcher.abortIfUnwanted(prevU)
                             // Carry the id: once a local track can be the gapless
                             // upcoming, the item playing before it must be
                             // identifiable too, or the transition window is
@@ -1337,11 +1343,17 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                                 return@setMethodCallHandler
                             }
                             playGeneration++
+                            val prevA = awaitingVideo
+                            val prevS = streamingVideo
+                            val prevU = upcomingWanted
                             awaitingVideo = null
                             streamingVideo = null
                             upcomingWanted = null
                             upcomingToFetch = null
-                            player.setMediaSource(buildSource(url, userAgent, contentLength))
+                            if (prevA != null && prevA != videoId) TrackFetcher.abortIfUnwanted(prevA)
+                            if (prevS != null && prevS != videoId) TrackFetcher.abortIfUnwanted(prevS)
+                            if (prevU != null && prevU != videoId) TrackFetcher.abortIfUnwanted(prevU)
+                            player.setMediaSource(buildSource(url, userAgent, contentLength, videoId))
                             player.playWhenReady = autoPlay
                             player.prepare()
                             result.success(null)
@@ -1649,14 +1661,17 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                         result.success(null)
                     }
                     "setVolume" -> {
-                        val vol = call.argument<Double>("volume")?.toFloat() ?: 1.0f
-                        // Remember Dart's intended volume so audio-focus un-duck
-                        // restores to it (not a hardcoded 1.0).
-                        appVolume = vol
-                        // Fold in normalization ATTENUATION (loud masters) and keep
-                        // ducked volume capped if audio focus is currently ducking us.
-                        val eff = vol * normalizationVolumeScale()
-                        player.volume = if (isDucked) minOf(0.2f, eff) else eff
+                        val rawVol = call.argument<Double>("volume")?.toFloat()
+                        if (rawVol != null && rawVol.isFinite()) {
+                            val vol = rawVol.coerceIn(0.0f, 1.0f)
+                            // Remember Dart's intended volume so audio-focus un-duck
+                            // restores to it (not a hardcoded 1.0).
+                            appVolume = vol
+                            // Fold in normalization ATTENUATION (loud masters) and keep
+                            // ducked volume capped if audio focus is currently ducking us.
+                            val eff = vol * normalizationVolumeScale()
+                            player.volume = if (isDucked) minOf(0.2f, eff) else eff
+                        }
                         result.success(null)
                     }
                     // Attached outputs, most-preferred first, one row per physical
@@ -1810,8 +1825,11 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                     "setSpeed" -> {
                         // Keep pitch when changing speed (setPlaybackSpeed forces
                         // pitch=1.0, which is why pitch never took effect before).
-                        currentSpeed = call.argument<Double>("speed")?.toFloat() ?: 1.0f
-                        player.playbackParameters = PlaybackParameters(currentSpeed, currentPitch)
+                        val rawSpeed = call.argument<Double>("speed")?.toFloat()
+                        if (rawSpeed != null && rawSpeed.isFinite()) {
+                            currentSpeed = rawSpeed.coerceIn(0.25f, 4.0f)
+                            player.playbackParameters = PlaybackParameters(currentSpeed, currentPitch)
+                        }
                         result.success(null)
                     }
                     "positionNow" -> {
@@ -1832,9 +1850,11 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
                     }
                     "setPitch" -> {
                         // Real pitch shift via PlaybackParameters (independent of speed).
-                        currentPitch = (call.argument<Double>("pitch")?.toFloat() ?: 1.0f)
-                            .coerceIn(0.25f, 4.0f)
-                        player.playbackParameters = PlaybackParameters(currentSpeed, currentPitch)
+                        val rawPitch = call.argument<Double>("pitch")?.toFloat()
+                        if (rawPitch != null && rawPitch.isFinite()) {
+                            currentPitch = rawPitch.coerceIn(0.25f, 4.0f)
+                            player.playbackParameters = PlaybackParameters(currentSpeed, currentPitch)
+                        }
                         result.success(null)
                     }
                     "setSkipSilence" -> {
@@ -2669,20 +2689,16 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
             .createMediaSource(mediaItem)
     }
 
-    private fun buildSource(url: String, userAgent: String, contentLength: Long): MediaSource {
+    private fun buildSource(
+        url: String,
+        userAgent: String,
+        contentLength: Long,
+        mediaId: String = "",
+    ): MediaSource {
         val requestProps = mutableMapOf("Connection" to "keep-alive")
         if (contentLength <= 0L && !url.contains(".m3u8", ignoreCase = true)) {
             requestProps["Icy-MetaData"] = "1"
         }
-        val httpFactory = DefaultHttpDataSource.Factory()
-            .setUserAgent(userAgent)
-            .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(15000)
-            .setReadTimeoutMs(15000)
-            .setDefaultRequestProperties(requestProps)
-            // Counts the chunked source below; radio and open-ended streams
-            // go through publicOnly, which adds the same listener.
-            .setTransferListener(AudioTrafficCounter)
 
         // Bound every Range request to the known content length: googlevideo can
         // return 403 for open-ended ranges (bytes=N-), which ExoPlayer sends by
@@ -2708,6 +2724,7 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
             }
             val liveItem = MediaItem.Builder()
                 .setUri(uri)
+                .setMediaId(mediaId)
                 .setLiveConfiguration(
                     MediaItem.LiveConfiguration.Builder()
                         .setMaxPlaybackSpeed(1.02f)
@@ -2719,12 +2736,11 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
         }
 
         val factory: DataSource.Factory = if (clen > 0) {
-            // 512 KB bounded chunks — big enough to stream smoothly, small enough that a
-            // skip abandons little.
-            // On the un-throttled VISIONOS/ANDROID_VR URLs these are served fast and
-            // ExoPlayer never starves. ChunkedDataSource still adaptively shrinks if
-            // a size 403s on a DPI-gated network, so it self-heals either way.
-            DataSource.Factory { ChunkedDataSource(httpFactory.createDataSource(), 512L * 1024, clen) }
+            // 512 KB bounded chunks over the SSRF/redirect-guarded OkHttp source so
+            // podcasts/audiobooks with known Content-Length still enforce public-DNS
+            // and no-HTTPS-downgrade checks on every hop.
+            val safeHttpFactory = publicOnly(userAgent, requestProps)
+            DataSource.Factory { ChunkedDataSource(safeHttpFactory.createDataSource(), 512L * 1024, clen) }
         } else {
             // No known length (live icecast/direct stream) — open-ended HTTP.
             publicOnly(userAgent, requestProps)
@@ -2733,7 +2749,11 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
         val mediaSourceFactory = ProgressiveMediaSource.Factory(factory)
             .setLoadErrorHandlingPolicy(failFastOn403)
 
-        return mediaSourceFactory.createMediaSource(MediaItem.fromUri(uri))
+        val progressiveItem = MediaItem.Builder()
+            .setUri(uri)
+            .setMediaId(mediaId)
+            .build()
+        return mediaSourceFactory.createMediaSource(progressiveItem)
     }
 }
 

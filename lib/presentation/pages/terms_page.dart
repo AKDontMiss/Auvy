@@ -214,7 +214,7 @@ class TermsPage extends ConsumerWidget {
             'Auvy is run by Akram Ahmed, the author named in About, who also '
                 'approves every account. He is responsible for what Auvy\'s own '
                 'service holds about you: the sign-in record described above.',
-            'Settings → Account → Delete Account deletes your cloud backup and '
+            'Settings → Account → Delete account deletes your cloud backup and '
                 'everything Auvy keeps on this phone, and signs the account out. The '
                 'sign-in record on Auvy\'s service is erased when you ask for it: '
                 'ask the person who approved your account. The same way, you can '

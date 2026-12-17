@@ -93,9 +93,9 @@ same SharedPreferences API.
 
 iPhone only: **refresh reminders.** The SideStore signature lasts 7 days on a
 free Apple ID, and Auvy stops opening if a renewal is missed. Auvy reads the
-expiry from its own provisioning profile and, once allowed, schedules two
-local notifications, a quiet one a day before it and a normal one 3 hours
-before; iOS delivers them whether Auvy is open, in the background or closed. A
+expiry from its own provisioning profile and, once allowed, schedules three
+local notifications: a quiet one 2 days before it, then normal ones a day and
+3 hours before (it asks to send them only once fewer than 4 days remain); iOS delivers them whether Auvy is open, in the background or closed. A
 card on Home says the same once two days remain. **Settings → Info →
 SideStore refresh** shows the date and how it was last refreshed, and holds the
 reminders switch, "I refreshed by hand" and an in-app walk-through for the
@@ -145,7 +145,7 @@ its backend.
 ## Packaging for SideStore
 
 ```sh
-./tool/release_ios.sh 1.5.3    # -> build/sideload/app-release.ipa + source.json
+./tool/release_ios.sh 1.5.4    # -> build/sideload/app-release.ipa + source.json
 ```
 
 It builds the committed code (commit first) in a neutral folder, because

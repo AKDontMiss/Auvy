@@ -1226,6 +1226,8 @@ class _SwipeableSearchTile extends ConsumerWidget {
         label: "Queue",
         color: const Color(0xFFFFD740),
         flyToMiniPlayer: true,
+        flyRemoves: () =>
+            ref.read(playerProvider.notifier).isPendingInQueue(song),
         onTap: (pos) => onQueue(pos),
       ),
       rightAction: SwipeAction(

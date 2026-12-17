@@ -20,6 +20,10 @@ inline UINT AuvyShowMessage() {
 // to know this answers 0, as for a show.
 constexpr LRESULT kAuvyShowRefusedQuitting = 0x41555654;  // "AUVT"
 
+// WM_COPYDATA identifier carrying an external `auvy://` deep-link URL (UTF-8,
+// max 4096 bytes) from a second launch to the running Auvy window.
+constexpr ULONG_PTR kAuvyOpenUrlCopyData = 0x41555655;  // "AUVU"
+
 inline UINT AuvyQuitMessage() {
   static const UINT message = ::RegisterWindowMessageW(L"Auvy.Desktop.Quit");
   return message;

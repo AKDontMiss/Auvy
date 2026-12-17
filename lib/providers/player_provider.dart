@@ -1,3 +1,4 @@
+import 'package:auvy/services/battery_optimization_service.dart';
 import 'package:auvy/logic/play_timing.dart';
 import 'package:auvy/logic/podcast_ids.dart';
 import 'package:auvy/logic/precise_playhead.dart';
@@ -14,6 +15,7 @@ import 'dart:io' show File, Platform;
 import 'package:auvy/services/alarm_service.dart';
 import 'package:auvy/services/artist_metadata_service.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/widgets.dart' show WidgetsBinding, AppLifecycleState;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:auvy/core/native_audio_engine.dart';
 import 'package:auvy/core/utils/local_path.dart';
@@ -393,6 +395,8 @@ class PlayerNotifier extends StateNotifier<PlayerState> {
   // Set once _initPersistence finished loading saved settings — automated
   // behaviors (device-connect auto-resume) must not act on cold defaults.
   bool _persistenceLoaded = false;
+  final Completer<void> _persistenceReady = Completer<void>();
+  Future<void> get persistenceReady => _persistenceReady.future;
 
   /// Another device's playing state that arrived before the saved queue had
   /// loaded; taken once it has (see _receiveHandoff).

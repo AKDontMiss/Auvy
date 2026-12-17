@@ -786,6 +786,19 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
 
   // Auth & clock
 
+  static final RegExp _ltHandleRe = RegExp(r'^[A-Za-z0-9_-]{8,64}$');
+
+  /// Picks the opaque Listen Together participant handle minted by the Worker
+  /// (`ltId` custom claim) when present on the Firebase ID token, falling back
+  /// to [uid] for older tokens so rollout across rules/Worker is seamless.
+  static String resolveSessionHandle(String uid, Map<String, dynamic>? claims) {
+    final raw = claims?['ltId'];
+    if (raw is String && _ltHandleRe.hasMatch(raw)) {
+      return raw;
+    }
+    return uid;
+  }
+
   Future<String?> _ensureAuth() async {
     if (!_ref.read(connectivityProvider).hasInternet) {
       return 'Listen Together needs an internet connection.';
@@ -816,7 +829,11 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
     if (user == null) {
       return 'Google sign-in didn\'t complete. Try again.';
     }
-    _uid = user.uid;
+    Map<String, dynamic>? claims;
+    try {
+      claims = (await user.getIdTokenResult()).claims;
+    } catch (_) {}
+    _uid = resolveSessionHandle(user.uid, claims);
     return null;
   }
 

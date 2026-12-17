@@ -1,4 +1,6 @@
 import 'package:flutter/material.dart';
+import 'package:auvy/presentation/desktop/desktop_shell.dart';
+import 'package:auvy/presentation/desktop/desktop_wide.dart';
 import 'package:auvy/presentation/widgets/search_back_scope.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:auvy/data/dummy_data.dart';
@@ -22,7 +24,7 @@ import 'package:auvy/presentation/widgets/settings_kit.dart';
 // through PlayerNotifier.unhideSong, which clears both layers and any active
 // failure block.
 
-class HiddenContentPage extends ConsumerStatefulWidget {
+class HiddenContentPage extends ConsumerStatefulWidget with DesktopWidePage {
   const HiddenContentPage({super.key});
 
   @override
@@ -204,45 +206,59 @@ class _HiddenContentPageState extends ConsumerState<HiddenContentPage> {
                           ),
                         ),
                       )
-                    : ListView(
+                    : CustomScrollView(
                         physics: const BouncingScrollPhysics(),
-                        padding: const EdgeInsets.only(bottom: 180),
-                        children: [
-                          Container(
-                            margin: const EdgeInsets.fromLTRB(14, 4, 14, 10),
-                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-                            decoration: BoxDecoration(
-                              color: AuvyTokens.raised,
-                              borderRadius: BorderRadius.circular(16),
-                              border: Border.all(color: tones.primary.withValues(alpha: 0.14)),
-                            ),
-                            child: Row(
-                              children: [
-                                Icon(Icons.visibility_off_rounded, color: tones.primary, size: 18),
-                                const SizedBox(width: 12),
-                                Expanded(
-                                  child: Text(
-                                    'Hidden songs are skipped in playback, queues and recommendations until restored.',
-                                    style: TextStyle(
-                                      color: Colors.white.withValues(alpha: 0.72),
-                                      fontSize: 12.5,
-                                      height: 1.35,
+                        slivers: [
+                          SliverToBoxAdapter(
+                            child: Container(
+                              margin: const EdgeInsets.fromLTRB(16, 4, 16, 10),
+                              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+                              decoration: BoxDecoration(
+                                color: AuvyTokens.raised,
+                                borderRadius: BorderRadius.circular(16),
+                                border: Border.all(color: tones.primary.withValues(alpha: 0.14)),
+                              ),
+                              child: Row(
+                                children: [
+                                  Icon(Icons.visibility_off_rounded, color: tones.primary, size: 18),
+                                  const SizedBox(width: 12),
+                                  Expanded(
+                                    child: Text(
+                                      'Hidden songs are skipped in playback, queues and recommendations until restored.',
+                                      style: TextStyle(
+                                        color: Colors.white.withValues(alpha: 0.72),
+                                        fontSize: 12.5,
+                                        height: 1.35,
+                                      ),
                                     ),
                                   ),
-                                ),
-                              ],
-                            ),
-                          ),
-                          for (final song in hidden)
-                            Padding(
-                              padding: const EdgeInsets.fromLTRB(14, 2, 14, 2),
-                              child: _HiddenTile(
-                                song: song,
-                                themeColor: theme,
-                                tones: tones,
-                                onRestore: () => restoreSong(song),
+                                ],
                               ),
                             ),
+                          ),
+                          SliverPadding(
+                            padding: EdgeInsets.symmetric(
+                              horizontal: DesktopShell.computer(context) ? 8 : 14,
+                            ),
+                            sliver: DesktopShell.rowsSliver(
+                              context,
+                              itemCount: hidden.length,
+                              itemBuilder: (_, i) => Padding(
+                                padding: const EdgeInsets.symmetric(vertical: 3),
+                                child: _HiddenTile(
+                                  song: hidden[i],
+                                  themeColor: theme,
+                                  tones: tones,
+                                  onRestore: () => restoreSong(hidden[i]),
+                                ),
+                              ),
+                            ),
+                          ),
+                          SliverToBoxAdapter(
+                            child: SizedBox(
+                              height: DesktopShell.computer(context) ? 120 : 180,
+                            ),
+                          ),
                         ],
                       ),
               ),

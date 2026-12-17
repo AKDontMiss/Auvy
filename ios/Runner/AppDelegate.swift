@@ -24,6 +24,8 @@ import UIKit
     AuvyWhatsNewBackground.register()
     // The icon's long-press menu: Liked Songs, Weekly Discovery, Top 50, Search.
     AuvyCommands.installQuickActions()
+    // Ensure legacy Bluetooth head units and wired remotes route transport events cleanly.
+    application.beginReceivingRemoteControlEvents()
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
   }
 

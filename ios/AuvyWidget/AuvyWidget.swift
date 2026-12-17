@@ -155,7 +155,7 @@ struct AuvyWidgetView: View {
                 .font(.system(size: 12))
                 .foregroundStyle(.white.opacity(0.7))
                 .lineLimit(1)
-            if state.hasSong {
+            if state.hasSong, state.durationMs > 0 {
                 progressBar.padding(.top, 7)
             }
         }
@@ -176,7 +176,7 @@ struct AuvyWidgetView: View {
                     .foregroundStyle(.white.opacity(0.7))
                     .lineLimit(1)
                 Spacer(minLength: 6)
-                if state.hasSong {
+                if state.hasSong, state.durationMs > 0 {
                     progressBar
                     timesRow.padding(.top, 3)
                     Spacer(minLength: 4)
@@ -204,7 +204,7 @@ struct AuvyWidgetView: View {
                 }
                 Spacer(minLength: 0)
             }
-            if state.hasSong {
+            if state.hasSong, state.durationMs > 0 {
                 progressBar.padding(.top, 14)
                 timesRow.padding(.top, 4)
             }
@@ -231,7 +231,7 @@ struct AuvyWidgetView: View {
                     .foregroundStyle(.white.opacity(0.7))
                     .lineLimit(1)
                 Spacer(minLength: 8)
-                if state.hasSong {
+                if state.hasSong, state.durationMs > 0 {
                     progressBar
                     timesRow.padding(.top, 4)
                 }
@@ -400,6 +400,10 @@ struct AuvyWidgetView: View {
 
     private func clock(_ ms: Int) -> String {
         let total = max(0, ms / 1000)
+        let hours = total / 3600
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, (total % 3600) / 60, total % 60)
+        }
         return String(format: "%d:%02d", total / 60, total % 60)
     }
 
@@ -419,7 +423,7 @@ struct AuvyWidgetView: View {
                 }
                 .buttonStyle(.plain)
             }
-            if state.hasSong {
+            if state.hasSong, state.durationMs > 0 {
                 progressBar.frame(height: 3)
             }
         }
@@ -453,8 +457,11 @@ struct AuvyWidgetView: View {
     }
 
     private var inline: some View {
-        Label(state.hasSong ? "\(state.title) · \(state.artist)" : "Auvy",
-              systemImage: playing ? "waveform" : "music.note")
+        let label = !state.hasSong
+            ? "Auvy"
+            : (state.artist.isEmpty ? state.title : "\(state.title) · \(state.artist)")
+        return Label(label,
+                     systemImage: playing ? "waveform" : "music.note")
             .containerBackground(for: .widget) { Color.clear }
     }
 }

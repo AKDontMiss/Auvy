@@ -40,7 +40,7 @@ enum _Filter { all, music, podcasts, suggested, auvy }
 /// until the page is left), upcoming releases next, "You might like" (releases
 /// from artists not followed that fit the listener's taste), then the rest.
 /// Items stay 30 days; nothing is cleared by reading it.
-class WhatsNewPage extends ConsumerStatefulWidget {
+class WhatsNewPage extends ConsumerStatefulWidget with DesktopWidePage {
   const WhatsNewPage({super.key});
 
   @override
@@ -67,7 +67,13 @@ class _WhatsNewPageState extends ConsumerState<WhatsNewPage> {
         const Duration(minutes: 15),
         (_) => _notifier.maybeCheck(
             minGap: const Duration(minutes: 15), force: true, allowNotify: false));
-    _notifier.refreshPermission();
+    // The alerts are this page's feature: the first visit asks the system
+    // (its own prompt), never the app's launch.
+    if (ref.read(whatsNewProvider).notify == null) {
+      _notifier.enableNotifications(openSettingsIfDenied: false);
+    } else {
+      _notifier.refreshPermission();
+    }
   }
 
   @override
@@ -312,121 +318,150 @@ class _WhatsNewPageState extends ConsumerState<WhatsNewPage> {
 
   List<Widget> _section(String title, List<WhatsNewItem> items, Color theme, DateTime now,
       {bool isNew = false}) {
-    {
-      // Flow's inbox: one segmented surface per group, 12 in from the sides.
+    final computer = DesktopShell.computer(context);
+    if (computer) {
       return [
         SliverToBoxAdapter(child: HubTitle(title)),
         SliverPadding(
-          padding: const EdgeInsets.symmetric(horizontal: 12),
-          sliver: SliverList.builder(
+          padding: const EdgeInsets.symmetric(horizontal: 8),
+          sliver: DesktopShell.rowsSliver(
+            context,
             itemCount: items.length,
-            itemBuilder: (_, i) => _flowRow(items[i], theme, now, isNew, i, items.length),
+            itemBuilder: (_, i) => _flowRow(
+              items[i],
+              theme,
+              now,
+              isNew,
+              i,
+              items.length,
+              standaloneCard: true,
+            ),
           ),
         ),
       ];
     }
+    // Flow's inbox: one segmented surface per group, 12 in from the sides.
+    return [
+      SliverToBoxAdapter(child: HubTitle(title)),
+      SliverPadding(
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        sliver: SliverList.builder(
+          itemCount: items.length,
+          itemBuilder: (_, i) => _flowRow(items[i], theme, now, isNew, i, items.length),
+        ),
+      ),
+    ];
   }
 
 
   /// Flow's inbox row: a segment of the group's surface (16 outside, 4 inside,
   /// 2 between), the artwork, the title (bolder while new), and who and when
-  /// under it, after a badge while new.
-  Widget _flowRow(WhatsNewItem item, Color theme, DateTime now, bool isNew, int index, int count) {
+  /// under it, after a badge while new. On a computer each item is its own
+  /// rounded card so rows lay out side by side across the window.
+  Widget _flowRow(WhatsNewItem item, Color theme, DateTime now, bool isNew, int index, int count,
+      {bool standaloneCard = false}) {
     final scheme = AccentTones.of(theme).scheme;
     const outer = Radius.circular(16), inner = Radius.circular(4);
-    final radius = BorderRadius.vertical(
-      top: index == 0 ? outer : inner,
-      bottom: index == count - 1 ? outer : inner,
-    );
+    final radius = standaloneCard
+        ? BorderRadius.circular(16)
+        : BorderRadius.vertical(
+            top: index == 0 ? outer : inner,
+            bottom: index == count - 1 ? outer : inner,
+          );
     final upcoming = item.isUpcoming(now);
     final meta = [
       if (item.source.isNotEmpty && item.kind != WhatsNewKind.app) item.source,
       if (item.label.isNotEmpty) item.label,
       _when(item, now, upcoming),
     ].join(' • ');
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 2),
-      child: Material(
-        color: scheme.surfaceContainerHigh,
-        borderRadius: radius,
-        clipBehavior: Clip.antiAlias,
-        child: InkWell(
-          onTap: () => _open(item),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-            child: Row(
-              children: [
-                SizedBox.square(
-                  dimension: 56,
-                  child: item.image.isNotEmpty
-                      ? AuvyImage(path: item.image, width: 56, height: 56, borderRadius: 8, decodeWidth: 168)
-                      : DecoratedBox(
-                          decoration: BoxDecoration(
-                              color: scheme.secondaryContainer, borderRadius: BorderRadius.circular(8)),
-                          child: Icon(
-                              item.kind == WhatsNewKind.app
-                                  ? Icons.system_update_alt_rounded
-                                  : Icons.notifications_outlined,
-                              color: scheme.onSecondaryContainer),
-                        ),
-                ),
-                const SizedBox(width: 16),
-                Expanded(
-                  child: Semantics(
-                    value: isNew ? 'New' : null,
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(item.title,
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                                color: scheme.onSurface,
-                                fontSize: 16,
-                                height: 1.25,
-                                fontWeight: isNew ? FontWeight.w600 : FontWeight.w400)),
-                        const SizedBox(height: 2),
-                        Row(
-                          children: [
-                            if (isNew) ...[
-                              Container(
-                                width: 6,
-                                height: 6,
-                                decoration: BoxDecoration(color: scheme.primary, shape: BoxShape.circle),
-                              ),
-                              const SizedBox(width: 6),
-                            ],
-                            Expanded(
-                              child: Text(meta,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                      color: upcoming ? scheme.primary : scheme.onSurfaceVariant,
-                                      fontSize: 14)),
+    final card = Material(
+      color: scheme.surfaceContainerHigh,
+      borderRadius: radius,
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        hoverColor: standaloneCard ? Colors.transparent : null,
+        highlightColor: standaloneCard ? Colors.transparent : null,
+        onTap: () => _open(item),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+          child: Row(
+            children: [
+              SizedBox.square(
+                dimension: 56,
+                child: item.image.isNotEmpty
+                    ? AuvyImage(path: item.image, width: 56, height: 56, borderRadius: 8, decodeWidth: 168)
+                    : DecoratedBox(
+                        decoration: BoxDecoration(
+                            color: scheme.secondaryContainer, borderRadius: BorderRadius.circular(8)),
+                        child: Icon(
+                            item.kind == WhatsNewKind.app
+                                ? Icons.system_update_alt_rounded
+                                : Icons.notifications_outlined,
+                            color: scheme.onSecondaryContainer),
+                      ),
+              ),
+              const SizedBox(width: 16),
+              Expanded(
+                child: Semantics(
+                  value: isNew ? 'New' : null,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(item.title,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                              color: scheme.onSurface,
+                              fontSize: 16,
+                              height: 1.25,
+                              fontWeight: isNew ? FontWeight.w600 : FontWeight.w400)),
+                      const SizedBox(height: 2),
+                      Row(
+                        children: [
+                          if (isNew) ...[
+                            Container(
+                              width: 6,
+                              height: 6,
+                              decoration: BoxDecoration(color: scheme.primary, shape: BoxShape.circle),
                             ),
+                            const SizedBox(width: 6),
                           ],
-                        ),
-                        if (item.note.isNotEmpty)
-                          Text(item.note,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(color: scheme.primary, fontSize: 12, fontWeight: FontWeight.w500)),
-                      ],
-                    ),
+                          Expanded(
+                            child: Text(meta,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                    color: upcoming ? scheme.primary : scheme.onSurfaceVariant,
+                                    fontSize: 14)),
+                          ),
+                        ],
+                      ),
+                      if (item.note.isNotEmpty)
+                        Text(item.note,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(color: scheme.primary, fontSize: 12, fontWeight: FontWeight.w500)),
+                    ],
                   ),
                 ),
-                if (_opening == item.key) ...[
-                  const SizedBox(width: 12),
-                  SizedBox(
-                      width: 18,
-                      height: 18,
-                      child: CircularProgressIndicator(strokeWidth: 2, color: scheme.primary)),
-                ],
+              ),
+              if (_opening == item.key) ...[
+                const SizedBox(width: 12),
+                SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2, color: scheme.primary)),
               ],
-            ),
+            ],
           ),
         ),
       ),
+    );
+    return Padding(
+      padding: EdgeInsets.only(bottom: standaloneCard ? 8 : 2),
+      child: standaloneCard
+          ? StreamexRowHover(borderRadius: BorderRadius.circular(16), child: card)
+          : card,
     );
   }
 

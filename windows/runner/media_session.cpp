@@ -7,13 +7,18 @@
 #include <systemmediatransportcontrolsinterop.h>
 #include <winrt/base.h>
 #include <winrt/Windows.Foundation.h>
+// IVector's Clear/Append (the track's Genres) are defined here, not in
+// Windows.Foundation.h; without it MSVC fails with C3779.
+#include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Media.h>
 #include <winrt/Windows.Storage.h>
 #include <winrt/Windows.Storage.Streams.h>
 #pragma warning(pop)
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <mutex>
 
@@ -26,6 +31,8 @@ namespace {
 
 constexpr UINT kButtonMessage = WM_APP + 10;
 constexpr UINT kSeekMessage = WM_APP + 11;
+constexpr UINT kRepeatMessage = WM_APP + 12;
+constexpr UINT kShuffleMessage = WM_APP + 13;
 constexpr wchar_t kRelayClass[] = L"AUVY_MEDIA_SESSION_RELAY";
 
 winrt::hstring Wide(const std::string& s) {
@@ -57,6 +64,15 @@ int64_t Number(const flutter::EncodableMap& map, const char* key) {
   return 0;
 }
 
+double Float(const flutter::EncodableMap& map, const char* key, double fallback) {
+  const auto* v = Field(map, key);
+  if (v == nullptr) return fallback;
+  if (const auto* d = std::get_if<double>(v)) return *d;
+  if (const auto* i = std::get_if<int32_t>(v)) return static_cast<double>(*i);
+  if (const auto* l = std::get_if<int64_t>(v)) return static_cast<double>(*l);
+  return fallback;
+}
+
 bool Flag(const flutter::EncodableMap& map, const char* key, bool fallback) {
   const auto* v = Field(map, key);
   if (v == nullptr) return fallback;
@@ -83,12 +99,46 @@ struct MediaSession::State {
   wm::SystemMediaTransportControls smtc{nullptr};
   winrt::event_token button_token{};
   winrt::event_token seek_token{};
+  winrt::event_token repeat_token{};
+  winrt::event_token shuffle_token{};
   // The artwork last set, so play/pause doesn't fetch it again, and a counter
   // so a slow file lookup can't overwrite a newer song's artwork.
   std::mutex display_mutex;
   std::string art;
   std::atomic<uint64_t> art_generation{0};
+  bool playback_power_active = false;
+  bool display_power_active = false;
+  bool eco_qos_disabled = false;
+  EXECUTION_STATE last_exec_state = 0;
 };
+
+namespace {
+
+// Opt out of Windows 11 EcoQoS (Power Throttling) while playing and combine
+// active playback (ES_SYSTEM_REQUIRED) with Lyrics keep-screen-on
+// (ES_DISPLAY_REQUIRED) into a single SetThreadExecutionState call so pausing
+// never drops display-on and closing Lyrics never drops idle-sleep protection.
+void ApplyPowerPolicy(bool playing, bool display_on, bool& eco_qos_disabled,
+                      EXECUTION_STATE& last_exec_state) {
+  if (playing != eco_qos_disabled) {
+    eco_qos_disabled = playing;
+    PROCESS_POWER_THROTTLING_STATE throttling{};
+    throttling.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+    throttling.ControlMask = playing ? PROCESS_POWER_THROTTLING_EXECUTION_SPEED : 0;
+    throttling.StateMask = 0;
+    ::SetProcessInformation(::GetCurrentProcess(), ProcessPowerThrottling,
+                            &throttling, sizeof(throttling));
+  }
+  EXECUTION_STATE flags = ES_CONTINUOUS;
+  if (playing || display_on) flags |= ES_SYSTEM_REQUIRED;
+  if (display_on) flags |= ES_DISPLAY_REQUIRED;
+  if (flags != last_exec_state) {
+    last_exec_state = flags;
+    ::SetThreadExecutionState(flags);
+  }
+}
+
+}  // namespace
 
 MediaSession::MediaSession(flutter::BinaryMessenger* messenger, HWND window)
     : state_(std::make_shared<State>()) {
@@ -119,6 +169,8 @@ MediaSession::MediaSession(flutter::BinaryMessenger* messenger, HWND window)
     smtc.IsNextEnabled(true);
     smtc.IsPreviousEnabled(true);
     smtc.IsStopEnabled(true);
+    smtc.IsFastForwardEnabled(false);
+    smtc.IsRewindEnabled(false);
     smtc.IsEnabled(false);  // until there is a song to show
     const HWND relay = relay_;
     state_->button_token = smtc.ButtonPressed(
@@ -132,6 +184,14 @@ MediaSession::MediaSession(flutter::BinaryMessenger* messenger, HWND window)
                               .count();
           ::PostMessageW(relay, kSeekMessage, 0, static_cast<LPARAM>(ms));
         });
+    state_->repeat_token = smtc.AutoRepeatModeChangeRequested(
+        [relay](const auto&, const wm::AutoRepeatModeChangeRequestedEventArgs& e) {
+          ::PostMessageW(relay, kRepeatMessage, static_cast<WPARAM>(e.RequestedAutoRepeatMode()), 0);
+        });
+    state_->shuffle_token = smtc.ShuffleEnabledChangeRequested(
+        [relay](const auto&, const wm::ShuffleEnabledChangeRequestedEventArgs& e) {
+          ::PostMessageW(relay, kShuffleMessage, e.RequestedShuffleEnabled() ? 1 : 0, 0);
+        });
     state_->smtc = smtc;
   } catch (const winrt::hresult_error&) {
     state_->smtc = nullptr;
@@ -139,11 +199,18 @@ MediaSession::MediaSession(flutter::BinaryMessenger* messenger, HWND window)
 }
 
 MediaSession::~MediaSession() {
+  if (state_) {
+    state_->playback_power_active = false;
+    state_->display_power_active = false;
+    ApplyPowerPolicy(false, false, state_->eco_qos_disabled, state_->last_exec_state);
+  }
   if (channel_) channel_->SetMethodCallHandler(nullptr);
   if (state_->smtc) {
     try {
       state_->smtc.ButtonPressed(state_->button_token);
       state_->smtc.PlaybackPositionChangeRequested(state_->seek_token);
+      state_->smtc.AutoRepeatModeChangeRequested(state_->repeat_token);
+      state_->smtc.ShuffleEnabledChangeRequested(state_->shuffle_token);
       state_->smtc.IsEnabled(false);
     } catch (const winrt::hresult_error&) {
     }
@@ -162,6 +229,28 @@ void MediaSession::Handle(
   } else if (call.method_name() == "clear") {
     Clear();
     result->Success();
+  } else if (call.method_name() == "takePendingUrls") {
+    dart_ready_for_urls_ = true;
+    flutter::EncodableList urls;
+    urls.reserve(pending_urls_.size());
+    for (const auto& u : pending_urls_) {
+      urls.emplace_back(u);
+    }
+    pending_urls_.clear();
+    result->Success(flutter::EncodableValue(std::move(urls)));
+  } else if (call.method_name() == "setKeepDisplayOn") {
+    bool on = false;
+    if (const auto* b = std::get_if<bool>(call.arguments())) {
+      on = *b;
+    } else if (const auto* map = std::get_if<flutter::EncodableMap>(call.arguments())) {
+      on = Flag(*map, "on", Flag(*map, "enabled", false));
+    }
+    if (state_) {
+      state_->display_power_active = on;
+      ApplyPowerPolicy(state_->playback_power_active, state_->display_power_active,
+                       state_->eco_qos_disabled, state_->last_exec_state);
+    }
+    result->Success(flutter::EncodableValue(true));
   } else {
     result->NotImplemented();
   }
@@ -169,6 +258,16 @@ void MediaSession::Handle(
 
 void MediaSession::SetListener(std::function<void(const NowPlaying&)> listener) {
   listener_ = std::move(listener);
+}
+
+void MediaSession::SendOpenUrl(const std::string& url) {
+  if (url.empty() || url.size() > 4096) return;
+  if (channel_ && dart_ready_for_urls_) {
+    channel_->InvokeMethod("openUrl", std::make_unique<flutter::EncodableValue>(url));
+  } else {
+    if (pending_urls_.size() >= 8) pending_urls_.erase(pending_urls_.begin());
+    pending_urls_.push_back(url);
+  }
 }
 
 void MediaSession::Press(const char* button) {
@@ -224,9 +323,19 @@ void MediaSession::Update(const flutter::EncodableMap& args) {
       auto updater = smtc.DisplayUpdater();
       updater.Type(wm::MediaPlaybackType::Music);
       auto music = updater.MusicProperties();
+      const auto artist = Wide(Text(args, "artist"));
       music.Title(Wide(Text(args, "title")));
-      music.Artist(Wide(Text(args, "artist")));
+      music.Artist(artist);
+      music.AlbumArtist(artist);
       music.AlbumTitle(Wide(Text(args, "album")));
+      const int64_t track_num = Number(args, "trackNumber");
+      const int64_t queue_cnt = Number(args, "queueCount");
+      music.TrackNumber(track_num > 0 ? static_cast<uint32_t>(track_num) : 0u);
+      music.AlbumTrackCount(queue_cnt > 0 ? static_cast<uint32_t>(queue_cnt) : 0u);
+      const std::string genre = Text(args, "genre");
+      auto genres = music.Genres();
+      genres.Clear();
+      if (!genre.empty()) genres.Append(Wide(genre));
 
       if (art != state_->art) {
         state_->art = art;
@@ -261,8 +370,22 @@ void MediaSession::Update(const flutter::EncodableMap& args) {
           });
     }
 
-    smtc.PlaybackStatus(Flag(args, "playing", false) ? wm::MediaPlaybackStatus::Playing
-                                                     : wm::MediaPlaybackStatus::Paused);
+    const bool is_playing = Flag(args, "playing", false);
+    state_->playback_power_active = is_playing;
+    ApplyPowerPolicy(state_->playback_power_active, state_->display_power_active,
+                     state_->eco_qos_disabled, state_->last_exec_state);
+    smtc.PlaybackStatus(is_playing ? wm::MediaPlaybackStatus::Playing
+                                   : wm::MediaPlaybackStatus::Paused);
+    const double raw_speed = Float(args, "speed", 1.0);
+    const double speed =
+        std::isfinite(raw_speed) ? std::clamp(raw_speed, 0.25, 4.0) : 1.0;
+    smtc.PlaybackRate(speed);
+    const std::string repeat = Text(args, "repeatMode");
+    smtc.AutoRepeatMode(repeat == "one"
+                            ? wm::MediaPlaybackAutoRepeatMode::Track
+                            : (repeat == "all" ? wm::MediaPlaybackAutoRepeatMode::List
+                                               : wm::MediaPlaybackAutoRepeatMode::None));
+    smtc.ShuffleEnabled(Flag(args, "shuffle", false));
     smtc.IsNextEnabled(Flag(args, "canNext", true));
     smtc.IsPreviousEnabled(Flag(args, "canPrevious", true));
     smtc.IsEnabled(true);
@@ -277,13 +400,19 @@ void MediaSession::Update(const flutter::EncodableMap& args) {
     timeline.EndTime(Ms(duration));
     timeline.MinSeekTime(Ms(0));
     timeline.MaxSeekTime(Ms(duration));
-    timeline.Position(Ms(duration > 0 ? Number(args, "positionMs") : 0));
+    const int64_t pos = duration > 0 ? std::clamp<int64_t>(Number(args, "positionMs"), 0, duration) : 0;
+    timeline.Position(Ms(pos));
     smtc.UpdateTimelineProperties(timeline);
   } catch (const winrt::hresult_error&) {
   }
 }
 
 void MediaSession::Clear() {
+  if (state_) {
+    state_->playback_power_active = false;
+    ApplyPowerPolicy(state_->playback_power_active, state_->display_power_active,
+                     state_->eco_qos_disabled, state_->last_exec_state);
+  }
   if (listener_) listener_(NowPlaying{});
   auto smtc = state_->smtc;
   if (!smtc) return;
@@ -311,11 +440,20 @@ void MediaSession::Deliver(UINT message, WPARAM wparam, LPARAM lparam) {
   } else if (message == kSeekMessage) {
     channel_->InvokeMethod("seek",
                            std::make_unique<flutter::EncodableValue>(static_cast<int64_t>(lparam)));
+  } else if (message == kRepeatMessage) {
+    const auto mode = static_cast<wm::MediaPlaybackAutoRepeatMode>(wparam);
+    const char* name = mode == wm::MediaPlaybackAutoRepeatMode::Track
+                           ? "one"
+                           : (mode == wm::MediaPlaybackAutoRepeatMode::List ? "all" : "none");
+    channel_->InvokeMethod("repeat", std::make_unique<flutter::EncodableValue>(std::string(name)));
+  } else if (message == kShuffleMessage) {
+    channel_->InvokeMethod("shuffle", std::make_unique<flutter::EncodableValue>(wparam != 0));
   }
 }
 
 LRESULT CALLBACK MediaSession::WndProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam) {
-  if (message == kButtonMessage || message == kSeekMessage) {
+  if (message == kButtonMessage || message == kSeekMessage ||
+      message == kRepeatMessage || message == kShuffleMessage) {
     auto* self = reinterpret_cast<MediaSession*>(::GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     if (self != nullptr) self->Deliver(message, wparam, lparam);
     return 0;

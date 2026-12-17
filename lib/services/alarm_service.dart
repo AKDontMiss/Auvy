@@ -8,8 +8,10 @@ import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:auvy/services/http_pool.dart';
+import 'package:auvy/core/image_cache_manager.dart';
 import 'package:auvy/core/utils/safe_network.dart';
 import 'package:auvy/data/dummy_data.dart';
+import 'package:auvy/logic/audio_cache_manager.dart';
 
 /// Wake up to music instead of a ringtone.
 ///
@@ -50,6 +52,7 @@ class AlarmService {
   static const String kTrackId = 'auvy_alarm_track_id';
   static const String kTrackTitle = 'auvy_alarm_track_title';
   static const String kTrackArtist = 'auvy_alarm_track_artist';
+  static const String kTrackImage = 'auvy_alarm_track_image';
   static const String kTrackAt = 'auvy_alarm_track_at';
   static const String kTrackSource = 'auvy_alarm_track_source';
   static const String kPickedSong = 'auvy_alarm_picked_song';
@@ -304,6 +307,96 @@ class AlarmService {
         : DateTime(now.year, now.month, now.day + 1, hour, minute);
   }
 
+  /// True while [AlarmRingingPage] is already on the root navigator so
+  /// [SplashScreen] and [MainLayout] never double-push a second alarm screen.
+  static bool ringingScreenOpen = false;
+
+  /// The next [DateTime] this alarm will ring (accounting for selected repeat
+  /// weekdays), or null when the alarm is off.
+  static DateTime? nextScheduledRing(DateTime now) {
+    if (!enabled) return null;
+    if (days.isEmpty) return _nextOccurrence(now);
+    DateTime? best;
+    for (final d in days) {
+      var delta = (d - now.weekday + 7) % 7;
+      var candidate = DateTime(now.year, now.month, now.day + delta, hour, minute);
+      if (!candidate.isAfter(now)) {
+        candidate = DateTime(now.year, now.month, now.day + delta + 7, hour, minute);
+      }
+      if (best == null || candidate.isBefore(best)) best = candidate;
+    }
+    return best;
+  }
+
+  /// Human-readable countdown until the next ring ("Rings in 7h 18m"), matching
+  /// Samsung One UI Clock. Empty string when the alarm is off.
+  static String nextRingCountdown(DateTime now) {
+    final target = nextScheduledRing(now);
+    if (target == null) return '';
+    final diff = target.difference(now);
+    final totalMin = (diff.inSeconds + 59) ~/ 60;
+    if (totalMin <= 1) return 'Rings in less than a minute';
+    final d = totalMin ~/ (24 * 60);
+    final h = (totalMin % (24 * 60)) ~/ 60;
+    final m = totalMin % 60;
+    final parts = <String>[];
+    if (d > 0) parts.add('$d ${d == 1 ? 'day' : 'days'}');
+    if (h > 0) parts.add('$h ${h == 1 ? 'hr' : 'hrs'}');
+    if (m > 0 && d == 0) parts.add('$m min');
+    return 'Rings in ${parts.join(' ')}';
+  }
+
+  /// Builds a lightweight display [Song] straight from [AlarmAudioService.snapshot]
+  /// so cold-start [AlarmRingingPage] can show the cover, title, and artist
+  /// instantaneously before the library provider finishes booting.
+  static Song? songFromSnapshot(Map<String, dynamic> state) {
+    if (state['fallback'] == true) return null;
+    final id = (state['videoId'] as String?) ?? '';
+    final title = (state['title'] as String?) ?? '';
+    final artist = (state['artist'] as String?) ?? '';
+    final image = (state['image'] as String?) ?? '';
+    if (id.isNotEmpty && pickedSong?.id == id) return pickedSong;
+    if (title.isEmpty) return null;
+    return Song(
+      id: id.isNotEmpty ? id : 'alarm_track',
+      title: title,
+      artist: artist.isNotEmpty ? artist : 'Auvy alarm',
+      image: image,
+    );
+  }
+
+  /// True when an offline audio file is currently prepared on disk.
+  static Future<bool> isPreparedOffline() async {
+    try {
+      final f = await _alarmFile();
+      if (!f.existsSync() || f.lengthSync() <= 0) return false;
+      final prefs = await SharedPreferences.getInstance();
+      return (prefs.getString(kTrackId) ?? '').isNotEmpty;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static const MethodChannel _batteryCh = MethodChannel('com.auvy.app/cookies');
+
+  /// True when Android allows Auvy to run unrestricted in the background
+  /// (critical on Samsung One UI so Sleeping Apps never blocks wake-up alarms).
+  static Future<bool> isBatteryUnrestricted() async {
+    if (!Platform.isAndroid) return true;
+    try {
+      return await _batteryCh.invokeMethod<bool>('isIgnoringBatteryOptimizations') ?? true;
+    } catch (_) {
+      return true;
+    }
+  }
+
+  static Future<void> requestBatteryUnrestricted() async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _batteryCh.invokeMethod('requestIgnoreBatteryOptimizations');
+    } catch (_) {}
+  }
+
   /// False on iPhones before iOS 26, which can't ring an alarm from an app,
   /// and on computers; the alarm is hidden there. Always true on Android.
   static Future<bool> isSupported() async {
@@ -414,6 +507,96 @@ class AlarmService {
     return File('${sub.path}/alarm_track.m4a');
   }
 
+  /// Offline cover image for the staged alarm track so standalone
+  /// `AlarmActivity` and Wake-up Settings always show crisp artwork even in
+  /// Airplane Mode or with no internet.
+  static Future<File> _alarmCoverFile() async {
+    final dir = await getApplicationSupportDirectory();
+    final sub = Directory('${dir.path}/alarm');
+    if (!sub.existsSync()) sub.createSync(recursive: true);
+    return File('${sub.path}/alarm_cover.jpg');
+  }
+
+  static final RegExp _ytVideoIdRe = RegExp(r'^[A-Za-z0-9_-]{11}$');
+
+  /// Best image source for [song]: prefers a local cached cover from
+  /// [AudioCacheManager], then [song.image], and finally the standard YouTube
+  /// thumbnail when a YouTube track's stored metadata lacks a URL.
+  static String bestImageForSong(Song song) {
+    final resolved = AudioCacheManager().getDisplayImage(song.id, song.image);
+    if (resolved.isNotEmpty) return resolved;
+    if (_ytVideoIdRe.hasMatch(song.id)) {
+      return 'https://i.ytimg.com/vi/${song.id}/hqdefault.jpg';
+    }
+    return '';
+  }
+
+  static const int _maxAlarmCoverBytes = 4 * 1024 * 1024;
+
+  /// Copies or downloads [song]'s cover into `<appSupport>/alarm/alarm_cover.jpg`
+  /// and returns that local path (falling back to [bestImageForSong] if offline
+  /// and not yet cached).
+  static Future<String> cacheCoverForSong(Song song) async {
+    final source = bestImageForSong(song);
+    if (source.isEmpty) return '';
+    try {
+      final dst = await _alarmCoverFile();
+      final tmp = File('${dst.path}.part');
+
+      // 1. Already a local file (downloaded / cached cover).
+      if (!source.startsWith('http://') &&
+          !source.startsWith('https://') &&
+          !source.startsWith('assets/')) {
+        final local = File(source);
+        if (local.existsSync() && local.lengthSync() > 0) {
+          if (local.path != dst.path) {
+            await local.copy(tmp.path);
+            await tmp.rename(dst.path);
+          }
+          return dst.path;
+        }
+        return '';
+      }
+
+      if (source.startsWith('assets/')) return source;
+
+      // 2. Already in Flutter's image cache on disk — zero network needed.
+      try {
+        final cached = await CustomImageCacheManager().getFileFromCache(source);
+        if (cached != null &&
+            cached.file.existsSync() &&
+            cached.file.lengthSync() > 0) {
+          await cached.file.copy(tmp.path);
+          await tmp.rename(dst.path);
+          return dst.path;
+        }
+      } catch (_) {}
+
+      // 3. Fetch over the network with SSRF + magic-byte validation.
+      final resolvedUrl = await resolvePublicStreamUrl(source);
+      if (resolvedUrl == null) return source;
+      final req = http.Request('GET', Uri.parse(resolvedUrl))
+        ..followRedirects = false;
+      final res = await HttpPool()
+          .getClient()
+          .send(req)
+          .timeout(const Duration(seconds: 12));
+      if (res.statusCode != 200) return source;
+      if ((res.contentLength ?? 0) > _maxAlarmCoverBytes) return source;
+      final bytes = <int>[];
+      await for (final chunk in res.stream.timeout(const Duration(seconds: 12))) {
+        if (bytes.length + chunk.length > _maxAlarmCoverBytes) return source;
+        bytes.addAll(chunk);
+      }
+      if (bytes.isEmpty || !isValidImageMagic(bytes)) return source;
+      await tmp.writeAsBytes(bytes, flush: true);
+      await tmp.rename(dst.path);
+      return dst.path;
+    } catch (_) {
+      return source;
+    }
+  }
+
   /// True when the prepared file is missing, stale, or for the wrong track.
   ///
   /// [wantId] is the track the caller intends to prepare. When [source] is
@@ -500,6 +683,10 @@ class AlarmService {
       if (f.existsSync()) await f.delete();
       final part = File('${f.path}.part');
       if (part.existsSync()) await part.delete();
+      final cover = await _alarmCoverFile();
+      if (cover.existsSync()) await cover.delete();
+      final coverPart = File('${cover.path}.part');
+      if (coverPart.existsSync()) await coverPart.delete();
     } catch (_) {}
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -518,14 +705,16 @@ class AlarmService {
   static const int _maxAlarmAudioBytes = 32 * 1024 * 1024;
 
   static Future<bool> storeFromUrl(Song song, String url, String? userAgent) async {
-    if (!isPublicHttpUrl(url)) {
+    final resolvedUrl = await resolvePublicStreamUrl(url, userAgent: userAgent);
+    if (resolvedUrl == null) {
       print('WARN: alarm track download refused (non-public URL)');
       return false;
     }
     try {
       final dst = await _alarmFile();
       final tmp = File('${dst.path}.part');
-      final request = http.Request('GET', Uri.parse(url));
+      final request = http.Request('GET', Uri.parse(resolvedUrl))
+        ..followRedirects = false;
       if (userAgent != null && userAgent.isNotEmpty) {
         request.headers['User-Agent'] = userAgent;
       }
@@ -533,7 +722,10 @@ class AlarmService {
       // one YouTube sends at about playback speed, so a 4 MB track took over a
       // minute and died whenever the phone was locked meanwhile (on iOS, as
       // "File closed" on the next resume).
-      final clen = int.tryParse(RegExp(r'[?&]clen=(\d+)').firstMatch(url)?.group(1) ?? '');
+      final clen = int.tryParse(
+          RegExp(r'[?&]clen=(\d+)').firstMatch(resolvedUrl)?.group(1) ??
+              RegExp(r'[?&]clen=(\d+)').firstMatch(url)?.group(1) ??
+              '');
       if (clen != null && clen > _maxAlarmAudioBytes) {
         print('WARN: alarm track too large ($clen bytes)');
         return false;
@@ -587,11 +779,13 @@ class AlarmService {
   }
 
   static Future<void> _recordPrepared(Song song, String path) async {
+    final coverPath = await cacheCoverForSong(song);
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(kTrackPath, path);
     await prefs.setString(kTrackId, song.id);
     await prefs.setString(kTrackTitle, song.title);
     await prefs.setString(kTrackArtist, song.artist);
+    await prefs.setString(kTrackImage, coverPath.isNotEmpty ? coverPath : song.image);
     await prefs.setInt(kTrackAt, DateTime.now().millisecondsSinceEpoch);
     await prefs.setString(
       kTrackSource,
@@ -633,14 +827,21 @@ class AlarmService {
   }
 
   /// Called when the alarm was stopped by something OTHER than the on-screen
-  /// buttons — currently the volume rocker. Set by the ringing screen so it can
-  /// close itself; the audio is already stopped by then.
+  /// buttons — e.g. hardware volume key snooze, notification Stop, or the 15m cap.
   static void Function()? onStoppedExternally;
+
+  /// Called when [AlarmAudioService] begins ringing while Auvy is already open
+  /// in the foreground (where no `resumed` lifecycle event fires).
+  static void Function()? onStartedExternally;
 
   /// Wire the native -> Dart direction of the alarm channel. Idempotent.
   static void listenForExternalStop() {
     _ch.setMethodCallHandler((call) async {
-      if (call.method == 'alarmStoppedExternally') onStoppedExternally?.call();
+      if (call.method == 'alarmStoppedExternally') {
+        onStoppedExternally?.call();
+      } else if (call.method == 'alarmStarted') {
+        onStartedExternally?.call();
+      }
       return null;
     });
   }

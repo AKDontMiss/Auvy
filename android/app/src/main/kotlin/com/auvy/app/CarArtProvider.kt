@@ -2,9 +2,13 @@ package com.auvy.app
 
 import android.content.ContentProvider
 import android.content.ContentValues
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
 import android.database.Cursor
 import android.net.Uri
+import android.os.Binder
 import android.os.ParcelFileDescriptor
+import android.os.Process
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
@@ -65,18 +69,50 @@ class CarArtProvider : ContentProvider() {
 
     /**
      * A downloaded song's cover, `content://com.auvy.app.carart/cover/<file>`:
-     * the car can't read the app's private files, so without this a downloaded
-     * song had no picture in the car (Flow serves its art the same way). Only
-     * cover files of the audio cache, by name, read-only, and only to Android
-     * Auto: unlike the tiles these are the user's own (what they listen to).
+     * external media hosts (Android SystemUI media resumption, Android Auto,
+     * Wear OS, Automotive, Google Assistant) can't read the app's private files,
+     * so without this a downloaded song loses its artwork there. Only cover
+     * files of the audio cache are served, by name, read-only, and only to
+     * callers passing the same trust bar as AudioService.isTrustedCaller.
      */
     private fun openCover(file: String): ParcelFileDescriptor {
         if (!COVER.matches(file)) throw FileNotFoundException(file)
-        if (callingPackage !in COVER_READERS) throw SecurityException("not for ${callingPackage}")
         val ctx = context ?: throw FileNotFoundException(file)
+        if (!isTrustedCoverCaller(ctx, callingPackage, Binder.getCallingUid())) {
+            throw SecurityException("not for ${callingPackage}")
+        }
         val cover = File(File(ctx.getDir("flutter", android.content.Context.MODE_PRIVATE), "audio_cache"), file)
         if (!cover.isFile) throw FileNotFoundException(file)
         return ParcelFileDescriptor.open(cover, ParcelFileDescriptor.MODE_READ_ONLY)
+    }
+
+    private fun isTrustedCoverCaller(
+        ctx: android.content.Context,
+        packageName: String?,
+        uid: Int,
+    ): Boolean {
+        if (uid == Process.myUid() || uid == Process.SYSTEM_UID || uid == 0) return true
+        val pkg = packageName ?: return false
+        val pm = ctx.packageManager
+        val owned = pm.getPackagesForUid(uid) ?: return false
+        if (pkg !in owned) return false
+        return try {
+            val ai = pm.getApplicationInfo(pkg, 0)
+            val isSystem = (ai.flags and (ApplicationInfo.FLAG_SYSTEM
+                or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
+            if (isSystem) return true
+            if (pkg in TRUSTED_MEDIA_HOSTS) {
+                val gms = pm.getApplicationInfo("com.google.android.gms", 0)
+                val gmsIsSystem = (gms.flags and (ApplicationInfo.FLAG_SYSTEM
+                    or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0
+                @Suppress("DEPRECATION")
+                return gmsIsSystem &&
+                    pm.checkSignatures(pkg, "com.google.android.gms") == PackageManager.SIGNATURE_MATCH
+            }
+            false
+        } catch (_: PackageManager.NameNotFoundException) {
+            false
+        }
     }
 
     override fun getType(uri: Uri) =
@@ -97,8 +133,16 @@ class CarArtProvider : ContentProvider() {
         /** A song's or a collection's cover in the audio cache. */
         val COVER = Regex("(col)?cover_[A-Za-z0-9_-]{1,120}\\.jpg")
 
-        /** Android Auto (the phone app that draws the car's screens), and Auvy. */
-        val COVER_READERS = setOf("com.google.android.projection.gearhead", "com.auvy.app")
+        /** Non-system Google media hosts verified against Play Services' signature. */
+        val TRUSTED_MEDIA_HOSTS = setOf(
+            "com.google.android.projection.gearhead",
+            "com.google.android.wearable.app",
+            "com.google.android.apps.wear.companion",
+            "com.google.android.googlequicksearchbox",
+            "com.google.android.carassistant",
+            "com.google.android.apps.maps",
+            "com.android.car.media",
+        )
 
         val TILE = Regex("(liked_songs|top_50|weekly_discovery|download|cached|playlist)_(cyan|green|orange|pink|purple|red)")
     }

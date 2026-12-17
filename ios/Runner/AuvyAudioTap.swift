@@ -52,7 +52,8 @@ final class AuvyAudioTap {
     func setEqualizer(enabled: Bool, bands newBands: [Double]) {
         eqOn = enabled
         for i in 0..<min(5, newBands.count) {
-            bands[i] = Float(max(-12, min(12, newBands[i])))
+            let v = newBands[i]
+            bands[i] = v.isFinite ? Float(max(-12, min(12, v))) : 0
         }
         push()
     }

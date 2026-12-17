@@ -387,6 +387,13 @@ final class AuvyStreamLoader: NSObject {
                         return
                     }
                     if fresh.contentLength > 0 && fresh.contentLength != src.contentLength {
+                        if fresh.contentLength > AuvyStreamLoader.longBytes {
+                            self.markLong(videoId)
+                            AuvyPlayer.log("fetch: \(videoId) format changed to \(fresh.contentLength / (1024 * 1024))MB; streaming it")
+                            cleanupTmp()
+                            completion(nil)
+                            return
+                        }
                         // Format changed on re-resolve: restart cleanly from byte 0 rather than failing.
                         AuvyPlayer.log("fetch: \(videoId) format changed (\(src.contentLength) -> \(fresh.contentLength)); restarting")
                         do {
@@ -451,12 +458,18 @@ final class AuvyStreamLoader: NSObject {
     private func evictCacheIfNeeded(in dir: URL, keeping: URL) {
         let fm = FileManager.default
         guard let files = try? fm.contentsOfDirectory(
-            at: dir, includingPropertiesForKeys: [.contentAccessDateKey, .fileSizeKey]) else { return }
+            at: dir, includingPropertiesForKeys: [.contentAccessDateKey, .contentModificationDateKey, .fileSizeKey]) else { return }
+        let staleTmpCutoff = Date().addingTimeInterval(-3600)
         var entries: [(url: URL, accessed: Date, size: Int64)] = []
         var total: Int64 = 0
-        for url in files where url != keeping &&
-            !url.lastPathComponent.hasPrefix(".") &&
-            url.pathExtension != "tmp" {
+        for url in files where url != keeping {
+            if url.lastPathComponent.hasPrefix(".") || url.pathExtension == "tmp" {
+                let mod = (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+                if let mod = mod, mod < staleTmpCutoff {
+                    try? fm.removeItem(at: url)
+                }
+                continue
+            }
             let values = try? url.resourceValues(forKeys: [.contentAccessDateKey, .fileSizeKey])
             let size = Int64(values?.fileSize ?? 0)
             entries.append((url, values?.contentAccessDate ?? .distantPast, size))

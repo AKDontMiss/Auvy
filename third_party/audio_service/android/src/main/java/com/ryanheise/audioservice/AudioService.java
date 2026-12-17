@@ -77,12 +77,12 @@ public class AudioService extends MediaBrowserServiceCompat {
     private static final long AUTO_ENABLED_ACTIONS = PlaybackStateCompat.ACTION_STOP
             | PlaybackStateCompat.ACTION_PAUSE
             | PlaybackStateCompat.ACTION_PLAY
-            | PlaybackStateCompat.ACTION_REWIND
+            // Leave rewind / fast-forward to systemActions so music and live radio
+            // advertise track-skip controls while spoken word advertises interval skips.
             // Auto-enabling these is bad for Android Auto since it forces the
             // previous/next buttons to always show.
             //| PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS
             //| PlaybackStateCompat.ACTION_SKIP_TO_NEXT
-            | PlaybackStateCompat.ACTION_FAST_FORWARD
             | PlaybackStateCompat.ACTION_SET_RATING
             // "seek" is the exception because it's the only action that
             // affects the appearance of the media notification, so we leave it
@@ -106,11 +106,69 @@ public class AudioService extends MediaBrowserServiceCompat {
     private static ServiceListener listener;
     /** Optional hook invoked after a fresh MediaSessionCompat is created (e.g. LiteralMediaKeys). */
     public static volatile Runnable onSessionCreated;
+    /** Optional hook invoked when a deliberate Play arrives while no Dart handler is attached yet. */
+    public static volatile Runnable onHeadlessPlayRequested;
+    private static final String RESUME_PREFS = "auvy_media_resume";
+    private static final long PENDING_PLAY_TTL_MS = 15000L;
+    private static volatile long pendingPlayAtMs = 0L;
     private static List<MediaSessionCompat.QueueItem> queue = new ArrayList<>();
     private static final Map<String, MediaMetadataCompat> mediaMetadataCache = new ConcurrentHashMap<>();
 
+    public static boolean hasListener() {
+        return listener != null;
+    }
+
+    public static boolean isDartHandlerReady() {
+        return listener != null && AudioServicePlugin.isFlutterReady();
+    }
+
+    public static boolean hasPendingPlay() {
+        long at = pendingPlayAtMs;
+        if (at <= 0L) return false;
+        long age = android.os.SystemClock.elapsedRealtime() - at;
+        return age >= 0L && age <= PENDING_PLAY_TTL_MS;
+    }
+
+    /**
+     * Marks a headless media-resumption Play in progress and notifies the host
+     * Application to wake the headless Flutter engine. When [replayOnInit] is
+     * true (no listener attached yet), AudioService.init() will replay onPlay()
+     * once a listener attaches; when false, the existing AudioHandlerInterface
+     * already queues onPlay() until flutterReady becomes true.
+     */
+    private static volatile boolean replayPendingPlayOnInit = false;
+
+    public static void requestHeadlessPlay(boolean replayOnInit) {
+        pendingPlayAtMs = android.os.SystemClock.elapsedRealtime();
+        replayPendingPlayOnInit = replayOnInit;
+        Runnable hook = onHeadlessPlayRequested;
+        if (hook != null) {
+            try {
+                hook.run();
+            } catch (RuntimeException ignored) {}
+        }
+    }
+
+    public static void clearResumeMetadata(Context context) {
+        try {
+            context.getApplicationContext()
+                    .getSharedPreferences(RESUME_PREFS, Context.MODE_PRIVATE)
+                    .edit()
+                    .clear()
+                    .apply();
+        } catch (RuntimeException ignored) {}
+    }
+
     public static void init(ServiceListener listener) {
         AudioService.listener = listener;
+        if (listener != null && replayPendingPlayOnInit && hasPendingPlay()) {
+            replayPendingPlayOnInit = false;
+            new Handler(Looper.getMainLooper()).post(() -> {
+                if (AudioService.listener == listener) {
+                    listener.onPlay();
+                }
+            });
+        }
     }
 
     public static int toKeyCode(long action) {
@@ -383,14 +441,22 @@ public class AudioService extends MediaBrowserServiceCompat {
             } catch (RuntimeException ignored) {
                 // Android 12+ background FGS restriction; still deliver the key below.
             }
-            handler.postDelayed(() -> {
-                if (!playing && foregroundStarted) {
+            Runnable checkIdle = new Runnable() {
+                private int retries = 0;
+                @Override
+                public void run() {
+                    if (playing || !foregroundStarted) return;
+                    if (hasPendingPlay() && retries++ < 4) {
+                        handler.postDelayed(this, 2500L);
+                        return;
+                    }
                     exitForegroundState();
                     if (listener == null) {
                         stop();
                     }
                 }
-            }, 2500L);
+            };
+            handler.postDelayed(checkIdle, 2500L);
         }
         MediaButtonReceiver.handleIntent(mediaSession, intent);
         return START_NOT_STICKY;
@@ -573,7 +639,7 @@ public class AudioService extends MediaBrowserServiceCompat {
 
         PlaybackStateCompat.Builder stateBuilder = new PlaybackStateCompat.Builder()
                 .setActions(AUTO_ENABLED_ACTIONS | actionBits)
-                .setState(getPlaybackState(), position, speed, updateTime)
+                .setState(getPlaybackState(), position, playing ? speed : 0f, updateTime)
                 .setBufferedPosition(bufferedPosition);
 
         for (PlaybackStateCompat.CustomAction action : this.customActions) {
@@ -711,6 +777,7 @@ public class AudioService extends MediaBrowserServiceCompat {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
                 createChannel();
             notificationBuilder = new NotificationCompat.Builder(this, notificationChannelId)
+                    .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
                     .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
                     .setShowWhen(false)
                     .setDeleteIntent(buildDeletePendingIntent())
@@ -859,8 +926,60 @@ public class AudioService extends MediaBrowserServiceCompat {
         }
         this.mediaMetadata = mediaMetadata;
         mediaSession.setMetadata(mediaMetadata);
+        persistResumeMetadata(mediaMetadata);
         handler.removeCallbacks(updateNotificationRunnable);
         handler.post(updateNotificationRunnable);
+    }
+
+    private void persistResumeMetadata(MediaMetadataCompat meta) {
+        if (meta == null) return;
+        String title = meta.getString(MediaMetadataCompat.METADATA_KEY_TITLE);
+        if (title == null || title.trim().isEmpty()) return;
+        String artist = meta.getString(MediaMetadataCompat.METADATA_KEY_ARTIST);
+        String album = meta.getString(MediaMetadataCompat.METADATA_KEY_ALBUM);
+        String artUri = meta.getString(MediaMetadataCompat.METADATA_KEY_ALBUM_ART_URI);
+        if (artUri == null || artUri.isEmpty()) {
+            artUri = meta.getString(MediaMetadataCompat.METADATA_KEY_ART_URI);
+        }
+        if (artUri == null || artUri.isEmpty()) {
+            String iconUri = meta.getString(MediaMetadataCompat.METADATA_KEY_DISPLAY_ICON_URI);
+            if (iconUri != null && (iconUri.startsWith("http://") || iconUri.startsWith("https://") || iconUri.startsWith("content://"))) {
+                artUri = iconUri;
+            }
+        }
+        try {
+            getApplicationContext()
+                    .getSharedPreferences(RESUME_PREFS, Context.MODE_PRIVATE)
+                    .edit()
+                    .putString("title", title)
+                    .putString("artist", artist != null ? artist : "")
+                    .putString("album", album != null ? album : "")
+                    .putString("artUri", artUri != null ? artUri : "")
+                    .apply();
+        } catch (RuntimeException ignored) {}
+    }
+
+    private List<MediaBrowserCompat.MediaItem> loadCachedResumeChildren() {
+        List<MediaBrowserCompat.MediaItem> out = new ArrayList<>();
+        try {
+            android.content.SharedPreferences prefs = getApplicationContext()
+                    .getSharedPreferences(RESUME_PREFS, Context.MODE_PRIVATE);
+            String title = prefs.getString("title", null);
+            if (title == null || title.trim().isEmpty()) return out;
+            String artist = prefs.getString("artist", "");
+            String album = prefs.getString("album", "");
+            String artUri = prefs.getString("artUri", "");
+            MediaDescriptionCompat.Builder desc = new MediaDescriptionCompat.Builder()
+                    .setMediaId("resume/last")
+                    .setTitle(title)
+                    .setSubtitle(artist)
+                    .setDescription(album);
+            if (artUri != null && (artUri.startsWith("http://") || artUri.startsWith("https://") || artUri.startsWith("content://"))) {
+                desc.setIconUri(Uri.parse(artUri));
+            }
+            out.add(new MediaBrowserCompat.MediaItem(desc.build(), MediaBrowserCompat.MediaItem.FLAG_PLAYABLE));
+        } catch (RuntimeException ignored) {}
+        return out;
     }
 
     private MediaMetadataCompat putArtToMetadata(MediaMetadataCompat mediaMetadata) {
@@ -985,7 +1104,15 @@ public class AudioService extends MediaBrowserServiceCompat {
 
     @Override
     public void onLoadChildren(final String parentMediaId, final Result<List<MediaBrowserCompat.MediaItem>> result, Bundle options) {
-        if (listener == null || !currentCallerTrusted()) {
+        if (!currentCallerTrusted()) {
+            result.sendResult(new ArrayList<>());
+            return;
+        }
+        if (!isDartHandlerReady() && RECENT_ROOT_ID.equals(parentMediaId)) {
+            result.sendResult(loadCachedResumeChildren());
+            return;
+        }
+        if (listener == null) {
             result.sendResult(new ArrayList<>());
             return;
         }

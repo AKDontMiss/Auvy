@@ -5,10 +5,16 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:auvy/providers/player_provider.dart';
 import 'package:auvy/services/haptic_service.dart';
 import 'package:auvy/presentation/widgets/auvy_image.dart';
+import 'package:auvy/presentation/desktop/desktop_shell.dart';
 
 /// Bumped once per landed ghost. MiniPlayer listens and plays a dock-style
 /// scale pop when it changes.
 final miniPlayerBounceProvider = StateProvider<int>((_) => 0);
+
+/// The Queue button in the desktop player bar. On a computer the ghost lands
+/// there, since the bar's artwork sits in a different place than a phone's
+/// mini-player.
+final GlobalKey desktopQueueButtonKey = GlobalKey(debugLabel: 'desktopQueueButton');
 
 /// Flies a small artwork ghost from a swipe-action pill down into the
 /// mini-player — same shrink-toward-the-bar language as the player dismiss.
@@ -20,7 +26,8 @@ class QueueFlyOverlay {
   /// when the widget can't be measured (e.g. the parent of a sheet that just
   /// closed). Returns false when nothing flew (no mini-player to land on), so the
   /// caller can show a toast instead.
-  static bool flyFrom(BuildContext context, {String? imageUrl, Color? accent}) {
+  static bool flyFrom(BuildContext context,
+      {String? imageUrl, Color? accent, bool reverse = false}) {
     if (!context.mounted) return false;
     Offset from;
     final ro = context.findRenderObject();
@@ -32,11 +39,14 @@ class QueueFlyOverlay {
       final media = MediaQuery.of(context);
       from = Offset(media.size.width / 2, media.size.height * 0.72);
     }
-    return fly(context, from: from, imageUrl: imageUrl, accent: accent);
+    return fly(context,
+        from: from, imageUrl: imageUrl, accent: accent, reverse: reverse);
   }
 
+  /// [reverse] plays the flight backwards, out of the queue to [from], for a
+  /// tap that took the track out of the queue.
   static bool fly(BuildContext context,
-      {required Offset from, String? imageUrl, Color? accent}) {
+      {required Offset from, String? imageUrl, Color? accent, bool reverse = false}) {
     if (!context.mounted) return false;
     final container = ProviderScope.containerOf(context, listen: false);
     final player = container.read(playerProvider);
@@ -50,14 +60,24 @@ class QueueFlyOverlay {
     // Measure from the root overlay so nested scaffolds can't skew the insets.
     final media = MediaQuery.of(overlay.context);
 
-    // Matches main_layout's mini-player geometry: the bar sits at
-    // bottom = nav bar (70 + bottom inset) + 10, height 64, side margin 12, with
-    // its 46px artwork about 9px in; land on the artwork's center.
-    final double navBarHeight = 70.0 + media.padding.bottom;
-    final Offset target = Offset(
-      12.0 + 8.0 + 24.0,
-      media.size.height - (navBarHeight + 10.0) - 32.0,
-    );
+    final Offset target;
+    if (DesktopShell.computer(context)) {
+      // A computer: the Queue button in the player bar. The bar is hidden
+      // while the full player or lyrics fill the centre, and then there is
+      // nothing to land on.
+      final box = desktopQueueButtonKey.currentContext?.findRenderObject();
+      if (box is! RenderBox || !box.attached || !box.hasSize) return false;
+      target = box.localToGlobal(box.size.center(Offset.zero));
+    } else {
+      // Matches main_layout's mini-player geometry: the bar sits at
+      // bottom = nav bar (70 + bottom inset) + 10, height 64, side margin 12,
+      // with its 46px artwork about 9px in; land on the artwork's center.
+      final double navBarHeight = 70.0 + media.padding.bottom;
+      target = Offset(
+        12.0 + 8.0 + 24.0,
+        media.size.height - (navBarHeight + 10.0) - 32.0,
+      );
+    }
 
     late final OverlayEntry entry;
     entry = OverlayEntry(
@@ -66,13 +86,18 @@ class QueueFlyOverlay {
         to: target,
         imageUrl: imageUrl,
         accent: accent,
+        reverse: reverse,
         onDone: () {
           entry.remove();
-          HapticService.light();
-          container.read(miniPlayerBounceProvider.notifier).state++;
+          // Only an arrival bumps the bar; a track leaving taps on take-off.
+          if (!reverse) {
+            HapticService.light();
+            container.read(miniPlayerBounceProvider.notifier).state++;
+          }
         },
       ),
     );
+    if (reverse) HapticService.light();
     overlay.insert(entry);
     return true;
   }
@@ -83,6 +108,7 @@ class _QueueFlyGhost extends StatefulWidget {
   final Offset to;
   final String? imageUrl;
   final Color? accent;
+  final bool reverse;
   final VoidCallback onDone;
 
   const _QueueFlyGhost({
@@ -90,6 +116,7 @@ class _QueueFlyGhost extends StatefulWidget {
     required this.to,
     required this.imageUrl,
     required this.accent,
+    required this.reverse,
     required this.onDone,
   });
 
@@ -101,14 +128,30 @@ class _QueueFlyGhostState extends State<_QueueFlyGhost>
     with SingleTickerProviderStateMixin {
   static const double _size = 48.0;
 
+  // A removal runs the same flight backwards: it rises out of the queue,
+  // grows, and settles on the row it came from.
   late final AnimationController _controller = AnimationController(
     vsync: this,
     duration: const Duration(milliseconds: 480),
   )
     ..addStatusListener((status) {
-      if (status == AnimationStatus.completed) widget.onDone();
-    })
-    ..forward();
+      if (status ==
+          (widget.reverse
+              ? AnimationStatus.dismissed
+              : AnimationStatus.completed)) {
+        widget.onDone();
+      }
+    });
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.reverse) {
+      _controller.reverse(from: 1.0);
+    } else {
+      _controller.forward();
+    }
+  }
 
   @override
   void dispose() {
@@ -133,8 +176,13 @@ class _QueueFlyGhostState extends State<_QueueFlyGhost>
                 Offset(0, math.sin(math.pi * t) * 36.0);
             final double scale =
                 1.0 - 0.55 * Curves.easeOutCubic.transform(t);
-            final double opacity =
+            // Fades out on arrival at the queue; going backwards it also fades
+            // as it reaches the row, so it doesn't stop dead there.
+            double opacity =
                 t < 0.8 ? 1.0 : ((1.0 - t) / 0.2).clamp(0.0, 1.0);
+            if (widget.reverse && t < 0.2) {
+              opacity = (t / 0.2).clamp(0.0, 1.0);
+            }
             return Opacity(
               opacity: opacity,
               child: Transform.translate(

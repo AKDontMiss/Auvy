@@ -36,7 +36,17 @@ List<ChannelHost> windowsSystemChannels() => [
       if (Platform.isWindows) _Host('com.auvy.app/window', (call, args) async {
         switch (call.method) {
           case 'keepScreenOn':
-            return _Win32.keepDisplayOn(args['on'] == true || args['enabled'] == true);
+            final on = args['on'] == true || args['enabled'] == true;
+            // Coordinate with MediaSession's SetThreadExecutionState so toggling
+            // Lyrics never clears playback's ES_SYSTEM_REQUIRED (and vice versa).
+            try {
+              final ok = await const MethodChannel('com.auvy.app/media_session')
+                  .invokeMethod<bool>('setKeepDisplayOn', {'on': on});
+              if (ok != null) return ok;
+            } on MissingPluginException {
+              // Fallback when running in a test harness without the Win32 runner.
+            } catch (_) {}
+            return _Win32.keepDisplayOn(on);
           case 'setSecure':
             return _Win32.excludeFromCapture(args['secure'] == true || args['enabled'] == true);
         }
@@ -392,7 +402,8 @@ class _Win32 {
   /// Reads PE `VS_FIXEDFILEINFO` version and `FileDescription`/`ProductName`
   /// strings from a downloaded Windows installer via `version.dll`.
   static Map<String, String>? readExeVersionInfo(String path) {
-    final pathPtr = path.toNativeUtf16();
+    final nativePath = path.replaceAll('/', r'\');
+    final pathPtr = nativePath.toNativeUtf16();
     final handlePtr = calloc<Uint32>();
     Pointer<Uint8>? buf;
     Pointer<Pointer<Void>>? valPtr;

@@ -15,12 +15,56 @@ class ContainerPathResolver {
   static String? _currentDocumentsDir;
   static String? _currentSupportDir;
 
+  static final RegExp _uuidRe = RegExp(
+    r'.*/(?:Containers/Data/Application|Application)/[A-Fa-f0-9-]+/(.*)',
+    caseSensitive: false,
+  );
+  static final RegExp _slashRe = RegExp(r'[\\/]');
+
+  /// Memoised resolutions (bounded) so `AuvyImage.build()` does not repeat
+  /// synchronous `existsSync()` + regex scans on every rebuild for old or
+  /// missing container paths.
+  static const int _maxCacheEntries = 500;
+  static const int _missingTtlMs = 15000;
+  static final Map<String, String> _resolvedCache = {};
+  static final Map<String, int> _missingAt = {};
+
+  static void forgetPath(String path) {
+    _resolvedCache.remove(path);
+    _missingAt.remove(path);
+  }
+
+  static void _clearCache() {
+    _resolvedCache.clear();
+    _missingAt.clear();
+  }
+
+  static void _rememberResolved(String from, String to) {
+    if (_resolvedCache.length >= _maxCacheEntries && !_resolvedCache.containsKey(from)) {
+      _resolvedCache.clear();
+    }
+    _missingAt.remove(from);
+    _resolvedCache[from] = to;
+  }
+
+  static void _rememberMissing(String path, int now) {
+    if (_missingAt.length >= _maxCacheEntries && !_missingAt.containsKey(path)) {
+      _missingAt.clear();
+    }
+    _missingAt[path] = now;
+  }
+
   @visibleForTesting
   static void resetForTesting() {
     _currentContainerRoot = null;
     _currentDocumentsDir = null;
     _currentSupportDir = null;
+    _clearCache();
   }
+
+  @visibleForTesting
+  static bool isCachedForTest(String path) =>
+      _resolvedCache.containsKey(path) || _missingAt.containsKey(path);
 
   /// Sets the directories directly (used by tests).
   static void setDirectories({
@@ -33,6 +77,7 @@ class ContainerPathResolver {
     // Its parent is /var/mobile/Containers/Data/Application/<UUID>
     _currentContainerRoot = docDir.parent.path;
     _currentSupportDir = supportDir;
+    _clearCache();
   }
 
   /// Resolves the directories once, if not already set.
@@ -46,6 +91,7 @@ class ContainerPathResolver {
         final supp = await getApplicationSupportDirectory();
         _currentSupportDir = supp.path;
       }
+      _clearCache();
     } catch (_) {}
   }
 
@@ -59,8 +105,20 @@ class ContainerPathResolver {
       return path;
     }
 
+    final cached = _resolvedCache[path];
+    if (cached != null) return cached;
+
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final missedAt = _missingAt[path];
+    if (missedAt != null && now - missedAt < _missingTtlMs) {
+      return path;
+    }
+
     try {
-      if (File(path).existsSync()) return path;
+      if (File(path).existsSync()) {
+        _rememberResolved(path, path);
+        return path;
+      }
     } catch (_) {
       return path;
     }
@@ -69,18 +127,16 @@ class ContainerPathResolver {
 
     // 1. Old sandbox UUID (device, /private/var, or simulator paths).
     if (root != null) {
-      final match = RegExp(
-        r'.*/(?:Containers/Data/Application|Application)/[A-Fa-f0-9-]+/(.*)',
-        caseSensitive: false,
-      ).firstMatch(path);
+      final match = _uuidRe.firstMatch(path);
 
       if (match != null) {
         final rel = match.group(1)!;
-        if (!rel.contains('\x00') && !rel.split(RegExp(r'[\\/]')).contains('..')) {
+        if (!rel.contains('\x00') && !rel.split(_slashRe).contains('..')) {
           final candidate = p.normalize(p.join(root, rel));
           if (p.isWithin(p.normalize(root), candidate)) {
             try {
               if (File(candidate).existsSync()) {
+                _rememberResolved(path, candidate);
                 return candidate;
               }
             } catch (_) {}
@@ -97,7 +153,7 @@ class ContainerPathResolver {
       final fileName = path.split(marker).last;
       if (fileName.isEmpty ||
           fileName.contains('\x00') ||
-          fileName.split(RegExp(r'[\\/]')).contains('..')) {
+          fileName.split(_slashRe).contains('..')) {
         continue;
       }
       for (final base in [_currentSupportDir, _currentDocumentsDir]) {
@@ -106,11 +162,15 @@ class ContainerPathResolver {
         final candidate = p.normalize(p.join(folderRoot, fileName));
         if (!p.isWithin(folderRoot, candidate)) continue;
         try {
-          if (File(candidate).existsSync()) return candidate;
+          if (File(candidate).existsSync()) {
+            _rememberResolved(path, candidate);
+            return candidate;
+          }
         } catch (_) {}
       }
     }
 
+    _rememberMissing(path, now);
     return path;
   }
 }

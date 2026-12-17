@@ -173,6 +173,7 @@ class AudioCaptureService : Service() {
         ) {
             Log.w(TAG, "mic capture refused — RECORD_AUDIO not granted")
             notifyResult("Microphone needed", "Open Auvy once to allow the microphone.")
+            RecognizeTileService.requestRefresh(this)
             stopSelf()
             return START_NOT_STICKY
         }
@@ -197,6 +198,7 @@ class AudioCaptureService : Service() {
             try {
                 notifyResult("Could not listen", "Android refused the microphone just now.")
             } catch (_: Exception) {}
+            RecognizeTileService.requestRefresh(this)
             stopSelf()
             return START_NOT_STICKY
         }
@@ -210,6 +212,7 @@ class AudioCaptureService : Service() {
                     Log.w(TAG, "mic capture ignored — already capturing")
                 } else {
                     val seconds = intent?.getDoubleExtra(EXTRA_SECONDS, 8.0) ?: 8.0
+                    cancelled = false
                     handedOffToLive = false
                     isCapturing = true
                     Thread { micToFile(seconds) }.start()
@@ -223,6 +226,7 @@ class AudioCaptureService : Service() {
                 if (data == null || !acquireProjection(code, data)) {
                     finishOneShot(null)
                 } else {
+                    cancelled = false
                     val p = armedProjection
                     Thread {
                         val bytes = if (p == null) null else record(p, seconds)
@@ -247,6 +251,7 @@ class AudioCaptureService : Service() {
             p.registerCallback(object : MediaProjection.Callback() {
                 override fun onStop() {
                     Log.i(TAG, "projection stopped externally")
+                    cancelled = true
                     armedProjection = null
                 }
             }, mainHandler)
@@ -711,13 +716,14 @@ class AudioCaptureService : Service() {
             val chunk = ByteArray(minBuf)
             var silent = 0
             record.startRecording()
-            while (out.size() < wanted) {
+            while (!cancelled && out.size() < wanted) {
                 val n = record.read(chunk, 0, chunk.size)
                 if (n <= 0) break
                 out.write(chunk, 0, n)
                 if (isSilent(chunk, n)) silent += n
             }
             record.stop()
+            if (cancelled) return null
             val bytes = out.toByteArray()
             val ratio = if (bytes.isEmpty()) 1.0 else silent.toDouble() / bytes.size
             Log.i(TAG, "captured ${bytes.size} bytes silence=${"%.2f".format(ratio)}")

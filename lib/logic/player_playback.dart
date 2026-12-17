@@ -184,17 +184,18 @@ extension PlayerPlaybackController on PlayerNotifier {
   }
 
   void setSpeed(double s) {
-    if (!mounted) return;
+    if (!mounted || !s.isFinite) return;
+    final clamped = s.clamp(0.25, 4.0);
     try {
-      NativeAudioEngine.setSpeed(s);
+      NativeAudioEngine.setSpeed(clamped);
     } catch (_) {}
     // Spoken word (podcasts and audiobooks) remembers its pace: a speed chosen
     // during an episode or chapter becomes the default for future ones.
     if (currentState.currentSong?.isSpokenWord == true) {
-      currentState = currentState.copyWith(speed: s, podcastSpeed: s);
+      currentState = currentState.copyWith(speed: clamped, podcastSpeed: clamped);
       _saveSettingsDebounced();
     } else {
-      currentState = currentState.copyWith(speed: s);
+      currentState = currentState.copyWith(speed: clamped);
     }
   }
 
@@ -671,8 +672,6 @@ extension PlayerPlaybackController on PlayerNotifier {
     if (!isNextOrPrev) _navIndex = 0;
     _isProcessingTransition = true;
 
-    // The listener's repeat mode is never changed behind their back, including
-    // when an autoplay track starts.
 
     // Plays are credited once the track is actually heard (about 30 s, or half of a
     // short track; see player_system's position handler), not when it starts, so
@@ -796,6 +795,30 @@ extension PlayerPlaybackController on PlayerNotifier {
     // Chosen from outside the queue: autoplay's next refill builds a new
     // station from it (see _stationSeedId). Moving through the queue, or into
     // autoplay's own picks, keeps the station.
+    // A track the listener picks from outside the playing queue (Search, Home,
+    // another album or playlist) starts fresh with repeat off, so autoplay can
+    // carry on after it. A tap inside the queue, or on the collection already
+    // playing, keeps the mode; autoplay and skips never change it.
+    final sameCollection = contextId != null &&
+        contextId.isNotEmpty &&
+        contextId == currentState.contextId;
+    if (listenerChose &&
+        !advancedWithinQueue &&
+        !sameCollection &&
+        currentState.repeatMode != RepeatMode.off) {
+      currentState = currentState.copyWith(repeatMode: RepeatMode.off);
+    }
+
+    // Android: music chosen on the screen is when staying awake with the
+    // screen off starts to matter (Samsung cuts the network of an optimised
+    // app, stalling the next track), so Android's own prompt comes then.
+    if (listenerChose &&
+        Platform.isAndroid &&
+        WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
+      unawaited(Future<void>.delayed(const Duration(seconds: 3),
+          BatteryOptimizationService.maybePromptForPlayback));
+    }
+
     if (listenerChose && !advancedWithinQueue && isMusic) {
       _stationSeedId = null;
       _stationSeedArtist = null;
@@ -1332,9 +1355,11 @@ extension PlayerPlaybackController on PlayerNotifier {
 
   void stopAndDismiss() async {
     if (!mounted) return;
+    final mySeq = ++_playSeq;
     _navIndex = 0;
     if (currentState.crossfadeEnabled) {
       await _startCrossfade();
+      if (!mounted || mySeq != _playSeq) return;
     }
     NativeAudioEngine.stop();
     _nativeLoadedSongId = null;
@@ -1395,7 +1420,7 @@ extension PlayerPlaybackController on PlayerNotifier {
   }
 
   void setPitch(double pitch) {
-    if (!mounted) return;
+    if (!mounted || !pitch.isFinite) return;
     final clamped = pitch.clamp(0.25, 4.0);
     NativeAudioEngine.setPitch(clamped); // real pitch shift on the native engine
     currentState = currentState.copyWith(pitch: clamped);

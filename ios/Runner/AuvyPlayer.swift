@@ -129,16 +129,17 @@ final class AuvyPlayer: NSObject {
         // focus itself (on Android the native layer owns it too).
     }
 
-    /// Claim the `.playback` category, and re-claim it before every start. Song
-    /// recognition switches the session to `.playAndRecord` to reach the mic, and
-    /// a session left in that category plays through the earpiece instead of the
-    /// speaker.
+    /// Claim the `.playback` category with `.longFormAudio` route-sharing policy,
+    /// and re-claim it before every start. `.longFormAudio` tells iOS/AirPlay/Control
+    /// Center/HomePod that Auvy is a music player rather than short-form audio, and
+    /// re-claiming ensures song recognition's `.playAndRecord` never leaves audio on
+    /// the earpiece.
     @discardableResult
     private func activatePlaybackSession() -> Bool {
         do {
             let session = AVAudioSession.sharedInstance()
-            if session.category != .playback {
-                try session.setCategory(.playback, mode: .default, options: [])
+            if session.category != .playback || session.mode != .default || session.routeSharingPolicy != .longFormAudio {
+                try session.setCategory(.playback, mode: .default, policy: .longFormAudio, options: [])
             }
             try session.setActive(true)
             return true
@@ -377,29 +378,33 @@ final class AuvyPlayer: NSObject {
             result(nil)
 
         case "setSpeed":
-            let speed = (args["speed"] as? NSNumber)?.floatValue ?? 1.0
-            // Pitch stays constant through a rate change because every item is
-            // created with `.spectral` (see start). Not reassigned here: the
-            // algorithm is fixed per item, and switching it mid-play can click.
-            // An unchanged speed is not re-applied: every rate assignment
-            // reconfigures the time-stretch, which is audible.
-            //
-            // Applied whenever the player means to play (rate is non-zero, including
-            // while it waits on data), not only while it is audibly playing: otherwise
-            // a change sent during a brief wait is only stored for the next play, and
-            // Dart, believing it applied, never sends it again. A paused player
-            // (rate 0) picks up currentSpeed when it resumes.
-            if player.rate != 0 && abs(player.rate - speed) > 0.0001 {
-                player.rate = speed
-                if abs(player.rate - speed) > 0.001 {
-                    note("rate \(speed) not taken (player at \(player.rate))")
+            if let raw = (args["speed"] as? NSNumber)?.floatValue, raw.isFinite {
+                let speed = min(4.0, max(0.25, raw))
+                // Pitch stays constant through a rate change because every item is
+                // created with `.spectral` (see start). Not reassigned here: the
+                // algorithm is fixed per item, and switching it mid-play can click.
+                // An unchanged speed is not re-applied: every rate assignment
+                // reconfigures the time-stretch, which is audible.
+                //
+                // Applied whenever the player means to play (rate is non-zero, including
+                // while it waits on data), not only while it is audibly playing: otherwise
+                // a change sent during a brief wait is only stored for the next play, and
+                // Dart, believing it applied, never sends it again. A paused player
+                // (rate 0) picks up currentSpeed when it resumes.
+                if player.rate != 0 && abs(player.rate - speed) > 0.0001 {
+                    player.rate = speed
+                    if abs(player.rate - speed) > 0.001 {
+                        note("rate \(speed) not taken (player at \(player.rate))")
+                    }
                 }
+                currentSpeed = speed
             }
-            currentSpeed = speed
             result(nil)
 
         case "setVolume":
-            player.volume = (args["volume"] as? NSNumber)?.floatValue ?? 1.0
+            if let raw = (args["volume"] as? NSNumber)?.floatValue, raw.isFinite {
+                player.volume = min(1.0, max(0.0, raw))
+            }
             result(nil)
 
         case "setUpcoming":
@@ -605,21 +610,29 @@ final class AuvyPlayer: NSObject {
         if videoId.hasPrefix("http") {
             // Live radio or direct podcast URL: stream directly, once its
             // redirects are walked and checked (AVPlayer follows them
-            // unchecked), as Android's radio client does.
+            // unchecked), as Android's radio client does. Hold any immediate
+            // seek() (podcast resume) and honour intervening pause() while the
+            // redirect check runs.
             AuvyPlayer.log("playVideo \(videoId): direct stream")
+            playWhenReady = autoPlay
+            awaitingItem = true
+            silencePreviousSong()
             send("onBuffering", ["buffering": true])
             let startURL = src.url
+            let userAgent = src.userAgent
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                let checked = AuvyPublicStream.resolve(startURL)
+                let checked = AuvyPublicStream.resolve(startURL, userAgent: userAgent)
                 DispatchQueue.main.async {
                     guard let self = self, self.playGeneration == generation else { return }
                     self.send("onBuffering", ["buffering": false])
                     guard let url = checked else {
+                        self.awaitingItem = false
                         AuvyPlayer.log("playVideo \(videoId): refused, a hop is not public")
-                        self.send("onPlayerError", ["playWhenReady": autoPlay])
+                        self.send("onPlayerError", ["playWhenReady": self.playWhenReady])
                         return
                     }
-                    self.start(AVPlayerItem(url: url), autoPlay: autoPlay)
+                    let item = AuvyPlayer.makePlayerItem(url: url, userAgent: userAgent)
+                    self.start(item, autoPlay: self.playWhenReady)
                 }
             }
             return
@@ -693,7 +706,8 @@ final class AuvyPlayer: NSObject {
                 DispatchQueue.main.async { [weak self] in
                     guard let self = self, self.playGeneration == generation else { return }
                     self.send("onBuffering", ["buffering": false])
-                    self.start(AVPlayerItem(url: src.url), autoPlay: self.playWhenReady)
+                    self.start(AuvyPlayer.makePlayerItem(url: src.url, userAgent: src.userAgent),
+                               autoPlay: self.playWhenReady)
                 }
                 return
             }
@@ -706,7 +720,8 @@ final class AuvyPlayer: NSObject {
                     self.send("onBuffering", ["buffering": false])
                     guard let fileURL = fileURL else {
                         if self.loader.isLong(videoId) {
-                            self.start(AVPlayerItem(url: src.url), autoPlay: self.playWhenReady)
+                            self.start(AuvyPlayer.makePlayerItem(url: src.url, userAgent: src.userAgent),
+                                       autoPlay: self.playWhenReady)
                             return
                         }
                         self.awaitingItem = false
@@ -724,6 +739,18 @@ final class AuvyPlayer: NSObject {
     /// on under the new song's title until that one's file is in. Only when it is
     /// playing; marked as Auvy's own pause (quietPause), so nothing tells Dart the
     /// music stopped.
+    /// Builds an AVPlayerItem carrying the stream's required User-Agent header
+    /// when one was supplied (googlevideo 403s long mixes/streams without it).
+    private static func makePlayerItem(url: URL, userAgent: String?) -> AVPlayerItem {
+        if let ua = userAgent, !ua.isEmpty {
+            let asset = AVURLAsset(url: url, options: [
+                "AVURLAssetHTTPHeaderFieldsKey": ["User-Agent": ua]
+            ])
+            return AVPlayerItem(asset: asset)
+        }
+        return AVPlayerItem(url: url)
+    }
+
     private func silencePreviousSong() {
         guard player.timeControlStatus == .playing else { return }
         quietPause = true
@@ -1407,14 +1434,14 @@ enum AuvyPublicStream {
         walkedLock.unlock()
     }
 
-    static func resolve(_ start: URL) -> URL? {
+    static func resolve(_ start: URL, userAgent: String? = nil) -> URL? {
         walkedLock.lock()
         let hit = walked[start]
         walkedLock.unlock()
         if let (end, at) = hit, Date().timeIntervalSince(at) < 3600 {
             return AuvySystemChannels.isPublicHttpURL(end, anyPort: true) ? end : nil
         }
-        guard let end = walk(start) else { return nil }
+        guard let end = walk(start, userAgent: userAgent) else { return nil }
         walkedLock.lock()
         if walked.count > 64 { walked.removeAll() }
         walked[start] = (end, Date())
@@ -1422,7 +1449,7 @@ enum AuvyPublicStream {
         return end
     }
 
-    private static func walk(_ start: URL) -> URL? {
+    private static func walk(_ start: URL, userAgent: String? = nil) -> URL? {
         var current = start
         var startedHttps = start.scheme?.lowercased() == "https"
         for _ in 0...10 {
@@ -1431,7 +1458,11 @@ enum AuvyPublicStream {
             let cfg = URLSessionConfiguration.ephemeral
             cfg.timeoutIntervalForRequest = 15
             let session = URLSession(configuration: cfg, delegate: probe, delegateQueue: nil)
-            session.dataTask(with: current).resume()
+            var req = URLRequest(url: current)
+            if let ua = userAgent, !ua.isEmpty {
+                req.setValue(ua, forHTTPHeaderField: "User-Agent")
+            }
+            session.dataTask(with: req).resume()
             let finished = probe.done.wait(timeout: .now() + 20) == .success
             session.invalidateAndCancel()
             // Unreachable, failed (TLS/DNS/connection error), or too slow: refused, as on Android.

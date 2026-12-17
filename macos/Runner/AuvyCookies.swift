@@ -125,7 +125,7 @@ final class AuvyCookies: NSObject {
             result(signedIn)
         }
         login = controller
-        if let parent = window, let sheet = controller.window {
+        if let parent = window, parent.isVisible, let sheet = controller.window {
             parent.beginSheet(sheet)
         } else {
             controller.showWindow(nil)

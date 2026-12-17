@@ -1,7 +1,8 @@
-import 'dart:async' show TimeoutException, Completer;
+import 'dart:async' show TimeoutException, Completer, unawaited;
 import 'package:auvy/logic/autoplay_heard.dart';
 import 'package:auvy/logic/podcast_ids.dart';
 import 'package:auvy/core/auvy_audio_handler.dart' show AuvyAudioHandler;
+import 'package:auvy/core/native_audio_engine.dart' show NativeAudioEngine;
 import 'package:auvy/services/event_log.dart';
 import 'package:auvy/core/net/app_token.dart';
 import 'dart:convert';
@@ -1647,6 +1648,7 @@ class AccountNotifier extends StateNotifier<AccountState> {
       AutoplayHeard.reset();
       PodcastIds.reset();
       AuvyAudioHandler.clearCarAddTarget();
+      unawaited(NativeAudioEngine.clearResumeMetadata());
       print('DIAG: _wipeLocalUserData - wiped ${doomed.length} keys '
           '(newAccount=$newAccount, wipeAudio=$wipeAudio)');
     } catch (e) {
@@ -2535,6 +2537,8 @@ class AccountNotifier extends StateNotifier<AccountState> {
       await _forgetCloudCredential();
     } catch (_) {}
     EventLog.clear();
+    AuvyAudioHandler.clearCarAddTarget();
+    unawaited(NativeAudioEngine.clearResumeMetadata());
     try { WidgetService.clear(); } catch (_) {}
     try { await _ref.read(playerProvider.notifier).clearAllForAccountReset(); } catch (_) {}
     await _wipeBackgroundAndAuxFiles();
@@ -2689,6 +2693,8 @@ class AccountNotifier extends StateNotifier<AccountState> {
     }
     AuvyAppToken.set(null);
     EventLog.clear();
+    AuvyAudioHandler.clearCarAddTarget();
+    unawaited(NativeAudioEngine.clearResumeMetadata());
     try { WidgetService.clear(); } catch (_) {}
     try { await _ref.read(playerProvider.notifier).clearAllForAccountReset(); } catch (_) {}
     await _wipeBackgroundAndAuxFiles();

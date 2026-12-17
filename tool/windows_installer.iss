@@ -76,11 +76,36 @@ Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs 
 Name: "{autoprograms}\Auvy"; Filename: "{app}\auvy.exe"; AppUserModelID: "Auvy.Desktop"
 Name: "{autodesktop}\Auvy"; Filename: "{app}\auvy.exe"; AppUserModelID: "Auvy.Desktop"; Tasks: desktopicon
 
+[Registry]
+; Per-user OS music-player registration (no admin rights needed; fully removed on uninstall):
+;  - AppUserModelId: keeps Auvy's name & icon in Windows Media Flyout / Action Center
+;    even if Start Menu shortcuts are moved or removed.
+;  - RegisteredApplications + Capabilities: exposes Auvy in Windows Settings → Default apps.
+;  - auvy:// URL protocol & Applications\auvy.exe: integrates Auvy with shell links.
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\Auvy.Desktop"; ValueType: string; ValueName: "DisplayName"; ValueData: "Auvy"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\AppUserModelId\Auvy.Desktop"; ValueType: string; ValueName: "IconUri"; ValueData: "{app}\auvy.exe"
+Root: HKCU; Subkey: "Software\Classes\Applications\auvy.exe"; ValueType: string; ValueName: "FriendlyAppName"; ValueData: "Auvy"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Applications\auvy.exe\DefaultIcon"; ValueType: string; ValueData: "{app}\auvy.exe,0"
+Root: HKCU; Subkey: "Software\Classes\Applications\auvy.exe\shell\open\command"; ValueType: string; ValueData: """{app}\auvy.exe"" ""%1"""
+Root: HKCU; Subkey: "Software\Classes\Auvy.URL"; ValueType: string; ValueData: "URL:Auvy Music Link"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Auvy.URL"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\Auvy.URL\DefaultIcon"; ValueType: string; ValueData: "{app}\auvy.exe,0"
+Root: HKCU; Subkey: "Software\Classes\Auvy.URL\shell\open\command"; ValueType: string; ValueData: """{app}\auvy.exe"" ""%1"""
+Root: HKCU; Subkey: "Software\Classes\auvy"; ValueType: string; ValueData: "URL:Auvy Music Link"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\auvy"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\auvy\DefaultIcon"; ValueType: string; ValueData: "{app}\auvy.exe,0"
+Root: HKCU; Subkey: "Software\Classes\auvy\shell\open\command"; ValueType: string; ValueData: """{app}\auvy.exe"" ""%1"""
+Root: HKCU; Subkey: "Software\Auvy\Capabilities"; ValueType: string; ValueName: "ApplicationName"; ValueData: "Auvy"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Auvy\Capabilities"; ValueType: string; ValueName: "ApplicationDescription"; ValueData: "Music, podcasts, radio and audiobooks."
+Root: HKCU; Subkey: "Software\Auvy\Capabilities\URLAssociations"; ValueType: string; ValueName: "auvy"; ValueData: "Auvy.URL"
+Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueName: "Auvy"; ValueData: "Software\Auvy\Capabilities"; Flags: uninsdeletevalue
+
 [Run]
 Filename: "{app}\auvy.exe"; Description: "{cm:LaunchProgram,Auvy}"; Flags: nowait postinstall skipifsilent
 ; Used by Auvy's silent in-place updater (/VERYSILENT /RESTARTAUVY) to relaunch
-; automatically with zero wizard prompts once files are replaced.
-Filename: "{app}\auvy.exe"; Flags: nowait postinstall; Check: WantsSilentRestart
+; automatically with zero wizard prompts once files are replaced. Omit
+; `postinstall` so silent runs always execute it unconditionally.
+Filename: "{app}\auvy.exe"; Flags: nowait; Check: WantsSilentRestart
 
 [Code]
 const

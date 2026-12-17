@@ -1,4 +1,6 @@
 import 'package:flutter/material.dart';
+import 'package:auvy/presentation/desktop/desktop_shell.dart';
+import 'package:auvy/presentation/desktop/desktop_wide.dart';
 import 'package:auvy/presentation/widgets/search_back_scope.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -24,7 +26,7 @@ import 'package:auvy/services/recognition_history.dart';
 /// lists). Recognition without a log is a feature you can only use in the
 /// moment: the song identified in a shop is gone once the sheet closes. This
 /// is the other half of it.
-class RecognitionHistoryPage extends ConsumerStatefulWidget {
+class RecognitionHistoryPage extends ConsumerStatefulWidget with DesktopWidePage {
   const RecognitionHistoryPage({super.key});
 
   @override
@@ -186,54 +188,11 @@ class _RecognitionHistoryPageState extends ConsumerState<RecognitionHistoryPage>
                     e.artist.toLowerCase().contains(q))
                 .toList());
 
+    final computer = DesktopShell.computer(context);
     final grouped = <String, List<RecognitionEntry>>{};
     if (entries != null) {
       for (final e in entries) {
         grouped.putIfAbsent(_day(e.at), () => []).add(e);
-      }
-    }
-
-    final children = <Widget>[];
-    for (final g in grouped.entries) {
-      children.add(Padding(
-        padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
-        child: Row(
-          children: [
-            Expanded(
-              child: Text(
-                g.key,
-                style: const TextStyle(
-                  color: Colors.white,
-                  fontSize: 15,
-                  fontWeight: FontWeight.w700,
-                  letterSpacing: -0.2,
-                ),
-              ),
-            ),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-              decoration: BoxDecoration(
-                color: themeColor.withValues(alpha: 0.14),
-                borderRadius: BorderRadius.circular(999),
-              ),
-              child: Text(
-                '${g.value.length}',
-                style: TextStyle(
-                  color: themeColor,
-                  fontSize: 11.5,
-                  fontWeight: FontWeight.w600,
-                  fontFeatures: const [FontFeature.tabularFigures()],
-                ),
-              ),
-            ),
-          ],
-        ),
-      ));
-      for (final e in g.value) {
-        children.add(Padding(
-          padding: const EdgeInsets.fromLTRB(14, 2, 14, 2),
-          child: _row(e, tones, themeColor),
-        ));
       }
     }
 
@@ -310,10 +269,65 @@ class _RecognitionHistoryPageState extends ConsumerState<RecognitionHistoryPage>
                       )
                     : entries.isEmpty
                         ? _empty(tones, filtered: q.isNotEmpty)
-                        : ListView(
+                        : CustomScrollView(
                             physics: const BouncingScrollPhysics(),
-                            padding: const EdgeInsets.only(bottom: 180),
-                            children: children,
+                            slivers: [
+                              for (final g in grouped.entries) ...[
+                                SliverToBoxAdapter(
+                                  child: Padding(
+                                    padding: const EdgeInsets.fromLTRB(16, 14, 16, 8),
+                                    child: Row(
+                                      children: [
+                                        Expanded(
+                                          child: Text(
+                                            g.key,
+                                            style: const TextStyle(
+                                              color: Colors.white,
+                                              fontSize: 15,
+                                              fontWeight: FontWeight.w700,
+                                              letterSpacing: -0.2,
+                                            ),
+                                          ),
+                                        ),
+                                        Container(
+                                          padding: const EdgeInsets.symmetric(
+                                              horizontal: 8, vertical: 2),
+                                          decoration: BoxDecoration(
+                                            color: themeColor.withValues(alpha: 0.14),
+                                            borderRadius: BorderRadius.circular(999),
+                                          ),
+                                          child: Text(
+                                            '${g.value.length}',
+                                            style: TextStyle(
+                                              color: themeColor,
+                                              fontSize: 11.5,
+                                              fontWeight: FontWeight.w600,
+                                              fontFeatures: const [FontFeature.tabularFigures()],
+                                            ),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                                SliverPadding(
+                                  padding: EdgeInsets.symmetric(
+                                    horizontal: computer ? 8 : 14,
+                                  ),
+                                  sliver: DesktopShell.rowsSliver(
+                                    context,
+                                    itemCount: g.value.length,
+                                    itemBuilder: (_, i) => Padding(
+                                      padding: const EdgeInsets.symmetric(vertical: 3),
+                                      child: _row(g.value[i], tones, themeColor),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                              SliverToBoxAdapter(
+                                child: SizedBox(height: computer ? 120 : 180),
+                              ),
+                            ],
                           ),
               ),
             ],

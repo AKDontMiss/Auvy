@@ -282,9 +282,6 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
     (await SharedPreferences.getInstance()).setStringList(_kMenuOrder, order);
   }
   final TextEditingController _searchController = TextEditingController();
-  // Anchor for the account menu so it can expand OUT of the avatar icon
-  // (top-left) instead of sliding up from the bottom.
-  final GlobalKey _accountIconKey = GlobalKey();
 
   void _dismissKeyboard() => FocusManager.instance.primaryFocus?.unfocus();
 
@@ -292,77 +289,6 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
   void dispose() {
     _searchController.dispose();
     super.dispose();
-  }
-  
-
-  // Opens the account side panel from the avatar (top-left). Settings lives
-  // here rather than as a header icon, and opens full-screen on the root
-  // navigator so it never gets stuck as a Library-tab sub-page.
-  /// The account icon's sheet (Flow's): who is signed in, then Settings and
-  /// Sign out. History and Stats are on the Library page itself; Appearance,
-  /// Privacy and About are in Settings; the tools are at the foot of Library.
-  /// Closes [sheet], confirms, signs out and starts over at the splash screen.
-  Future<void> _signOut(BuildContext pageContext, BuildContext sheet) async {
-    // Captured before the sheet closes: closing it can dispose this page, and
-    // `ref` after that throws.
-    final rootNav = Navigator.of(pageContext, rootNavigator: true);
-    final accountNotifier = ref.read(accountProvider.notifier);
-    final name = ref.read(accountProvider).displayName;
-    Navigator.pop(sheet);
-    final confirmed = await _confirmLogout(pageContext, name);
-    if (confirmed != true) return;
-    await accountNotifier.logout();
-    rootNav.pushAndRemoveUntil(
-      MaterialPageRoute(builder: (_) => const SplashScreen()),
-      (route) => false,
-    );
-  }
-
-  void _showAccountMenu(BuildContext context) {
-    HapticService.selection();
-    final pageContext = context;
-    final tones = AccentTones.of(ref.read(themeProvider));
-    // A phone: icon-anchored account popover expanding out of the tapped avatar.
-    {
-      showFlowMenu<void>(context, anchored: true, builder: (sheet) {
-        final account = ref.read(accountProvider);
-        return Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            FlowMenuHeader(
-              title: account.displayName ?? 'Signed in',
-              subtitle: account.email,
-              artwork: account.avatarUrl != null
-                  ? Image.network(account.avatarUrl!, fit: BoxFit.cover)
-                  : ColoredBox(
-                      color: tones.secondaryContainer,
-                      child: Icon(Icons.person_rounded, color: tones.onSecondaryContainer)),
-            ),
-            FlowMenuGroup(rows: [
-              FlowMenuRow(
-                icon: Icons.settings_outlined,
-                title: 'Settings',
-                onTap: () {
-                  Navigator.pop(sheet);
-                  // Inside the current tab, as on the computer: the mini
-                  // player and the tab bar stay over Settings and its pages.
-                  AppNavigation.pushOnActiveTab(const SettingsPage(), name: 'settings');
-                },
-              ),
-              if (account.isLoggedIn)
-                FlowMenuRow(
-                  icon: Icons.logout_rounded,
-                  title: 'Sign out',
-                  destructive: true,
-                  onTap: () => _signOut(pageContext, sheet),
-                ),
-            ]),
-          ],
-        );
-      });
-      return;
-    }
   }
 
   /// Sign-out confirmation dialog. Names the account and explains what is lost
@@ -910,38 +836,51 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
               child: SafeArea(
                 bottom: false,
                 child: Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 12, 8, 16),
+                  padding: const EdgeInsets.fromLTRB(8, 10, 8, 14),
                   child: Row(
                     children: [
                       Consumer(builder: (context, ref, _) {
-                        final account = ref.watch(accountProvider);
-                        // The computer's sidebar holds the account.
-                        if (DesktopShell.computer(context)) return const SizedBox.shrink();
-                        return Semantics(
-                          label: 'Account',
-                          button: true,
-                          child: GestureDetector(
-                            key: _accountIconKey,
-                            onTap: () => _showAccountMenu(context),
-                            child: CircleAvatar(
-                              backgroundColor: const Color(0xFF2A2A2E),
-                              radius: 17,
-                              backgroundImage: account.avatarUrl != null
-                                  ? NetworkImage(account.avatarUrl!)
-                                  : null,
-                              child: account.avatarUrl == null
-                                  ? const Icon(Icons.person_rounded, color: Colors.white70, size: 18)
-                                  : null,
-                            ),
+                        final isLoggedIn =
+                            ref.watch(accountProvider.select((a) => a.isLoggedIn));
+                        // The computer's sidebar holds Sign out and Settings.
+                        if (DesktopShell.computer(context) || !isLoggedIn) {
+                          return const SizedBox(width: 8);
+                        }
+                        return IconButton(
+                          tooltip: 'Sign out',
+                          icon: const Icon(
+                            Icons.logout_rounded,
+                            color: Colors.redAccent,
+                            size: 22,
                           ),
+                          onPressed: () {
+                            HapticService.selection();
+                            confirmAndSignOut(context, ref);
+                          },
                         );
                       }),
-                      if (!DesktopShell.computer(context)) const SizedBox(width: 14),
+                      if (!DesktopShell.computer(context)) const SizedBox(width: 4),
                       const Expanded(
                         child: Text('LIBRARY',
                             style: TextStyle(
                                 color: AuvyTokens.textPrimary, fontSize: 22, fontWeight: FontWeight.w400)),
                       ),
+                      if (!DesktopShell.computer(context))
+                        IconButton(
+                          tooltip: 'Settings',
+                          icon: const Icon(
+                            Icons.settings_outlined,
+                            color: AuvyTokens.textPrimary,
+                            size: 24,
+                          ),
+                          onPressed: () {
+                            HapticService.selection();
+                            AppNavigation.pushOnActiveTab(
+                              const SettingsPage(),
+                              name: 'settings',
+                            );
+                          },
+                        ),
                       // No + here: a playlist is created from the Playlists page.
                     ],
                   ),
@@ -1192,44 +1131,28 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
           ),
           const SizedBox(width: 4),
         ],
-        // The computer layout keeps the account at the top of its sidebar.
-        if (!widget.collections) ...[
-        Consumer(
-          builder: (context, ref, _) {
-            final account = ref.watch(accountProvider);
-            if (DesktopShell.computer(context)) return const SizedBox.shrink();
-            return Semantics(
-              label: 'Account',
-              button: true,
-              child: GestureDetector(
-                key: _accountIconKey,
-                onTap: () => _showAccountMenu(context),
-                child: Container(
-                  padding: const EdgeInsets.all(2),
-                  decoration: BoxDecoration(
-                    shape: BoxShape.circle,
-                    border: Border.all(
-                        color: account.isLoggedIn
-                            ? ref.watch(themeProvider).withOpacity(0.8)
-                            : Colors.white24,
-                        width: 1.6),
-                  ),
-                  child: CircleAvatar(
-                    backgroundColor: const Color(0xFF2A2A2E),
-                    radius: 16,
-                    backgroundImage: account.avatarUrl != null
-                        ? NetworkImage(account.avatarUrl!)
-                        : null,
-                    child: account.avatarUrl == null
-                        ? const Icon(Icons.person_rounded, color: Colors.white70, size: 18)
-                        : null,
-                  ),
+        // The computer layout keeps Sign out and Settings in its sidebar.
+        if (!widget.collections && !DesktopShell.computer(context)) ...[
+          Consumer(
+            builder: (context, ref, _) {
+              final isLoggedIn =
+                  ref.watch(accountProvider.select((a) => a.isLoggedIn));
+              if (!isLoggedIn) return const SizedBox.shrink();
+              return IconButton(
+                tooltip: 'Sign out',
+                icon: const Icon(
+                  Icons.logout_rounded,
+                  color: Colors.redAccent,
+                  size: 22,
                 ),
-              ),
-            );
-          },
-        ),
-        const SizedBox(width: 12),
+                onPressed: () {
+                  HapticService.selection();
+                  confirmAndSignOut(context, ref);
+                },
+              );
+            },
+          ),
+          const SizedBox(width: 4),
         ],
         Text(
             widget.collections
@@ -1246,6 +1169,10 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
         if (ref.watch(libraryProvider.select((s) => s.selectedCategory)) != LibraryCategory.album)
           action(Icons.add_rounded, 'Create playlist',
               () => _showAddPlaylistDialog(context, notifier)),
+        if (!widget.collections && !DesktopShell.computer(context))
+          action(Icons.settings_outlined, 'Settings', () {
+            AppNavigation.pushOnActiveTab(const SettingsPage(), name: 'settings');
+          }),
         // No import button: a pasted or copied link opens the link sheet.
       ],
     );
@@ -2069,13 +1996,13 @@ class _FolderPageState extends ConsumerState<_FolderPage> {
                           final subtitleText = entry is Album
                               ? (entry.artist.isNotEmpty ? entry.artist : 'Podcast')
                               : 'Artist';
-                          final artworkPath = isArtist
-                              ? (ref.watch(artistImageProvider(titleText)).valueOrNull
-                                          ?.isNotEmpty ==
-                                      true
-                                  ? ref.watch(artistImageProvider(titleText)).value!
-                                  : rawImage)
-                              : rawImage;
+                          final resolvedArtistImage = isArtist
+                              ? ref.watch(artistImageProvider(titleText)).valueOrNull
+                              : null;
+                          final artworkPath =
+                              (resolvedArtistImage != null && resolvedArtistImage.isNotEmpty)
+                                  ? resolvedArtistImage
+                                  : rawImage;
 
                           return FlowRowSurface(
                             enabled: true,
@@ -2225,15 +2152,14 @@ class _FolderPageState extends ConsumerState<_FolderPage> {
 
                       // Artists show their official channel picture once it resolves. The stored
                       // image (whatever was on screen when the artist was followed, often a track
-                      // thumbnail) is shown until then. Lookups are memoised per name for the
-                      // session (see artistImageProvider).
-                      final String artworkPath = type == 'artist'
-                          ? (ref.watch(artistImageProvider(titleText)).valueOrNull
-                                  ?.isNotEmpty ==
-                              true
-                              ? ref.watch(artistImageProvider(titleText)).value!
-                              : imageUrl)
-                          : imageUrl;
+                      // thumbnail) is shown until then. Lookups stay warm via keepFor and disk cache.
+                      final resolvedArtistImage = type == 'artist'
+                          ? ref.watch(artistImageProvider(titleText)).valueOrNull
+                          : null;
+                      final String artworkPath =
+                          (resolvedArtistImage != null && resolvedArtistImage.isNotEmpty)
+                              ? resolvedArtistImage
+                              : imageUrl;
 
                       final isAlbumEntry = (type == 'album' || type == 'album_liked') &&
                           (item is Album || item is LibraryItem);
@@ -2573,6 +2499,8 @@ Widget _zoneTitle(LibraryZone z,
     header: true,
     button: true,
     label: 'Sorted by ${_zoneLabel(z, sort).toLowerCase()}. Change the order',
+    // The child's tap is excluded with its text, so the node carries it.
+    onTap: onSort,
     excludeSemantics: true,
     child: GestureDetector(
       onTap: () {

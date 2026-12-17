@@ -538,9 +538,9 @@ Future<void> _handlePostcardShare(
     // unique timestamped name, so without cleanup every share ever made would stay in
     // the cache directory. Swept before sharing as well as deleted after.
     try {
-      for (final f in tempDir.listSync()) {
+      await for (final f in tempDir.list(followLinks: false)) {
         if (f is File && f.path.contains('auvy_share_')) {
-          try { f.deleteSync(); } catch (_) {}
+          try { await f.delete(); } catch (_) {}
         }
       }
     } catch (_) {}

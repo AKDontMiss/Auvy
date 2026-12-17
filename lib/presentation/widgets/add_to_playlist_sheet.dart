@@ -17,7 +17,8 @@ import 'package:auvy/presentation/theme/auvy_tokens.dart';
 ///
 ///  • The track is in the header, so after a swipe you can see which row it was.
 ///  • "New playlist" is the first row, so an empty library isn't a dead end.
-///  • Playlists that already hold the track are marked and inert.
+///  • Playlists that already hold the track are marked with a filled bookmark
+///    and tapping one removes the track from that playlist.
 ///  • A filter appears once there are enough playlists to need one.
 ///
 /// [toastOrigin] is the tap/swipe position, so the confirmation animates out of
@@ -105,6 +106,44 @@ class _AddToPlaylistSheetState extends ConsumerState<_AddToPlaylistSheet> {
       if (notifier.addSongToPlaylist(playlistTitle, s)) any = true;
     }
     return any;
+  }
+
+  /// Removes [_adding] from [playlistTitle] (matching by id OR title+artist,
+  /// the same signature [_contains] checks); true when at least one was removed.
+  bool _removeAll(String playlistTitle) {
+    final notifier = ref.read(libraryProvider.notifier);
+    final current = ref.read(libraryProvider).playlistSongs[playlistTitle] ?? const <Song>[];
+    final targetIds = <String>{};
+    for (final target in _adding) {
+      final sig =
+          '${target.title.toLowerCase().trim()}|${target.artist.toLowerCase().trim()}';
+      for (final existing in current) {
+        if (existing.id == target.id ||
+            '${existing.title.toLowerCase().trim()}|${existing.artist.toLowerCase().trim()}' ==
+                sig) {
+          targetIds.add(existing.id);
+        }
+      }
+    }
+    var any = false;
+    for (final id in targetIds) {
+      if (notifier.removeSongFromPlaylist(playlistTitle, id) >= 0) any = true;
+    }
+    return any;
+  }
+
+  void _remove(String playlistTitle) {
+    HapticService.selection();
+    final removed = _removeAll(playlistTitle);
+    Navigator.pop(context);
+    if (!removed) return;
+    AnimatedToast.show(
+      context,
+      text: 'Removed from $playlistTitle',
+      icon: Icons.playlist_remove_rounded,
+      color: widget.themeColor,
+      startOffset: widget.toastOrigin,
+    );
   }
 
   void _add(String playlistTitle) {
@@ -348,8 +387,7 @@ extension on _AddToPlaylistSheetState {
                     final songs = library.playlistSongs[p.title] ?? const <Song>[];
                     final already = _adding.every((s) => _contains(songs, s));
                     return InkWell(
-                      // Already there: shown as saved; a tap could only say so.
-                      onTap: already ? null : () => _add(p.title),
+                      onTap: () => already ? _remove(p.title) : _add(p.title),
                       child: Padding(
                         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
                         child: Row(

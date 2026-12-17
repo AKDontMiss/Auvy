@@ -109,7 +109,8 @@ class MainActivity : AudioServiceActivity() {
 
             fun label(type: Int): String? = when (type) {
                 android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
-                android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "bluetooth"
+                android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                android.media.AudioDeviceInfo.TYPE_HEARING_AID -> "bluetooth"
                 android.media.AudioDeviceInfo.TYPE_WIRED_HEADSET,
                 android.media.AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> "headphones"
                 android.media.AudioDeviceInfo.TYPE_USB_DEVICE,
@@ -118,7 +119,15 @@ class MainActivity : AudioServiceActivity() {
                 android.media.AudioDeviceInfo.TYPE_HDMI,
                 android.media.AudioDeviceInfo.TYPE_HDMI_ARC -> "hdmi"
                 android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "speaker"
-                else -> null
+                else -> when {
+                    android.os.Build.VERSION.SDK_INT >= 31 && (
+                        type == android.media.AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                        type == android.media.AudioDeviceInfo.TYPE_BLE_SPEAKER
+                    ) -> "bluetooth"
+                    android.os.Build.VERSION.SDK_INT >= 31 &&
+                        type == android.media.AudioDeviceInfo.TYPE_HDMI_EARC -> "hdmi"
+                    else -> null
+                }
             }
 
             val outputs: Array<android.media.AudioDeviceInfo> =
@@ -259,9 +268,9 @@ class MainActivity : AudioServiceActivity() {
     }
 
     /**
-     * Volume DOWN stops a ringing alarm, like a clock app. Only while
-     * AlarmAudioService is actually ringing; otherwise the volume keys behave
-     * normally.
+     * Volume UP/DOWN snoozes a ringing alarm (matching Samsung & Apple Clock so
+     * a half-asleep hardware button press never permanently kills the alarm).
+     * Only while AlarmAudioService is actually ringing; otherwise volume behaves normally.
      */
     override fun dispatchKeyEvent(event: android.view.KeyEvent): Boolean {
         if (AlarmAudioService.isRinging &&
@@ -269,20 +278,12 @@ class MainActivity : AudioServiceActivity() {
             (event.keyCode == android.view.KeyEvent.KEYCODE_VOLUME_DOWN ||
                 event.keyCode == android.view.KeyEvent.KEYCODE_VOLUME_UP)
         ) {
-            android.util.Log.i("AuvyAlarm", "volume key stopped the alarm")
-            AlarmAudioService.stop(applicationContext)
-            // Tell Dart so the ringing screen closes and the lockscreen flags are
-            // dropped — otherwise the audio stops and the screen sits there.
-            try {
-                alarmStoppedByKey?.invoke()
-            } catch (_: Exception) {}
+            android.util.Log.i("AuvyAlarm", "volume key snoozed the alarm")
+            AlarmAudioService.snoozeAndStop(applicationContext)
             return true // consumed: do not also change the volume
         }
         return super.dispatchKeyEvent(event)
     }
-
-    /** Set by the alarm channel so a hardware key can close the Dart screen. */
-    private var alarmStoppedByKey: (() -> Unit)? = null
 
     private fun applySecureFlag(enabled: Boolean) {
         try {
@@ -728,13 +729,20 @@ class MainActivity : AudioServiceActivity() {
                                 result.success(null)
                                 return@setMethodCallHandler
                             }
-                            contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
-                            // Cleared LAST: while IS_PENDING is set the file is
-                            // invisible to other apps, which is what stops a
-                            // half-written backup being read as a whole one.
-                            values.clear()
-                            values.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0)
-                            contentResolver.update(uri, values, null, null)
+                            try {
+                                val out = contentResolver.openOutputStream(uri)
+                                    ?: throw java.io.IOException("Could not open MediaStore output stream")
+                                out.use { it.write(bytes) }
+                                // Cleared LAST: while IS_PENDING is set the file is
+                                // invisible to other apps, which is what stops a
+                                // half-written backup being read as a whole one.
+                                values.clear()
+                                values.put(android.provider.MediaStore.MediaColumns.IS_PENDING, 0)
+                                contentResolver.update(uri, values, null, null)
+                            } catch (e: Exception) {
+                                try { contentResolver.delete(uri, null, null) } catch (_: Exception) {}
+                                throw e
+                            }
                             result.success("Download/Auvy/$name")
                         } else {
                             // Pre-scoped-storage: the plain path still works, and
@@ -1150,18 +1158,6 @@ class MainActivity : AudioServiceActivity() {
             }
 
         val alarmChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "com.auvy.app/alarm")
-        // A hardware key can stop the alarm (see dispatchKeyEvent), and Dart owns
-        // the screen that is showing, so native has to tell it, or the audio stops
-        // and the ringing screen sits there with nothing behind it.
-        alarmStoppedByKey = {
-            runOnUiThread {
-                try { alarmChannel.invokeMethod("alarmStoppedExternally", null) } catch (_: Exception) {}
-            }
-        }
-        // Same signal, but for every OTHER way the alarm can end — the 15-minute
-        // cap, the notification's Stop action, the system reclaiming the service.
-        // Without it the audio stopped and the ringing screen stayed up.
-        AlarmAudioService.onStoppedListener = { alarmStoppedByKey?.invoke() }
         alarmChannel.setMethodCallHandler { call, result ->
             when (call.method) {
                 "schedule" -> {
@@ -1215,38 +1211,14 @@ class MainActivity : AudioServiceActivity() {
                     }
                     result.success(null)
                 }
-                // Read-and-CLEAR: the flag must fire playback exactly once. Leaving
-                // it set would restart the alarm music on the next resume.
-                "consumePendingAlarm" -> {
-                    val fired = alarmFired
-                    alarmFired = false
-                    result.success(fired)
-                }
-                // Handover from the native alarm: it is already playing by the time Dart
-                // starts (see AlarmAudioService). Dart asks what is ringing and how far in,
-                // so it can continue the same track at the same position through the normal
-                // player, with only one audio owner at a time.
+                // Alarm UI now runs in standalone AlarmActivity, never inside MainActivity.
+                "consumePendingAlarm" -> result.success(false)
                 "alarmAudioState" -> result.success(AlarmAudioService.snapshot())
                 "stopAlarmAudio" -> {
                     AlarmAudioService.stop(applicationContext)
                     result.success(true)
                 }
-                // The alarm screen is gone. Drop the lockscreen flags, and if the
-                // ALARM is what opened Auvy, back out so the phone returns to
-                // wherever it was — a clock app does not leave itself on screen
-                // after you turn the alarm off, and being dumped into a music app
-                // is one more thing to deal with before you are properly awake.
-                "exitAlarmScreen" -> {
-                    showOverLockscreen(false)
-                    if (alarmLaunchedApp) {
-                        alarmLaunchedApp = false
-                        // moveTaskToBack, NOT finish(): the Flutter engine and the
-                        // media session should survive — the app simply stops being
-                        // frontmost, exactly as a dismissed alarm behaves.
-                        try { moveTaskToBack(true) } catch (_: Exception) {}
-                    }
-                    result.success(true)
-                }
+                "exitAlarmScreen" -> result.success(true)
                 "snoozeAlarm" -> {
                     try {
                         applicationContext.startService(
@@ -1350,24 +1322,6 @@ class MainActivity : AudioServiceActivity() {
         }
     }
 
-    /** Set when the activity was started by [AlarmReceiver]; consumed by Dart. */
-    private var alarmFired = false
-
-    /**
-     * True when the ALARM is what started this Activity, as opposed to firing while
-     * Auvy was already open. Decides whether dismissing the alarm screen backs out
-     * of the app (clock-app behaviour) or leaves the user where they were.
-     */
-    private var alarmLaunchedApp = false
-
-    /**
-     * Show this Activity over the lockscreen and turn the screen on, so the
-     * alarm screen is visible on a locked, dark phone.
-     *
-     * Set in code and only for an alarm, never as a manifest attribute, which
-     * would expose the whole app on a locked phone. Cleared again by
-     * [releaseLockscreen] once the alarm is dismissed.
-     */
     /**
      * MainActivity is exported, so another app can send it any extras. Below
      * Android 13 reading one extra unpacks them all, and a malformed one would
@@ -1439,34 +1393,14 @@ class MainActivity : AudioServiceActivity() {
             ?.toSet() ?: emptySet()
     }
 
-    private fun showOverLockscreen(on: Boolean) {
-        try {
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O_MR1) {
-                setShowWhenLocked(on)
-                setTurnScreenOn(on)
-            } else {
-                @Suppress("DEPRECATION")
-                val flags = android.view.WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
-                    android.view.WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
-                if (on) window.addFlags(flags) else window.clearFlags(flags)
-            }
-            // Keeps the display awake while the alarm screen is up, so it does not
-            // time out mid-decision and drop back to the lockscreen.
-            if (on) {
-                window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            } else {
-                window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-            }
-        } catch (e: Exception) {
-            android.util.Log.w("AuvyAlarm", "lockscreen flags failed: ${e.message}")
-        }
-    }
-
     override fun onCreate(savedInstanceState: android.os.Bundle?) {
         // Capture the launching component alias once before anything can mutate intent.
         launchedAlias = intent?.component?.className
         dropUnreadableExtras(intent)
         super.onCreate(savedInstanceState)
+        // Always bind hardware volume buttons to the media stream while Auvy is
+        // in the foreground (even when paused), matching system music players.
+        volumeControlStream = android.media.AudioManager.STREAM_MUSIC
         // Counted from onCreate, which runs the instant the Activity is created —
         // long before Dart is up. See [liveActivities] for why that timing matters.
         liveActivities++
@@ -1478,17 +1412,6 @@ class MainActivity : AudioServiceActivity() {
         // The recents card is drawn from the task root, so this has to run here —
         // see applyTaskIcon.
         applyTaskIcon()
-        // Opened by a ringing alarm: show over the lock screen. Any app can send
-        // this extra, so it counts only while an alarm really rings.
-        if (intent?.getBooleanExtra(AlarmScheduler.EXTRA_ALARM, false) == true) {
-            if (AlarmAudioService.alarmIsLive()) {
-                alarmFired = true
-                alarmLaunchedApp = true
-                showOverLockscreen(true)
-            } else {
-                android.util.Log.w("AuvyAlarm", "ignored an alarm launch with no alarm ringing")
-            }
-        }
         // Arrived by tapping a "song found" or "What's New" notification → ignore
         // replayed intents when Android relaunches the app from Recents.
         val fromHistory = ((intent?.flags ?: 0) and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
@@ -1569,19 +1492,11 @@ class MainActivity : AudioServiceActivity() {
         super.onDestroy()
     }
 
-    // launchMode is singleTask, so an alarm arriving while Auvy is already open
-    // comes through here rather than onCreate.
+    // launchMode is singleTask, so intents arriving while Auvy is already open
+    // come through here rather than onCreate.
     override fun onNewIntent(intent: Intent) {
         dropUnreadableExtras(intent)
         super.onNewIntent(intent)
-        if (intent.getBooleanExtra(AlarmScheduler.EXTRA_ALARM, false)) {
-            if (AlarmAudioService.alarmIsLive()) {
-                alarmFired = true
-                showOverLockscreen(true)
-            } else {
-                android.util.Log.w("AuvyAlarm", "ignored an alarm launch with no alarm ringing")
-            }
-        }
         // Same reason: a notification tap while Auvy is already running arrives
         // HERE rather than in onCreate — the trap that made the second alarm
         // silently do nothing.

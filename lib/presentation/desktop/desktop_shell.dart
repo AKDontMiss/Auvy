@@ -5,9 +5,6 @@ import 'package:auvy/logic/media_kind.dart';
 import 'package:auvy/presentation/desktop/desktop_wide.dart';
 import 'package:auvy/presentation/pages/about_page.dart';
 import 'package:auvy/presentation/pages/active_devices_page.dart';
-import 'package:auvy/presentation/pages/hidden_content_page.dart';
-import 'package:auvy/presentation/pages/recognition_history_page.dart';
-import 'package:auvy/presentation/pages/whats_new_page.dart';
 import 'package:auvy/providers/listen_together_provider.dart';
 import 'package:auvy/providers/player_provider.dart';
 import 'package:flutter/gestures.dart' show PointerDeviceKind;
@@ -73,11 +70,7 @@ class DesktopShell {
     if (page is DesktopWidePage) return page;
     // Plain lists keep Flow's content width; everything else (settings in
     // two columns) a wider column.
-    final list = page is WhatsNewPage ||
-        page is RecognitionHistoryPage ||
-        page is HiddenContentPage ||
-        page is ActiveDevicesPage ||
-        page is AboutPage;
+    final list = page is ActiveDevicesPage || page is AboutPage;
     return readable(page, maxWidth: list ? 720 : 1200);
   }
 

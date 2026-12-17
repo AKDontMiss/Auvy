@@ -123,6 +123,10 @@ public class AudioServicePlugin implements FlutterPlugin, ActivityAware {
         return false;
     }
 
+    static synchronized boolean isFlutterReady() {
+        return flutterReady;
+    }
+
     static synchronized void reattachListenerIfAlive() {
         if (audioHandlerInterface != null) {
             AudioService.init(audioHandlerInterface);
@@ -313,6 +317,7 @@ public class AudioServicePlugin implements FlutterPlugin, ActivityAware {
             System.out.println("### destroying audio handler interface");
             audioHandlerInterface.destroy();
             audioHandlerInterface = null;
+            flutterReady = false;
         }
         flutterPluginBinding = null;
     }

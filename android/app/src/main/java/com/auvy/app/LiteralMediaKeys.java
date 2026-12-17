@@ -35,8 +35,8 @@ import java.util.Locale;
 final class LiteralMediaKeys extends AudioService.MediaSessionCallback {
     private static final String TAG = "LiteralMediaKeys";
 
-    /** How long an on-screen UI play flag stays valid for Dart to consume. */
-    private static final long UI_PLAY_FRESH_MS = 3000L;
+    /** How long an on-screen UI play flag stays valid for Dart to consume (covers cold boot). */
+    private static final long UI_PLAY_FRESH_MS = 15000L;
 
     /** The session the callback was last installed on, so it goes in once. */
     private static WeakReference<MediaSessionCompat> installedOn = new WeakReference<>(null);
@@ -115,6 +115,14 @@ final class LiteralMediaKeys extends AudioService.MediaSessionCallback {
         Log.i(TAG, "onPlay: caller=" + (pkg == null ? "null" : pkg)
                 + " directUi=" + directUi
                 + (inMediaButtonEvent ? " key=" + currentMediaButtonKeyCode : " transport"));
+        if (!AudioService.isDartHandlerReady()
+                && (directUi || (inMediaButtonEvent && currentMediaButtonKeyCode == KeyEvent.KEYCODE_MEDIA_PLAY))) {
+            boolean hasListener = AudioService.hasListener();
+            Log.i(TAG, "onPlay: Dart handler not ready (hasListener=" + hasListener
+                    + ") — waking headless engine for media resumption");
+            AudioService.requestHeadlessPlay(!hasListener);
+            if (!hasListener) return;
+        }
         super.onPlay();
     }
 

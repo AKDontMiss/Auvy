@@ -80,11 +80,14 @@ final class AuvyAlerts: NSObject, UNUserNotificationCenterDelegate {
     func userNotificationCenter(_ center: UNUserNotificationCenter,
                                 didReceive response: UNNotificationResponse,
                                 withCompletionHandler completionHandler: @escaping () -> Void) {
-        NSApp.activate(ignoringOtherApps: true)
-        for window in NSApp.windows where window is MainFlutterWindow {
-            window.makeKeyAndOrderFront(nil)
+        DispatchQueue.main.async {
+            NSApp.activate(ignoringOtherApps: true)
+            for window in NSApp.windows where window is MainFlutterWindow {
+                if window.isMiniaturized { window.deminiaturize(nil) }
+                window.makeKeyAndOrderFront(nil)
+            }
+            self.channel.invokeMethod("openAlert", arguments: nil)
+            completionHandler()
         }
-        channel.invokeMethod("openAlert", arguments: nil)
-        completionHandler()
     }
 }

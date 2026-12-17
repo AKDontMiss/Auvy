@@ -9,6 +9,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 // What the media panel was last given, for the notification-area icon.
 struct NowPlaying {
@@ -48,6 +49,9 @@ class MediaSession {
   // "pause", "next" or "previous". On the window thread.
   void Press(const char* button);
 
+  // Forwards an external auvy:// deep link received from a second instance.
+  void SendOpenUrl(const std::string& url);
+
  private:
   struct State;
 
@@ -67,6 +71,8 @@ class MediaSession {
   // Shared so a cover lookup still running at shutdown can tell it is gone.
   std::shared_ptr<State> state_;
   std::function<void(const NowPlaying&)> listener_;
+  std::vector<std::string> pending_urls_;
+  bool dart_ready_for_urls_ = false;
 };
 
 #endif  // RUNNER_MEDIA_SESSION_H_

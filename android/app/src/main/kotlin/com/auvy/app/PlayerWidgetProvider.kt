@@ -125,7 +125,13 @@ object WidgetBridge {
             .putString("upNext", ((args["upNext"] as? List<*>) ?: emptyList<Any>()).joinToString("\n"))
             .apply()
 
-        if (image.isNotEmpty() && image != artKey && image != artRequestedKey) {
+        if (image.isEmpty()) {
+            // Cancel any in-flight artwork load from the previous track so it
+            // cannot overwrite prefs/tint after switching to Private Session or
+            // an artless track.
+            artGeneration++
+            artRequestedKey = null
+        } else if (image != artKey && image != artRequestedKey) {
             artRequestedKey = image
             val gen = ++artGeneration
             val appCtx = context.applicationContext
@@ -197,6 +203,13 @@ object WidgetBridge {
     fun isReallyPlaying(context: Context): Boolean {
         val p = prefs(context)
         if (!p.getBoolean("isPlaying", false) || !p.getBoolean("hasSong", false)) return false
+        // A freshly spawned process (after OOM kill, swipe-kill, or reboot) has
+        // neither a live Flutter engine nor an active ExoPlayer, so nothing can
+        // be playing — prevents live radio and long podcasts from staying stuck
+        // on "Pause" after process death.
+        if (channel == null && !AuvyCommands.isLive && !NativePlayerManager.isPlayerActive()) {
+            return false
+        }
         val duration = p.getLong("durationMs", 0L)
         val sampledAt = p.getLong("sampledAtMs", 0L)
         if (duration <= 0L || sampledAt <= 0L) return true
@@ -468,8 +481,13 @@ class PlayerWidgetProvider : AppWidgetProvider() {
         }
 
         private fun clock(ms: Long): String {
-            val total = ms / 1000
-            return "%d:%02d".format(total / 60, total % 60)
+            val total = maxOf(0L, ms / 1000L)
+            val hours = total / 3600L
+            return if (hours > 0L) {
+                "%d:%02d:%02d".format(hours, (total % 3600L) / 60L, total % 60L)
+            } else {
+                "%d:%02d".format(total / 60L, total % 60L)
+            }
         }
 
         /**

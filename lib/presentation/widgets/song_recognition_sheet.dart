@@ -26,7 +26,7 @@ import 'package:auvy/core/app_navigation.dart';
 import 'package:auvy/presentation/pages/album_page.dart';
 import 'package:auvy/presentation/pages/artist_page.dart';
 import 'package:auvy/presentation/widgets/content_menus.dart';
-import 'package:auvy/core/app_colors.dart';
+import 'package:auvy/presentation/widgets/permission_guide.dart';
 import 'package:auvy/presentation/theme/auvy_tokens.dart';
 
 /// How the audio to identify is obtained.
@@ -47,8 +47,19 @@ enum ListenSource {
 Future<void> showSongRecognitionSheet(
   BuildContext context, {
   ListenSource source = ListenSource.mic,
-}) {
+}) async {
   HapticService.medium();
+  // The microphone is asked for here, with a word on what it is for, rather
+  // than failing inside the sheet with "permission denied".
+  if (source == ListenSource.mic) {
+    final ok = await PermissionGuide.ensure(
+      context,
+      AuvyPermission.microphone,
+      why: 'hear the song playing around you, for a few seconds. Nothing is recorded or kept',
+      accent: ProviderScope.containerOf(context, listen: false).read(themeProvider),
+    );
+    if (!ok || !context.mounted) return;
+  }
   return showAdaptiveSheet(
     context: context,
     isScrollControlled: true,
@@ -239,10 +250,16 @@ class _SongRecognitionSheetState extends ConsumerState<_SongRecognitionSheet>
           // error. The speaker is still playing the song, so the microphone works for any
           // app, and retrying automatically gives a result instead of a dead end.
           if (!mounted) return RecognitionOutcome.error('Cancelled.');
-          if (!await _service.hasPermission()) {
+          if (!await PermissionGuide.ensure(
+            context,
+            AuvyPermission.microphone,
+            why: 'hear the song through the speaker instead, since that app blocks '
+                'audio capture. Nothing is recorded or kept',
+            accent: ref.read(themeProvider),
+          )) {
             return RecognitionOutcome.error(
                 'That app blocks audio capture. Auvy can listen through the '
-                'microphone instead — grant microphone access and try again.');
+                'microphone instead once microphone access is on.');
           }
           if (mounted) setState(() => _viaMicFallback = true);
           return await _service.recognize(
@@ -360,30 +377,47 @@ class _SongRecognitionSheetState extends ConsumerState<_SongRecognitionSheet>
   @override
   Widget build(BuildContext context) {
     final accent = ref.watch(themeProvider);
+    final tones = AccentTones.of(accent);
+    final popup = DesktopPopupScope.of(context);
+    // The app's own surface, tinted by the accent like the pages behind it,
+    // with a soft wash of the accent from the top. A computer's popup has its
+    // own frame and no handle.
     return Container(
-      decoration: const BoxDecoration(
-        color: AppColors.modalPanel,
-        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [
+            Color.alphaBlend(tones.primaryContainer.withValues(alpha: 0.32), tones.page),
+            tones.page,
+          ],
+        ),
+        borderRadius: popup ? null : const BorderRadius.vertical(top: Radius.circular(28)),
       ),
       padding: EdgeInsets.only(
         left: 24,
         right: 24,
-        top: 12,
-        bottom: 24 + MediaQuery.of(context).padding.bottom,
+        top: popup ? 24 : 12,
+        bottom: 24 + (popup ? 0 : MediaQuery.of(context).padding.bottom),
       ),
-      child: Column(
+      child: Center(
+        heightFactor: 1,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 420),
+          child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          // Grabber
-          Container(
-            width: 40,
-            height: 4,
-            decoration: BoxDecoration(
-              color: Colors.white.withValues(alpha: 0.18),
-              borderRadius: BorderRadius.circular(2),
+          if (!popup) ...[
+            Container(
+              width: 40,
+              height: 4,
+              decoration: BoxDecoration(
+                color: Colors.white.withValues(alpha: 0.18),
+                borderRadius: BorderRadius.circular(2),
+              ),
             ),
-          ),
-          const SizedBox(height: 16),
+            const SizedBox(height: 16),
+          ],
           // The sheet grows and shrinks smoothly between its views (listening is
           // shorter than a result), and the cross-fade is anchored at the top,
           // so the height never snaps when the fade ends.
@@ -407,6 +441,8 @@ class _SongRecognitionSheetState extends ConsumerState<_SongRecognitionSheet>
             ),
           ),
         ],
+          ),
+        ),
       ),
     );
   }
@@ -552,7 +588,9 @@ class _SongRecognitionSheetState extends ConsumerState<_SongRecognitionSheet>
             ? (_viaMicFallback
                 ? 'That app blocks recording, so Auvy is listening on the '
                     'microphone. Play it out loud.'
-                : 'Keep your phone near the music')
+                : (Platform.isMacOS || Platform.isWindows || Platform.isLinux)
+                    ? 'Keep the music close to this computer'
+                    : 'Keep your phone near the music')
             : 'Working out what that was';
     // Two lines of hint at the user's text size, reserved even for one.
     final hintHeight =
@@ -565,7 +603,7 @@ class _SongRecognitionSheetState extends ConsumerState<_SongRecognitionSheet>
         // Flow's recognition button: a large circle in the accent's primary
         // tone, the rings pulsing out of it while listening.
         SizedBox.square(
-          dimension: 230,
+          dimension: _stage,
           child: AnimatedBuilder(
             animation: _pulse,
             builder: (context, _) => Stack(
@@ -573,10 +611,19 @@ class _SongRecognitionSheetState extends ConsumerState<_SongRecognitionSheet>
               children: [
                 if (listening) ...[_ring(accent, 0.0), _ring(accent, 0.5)],
                 Container(
-                  width: 150,
-                  height: 150,
+                  width: _disc,
+                  height: _disc,
                   decoration: BoxDecoration(
-                      shape: BoxShape.circle, color: AccentTones.of(accent).primary),
+                    shape: BoxShape.circle,
+                    color: AccentTones.of(accent).primary,
+                    boxShadow: [
+                      BoxShadow(
+                        color: AccentTones.of(accent).primary.withValues(alpha: 0.35),
+                        blurRadius: 32,
+                        spreadRadius: 2,
+                      ),
+                    ],
+                  ),
                   alignment: Alignment.center,
                   child: AnimatedSwitcher(
                     duration: AuvyTokens.quick,
@@ -585,7 +632,7 @@ class _SongRecognitionSheetState extends ConsumerState<_SongRecognitionSheet>
                         // search_page.dart.
                         ? Icon(Icons.mic_rounded,
                             key: const ValueKey('ear'),
-                            size: 64,
+                            size: _disc * 0.4,
                             color: AccentTones.of(accent).onPrimary)
                         : SizedBox.square(
                             key: const ValueKey('spin'),
@@ -617,7 +664,7 @@ class _SongRecognitionSheetState extends ConsumerState<_SongRecognitionSheet>
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             textAlign: TextAlign.center,
-            style: AuvyTokens.sheetTitle.copyWith(color: AccentTones.of(accent).primary)),
+            style: AuvyTokens.sheetTitle),
         const SizedBox(height: 8),
         SizedBox(
           height: hintHeight,
@@ -633,9 +680,16 @@ class _SongRecognitionSheetState extends ConsumerState<_SongRecognitionSheet>
     );
   }
 
+  /// The listening stage and its disc: smaller in a computer's popup and on a
+  /// short screen, so the sheet never fills the window.
+  bool get _compact =>
+      DesktopPopupScope.of(context) || MediaQuery.sizeOf(context).height < 700;
+  double get _stage => _compact ? 168 : 200;
+  double get _disc => _compact ? 104 : 124;
+
   Widget _ring(Color accent, double phaseOffset) {
     final t = (_pulse.value + phaseOffset) % 1.0;
-    final size = 150 + t * 80;
+    final size = _disc + t * (_stage - _disc);
     return Opacity(
       opacity: (1.0 - t) * 0.5,
       child: Container(

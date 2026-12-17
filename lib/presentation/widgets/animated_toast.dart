@@ -1,3 +1,4 @@
+import 'package:auvy/presentation/widgets/permission_guide.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -28,6 +29,11 @@ class AnimatedToast {
 
   static void _show(String text, {bool long = false}) {
     if (text.trim().isEmpty) return;
+    final prompt = PermissionGuide.prompting;
+    if (prompt != null) {
+      prompt.whenComplete(() => _show(text, long: long)).ignore();
+      return;
+    }
     // .catchError, not try/catch: the call is not awaited, so its failure is
     // asynchronous and a synchronous catch around it never fires. A toast is
     // the least important thing in the app and must never be the reason an

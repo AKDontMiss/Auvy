@@ -1,3 +1,4 @@
+import 'package:auvy/services/battery_optimization_service.dart';
 import 'package:auvy/core/desktop/desktop_platform.dart';
 import 'package:auvy/presentation/widgets/search_back_scope.dart';
 import 'package:auvy/services/play_tally.dart';
@@ -470,11 +471,12 @@ class _PlaybackToggles extends ConsumerWidget {
 
     return Column(children: [
       const _AutoplayRow(),
+      const _BackgroundPlayRow(),
       const _SectionDivider(),
       _ToggleRow(
         icon: Icons.all_inclusive_rounded,
         tint: const Color(0xFF80CBC4),
-        title: "Gapless Playback",
+        title: "Gapless playback",
         subtitle: "No silence between tracks",
         value: s.gapless,
         onChanged: (_) => notifier.toggleGaplessPlayback(),
@@ -517,7 +519,7 @@ class _PlaybackToggles extends ConsumerWidget {
       _ToggleRow(
         icon: Icons.equalizer_rounded,
         tint: const Color(0xFFA5D6A7),
-        title: "Normalize Volume",
+        title: "Normalize volume",
         subtitle: "Consistent loudness across tracks",
         value: s.normalize,
         onChanged: (_) => notifier.toggleAudioNormalization(),
@@ -526,7 +528,7 @@ class _PlaybackToggles extends ConsumerWidget {
       _ToggleRow(
         icon: Icons.volume_off_rounded,
         tint: const Color(0xFFEF9A9A),
-        title: "Pause on Mute",
+        title: "Pause on mute",
         subtitle: "Automatically pause playback when volume reaches zero",
         value: s.pauseOnZeroVol,
         onChanged: (_) => notifier.togglePauseOnZeroVolume(),
@@ -537,7 +539,7 @@ class _PlaybackToggles extends ConsumerWidget {
         _ToggleRow(
           icon: Icons.space_bar_rounded,
           tint: const Color(0xFF80DEEA),
-          title: "Skip Silence",
+          title: "Skip silence",
           subtitle: "Skip the silent gaps in songs and podcasts (only true silence)",
           value: s.skipSilence,
           onChanged: (_) => notifier.toggleSilenceSkipping(),
@@ -545,32 +547,28 @@ class _PlaybackToggles extends ConsumerWidget {
       ],
       const _SectionDivider(),
       Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Row(
               children: [
                 const _IconChip(icon: Icons.replay_rounded, tint: Color(0xFF81D4FA)),
-                const SizedBox(width: 12),
+                const SizedBox(width: 14),
                 // On a computer the step is what Shift+← and Shift+→ skip
                 // (DesktopShell.transportKeys); there is no double-tap there.
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
-                        "Double-Tap Seek Step",
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: AuvyTokens.fontMd,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
+                      Text(DesktopShell.computer(context) ? "Seek step" : "Double-tap seek step",
+                          style: settingsTitleStyle(context)),
                       const SizedBox(height: 2),
                       Text(
-                        "Seconds to skip backward or forward",
-                        style: const TextStyle(color: Colors.white54, fontSize: AuvyTokens.fontXs),
+                        DesktopShell.computer(context)
+                            ? "How far Shift+← and Shift+→ skip"
+                            : "Seconds to skip backward or forward",
+                        style: settingsSubtitleStyle(context),
                       ),
                     ],
                   ),
@@ -603,7 +601,7 @@ class _PlaybackToggles extends ConsumerWidget {
       _ToggleRow(
         icon: Icons.headset_rounded,
         tint: const Color(0xFFCE93D8),
-        title: "Play on Device Connect",
+        title: "Play on device connect",
         subtitle:
             "Start playing whenever headphones connect, even if you paused. "
             "Never on top of another app, and never after you close Auvy",
@@ -703,24 +701,20 @@ class LyricShareLinesRowState extends ConsumerState<LyricShareLinesRow> {
     final themeColor = ref.watch(themeProvider);
     final value = ListeningPolicy.lyricShareMaxLines;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(14, 12, 14, 8),
+      padding: const EdgeInsets.fromLTRB(18, 14, 18, 8),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Row(children: [
           const _IconChip(
               icon: Icons.format_quote_rounded, tint: Color(0xFF80DEEA)),
-          const SizedBox(width: 12),
-          const Expanded(
+          const SizedBox(width: 14),
+          Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text("Lyric lines per share",
-                    style: TextStyle(
-                        color: Colors.white,
-                        fontSize: AuvyTokens.fontMd,
-                        fontWeight: FontWeight.w600)),
+                Text("Lyric lines per share", style: settingsTitleStyle(context)),
                 SizedBox(height: 2),
                 Text("Most you can select when sharing lyrics",
-                    style: TextStyle(color: Colors.white60, fontSize: AuvyTokens.fontXs)),
+                    style: settingsSubtitleStyle(context)),
               ],
             ),
           ),
@@ -765,24 +759,20 @@ class LyricTextScaleRowState extends ConsumerState<LyricTextScaleRow> {
     final themeColor = ref.watch(themeProvider);
     final value = ListeningPolicy.lyricTextScale;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(14, 12, 14, 8),
+      padding: const EdgeInsets.fromLTRB(18, 14, 18, 8),
       child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
         Row(children: [
           const _IconChip(
               icon: Icons.format_size_rounded, tint: Color(0xFF9FA8DA)),
-          const SizedBox(width: 12),
-          const Expanded(
+          const SizedBox(width: 14),
+          Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text("Lyrics size",
-                    style: TextStyle(
-                        color: Colors.white,
-                        fontSize: AuvyTokens.fontMd,
-                        fontWeight: FontWeight.w600)),
+                Text("Lyrics size", style: settingsTitleStyle(context)),
                 SizedBox(height: 2),
                 Text("Type size on the player's lyrics view",
-                    style: TextStyle(color: Colors.white60, fontSize: AuvyTokens.fontXs)),
+                    style: settingsSubtitleStyle(context)),
               ],
             ),
           ),
@@ -1249,7 +1239,7 @@ class _ListeningPolicyBlockState extends ConsumerState<_ListeningPolicyBlock> {
       _ToggleRow(
         icon: Icons.download_for_offline_rounded,
         tint: const Color(0xFFA5D6A7),
-        title: "Auto-Download Liked Songs",
+        title: "Auto-download liked songs",
         subtitle: "Save liked tracks for offline (Wi-Fi only)",
         value: ListeningPolicy.autoDownloadOnLike,
         onChanged: (v) async {
@@ -1262,25 +1252,21 @@ class _ListeningPolicyBlockState extends ConsumerState<_ListeningPolicyBlock> {
       // Content region. Decides which CHARTS, "new releases" and search ranking
       // YouTube Music returns — it was hardcoded to US for everyone.
       Padding(
-        padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+        padding: const EdgeInsets.fromLTRB(18, 14, 18, 14),
         child: Row(children: [
           const _IconChip(icon: Icons.public_rounded, tint: Color(0xFF81D4FA)),
-          const SizedBox(width: 12),
+          const SizedBox(width: 14),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text("Content region",
-                    style: TextStyle(
-                        color: Colors.white,
-                        fontSize: AuvyTokens.fontMd,
-                        fontWeight: FontWeight.w600)),
+                Text("Content region", style: settingsTitleStyle(context)),
                 const SizedBox(height: 2),
                 Text(
                     ListeningPolicy.contentCountry.isEmpty
                         ? "Following your device (${ListeningPolicy.effectiveCountry})"
                         : "Charts and releases from ${ListeningPolicy.contentCountry}",
-                    style: const TextStyle(color: Colors.white60, fontSize: AuvyTokens.fontXs)),
+                    style: settingsSubtitleStyle(context)),
               ],
             ),
           ),
@@ -1327,23 +1313,19 @@ class _ListeningPolicyBlockState extends ConsumerState<_ListeningPolicyBlock> {
       // Which tab the app opens on. Someone who lives in their own library
       // shouldn't have to tap past a recommendation feed every launch.
       Padding(
-        padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+        padding: const EdgeInsets.fromLTRB(18, 14, 18, 14),
         child: Row(children: [
           const _IconChip(
               icon: Icons.launch_rounded, tint: Color(0xFF90CAF9)),
-          const SizedBox(width: 12),
-          const Expanded(
+          const SizedBox(width: 14),
+          Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Text("Open on",
-                    style: TextStyle(
-                        color: Colors.white,
-                        fontSize: AuvyTokens.fontMd,
-                        fontWeight: FontWeight.w600)),
+                Text("Open on", style: settingsTitleStyle(context)),
                 SizedBox(height: 2),
                 Text("Which tab Auvy starts on",
-                    style: TextStyle(color: Colors.white60, fontSize: AuvyTokens.fontXs)),
+                    style: settingsSubtitleStyle(context)),
               ],
             ),
           ),
@@ -1390,7 +1372,7 @@ class _ListeningPolicyBlockState extends ConsumerState<_ListeningPolicyBlock> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Text("Counts As A Play",
+                  const Text("Counts as a play",
                       style: TextStyle(
                           color: Colors.white,
                           fontSize: AuvyTokens.fontLg,
@@ -1471,7 +1453,7 @@ class _AudioQualityBlock extends ConsumerWidget {
             const _IconChip(
                 icon: Icons.high_quality_rounded, tint: Color(0xFF80D8FF)),
             const SizedBox(width: 12),
-            const Text("Streaming Quality",
+            const Text("Streaming quality",
                 style: TextStyle(
                     color: Colors.white,
                     fontWeight: FontWeight.w600,
@@ -1531,7 +1513,7 @@ class _AudioQualityBlock extends ConsumerWidget {
           const SizedBox(height: 8),
           Text(
             "Quality now follows your measured connection speed, so there is "
-            "nothing to choose. To cap data use deliberately, turn on Data Saver.",
+            "nothing to choose. To cap data use deliberately, turn on Data saver.",
             style: TextStyle(
                 color: Colors.white.withOpacity(0.66), fontSize: AuvyTokens.fontXs, height: 1.35),
           ),
@@ -1588,7 +1570,7 @@ class SliderStyleBlock extends ConsumerWidget {
           Row(children: [
             const _IconChip(icon: Icons.linear_scale_rounded, tint: Color(0xFF80CBC4)),
             const SizedBox(width: 12),
-            const Text("Player Slider Style",
+            const Text("Player slider style",
                 style: TextStyle(
                     color: Colors.white, fontWeight: FontWeight.w600, fontSize: AuvyTokens.fontMd)),
           ]),
@@ -1693,7 +1675,7 @@ class _DataSaverBlock extends ConsumerWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    const Text("Data Saver",
+                    const Text("Data saver",
                         style: TextStyle(
                             color: Colors.white, fontWeight: FontWeight.w600, fontSize: AuvyTokens.fontMd)),
                     const SizedBox(height: 2),
@@ -1783,7 +1765,7 @@ class _UsageBlockState extends ConsumerState<_UsageBlock> {
             const _IconChip(icon: Icons.donut_small_rounded, tint: Color(0xFFFFCC80)),
             const SizedBox(width: 12),
             const Expanded(
-              child: Text("Session Data Usage",
+              child: Text("Session data usage",
                   style: TextStyle(
                       color: Colors.white, fontWeight: FontWeight.w600, fontSize: AuvyTokens.fontMd)),
             ),
@@ -1859,7 +1841,7 @@ class _CacheBlock extends ConsumerWidget {
           Divider(color: Colors.white.withOpacity(0.06), height: 20),
           _RowStat("Storage Used", "${stats['totalSizeMB']} / $currentLimit MB"),
           const SizedBox(height: 14),
-          Text("Cache Size Limit",
+          Text("Cache size limit",
               style: TextStyle(
                   color: Colors.white.withOpacity(0.75),
                   fontSize: AuvyTokens.fontSm,
@@ -1903,7 +1885,7 @@ class _CacheBlock extends ConsumerWidget {
             Expanded(
               child: _PillButton(
                 icon: Icons.delete_sweep_rounded,
-                label: "Clear Cache",
+                label: "Clear cache",
                 onTap: () {
                   HapticService.medium();
                   cacheManager.clearAllCache();
@@ -1918,7 +1900,7 @@ class _CacheBlock extends ConsumerWidget {
             Expanded(
               child: _PillButton(
                 icon: Icons.folder_open_rounded,
-                label: "Scan Device",
+                label: "Scan device",
                 onTap: () async {
                   AnimatedToast.show(context,
                       text: "Scanning device…", icon: Icons.search, color: themeColor);
@@ -2005,7 +1987,7 @@ class _AccountBlock extends ConsumerWidget {
             const _IconChip(icon: Icons.account_circle_rounded, tint: Color(0xFF80D8FF)),
             const SizedBox(width: 12),
             const Expanded(
-              child: Text("Primary Display Profile",
+              child: Text("Primary display profile",
                   style: TextStyle(
                       color: Colors.white, fontWeight: FontWeight.w600, fontSize: AuvyTokens.fontMd)),
             ),
@@ -2116,7 +2098,7 @@ class _AccountBlock extends ConsumerWidget {
                 // The four-line explanation moved behind an ⓘ — it matters once,
                 // then costs a quarter of the screen forever. See InfoHint.
                 Row(children: [
-                  const Text("Danger Zone",
+                  const Text("Danger zone",
                       style: TextStyle(
                           color: Colors.redAccent,
                           fontWeight: FontWeight.w600,
@@ -2142,7 +2124,7 @@ class _AccountBlock extends ConsumerWidget {
                   child: TextButton.icon(
                     onPressed: () => _confirmDeleteAccount(context, ref, themeColor),
                     icon: const Icon(Icons.delete_forever_rounded, size: 18),
-                    label: const Text("Delete Account"),
+                    label: const Text("Delete account"),
                     style: TextButton.styleFrom(
                       backgroundColor: Colors.red.withOpacity(0.14),
                       foregroundColor: Colors.redAccent,
@@ -2159,7 +2141,7 @@ class _AccountBlock extends ConsumerWidget {
     );
   }
 
-  /// Confirms and performs the "Delete Account" flow (see
+  /// Confirms and performs the "Delete account" flow (see
   /// [AccountNotifier.deleteAuvyAccount]), then hard-resets the app to the
   /// splash/login-gate so the user starts as a brand-new user.
   void _confirmDeleteAccount(BuildContext context, WidgetRef ref, Color themeColor) {
@@ -2167,7 +2149,7 @@ class _AccountBlock extends ConsumerWidget {
       context: context,
       builder: (ctx) => AlertDialog(
         // Surface/shape/typography come from ThemeData.dialogTheme. See main.dart.
-        title: const Text("Delete Account?", style: TextStyle(color: Colors.white)),
+        title: const Text("Delete account?", style: TextStyle(color: Colors.white)),
         content: const Text(
           "This permanently deletes your Auvy data (library, playlists, listening "
           "history, recommendations and downloaded files) from Auvy's servers and "
@@ -2631,22 +2613,22 @@ class _CloudBackupStatusRowState extends ConsumerState<_CloudBackupStatusRow> {
     if (!active) {
       icon = Icons.cloud_off_rounded;
       iconColor = Colors.white38;
-      title = "Cloud Backup — Not connected";
+      title = "Cloud backup — not connected";
       subtitle = "Tap to sign in and back up your library, history and taste.";
     } else if (needsMerge) {
       icon = Icons.cloud_sync_rounded;
       iconColor = Colors.amberAccent;
-      title = "Cloud Backup — Out of Sync";
+      title = "Cloud backup — out of sync";
       subtitle = "Another device pushed newer data. Tap to sync & converge.";
     } else if (failed) {
       icon = Icons.cloud_off_rounded;
       iconColor = Colors.redAccent;
-      title = "Cloud Backup — FAILED";
+      title = "Cloud backup — failed";
       subtitle = "Last attempt didn't reach the cloud — tap to retry. ($error)";
     } else {
       icon = Icons.cloud_done_rounded;
       iconColor = widget.themeColor;
-      title = "Cloud Backup — Automatic";
+      title = "Cloud backup — automatic";
       // "Last synced", because the value is the sync watermark: after a restore it's the
       // time the restored backup was made, not the time of the restore.
       subtitle = _lastBackupMs != null
@@ -2663,29 +2645,27 @@ class _CloudBackupStatusRowState extends ConsumerState<_CloudBackupStatusRow> {
           children: [
             _busy
                 ? SizedBox(
-                    width: 20,
-                    height: 20,
-                    child: CircularProgressIndicator(
-                        strokeWidth: 2, color: widget.themeColor))
-                : Icon(icon, color: iconColor, size: 20),
-            const SizedBox(width: 10),
+                    width: 34,
+                    height: 34,
+                    child: Center(
+                      child: SizedBox(
+                          width: 20,
+                          height: 20,
+                          child: CircularProgressIndicator(
+                              strokeWidth: 2, color: widget.themeColor)),
+                    ))
+                : _IconChip(icon: icon, tint: iconColor),
+            const SizedBox(width: 14),
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(title,
-                      style: TextStyle(
-                          color: failed ? Colors.redAccent : Colors.white,
-                          fontWeight: FontWeight.w600,
-                          fontSize: AuvyTokens.fontMd)),
+                      style: failed
+                          ? settingsTitleStyle(context).copyWith(color: Colors.redAccent)
+                          : settingsTitleStyle(context)),
                   const SizedBox(height: 2),
-                  Text(
-                    subtitle,
-                    maxLines: 3,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                        color: Colors.white.withOpacity(0.66), fontSize: AuvyTokens.fontXs),
-                  ),
+                  Text(subtitle, style: settingsSubtitleStyle(context)),
                 ],
               ),
             ),
@@ -2769,6 +2749,18 @@ class _LibraryExportRowState extends ConsumerState<_LibraryExportRow> {
   Future<void> _restore() async {
     setState(() { _busy = true; _note = null; });
     final files = await LibraryExportService.instance.findBackups();
+    // Stat backup files asynchronously up front so ListView.builder never calls
+    // statSync() on the UI thread while scrolling the sheet.
+    final entries = await Future.wait(files.map((f) async {
+      var size = '';
+      var when = '';
+      try {
+        final stat = await f.stat();
+        size = '${(stat.size / 1024).toStringAsFixed(0)} KB';
+        when = stat.modified.toLocal().toString().split('.').first;
+      } catch (_) {}
+      return (file: f, size: size, when: when);
+    }));
     if (!mounted) return;
     setState(() => _busy = false);
     final chosen = await showAdaptiveSheet<File>(
@@ -2822,7 +2814,7 @@ class _LibraryExportRowState extends ConsumerState<_LibraryExportRow> {
               onTap: () => Navigator.pop(ctx, _pickSentinel),
             ),
             Divider(height: 1, color: Colors.white.withOpacity(0.06)),
-            if (files.isEmpty)
+            if (entries.isEmpty)
               Padding(
                 padding: const EdgeInsets.fromLTRB(20, 14, 20, 18),
                 child: Text(
@@ -2834,17 +2826,13 @@ class _LibraryExportRowState extends ConsumerState<_LibraryExportRow> {
             Flexible(
               child: ListView.builder(
                 shrinkWrap: true,
-                itemCount: files.length,
+                itemCount: entries.length,
                 itemBuilder: (_, i) {
-                  final f = files[i];
+                  final entry = entries[i];
+                  final f = entry.file;
                   final name = f.path.split(RegExp(r'[/\\]')).last;
-                  var size = '';
-                  var when = '';
-                  try {
-                    final stat = f.statSync();
-                    size = '${(stat.size / 1024).toStringAsFixed(0)} KB';
-                    when = stat.modified.toLocal().toString().split('.').first;
-                  } catch (_) {}
+                  final size = entry.size;
+                  final when = entry.when;
                   final mine = name.startsWith('auvy-library-');
                   return ListTile(
                     leading: Icon(
@@ -3301,57 +3289,58 @@ class _LibraryExportRowState extends ConsumerState<_LibraryExportRow> {
 
   @override
   Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 4),
-      child: Row(
+    // A settings row like the others (icon chip, shared title and subtitle
+    // styles), with its two actions under the text so the description is
+    // never cut short.
+    // The page pads the row (padded()), as it does the cloud row above.
+    return Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Icon(Icons.save_alt_rounded, color: widget.themeColor, size: 20),
+          _IconChip(icon: Icons.save_alt_rounded, tint: widget.themeColor),
           const SizedBox(width: 14),
           Expanded(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text('Save a copy to this phone',
-                    style: TextStyle(
-                        color: Colors.white,
-                        fontWeight: FontWeight.w600,
-                        fontSize: AuvyTokens.fontMd)),
+                Text('Save a copy to this phone', style: settingsTitleStyle(context)),
                 const SizedBox(height: 2),
                 Text(
                   _note ??
                       'Writes your playlists, likes and listening history to a '
                           '.backup file you can copy anywhere. Restore reads '
                           'Auvy backups and other players’ too.',
-                  maxLines: 3,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                      color: Colors.white.withOpacity(0.66), fontSize: AuvyTokens.fontXs),
+                  style: settingsSubtitleStyle(context),
+                ),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: _busy
+                      ? const Padding(
+                          padding: EdgeInsets.all(12),
+                          child: SizedBox(
+                              width: 16, height: 16,
+                              child: CircularProgressIndicator(strokeWidth: 2)),
+                        )
+                      : Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            TextButton(
+                              onPressed: _restore,
+                              style: TextButton.styleFrom(
+                                  foregroundColor: Colors.white.withValues(alpha: 0.7)),
+                              child: const Text('Restore'),
+                            ),
+                            TextButton(
+                              onPressed: _export,
+                              style: TextButton.styleFrom(foregroundColor: widget.themeColor),
+                              child: const Text('Save'),
+                            ),
+                          ],
+                        ),
                 ),
               ],
             ),
           ),
-          if (_busy)
-            const Padding(
-              padding: EdgeInsets.only(left: 8),
-              child: SizedBox(
-                  width: 16, height: 16,
-                  child: CircularProgressIndicator(strokeWidth: 2)),
-            )
-          else ...[
-            TextButton(
-              onPressed: _restore,
-              style: TextButton.styleFrom(
-                  foregroundColor: Colors.white.withOpacity(0.7)),
-              child: const Text('Restore'),
-            ),
-            TextButton(
-              onPressed: _export,
-              style: TextButton.styleFrom(foregroundColor: widget.themeColor),
-              child: const Text('Save'),
-            ),
-          ],
         ],
-      ),
     );
   }
 }
@@ -3522,6 +3511,62 @@ class _UpdateTogglesBlockState extends ConsumerState<_UpdateTogglesBlock> {
         ],
       ],
     );
+  }
+}
+
+/// Android: whether battery optimization may stop music with the screen
+/// off. Shown only while it can (Auvy not exempt); a tap brings Android's own
+/// prompt.
+class _BackgroundPlayRow extends StatefulWidget {
+  const _BackgroundPlayRow();
+
+  @override
+  State<_BackgroundPlayRow> createState() => _BackgroundPlayRowState();
+}
+
+class _BackgroundPlayRowState extends State<_BackgroundPlayRow>
+    with WidgetsBindingObserver {
+  bool _exempt = true;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _check();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  // Back from Android's prompt or its settings: read it again.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _check();
+  }
+
+  Future<void> _check() async {
+    if (!Platform.isAndroid) return;
+    final exempt = await BatteryOptimizationService.isExempt();
+    if (mounted && exempt != _exempt) setState(() => _exempt = exempt);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!Platform.isAndroid || _exempt) return const SizedBox.shrink();
+    return Column(children: [
+      const _SectionDivider(),
+      _NavRow(
+        icon: Icons.battery_alert_rounded,
+        tint: const Color(0xFFFFB74D),
+        title: "Keep playing with the screen off",
+        subtitle: "Battery optimization can pause music or stop the next track "
+            "loading while the phone is locked. Tap to let Auvy run.",
+        onTap: BatteryOptimizationService.request,
+      ),
+    ]);
   }
 }
 

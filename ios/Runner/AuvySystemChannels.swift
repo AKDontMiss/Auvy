@@ -395,10 +395,24 @@ final class AuvySystemChannels: NSObject {
         state.durationMs = (args["durationMs"] as? NSNumber)?.intValue ?? 0
         state.sampledAtMs = (args["sampledAtMs"] as? NSNumber)?.doubleValue ?? Date().timeIntervalSince1970 * 1000
         state.upNext = args["upNext"] as? [String] ?? []
+        let image = args["image"] as? String ?? ""
+        if !state.hasSong || image.isEmpty {
+            // Cancel any in-flight artwork fetch and wipe stale cover/tint so
+            // Private Session, stopped state, or cover-less streams never keep
+            // displaying the previous track's artwork.
+            widgetArtSource = ""
+            var clearedArt = state.tint != nil
+            state.tint = nil
+            if let artURL = AuvyNowPlayingStore.artURL,
+               FileManager.default.fileExists(atPath: artURL.path) {
+                try? FileManager.default.removeItem(at: artURL)
+                clearedArt = true
+            }
+            if clearedArt { state.artVersion += 1 }
+        }
         AuvyNowPlayingStore.save(state)
         reloadWidgets()
 
-        let image = args["image"] as? String ?? ""
         guard state.hasSong, !image.isEmpty, image != widgetArtSource else { return }
         widgetArtSource = image
         DispatchQueue.global(qos: .utility).async { [weak self] in
@@ -793,9 +807,11 @@ final class AuvySystemChannels: NSObject {
                     let content = UNMutableNotificationContent()
                     content.title = item.title
                     content.body = item.body
+                    // Every reminder shows as a banner and on the lock screen;
+                    // a quiet one only leaves out the sound.
                     content.sound = item.quiet ? nil : .default
                     if #available(iOS 15.0, *) {
-                        content.interruptionLevel = item.quiet ? .passive : .active
+                        content.interruptionLevel = .active
                     }
                     content.categoryIdentifier = signingCategory
                     group.enter()
@@ -1245,7 +1261,9 @@ final class AuvyWhatsNew {
     /// at once, the flag a cold start.
     static func notificationTapped() {
         UserDefaults.standard.set(true, forKey: openKey)
-        current?.channel.invokeMethod("openWhatsNew", arguments: nil)
+        DispatchQueue.main.async {
+            current?.channel.invokeMethod("openWhatsNew", arguments: nil)
+        }
     }
 
     private static func handle(_ call: FlutterMethodCall, _ result: @escaping FlutterResult) {

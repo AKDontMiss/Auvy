@@ -154,7 +154,9 @@ class LoginActivity : Activity() {
                 if (!request.isForMainFrame) return false
                 val uri = request.url
                 if (isSignInHost(uri)) return false
-                if (uri.scheme == "https" || uri.scheme == "http") {
+                if (uri.scheme.equals("https", ignoreCase = true) ||
+                    uri.scheme.equals("http", ignoreCase = true)
+                ) {
                     try {
                         startActivity(Intent(Intent.ACTION_VIEW, uri)
                             .addCategory(Intent.CATEGORY_BROWSABLE))
@@ -219,6 +221,14 @@ class LoginActivity : Activity() {
             @Suppress("DEPRECATION")
             allowUniversalAccessFromFileURLs = false
         }
+        // WebView adds "X-Requested-With: <package>" to every request, which
+        // marks the page as embedded in an app; Google's sign-in refuses such
+        // browsers. An empty allow-list sends it to no site.
+        if (androidx.webkit.WebViewFeature.isFeatureSupported(
+                androidx.webkit.WebViewFeature.REQUESTED_WITH_HEADER_ALLOW_LIST)) {
+            androidx.webkit.WebSettingsCompat.setRequestedWithHeaderOriginAllowList(
+                webView.settings, emptySet())
+        }
         // The accounts.google.com ↔ youtube.com handoff sets SameSite=None
         // cookies; make sure cross-site writes are never silently dropped.
         CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
@@ -274,8 +284,8 @@ class LoginActivity : Activity() {
     /// Skip the identifier ("Enter your email") step for the account the user
     /// already picked in the NATIVE device chooser. Google carries `Email=`
     /// into v3/signin/identifier but still renders the page waiting for a Next
-    /// tap (and doesn't always prefill the field), so it is filled in here and
-    /// click Next, landing directly on the password/passkey step. The retry
+    /// tap (and doesn't always prefill the field), so it is filled in here; the
+    /// listener taps Next, as in a browser. The retry
     /// loop covers the JS app rendering the input a beat after page-finished.
     private fun maybeAutoAdvanceIdentifier(url: String) {
         val hint = emailHint ?: return
@@ -287,7 +297,7 @@ class LoginActivity : Activity() {
               url.contains("/ServiceLogin"))) return
         identifierAutoAdvanced = true
         val quotedHint = org.json.JSONObject.quote(hint)
-        Log.i(TAG, "auto-advancing identifier step for hinted account")
+        Log.i(TAG, "prefilling the identifier step for the picked account")
         val js = """
             (function() {
               var tries = 0;
@@ -301,8 +311,8 @@ class LoginActivity : Activity() {
                   input.dispatchEvent(new Event('input', {bubbles: true}));
                   input.dispatchEvent(new Event('change', {bubbles: true}));
                 }
-                var next = document.querySelector('#identifierNext button') || document.getElementById('identifierNext');
-                if (next) setTimeout(function() { next.click(); }, 400);
+                // Next is left to the listener: a scripted click a moment after
+                // the page loads reads as automation, and Google refuses it.
               }
               go();
             })();
@@ -312,7 +322,9 @@ class LoginActivity : Activity() {
 
     /// The host of an https URL, lower-cased; null for anything else.
     private fun httpsHost(url: String): String? = try {
-        android.net.Uri.parse(url).takeIf { it.scheme == "https" }?.host?.lowercase()
+        android.net.Uri.parse(url)
+            .takeIf { it.scheme.equals("https", ignoreCase = true) }
+            ?.host?.lowercase()
     } catch (_: Exception) {
         null
     }
@@ -370,7 +382,7 @@ class LoginActivity : Activity() {
     }
 
     override fun onDestroy() {
-        webView.destroy()
+        if (::webView.isInitialized) webView.destroy()
         super.onDestroy()
     }
 }

@@ -47,7 +47,7 @@ class PlaybackTileService : TileService() {
             render()
             return
         }
-        val pending = AuvyCommands.commandPendingIntent(this, 41, "play", "from" to "tile")
+        val pending = AuvyCommands.commandPendingIntent(this, 47, "play", "from" to "tile")
         if (Build.VERSION.SDK_INT >= 34) {
             startActivityAndCollapse(pending)
         } else {
@@ -60,7 +60,7 @@ class PlaybackTileService : TileService() {
         val tile = qsTile ?: return
         val prefs = WidgetBridge.prefs(this)
         val hasSong = prefs.getBoolean("hasSong", false)
-        val playing = hasSong && prefs.getBoolean("isPlaying", false)
+        val playing = WidgetBridge.isReallyPlaying(this)
         val title = prefs.getString("title", "") ?: ""
         val artist = prefs.getString("artist", "") ?: ""
         tile.label = if (hasSong && title.isNotEmpty()) title else "Auvy"

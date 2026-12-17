@@ -31,7 +31,10 @@ class AppNavigation {
   /// True while a PlayerPage is mounted (set in its initState/dispose), so no open
   /// path stacks a second player on top of an existing one.
   static bool _playerOpen = false;
-  static bool get isPlayerOpen => _playerOpen;
+  static bool get isPlayerOpen =>
+      _playerOpen ||
+      (DesktopPlatform.isComputer &&
+          desktopCenterOverlay.value == DesktopCenterOverlay.player);
 
   /// The app's root navigator: the player, sheets, menus and popups open
   /// above the pages on it.
@@ -95,9 +98,16 @@ class AppNavigation {
     return nav.push<T>(MainLayout.smoothRoute<T>(page, name: name));
   }
 
-  /// Closes the player, and anything open over it (its menu), when it is
-  /// open; the tabs and whatever else is under it stay as they are.
+  /// Closes the player (and desktop center lyrics overlay), plus any popup
+  /// sheet/menu open over it; the tabs and whatever else is under it stay intact.
   static void closePlayer(BuildContext context) {
+    if (DesktopPlatform.isComputer &&
+        desktopCenterOverlay.value != DesktopCenterOverlay.none) {
+      closeDesktopPlayerAndLyrics();
+      final root = Navigator.of(context, rootNavigator: true);
+      root.popUntil((r) => r.isFirst || r is! PopupRoute);
+      return;
+    }
     if (!_playerOpen) return;
     final root = Navigator.of(context, rootNavigator: true);
     // From the top: a sheet or dialog over the player closes, then the player;

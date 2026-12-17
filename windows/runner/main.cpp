@@ -26,6 +26,16 @@ constexpr const wchar_t kInstanceMutex[] = L"Local\\Auvy.Desktop.Instance";
 // window of the Auvy that was going away and exited, so the launch was lost.
 // The mutex is still the only gate, so two launches that both waited can't
 // both start: one creates it, the other finds it and shows that one.
+static std::string FindAuvyUrlArg(const std::vector<std::string>& args) {
+  for (const auto& a : args) {
+    if (a.size() >= 7 && a.size() <= 4096 &&
+        _strnicmp(a.c_str(), "auvy://", 7) == 0) {
+      return a;
+    }
+  }
+  return {};
+}
+
 static bool AnotherInstanceIsRunning() {
   for (int attempt = 0; attempt < 3; ++attempt) {
     HANDLE mutex = ::CreateMutexW(nullptr, FALSE, kInstanceMutex);
@@ -51,7 +61,19 @@ static bool AnotherInstanceIsRunning() {
       ::PostMessageW(existing, AuvyShowMessage(), 0, 0);
       return true;
     }
-    if (answer != static_cast<DWORD_PTR>(kAuvyShowRefusedQuitting)) return true;
+    if (answer != static_cast<DWORD_PTR>(kAuvyShowRefusedQuitting)) {
+      const std::string deep_link = FindAuvyUrlArg(GetCommandLineArguments());
+      if (!deep_link.empty()) {
+        COPYDATASTRUCT cds{};
+        cds.dwData = kAuvyOpenUrlCopyData;
+        cds.cbData = static_cast<DWORD>(deep_link.size());
+        cds.lpData = const_cast<char*>(deep_link.data());
+        DWORD_PTR copy_answer = 0;
+        ::SendMessageTimeoutW(existing, WM_COPYDATA, 0, reinterpret_cast<LPARAM>(&cds),
+                              SMTO_ABORTIFHUNG, 3000, &copy_answer);
+      }
+      return true;
+    }
     // Quitting: wait for that process to end. Our own handle keeps the
     // mutex's name alive, so it is let go first and asked for again.
     HANDLE running = ::OpenProcess(SYNCHRONIZE, FALSE, process);

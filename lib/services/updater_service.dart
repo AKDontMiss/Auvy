@@ -210,7 +210,7 @@ class UpdaterService {
     try {
       final res = await _apkCheck.invokeMapMethod<String, dynamic>(
         'verifyWindowsExe',
-        {'path': path},
+        {'path': path.replaceAll('/', r'\')},
       );
       if (res == null) return 'Could not read installer version metadata';
       final desc = '${res['description'] ?? ''}'.toLowerCase();
@@ -267,7 +267,7 @@ class UpdaterService {
     }
     try {
       await Process.start(
-        path,
+        path.replaceAll('/', r'\'),
         const [
           '/VERYSILENT',
           '/SUPPRESSMSGBOXES',
@@ -276,6 +276,7 @@ class UpdaterService {
           '/SP-',
           '/RESTARTAUVY',
         ],
+        workingDirectory: file.parent.path,
         mode: ProcessStartMode.detached,
         runInShell: false,
       );
@@ -305,6 +306,62 @@ class UpdaterService {
   static const int _maxReleaseMetaBytes = 1024 * 1024;
   static const int _maxApkBytes = 250 * 1024 * 1024;
   static bool _desktopUpdateInFlight = false;
+
+  /// Minimum interval between background/resume silent update checks on macOS
+  /// and Windows while Auvy stays open in the Dock or notification area.
+  static const Duration desktopAutoRecheckGap = Duration(hours: 2);
+
+  /// Pure policy for whether a background/resume desktop update check should
+  /// run now. Never interrupts active playback and throttles network checks.
+  static bool shouldRunDesktopIdleRecheck({
+    required bool isDesktop,
+    required bool offlineMode,
+    required bool inFlight,
+    required bool isPlaying,
+    required DateTime? lastCheckedAt,
+    DateTime? now,
+    Duration minGap = desktopAutoRecheckGap,
+  }) {
+    if (!isDesktop || offlineMode || inFlight || isPlaying) return false;
+    if (lastCheckedAt == null) return true;
+    final current = now ?? DateTime.now();
+    return current.difference(lastCheckedAt) >= minGap;
+  }
+
+  /// Checks and silently installs a desktop update while idle/paused (for
+  /// users who keep Auvy running in the macOS Dock or Windows tray without
+  /// quitting). Skips if audio is playing or a check ran within [minGap].
+  static Future<bool> maybeCheckDesktopIdleUpdate(
+    BuildContext context,
+    Color themeColor, {
+    required bool Function() isPlaying,
+    Duration minGap = desktopAutoRecheckGap,
+  }) async {
+    final isDesktop = Platform.isMacOS || Platform.isWindows;
+    if (!isDesktop || ListeningPolicy.offlineMode || _desktopUpdateInFlight) {
+      return false;
+    }
+    if (isPlaying()) return false;
+    final last = await UpdateState.lastCheckedAt();
+    if (!context.mounted) return false;
+    if (!shouldRunDesktopIdleRecheck(
+      isDesktop: isDesktop,
+      offlineMode: ListeningPolicy.offlineMode,
+      inFlight: _desktopUpdateInFlight,
+      isPlaying: isPlaying(),
+      lastCheckedAt: last,
+      minGap: minGap,
+    )) {
+      return false;
+    }
+    await checkForUpdates(
+      context,
+      themeColor,
+      autoInstall: true,
+      deferIfPlaying: isPlaying,
+    );
+    return true;
+  }
 
   /// Downloads a small text asset (`.sha256`) using the same manual-redirect
   /// host allowlist as the binary download, returning the lowercase 64-char hex
@@ -401,6 +458,7 @@ class UpdaterService {
     BuildContext? context,
     Color? themeColor,
     bool manualCheck = false,
+    bool Function()? deferIfPlaying,
   }) async {
     if (!isInstallableAssetUrl(downloadUrl)) return;
     final blocked = windowsUpdateBlocker(sigUrl);
@@ -552,6 +610,14 @@ class UpdaterService {
           '(${(fileSize / 1048576).toStringAsFixed(1)} MB in '
           '${(watch.elapsedMilliseconds / 1000).toStringAsFixed(1)} s)');
 
+      // Never restart mid-song if playback started while a background/idle
+      // update was downloading; clean up and wait until the next pause/launch.
+      if (!manualCheck && deferIfPlaying != null && deferIfPlaying()) {
+        try { await file.delete(); } catch (_) {}
+        logEvent('update: deferred silent restart while audio is playing');
+        return;
+      }
+
       // Stamp before relaunch so the newly started process greets the user with
       // "Auvy updated to vX.Y.Z!". Cleared immediately if install fails.
       await UpdateState.markJustUpdated(cleanVer);
@@ -685,7 +751,8 @@ class UpdaterService {
   static Future<void> checkForUpdates(BuildContext context, Color themeColor,
       {bool manualCheck = false,
       bool reminderMode = false,
-      bool autoInstall = false}) async {
+      bool autoInstall = false,
+      bool Function()? deferIfPlaying}) async {
     // Android installs an `.apk` asset through the system installer; macOS
     // verifies & swaps `.app` in place from `-mac.dmg`; Windows runs
     // `Auvy-Setup-*.exe` silently in place. On iOS, SideStore manages updates
@@ -839,6 +906,7 @@ class UpdaterService {
               context: manualCheck ? context : null,
               themeColor: themeColor,
               manualCheck: manualCheck,
+              deferIfPlaying: deferIfPlaying,
             ));
             return;
           }

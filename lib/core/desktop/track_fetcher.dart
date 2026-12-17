@@ -455,9 +455,13 @@ class TrackFetcher {
     String? userAgent,
   }) async {
     var current = Uri.parse(startUrl);
+    final startedHttps = current.scheme.toLowerCase() == 'https';
     for (var hop = 0; hop <= 5; hop++) {
       if (!_isAllowedUrl(current.toString())) {
         throw const HttpException('Blocked non-public stream URL');
+      }
+      if (!allowLoopbackForTest && !await hostResolvesPublic(current.host)) {
+        throw const HttpException('Blocked non-public stream host');
       }
       final req = await _http.getUrl(current).timeout(_requestTimeout);
       req.followRedirects = false;
@@ -468,11 +472,16 @@ class TrackFetcher {
       final res = await req.close().timeout(_requestTimeout);
       if (res.isRedirect) {
         final loc = res.headers.value(HttpHeaders.locationHeader);
-        await res.drain<void>();
+        final sub = res.listen((_) {});
+        await sub.cancel();
         if (loc == null || loc.isEmpty) {
           throw const HttpException('Redirect without Location');
         }
-        current = current.resolve(loc);
+        final next = current.resolve(loc);
+        if (startedHttps && next.scheme.toLowerCase() != 'https') {
+          throw const HttpException('Blocked HTTPS downgrade');
+        }
+        current = next;
         continue;
       }
       return res;

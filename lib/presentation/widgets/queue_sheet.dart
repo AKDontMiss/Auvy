@@ -78,8 +78,19 @@ class QueueSheet extends ConsumerStatefulWidget {
   /// close the page the pane is on).
   final bool embedded;
 
-  const QueueSheet(
-      {super.key, this.scrollController, this.sheetController, this.pull, this.embedded = false});
+  /// When true, omits the opaque sheet fill so the host's ambient backdrop
+  /// (e.g. desktop PlayerPage's fused studio canvas) flows seamlessly behind
+  /// the queue rows.
+  final bool transparentBackground;
+
+  const QueueSheet({
+    super.key,
+    this.scrollController,
+    this.sheetController,
+    this.pull,
+    this.embedded = false,
+    this.transparentBackground = false,
+  });
 
   @override
   ConsumerState<QueueSheet> createState() => _QueueSheetState();
@@ -313,12 +324,15 @@ class _QueueSheetState extends ConsumerState<QueueSheet>
     // corners poked out past the rounded sheet as a dark "block" at the top.
     final pull = widget.pull;
     return ClipRRect(
-      borderRadius: pull != null
+      borderRadius: (pull != null || widget.embedded)
           ? BorderRadius.zero
           : const BorderRadius.vertical(top: Radius.circular(_kSheetRadius)),
-      // One flat surface in the accent's tone, as Flow's queue sheet is.
+      // One flat surface in the accent's tone, or transparent when fused into
+      // the desktop PlayerPage's continuous ambient backdrop.
       child: ColoredBox(
-        color: AccentTones.of(themeColor).surfaceHigh,
+        color: widget.transparentBackground
+            ? Colors.transparent
+            : AccentTones.of(themeColor).surfaceHigh,
         child: Container(
           color: Colors.transparent,
           child: Column(
@@ -359,9 +373,10 @@ class _QueueSheetState extends ConsumerState<QueueSheet>
                   // stretch re-rastered the whole list every frame of that
                   // drag (30 of 55 frames over budget, worst 128 ms).
                   child: ScrollConfiguration(
-                  behavior: pull == null
-                      ? ScrollConfiguration.of(context)
-                      : ScrollConfiguration.of(context).copyWith(overscroll: false),
+                  behavior: ScrollConfiguration.of(context).copyWith(
+                    overscroll: pull == null,
+                    scrollbars: !widget.embedded,
+                  ),
                   child: ReorderableListView.builder(
                   scrollController: _scrollController,
                   // Pulled from the player: locked while half-open so vertical
@@ -529,15 +544,13 @@ class _QueueSheetState extends ConsumerState<QueueSheet>
                         void openAlbum() {
                           HapticService.light();
                           final album = ContentMenus.buildAlbumForSong(song);
-                          final rootNav = Navigator.of(context, rootNavigator: true);
                           if (widget.pull != null) {
                             widget.pull!.close();
-                          } else if (!widget.embedded) {
+                          } else if (!widget.embedded && Navigator.of(context).canPop()) {
                             Navigator.pop(context);
                           }
                           if (AppNavigation.isPlayerOpen) {
-                            rootNav.popUntil((route) =>
-                                route.settings.name != AppNavigation.playerRouteName);
+                            AppNavigation.closePlayer(context);
                           }
                           if (song.isSpokenWord) {
                             openSpokenWordSource(ref, song);
@@ -591,6 +604,7 @@ class _QueueSheetState extends ConsumerState<QueueSheet>
                               label: 'Add to queue',
                               color: const Color(0xFFFFD740),
                               flyToMiniPlayer: true,
+                              flyRemoves: () => notifier.isPendingInQueue(song),
                               onTap: (_) => requeueSong(),
                             ),
                             child: tile,
@@ -1369,15 +1383,13 @@ class _QueueItemTile extends ConsumerWidget {
       HapticService.light();
       final album = ContentMenus.buildAlbumForSong(song);
 
-      final rootNav = Navigator.of(context, rootNavigator: true);
       if (pull != null) {
         pull!.close();
-      } else if (!embedded) {
+      } else if (!embedded && Navigator.of(context).canPop()) {
         Navigator.pop(context); // close the queue sheet
       }
       if (AppNavigation.isPlayerOpen) {
-        rootNav.popUntil((route) =>
-            route.settings.name != AppNavigation.playerRouteName);
+        AppNavigation.closePlayer(context);
       }
 
       if (song.isSpokenWord) {
@@ -1504,8 +1516,10 @@ class _QueueItemTile extends ConsumerWidget {
               onTap: (_) => showAddToPlaylistSheet(context, ref, song, themeColor),
             ),
           ],
+          // A circled minus, so it can't be mistaken for Add to playlist's
+          // list-and-plus beside it.
           rightAction: SwipeAction(
-            icon: Icons.playlist_remove_rounded,
+            icon: Icons.remove_circle_outline_rounded,
             label: 'Remove from queue',
             color: Colors.redAccent,
             onTap: (_) => removeTrack(),

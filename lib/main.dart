@@ -27,7 +27,6 @@ import 'package:auvy/services/alarm_service.dart';
 import 'package:auvy/providers/theme_provider.dart';
 import 'package:auvy/providers/density_provider.dart';
 import 'package:auvy/presentation/widgets/splash_screen.dart';
-import 'package:permission_handler/permission_handler.dart';
 import 'package:auvy/logic/session_cookie_manager.dart';
 import 'package:auvy/providers/connectivity_provider.dart';
 // LicenseRegistry/LicenseEntryWithLineBreaks are imported for the GPL licence
@@ -41,6 +40,8 @@ import 'package:auvy/services/cloud_sync_service.dart';
 import 'package:auvy/logic/stall_watchdog.dart';
 import 'package:auvy/logic/recognition/headless_recognition.dart'
     show headlessRecognitionMain;
+import 'package:auvy/presentation/pages/alarm_ringing_page.dart'
+    show alarmWindowMain;
 import 'package:auvy/core/app_colors.dart';
 import 'package:auvy/services/device_info_service.dart';
 import 'package:auvy/core/utils/container_path_resolver.dart';
@@ -59,7 +60,13 @@ import 'package:auvy/presentation/desktop/desktop_shell.dart' show DesktopScroll
 @pragma('vm:entry-point')
 Future<void> auvyHeadlessRecognitionMain() => headlessRecognitionMain();
 
-void main() {
+/// Entry point for Android's standalone lock-screen wake-up alarm Activity
+/// (`AlarmActivity`). Runs in an isolated engine without plugins so the alarm
+/// operates independently of Auvy's main app task.
+@pragma('vm:entry-point')
+Future<void> auvyAlarmMain() => alarmWindowMain();
+
+void main(List<String> args) {
   // Run the app in a zone that silences print() in release builds (each print is
   // a synchronous platform log write). Debug builds keep full logging.
   runZoned(
@@ -71,6 +78,12 @@ void main() {
       DesktopPlatform.ensureBinding();
       WidgetsFlutterBinding.ensureInitialized();
       DesktopPlatform.install();
+      for (final arg in args) {
+        if (arg.toLowerCase().startsWith('auvy://')) {
+          unawaited(AppCommands.handleExternalUrl(arg));
+          break;
+        }
+      }
 
       // The public Mac release keeps its secure storage in a private file, not
       // the keychain (see MacFileSecureStorage). Before anything reads it.
@@ -236,10 +249,29 @@ void main() {
         return true;
       }
 
+      Future<bool> startForMediaResume() async {
+        if (appStarted) return true;
+        try {
+          if (await engine.invokeMethod<bool>('consumeMediaResume') != true) return false;
+          await engine.invokeMethod<bool>('attachPlayer');
+        } catch (_) {
+          return false;
+        }
+        NativeAudioEngine.onActivityAttached();
+        await NativeAudioEngine.isMusicActive();
+        if (!NativeAudioEngine.platformAvailable) return false;
+        startApp('Android media resumption, no screen');
+        return true;
+      }
+
       const lifecycle = MethodChannel('auvy/engine_lifecycle');
       lifecycle.setMethodCallHandler((call) async {
         if (call.method == 'carConnected') {
           await startForCar();
+          return null;
+        }
+        if (call.method == 'mediaResume') {
+          await startForMediaResume();
           return null;
         }
         if (call.method != 'activityAttached') return null;
@@ -257,11 +289,12 @@ void main() {
       await NativeAudioEngine.isMusicActive();
       if (!NativeAudioEngine.platformAvailable) {
         if (await startForCar()) return;
+        if (await startForMediaResume()) return;
         print('STOP: No native player in this engine — it has no screen. NOT '
             'starting the app YET. (headless service engine: QS tile render, '
             'widget update, media button, Bluetooth connect, media-resumption '
-            'probe). Armed: will start if an Activity attaches or Android Auto '
-            'connects.');
+            'probe). Armed: will start if an Activity attaches, Android Auto '
+            'connects, or media resumption requests playback.');
         return;
       }
 
@@ -444,15 +477,10 @@ Future<void> _initBackgroundServices() async {
 
   try { await SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp]); } catch (e) { print("WARN: Orientation lock failed: $e"); }
 
-  // Android only: Android 13+ requires notification permission for the media
-  // notification (and its controls) to appear. iOS shows playback on the lock
-  // screen without a notification, so it asks for nothing.
-  if (!kIsWeb && Platform.isAndroid) {
-    try {
-      final isDenied = await Permission.notification.isDenied;
-      if (isDenied) await Permission.notification.request();
-    } catch (e) { print("WARN: Permission request failed: $e"); }
-  }
+  // No permission is asked for at launch. Android 13+ shows the playback
+  // notification and its controls without notification permission (media
+  // sessions are exempt); each feature that needs a permission asks when it
+  // is used (see PermissionGuide).
 }
 
 class MyApp extends ConsumerWidget {

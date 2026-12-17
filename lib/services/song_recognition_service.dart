@@ -9,6 +9,7 @@
 // Recording and fingerprinting run off the UI isolate (`compute`) so the
 // listening animation stays smooth.
 
+import 'dart:io' show Platform;
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
@@ -166,6 +167,13 @@ class SongRecognitionService {
   /// requests it if needed when [recognize] starts.
   Future<bool> hasPermission() => _recorder.hasPermission();
 
+  /// Windows hands a blocked microphone over silently rather than refusing,
+  /// so a failed capture there names the switch that blocks it.
+  static String get _desktopMicHint => Platform.isWindows
+      ? ' If it keeps happening, check that microphone access is on for apps in '
+          'Settings → Privacy & security → Microphone.'
+      : '';
+
   /// Identifies audio captured elsewhere (the "capture app audio" mode, which
   /// reads this device's playback instead of the microphone). Shares the query path
   /// with [recognize]; only the PCM source differs.
@@ -235,7 +243,8 @@ class SongRecognitionService {
     try {
       onPhase?.call(RecognitionPhase.requestingPermission);
       if (!await _recorder.hasPermission()) {
-        return RecognitionOutcome.error('Microphone permission denied.');
+        return RecognitionOutcome.error(
+            'Auvy can\'t use the microphone. Turn it on for Auvy in Settings, then try again.');
       }
 
       onPhase?.call(RecognitionPhase.listening);
@@ -322,14 +331,14 @@ class SongRecognitionService {
           // recording, because "Microphone error" covers a denied permission,
           // a device already recording, and a codec refusal alike.
           print('WARN: mic stream failed: $streamError');
-          return RecognitionOutcome.error('Microphone error. Try again.');
+          return RecognitionOutcome.error('Microphone error. Try again.$_desktopMicHint');
         }
         if (_cancelled) return RecognitionOutcome.error('Cancelled.');
 
         final snapshot = builder.toBytes();
         if (snapshot.length < _recordingSampleRate * 2) {
           if (streamDone || timedOut) {
-            return RecognitionOutcome.error('Not enough audio was captured.');
+            return RecognitionOutcome.error('Not enough audio was captured.$_desktopMicHint');
           }
           continue; // keep listening
         }

@@ -515,6 +515,15 @@ class NativeAudioEngine {
     }
   }
 
+  /// Android: wipes cached MediaBrowserService resumption metadata on sign-out.
+  static Future<void> clearResumeMetadata() async {
+    if (!Platform.isAndroid) return;
+    try {
+      await const MethodChannel('auvy/engine')
+          .invokeMethod<void>('clearResumeMetadata');
+    } catch (_) {}
+  }
+
   static Future<void> seek(Duration position) async =>
       _call<void>('seek', {'positionMs': position.inMilliseconds});
 

@@ -63,19 +63,34 @@ struct AuvyTogglePlaybackIntent: AudioPlaybackIntent {
 
     func perform() async throws -> some IntentResult {
         // Shown at once; the app's next state push corrects it if needed.
-        var state = AuvyNowPlayingStore.load()
-        let before = state.isPlaying
+        let before = AuvyNowPlayingStore.load()
+        var state = before
         if state.hasSong {
-            state.isPlaying.toggle()
+            let wasPlaying = state.isReallyPlaying
+            let now = Date().timeIntervalSince1970 * 1000
+            if wasPlaying, state.sampledAtMs > 0 {
+                let elapsed = Int(max(0, min(Double(Int.max / 2), now - state.sampledAtMs)))
+                let cap = state.durationMs > 0 ? state.durationMs : Int.max
+                state.positionMs = min(cap, state.positionMs + elapsed)
+            }
+            state.sampledAtMs = now
+            state.isPlaying = !wasPlaying
             AuvyNowPlayingStore.save(state)
             WidgetCenter.shared.reloadAllTimelines()
+            if #available(iOS 18.0, *) {
+                ControlCenter.shared.reloadAllControls()
+            }
         }
         do {
             _ = try await runPlayerCommand("togglePlay", from: "widget")
         } catch {
-            state.isPlaying = before
-            AuvyNowPlayingStore.save(state)
-            WidgetCenter.shared.reloadAllTimelines()
+            if before.hasSong {
+                AuvyNowPlayingStore.save(before)
+                WidgetCenter.shared.reloadAllTimelines()
+                if #available(iOS 18.0, *) {
+                    ControlCenter.shared.reloadAllControls()
+                }
+            }
             throw error
         }
         return .result()

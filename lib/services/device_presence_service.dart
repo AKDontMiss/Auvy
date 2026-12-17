@@ -247,6 +247,7 @@ class DevicePresenceService {
   int _watchStartedMs = 0;
   int _lastWatchWriteMs = 0;
   Timer? _watchRenewTimer;
+  Timer? _devicesRetryTimer;
   StreamSubscription<QuerySnapshot<Map<String, dynamic>>>? _devicesSub;
   QuerySnapshot<Map<String, dynamic>>? _lastSnap;
   Map<String, int>? _baseline;
@@ -630,6 +631,12 @@ class DevicePresenceService {
         _renewWatch();
       }
     });
+    _subscribeDevices(devices);
+  }
+
+  void _subscribeDevices(CollectionReference<Map<String, dynamic>> devices) {
+    _devicesRetryTimer?.cancel();
+    _devicesRetryTimer = null;
     _devicesSub?.cancel();
     _devicesSub = devices.snapshots().listen((snap) async {
       // What the server sent; this phone's own unsent writes cost nothing.
@@ -663,9 +670,12 @@ class DevicePresenceService {
       }
       if (_watching && !_offlineMode && _retries < 20) {
         _retries++;
-        Timer(const Duration(seconds: 5), () {
+        _devicesRetryTimer?.cancel();
+        _devicesRetryTimer = Timer(const Duration(seconds: 5), () {
+          _devicesRetryTimer = null;
           if (_watching && !_offlineMode && _devicesSub == null) {
-            unawaited(startWatching());
+            final col = _devices;
+            if (col != null) _subscribeDevices(col);
           }
         });
       }
@@ -677,6 +687,8 @@ class DevicePresenceService {
     _watching = false;
     _watchRenewTimer?.cancel();
     _watchRenewTimer = null;
+    _devicesRetryTimer?.cancel();
+    _devicesRetryTimer = null;
     _devicesSub?.cancel();
     _devicesSub = null;
     _lastSnap = null;
@@ -753,6 +765,8 @@ class DevicePresenceService {
     // Another account has another id here.
     _myId = null;
     if (_watching) stopWatching();
+    _devicesRetryTimer?.cancel();
+    _devicesRetryTimer = null;
     if (others.value.isNotEmpty) others.value = const [];
   }
 

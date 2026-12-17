@@ -233,15 +233,11 @@ class WhatsNewNotifier extends StateNotifier<WhatsNewState> {
     } catch (e) {
       print('WARN: whats new: stored state unreadable ($e)');
     }
-    // Only request notification permission automatically once on first setup
-    // (when notify is still undecided/null), never overriding an explicit
-    // opt-out and never hijacking the user into OS Settings at launch.
-    if (mounted && !_signedOut && state.notify == null) {
-      unawaited(Future<void>.delayed(const Duration(seconds: 4), () async {
-        if (mounted && !_signedOut && state.notify == null) {
-          await enableNotifications(openSettingsIfDenied: false);
-        }
-      }));
+    // Windows has no permission to ask, so alerts start on (once, never over
+    // an opt-out). Elsewhere the system prompt comes when What's New is first
+    // opened, not at launch.
+    if (Platform.isWindows && mounted && !_signedOut && state.notify == null) {
+      unawaited(enableNotifications(openSettingsIfDenied: false));
     }
   }
 

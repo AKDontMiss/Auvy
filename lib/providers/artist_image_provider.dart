@@ -1,5 +1,6 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import 'package:auvy/providers/keep_for.dart';
 import 'package:auvy/providers/search_provider.dart';
 import 'package:auvy/services/page_cache_service.dart';
 
@@ -10,13 +11,15 @@ import 'package:auvy/services/page_cache_service.dart';
 /// YouTube channel and reads its header picture, the same call the artist page
 /// and onboarding use, so all three agree.
 ///
-/// Not `autoDispose`, so scrolling doesn't re-fetch; held for the session
-/// (bounded by the number of followed artists) and also persisted, on the same
-/// TTL as page data, so restarts don't re-look-up every artist.
+/// `autoDispose` with [keepFor] keeps entries warm while scrolling or switching
+/// tabs and releases unmounted artist entries once left behind; resolved URLs
+/// are also persisted in [PageCacheService] so revisiting later avoids network
+/// lookups.
 ///
 /// Returns '' instead of throwing, so the caller keeps its stored image.
 final artistImageProvider =
-    FutureProvider.family<String, String>((ref, artistName) async {
+    FutureProvider.autoDispose.family<String, String>((ref, artistName) async {
+  keepFor(ref, kPageKeepAlive);
   final name = artistName.trim();
   if (name.isEmpty) return '';
 

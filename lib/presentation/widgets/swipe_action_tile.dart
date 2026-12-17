@@ -19,6 +19,11 @@ class SwipeAction {
   /// Queue actions fly an artwork ghost down to the mini-player on trigger.
   final bool flyToMiniPlayer;
 
+  /// For a queue toggle: asked just before [onTap] runs, true when this tap
+  /// will take the track out of the queue. The ghost then flies back out of
+  /// the queue to the row instead of in.
+  final bool Function()? flyRemoves;
+
   /// The tone of Flow's swipe background on a phone: a queueing action in the
   /// primary container colour, a removal in the error container colour, the
   /// rest in the tertiary one. Worked out from [color] when not given.
@@ -35,6 +40,7 @@ class SwipeAction {
     required this.color,
     required this.onTap,
     this.flyToMiniPlayer = false,
+    this.flyRemoves,
   });
 }
 
@@ -156,9 +162,11 @@ class _SwipeActionTileState extends ConsumerState<SwipeActionTile>
     final pos = (box != null && box.attached)
         ? box.localToGlobal(Offset(toRight ? 54 : box.size.width - 54, box.size.height / 2))
         : Offset.zero;
+    final removes = action.flyToMiniPlayer && (action.flyRemoves?.call() ?? false);
     action.onTap(pos);
     if (action.flyToMiniPlayer) {
-      QueueFlyOverlay.fly(context, from: pos, imageUrl: widget.flyImageUrl, accent: ref.read(themeProvider));
+      QueueFlyOverlay.fly(context,
+          from: pos, imageUrl: widget.flyImageUrl, accent: ref.read(themeProvider), reverse: removes);
     }
     // A removed row leaves the list with the swipe; anything else swings back.
     if (action.tone == SwipeTone.remove) {
@@ -342,6 +350,7 @@ class _SwipeActionTileState extends ConsumerState<SwipeActionTile>
       hoverFg: fg,
       onInvoke: (pos) {
         HapticService.selection();
+        final removes = a.flyToMiniPlayer && (a.flyRemoves?.call() ?? false);
         a.onTap(pos);
         if (a.flyToMiniPlayer && mounted) {
           QueueFlyOverlay.fly(
@@ -349,6 +358,7 @@ class _SwipeActionTileState extends ConsumerState<SwipeActionTile>
             from: pos,
             imageUrl: widget.flyImageUrl,
             accent: ref.read(themeProvider),
+            reverse: removes,
           );
         }
       },

@@ -13,14 +13,20 @@
 # Needs: Visual Studio with "Desktop development with C++" (it also supplies
 # the C++ runtime files bundled here) and Inno Setup 6 (https://jrsoftware.org).
 #
-# The installer is not code-signed. Windows SmartScreen warns about it until
-# enough people have installed it ("More info" -> "Run anyway"), as it does for
-# most open-source apps.
+# The installer is optionally Authenticode-signed when -SignCertThumbprint (or
+# $env:AUVY_WIN_CERT_THUMBPRINT) is provided; otherwise Windows SmartScreen
+# warns until enough people have installed it ("More info" -> "Run anyway").
+# Detached ECDSA P-256 update signing (./tool/sign_update.sh -> .sig) is always
+# required for in-app auto-updates.
 
 param(
     [Parameter(Mandatory = $true)][string]$Version,
     # Where the clean checkout is built. Outside the user folder on purpose.
     [string]$WorkDir = "$($env:SystemDrive)\auvy-release-win",
+    # Optional SHA-1 thumbprint of a Windows code-signing cert in CurrentUser\My
+    # or LocalMachine\My for Authenticode signing (auvy.exe + installer).
+    [string]$SignCertThumbprint = $env:AUVY_WIN_CERT_THUMBPRINT,
+    [string]$TimestampUrl = 'http://timestamp.digicert.com',
     # Leaves the checkout, and the app folder that was packed, for inspection.
     # Remove it afterwards with: git worktree remove --force <WorkDir>
     [switch]$Keep
@@ -192,12 +198,86 @@ try {
         throw 'REFUSING - private files ended up in the app folder'
     }
 
-    # ── Refuse a folder that still names this PC's user folder ──────────────
+    # ── Optional Authenticode signing helper ────────────────────────────────
+    $signTool = $null
+    if (-not [string]::IsNullOrWhiteSpace($SignCertThumbprint)) {
+        $SignCertThumbprint = ($SignCertThumbprint -replace '[^0-9A-Fa-f]', '')
+        $kitRoots = @(
+            (Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'),
+            (Join-Path $env:ProgramFiles 'Windows Kits\10\bin')
+        ) | Where-Object { Test-Path $_ }
+        foreach ($kr in $kitRoots) {
+            $cand = Get-ChildItem $kr -Directory -ErrorAction SilentlyContinue |
+                Sort-Object Name -Descending |
+                ForEach-Object { Join-Path $_.FullName 'x64\signtool.exe' } |
+                Where-Object { Test-Path $_ } | Select-Object -First 1
+            if ($cand) { $signTool = $cand; break }
+        }
+        if (-not $signTool) {
+            $onPath = Get-Command signtool.exe -ErrorAction SilentlyContinue
+            if ($onPath) { $signTool = $onPath.Source }
+        }
+        if (-not $signTool) {
+            throw 'REFUSING - SignCertThumbprint was provided but signtool.exe was not found (install Windows 10/11 SDK)'
+        }
+    }
+    function Invoke-AuthenticodeSign([string]$targetPath, [string]$description) {
+        if (-not $signTool) { return }
+        & $signTool sign /sha1 $SignCertThumbprint /fd SHA256 /tr $TimestampUrl /td SHA256 /d $description $targetPath
+        if ($LASTEXITCODE -ne 0) { throw "REFUSING - signtool sign failed ($LASTEXITCODE) on $targetPath" }
+        & $signTool verify /pa /q $targetPath
+        if ($LASTEXITCODE -ne 0) { throw "REFUSING - signtool verify failed ($LASTEXITCODE) on $targetPath" }
+    }
+
+    # ── Refuse any file that still names this PC's user folder or identity ──
     # Searched in every file, both slash directions, any case, as plain text
-    # and as UTF-16 (Windows keeps its own strings that way).
+    # and as UTF-16 (Windows keeps its own strings that way). Matches
+    # release_android.sh / release_macos.sh / package_sideload_ipa.sh by also
+    # scanning tool/.identity.local (team= and non-shipped block= entries) and
+    # git config user.email without printing the matched secret value.
+    $shippedAllowed = New-Object System.Collections.Generic.List[string]
+    if (Test-Path $envFile) {
+        foreach ($line in Get-Content $envFile) {
+            $t = $line.Trim()
+            if ($t -eq '' -or $t.StartsWith('#') -or -not $t.Contains('=')) { continue }
+            $val = $t.Substring($t.IndexOf('=') + 1).Trim()
+            if ($val -ne '') { $shippedAllowed.Add($val) }
+        }
+    }
+    if (Test-Path $firebaseFile) {
+        try {
+            $fbRaw = Get-Content $firebaseFile -Raw
+            foreach ($m in [regex]::Matches($fbRaw, '"([^"\\]*(?:\\.[^"\\]*)*)"')) {
+                if ($m.Groups[1].Value -ne '') { $shippedAllowed.Add($m.Groups[1].Value) }
+            }
+        } catch {}
+    }
+    $shippedBlob = ($shippedAllowed -join "`n")
+
     $userDir = Split-Path -Leaf $env:USERPROFILE
-    $plain = @("\Users\$userDir", "/Users/$userDir", $env:USERPROFILE, ($env:USERPROFILE -replace '\\', '/')) | Select-Object -Unique
-    $needles = @($plain) + @($plain | ForEach-Object { ($_.ToCharArray() | ForEach-Object { "$_`0" }) -join '' })
+    $plain = New-Object System.Collections.Generic.List[string]
+    foreach ($p in @("\Users\$userDir", "/Users/$userDir", $env:USERPROFILE, ($env:USERPROFILE -replace '\\', '/'))) {
+        if (-not [string]::IsNullOrWhiteSpace($p)) { $plain.Add($p) }
+    }
+    $identityFile = if ($env:AUVY_IDENTITY_FILE) { $env:AUVY_IDENTITY_FILE } else { Join-Path $root 'tool\.identity.local' }
+    if (Test-Path $identityFile) {
+        foreach ($rawLine in Get-Content $identityFile) {
+            $line = $rawLine.TrimEnd("`r")
+            if ($line -match '^team=(.+)$') {
+                $v = ($Matches[1] -replace '\s', '')
+                if ($v -ne '') { $plain.Add($v) }
+            } elseif ($line -match '^block=(.+)$') {
+                $v = ($Matches[1] -replace '\s', '')
+                if ($v -ne '' -and $shippedBlob.IndexOf($v, [System.StringComparison]::Ordinal) -lt 0) {
+                    $plain.Add($v)
+                }
+            }
+        }
+    }
+    $gitEmail = (Invoke-Git @('config', 'user.email') -AllowFail).Trim()
+    if ($gitEmail -ne '') { $plain.Add($gitEmail) }
+    $uniquePlain = @($plain | Select-Object -Unique)
+    $needles = @($uniquePlain) + @($uniquePlain | ForEach-Object { ($_.ToCharArray() | ForEach-Object { "$_`0" }) -join '' })
     $latin1 = [System.Text.Encoding]::GetEncoding(28591)
     function Find-Leaks([System.IO.FileInfo[]]$files, [string]$base) {
         $found = @()
@@ -215,9 +295,13 @@ try {
     $shipped = @(Get-ChildItem $release -Recurse -File)
     $hits = Find-Leaks $shipped $release
     if ($hits.Count -gt 0) {
-        Write-Host 'REFUSING - these files still name a folder under this user:' -ForegroundColor Red
+        Write-Host 'REFUSING - these files contain a user path or identifying string:' -ForegroundColor Red
         $hits | ForEach-Object { Write-Host "   $_" -ForegroundColor Red }
         throw 'installer not built'
+    }
+
+    if ($signTool) {
+        Invoke-AuthenticodeSign (Join-Path $release 'auvy.exe') "Auvy $Version"
     }
 
     # ── The installer ───────────────────────────────────────────────────────
@@ -235,12 +319,16 @@ try {
     }
     if ($code -ne 0 -or -not (Test-Path $final)) { throw "Inno Setup failed ($code)" }
 
+    if ($signTool) {
+        Invoke-AuthenticodeSign $final "Auvy $Version Setup"
+    }
+
     $item = Get-Item $final
     # The packed files are compressed, so this only sees the installer's own
     # header and strings; the folder search above is what covers the app.
     if ((Find-Leaks @($item) $outDir).Count -gt 0) {
         Remove-Item $final -Force
-        throw 'REFUSING - the installer itself names a folder under this user'
+        throw 'REFUSING - the installer itself contains a user path or identifying string'
     }
     $hash = (Get-FileHash $final -Algorithm SHA256).Hash.ToLower()
     $shaFile = "$final.sha256"
@@ -251,7 +339,8 @@ try {
     Write-Host "  files   : $($shipped.Count) ($('{0:N1}' -f (($shipped | Measure-Object Length -Sum).Sum / 1MB)) MB installed)"
     Write-Host "  size    : $($item.Length) bytes"
     Write-Host "  sha256  : $hash"
-    Write-Host "  checked : no folder under this user in any file packed, nor in the installer's own header"
+    Write-Host "  checked : no user path or identifying string in any file packed, nor in the installer header"
+    if ($signTool) { Write-Host "  signed  : Authenticode verified (SHA-256 + timestamp)" -ForegroundColor Green }
     if ($Keep) { Write-Host "  kept    : $release" }
     Write-Host "  tag     : v$Version   <- the same release as the phone files"
     Write-Host "  next    : on the release Mac, ./tool/sign_update.sh Auvy-Setup-$Version.exe" -ForegroundColor Yellow

@@ -193,6 +193,16 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     return 0;
   }
   switch (message) {
+    case WM_COPYDATA: {
+      const auto* cds = reinterpret_cast<const COPYDATASTRUCT*>(lparam);
+      if (cds != nullptr && cds->dwData == kAuvyOpenUrlCopyData &&
+          cds->lpData != nullptr && cds->cbData > 0 && cds->cbData <= 4096) {
+        const std::string url(static_cast<const char*>(cds->lpData), cds->cbData);
+        if (media_session_) media_session_->SendOpenUrl(url);
+        return TRUE;
+      }
+      break;
+    }
     case WM_CLOSE:
       // The close button, Alt+F4, the taskbar's "Close window": hide, and
       // keep playing. Only Quit (and the end of the session) closes.

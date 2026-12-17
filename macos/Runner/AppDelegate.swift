@@ -13,10 +13,22 @@ class AppDelegate: FlutterAppDelegate {
   override func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
     if !flag {
       for window in sender.windows where window is MainFlutterWindow {
+        if window.isMiniaturized { window.deminiaturize(self) }
         window.makeKeyAndOrderFront(self)
       }
     }
     return true
+  }
+
+  override func application(_ application: NSApplication, open urls: [URL]) {
+    for url in urls where url.scheme?.lowercased() == "auvy" {
+      AuvyWindowChannel.deliverExternalUrl(url.absoluteString)
+    }
+    for window in application.windows where window is MainFlutterWindow {
+      if window.isMiniaturized { window.deminiaturize(self) }
+      window.makeKeyAndOrderFront(self)
+    }
+    application.activate(ignoringOtherApps: true)
   }
 
   override func applicationSupportsSecureRestorableState(_ app: NSApplication) -> Bool {

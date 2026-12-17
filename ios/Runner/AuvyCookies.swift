@@ -135,6 +135,9 @@ final class AuvyCookies: NSObject {
     // MARK: Signing in
 
     private func presentLogin(result: @escaping FlutterResult) {
+        if loginController != nil {
+            result(false); return
+        }
         guard let host = AuvyCookies.topViewController() else {
             result(false); return
         }

@@ -1,3 +1,6 @@
+import 'dart:io' show Platform;
+
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/services.dart';
 
 /// Commands from outside Auvy's screens, over one channel on both platforms.
@@ -76,6 +79,12 @@ class AppCommands {
             return 'play your Weekly Discovery';
           case 'top50':
             return 'play your Top 50';
+          case 'downloads':
+            return 'play your Downloads';
+          case 'recent':
+            return 'play your Recently Played';
+          case 'library':
+            return 'shuffle your Library';
         }
         return 'play one of your collections';
     }
@@ -84,8 +93,100 @@ class AppCommands {
 
   static Future<String?> Function(String name, Map<String, dynamic> args)? _playback;
   static Future<String?> Function(String name, Map<String, dynamic> args)? _screen;
+  static final List<(String, Map<String, dynamic>)> _waitingForPlayback = [];
   static final List<(String, Map<String, dynamic>)> _waitingForScreen = [];
   static bool _listening = false;
+  static bool _macUrlListening = false;
+  static const MethodChannel _macWindowChannel = MethodChannel('com.auvy.app/window');
+
+  /// Parses an untrusted external `auvy://` URL into `(command, args)`, matching
+  /// `ios/Runner/AuvyCommands.swift`. Returns null when unrecognized or invalid.
+  static ({String command, Map<String, dynamic> args})? parseAuvyUrl(String rawUrl) {
+    final trimmed = rawUrl.trim();
+    if (trimmed.isEmpty || trimmed.length > 4096) return null;
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || uri.scheme.toLowerCase() != 'auvy') return null;
+
+    final query = <String, String>{};
+    uri.queryParameters.forEach((k, v) {
+      if (v.length <= 2048) query[k] = v;
+    });
+    bool truthy(String? v) =>
+        const {'1', 'true', 'yes'}.contains((v ?? '').toLowerCase());
+
+    switch (uri.host.toLowerCase()) {
+      case 'open':
+      case 'link':
+        final link = query['url'] ?? '';
+        if (link.isEmpty) return null;
+        final target = Uri.tryParse(link);
+        final scheme = target?.scheme.toLowerCase() ?? '';
+        if (scheme != 'https' && scheme != 'http') return null;
+        return (
+          command: 'openLink',
+          args: {'url': link, 'from': 'link', 'trusted': false},
+        );
+      case 'play':
+      case 'resume':
+        return (command: 'play', args: {'from': 'link', 'trusted': false});
+      case 'pause':
+        return (command: 'pause', args: {'from': 'link', 'trusted': false});
+      case 'toggle':
+        return (command: 'togglePlay', args: {'from': 'link', 'trusted': false});
+      case 'nowplaying':
+        return (command: 'openNowPlaying', args: {'from': 'widget', 'trusted': false});
+      case 'next':
+        return (command: 'next', args: {'from': 'link', 'trusted': false});
+      case 'previous':
+        return (command: 'previous', args: {'from': 'link', 'trusted': false});
+      case 'search':
+        final q = query['q'] ?? '';
+        if (q.isNotEmpty && q.length <= 200) {
+          return (
+            command: 'searchPlay',
+            args: {'query': q, 'from': 'link', 'trusted': false},
+          );
+        }
+        return (command: 'openSearch', args: {'from': 'link', 'trusted': false});
+      case 'collection':
+        final id = uri.pathSegments.isNotEmpty
+            ? uri.pathSegments.first
+            : (query['id'] ?? '');
+        if (id.isEmpty || id.length > 64) return null;
+        return (
+          command: 'playCollection',
+          args: {
+            'id': id,
+            'shuffle': truthy(query['shuffle']),
+            'from': 'link',
+            'trusted': false,
+          },
+        );
+      case 'playlist':
+        final name = query['name'] ?? '';
+        if (name.isEmpty || name.length > 200) return null;
+        return (
+          command: 'playPlaylist',
+          args: {
+            'name': name,
+            'shuffle': truthy(query['shuffle']),
+            'from': 'link',
+            'trusted': false,
+          },
+        );
+      default:
+        return null;
+    }
+  }
+
+  /// Dispatches an external `auvy://` URL (from Windows CLI/WM_COPYDATA or macOS
+  /// `application(_:open:)`), queuing until playback/screen attaches if needed.
+  static Future<bool> handleExternalUrl(String rawUrl) async {
+    final parsed = parseAuvyUrl(rawUrl);
+    if (parsed == null) return false;
+    await _dispatch(parsed.command, parsed.args);
+    return true;
+  }
 
   /// Called by the audio handler once it can play. Takes any commands that
   /// arrived during startup.
@@ -95,6 +196,31 @@ class AppCommands {
     if (!_listening) {
       _listening = true;
       _channel.setMethodCallHandler(_onCall);
+    }
+    if (!kIsWeb && Platform.isMacOS && !_macUrlListening) {
+      _macUrlListening = true;
+      _macWindowChannel.setMethodCallHandler((call) async {
+        if (call.method == 'openUrl') {
+          final url = (call.arguments ?? '').toString();
+          if (url.isNotEmpty) await handleExternalUrl(url);
+        }
+        return null;
+      });
+      try {
+        final urls =
+            await _macWindowChannel.invokeMethod<List<dynamic>>('takePendingUrls') ??
+                const [];
+        for (final raw in urls) {
+          await handleExternalUrl(raw.toString());
+        }
+      } catch (_) {}
+    }
+    if (_waitingForPlayback.isNotEmpty) {
+      final queued = List.of(_waitingForPlayback);
+      _waitingForPlayback.clear();
+      for (final (name, args) in queued) {
+        await _dispatch(name, args);
+      }
     }
     try {
       final pending = await _channel.invokeMethod<List<dynamic>>('ready') ?? const [];
@@ -221,7 +347,7 @@ class AppCommands {
       }
       final playback = _playback;
       if (playback == null) {
-        print('command: $name arrived before the player was ready');
+        _waitingForPlayback.add((name, {...args, 'held': true}));
         return null;
       }
       return await playback(name, args);

@@ -13,6 +13,22 @@ import Security
 ///                                                         Time Machine exclusion
 final class AuvyWindowChannel: NSObject {
 
+    private static var active: AuvyWindowChannel?
+    private static var pendingUrls: [String] = []
+    private static var dartReadyForUrls = false
+
+    static func deliverExternalUrl(_ url: String) {
+        guard !url.isEmpty, url.count <= 4096 else { return }
+        DispatchQueue.main.async {
+            if let current = active, dartReadyForUrls {
+                current.channel.invokeMethod("openUrl", arguments: url)
+            } else {
+                if pendingUrls.count >= 8 { pendingUrls.removeFirst() }
+                pendingUrls.append(url)
+            }
+        }
+    }
+
     private let channel: FlutterMethodChannel
     private weak var window: NSWindow?
     private var displayAssertion: IOPMAssertionID = 0
@@ -21,11 +37,17 @@ final class AuvyWindowChannel: NSObject {
         channel = FlutterMethodChannel(name: "com.auvy.app/window", binaryMessenger: messenger)
         self.window = window
         super.init()
+        AuvyWindowChannel.active = self
         channel.setMethodCallHandler { [weak self] call, result in
             guard let self = self else { result(false); return }
             let args = call.arguments as? [String: Any] ?? [:]
             let on = (args["on"] as? Bool) ?? (args["enabled"] as? Bool) ?? (args["secure"] as? Bool) ?? false
             switch call.method {
+            case "takePendingUrls":
+                AuvyWindowChannel.dartReadyForUrls = true
+                let urls = AuvyWindowChannel.pendingUrls
+                AuvyWindowChannel.pendingUrls.removeAll()
+                result(urls)
             case "keepScreenOn":
                 result(self.keepDisplayOn(on))
             case "setSecure":
@@ -43,6 +65,10 @@ final class AuvyWindowChannel: NSObject {
     }
 
     deinit {
+        if AuvyWindowChannel.active === self {
+            AuvyWindowChannel.active = nil
+            AuvyWindowChannel.dartReadyForUrls = false
+        }
         _ = keepDisplayOn(false)
     }
 
@@ -130,6 +156,7 @@ final class AuvyWindowChannel: NSObject {
 final class AuvyMacUpdater: NSObject {
 
     private let channel: FlutterMethodChannel
+    private var installing = false
 
     init(messenger: FlutterBinaryMessenger) {
         channel = FlutterMethodChannel(name: "com.auvy.app/updater", binaryMessenger: messenger)
@@ -143,9 +170,15 @@ final class AuvyMacUpdater: NSObject {
                     result("no disk image was given")
                     return
                 }
+                if self.installing {
+                    result("an update is already installing")
+                    return
+                }
+                self.installing = true
                 DispatchQueue.global(qos: .userInitiated).async {
                     let err = self.installDmg(at: path)
                     DispatchQueue.main.async {
+                        if err != nil { self.installing = false }
                         result(err)
                         if err == nil {
                             DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {

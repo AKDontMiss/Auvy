@@ -71,7 +71,10 @@ object AuvyCommands {
     fun stamp(context: Context, intent: Intent): Intent = intent.putExtra(EXTRA_TOKEN, token(context))
 
     /** The commands an intent may carry: those [commandIntent] is used for. */
-    private val INTENT_COMMANDS = setOf("play", "playCollection", "playPlaylist", "openSearch", "openNowPlaying")
+    private val INTENT_COMMANDS = setOf(
+        "play", "previous", "next", "toggleLike",
+        "playCollection", "playPlaylist", "openSearch", "openNowPlaying",
+    )
     private val INTENT_ARGS = listOf("id" to String::class, "name" to String::class, "shuffle" to Boolean::class, "from" to String::class)
     private val INTENT_SOURCES = setOf("shortcut", "widget", "tile")
 
@@ -217,9 +220,16 @@ object AuvyCommands {
             }
             Intent.ACTION_VIEW -> {
                 val data = intent.data
-                if (data == null || (data.scheme != "https" && data.scheme != "http") ||
-                    data.toString().length > 4096) handled = false
-                else run("openLink", mapOf("url" to data.toString(), "from" to "link"), trusted = false)
+                val raw = data?.toString().orEmpty()
+                if (data == null || raw.length > 4096) {
+                    handled = false
+                } else if (data.scheme.equals("auvy", ignoreCase = true)) {
+                    handled = handleAuvyUri(data)
+                } else if (data.scheme == "https" || data.scheme == "http") {
+                    run("openLink", mapOf("url" to raw, "from" to "link"), trusted = false)
+                } else {
+                    handled = false
+                }
             }
             // Android won't say who sent this unless the sender opts in, and any
             // app can. Assistant and Android Auto use the media session instead,
@@ -233,6 +243,55 @@ object AuvyCommands {
             else -> handled = false
         }
         if (handled) intent.putExtra(EXTRA_HANDLED, true)
+    }
+
+    /** Handles untrusted `auvy://` links, matching `ios/Runner/AuvyCommands.swift`. */
+    private fun handleAuvyUri(uri: android.net.Uri): Boolean {
+        fun param(name: String): String = uri.getQueryParameter(name)?.takeIf { it.length <= 2048 }.orEmpty()
+        fun truthy(v: String): Boolean = v.lowercase() in setOf("1", "true", "yes")
+        when (uri.host?.lowercase().orEmpty()) {
+            "open", "link" -> {
+                val link = param("url")
+                val parsed = android.net.Uri.parse(link)
+                val scheme = parsed.scheme?.lowercase().orEmpty()
+                if (link.isEmpty() || (scheme != "https" && scheme != "http")) return false
+                run("openLink", mapOf("url" to link, "from" to "link"), trusted = false)
+            }
+            "play", "resume" -> run("play", mapOf("from" to "link"), trusted = false)
+            "pause" -> run("pause", mapOf("from" to "link"), trusted = false)
+            "toggle" -> run("togglePlay", mapOf("from" to "link"), trusted = false)
+            "nowplaying" -> run("openNowPlaying", mapOf("from" to "widget"), trusted = false)
+            "next" -> run("next", mapOf("from" to "link"), trusted = false)
+            "previous" -> run("previous", mapOf("from" to "link"), trusted = false)
+            "search" -> {
+                val q = param("q")
+                if (q.isNotEmpty() && q.length <= 200) {
+                    run("searchPlay", mapOf("query" to q, "from" to "link"), trusted = false)
+                } else {
+                    run("openSearch", mapOf("from" to "link"), trusted = false)
+                }
+            }
+            "collection" -> {
+                val id = uri.pathSegments.firstOrNull().orEmpty().ifEmpty { param("id") }
+                if (id.isEmpty() || id.length > 64) return false
+                run(
+                    "playCollection",
+                    mapOf("id" to id, "shuffle" to truthy(param("shuffle")), "from" to "link"),
+                    trusted = false,
+                )
+            }
+            "playlist" -> {
+                val name = param("name")
+                if (name.isEmpty() || name.length > 200) return false
+                run(
+                    "playPlaylist",
+                    mapOf("name" to name, "shuffle" to truthy(param("shuffle")), "from" to "link"),
+                    trusted = false,
+                )
+            }
+            else -> return false
+        }
+        return true
     }
 
     /** An intent that opens Auvy and runs [command] there. */

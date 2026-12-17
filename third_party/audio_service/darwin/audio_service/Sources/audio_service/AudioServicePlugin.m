@@ -24,10 +24,16 @@ static NSNumber *updateTime = nil;
 static NSNumber *speed = nil;
 static NSNumber *repeatMode = nil;
 static NSNumber *shuffleMode = nil;
+static NSNumber *queueIndex = nil;
+static NSNumber *queueCount = nil;
 static NSNumber *fastForwardInterval = nil;
 static NSNumber *rewindInterval = nil;
 static MPMediaItemArtwork* artwork = nil;
+static NSString* artworkArtUri = nil;
 static NSMutableDictionary *nowPlayingInfo = nil;
+#if TARGET_OS_OSX
+static id<NSObject> playbackActivity = nil;
+#endif
 
 @implementation AudioServicePlugin {
     FlutterMethodChannel *_channel;
@@ -118,7 +124,9 @@ static NSMutableDictionary *nowPlayingInfo = nil;
     if (@available(iOS 9.1, macOS 10.12.2, *)) {
         commands[8] = commandCenter.changePlaybackPositionCommand;
     }
-    [commandCenter.changePlaybackRateCommand setEnabled:YES];
+    [commandCenter.changePlaybackRateCommand setEnabled:NO];
+    [commandCenter.skipBackwardCommand setEnabled:NO];
+    [commandCenter.skipForwardCommand setEnabled:NO];
     [commandCenter.togglePlayPauseCommand setEnabled:YES];
     [commandCenter.togglePlayPauseCommand addTarget:self action:@selector(togglePlayPause:)];
     // TODO: enable more commands
@@ -169,12 +177,16 @@ static NSMutableDictionary *nowPlayingInfo = nil;
         BOOL oldPlaying = playing;
         NSNumber *oldSpeed = speed;
         NSNumber *oldPosition = position;
+        NSNumber *oldUpdateTime = updateTime;
+        NSNumber *oldQueueIndex = queueIndex;
         playing = [stateMap[@"playing"] boolValue];
         position = stateMap[@"updatePosition"];
         bufferedPosition = stateMap[@"bufferedPosition"];
         speed = stateMap[@"speed"];
         repeatMode = stateMap[@"repeatMode"];
         shuffleMode = stateMap[@"shuffleMode"];
+        id rawQueueIndex = stateMap[@"queueIndex"];
+        queueIndex = [rawQueueIndex isKindOfClass:[NSNumber class]] ? (NSNumber *)rawQueueIndex : nil;
         updateTime = [NSNumber numberWithLongLong: msSinceEpoch];
         if ((playing || processingState != ApsIdle) && !commandCenter) {
 #if TARGET_OS_IPHONE
@@ -182,27 +194,54 @@ static NSMutableDictionary *nowPlayingInfo = nil;
 #endif
             [self activateCommandCenter];
         }
+        if (commandCenter) {
+            int rm = [repeatMode intValue];
+            commandCenter.changeRepeatModeCommand.currentRepeatType =
+                (rm == 1) ? MPRepeatTypeOne : ((rm == 2) ? MPRepeatTypeAll : MPRepeatTypeOff);
+            int sm = [shuffleMode intValue];
+            commandCenter.changeShuffleModeCommand.currentShuffleType =
+                (sm == 1) ? MPShuffleTypeItems : ((sm == 2) ? MPShuffleTypeCollections : MPShuffleTypeOff);
+        }
         [self updateControls];
+        double elapsedSinceLastMs = (oldUpdateTime != nil) ? (double)(msSinceEpoch - oldUpdateTime.longLongValue) : 0.0;
+        double expectedPosMs = oldPosition.doubleValue + (oldPlaying ? elapsedSinceLastMs * oldSpeed.doubleValue : 0.0);
+        BOOL positionReanchored = fabs(position.doubleValue - expectedPosMs) > 1500.0;
+        BOOL queueIndexChanged = (queueIndex != oldQueueIndex && ![queueIndex isEqual:oldQueueIndex]);
         if (playing != oldPlaying ||
             speed.doubleValue != oldSpeed.doubleValue ||
-            position.longLongValue != oldPosition.longLongValue) {
-            [self updateNowPlayingInfo];
+            position.longLongValue != oldPosition.longLongValue ||
+            positionReanchored ||
+            queueIndexChanged) {
+            [self updateNowPlayingInfoForce:positionReanchored];
         }
         result(@{});
     } else if ([@"setQueue" isEqualToString:call.method]) {
+        NSDictionary *args = (NSDictionary *)call.arguments;
+        id rawQueue = args[@"queue"];
+        queueCount = ([rawQueue isKindOfClass:[NSArray class]] && ((NSArray *)rawQueue).count > 0)
+            ? @(((NSArray *)rawQueue).count) : nil;
+        if (mediaItem != nil) {
+            [self updateNowPlayingInfo];
+        }
         result(@{});
     } else if ([@"setMediaItem" isEqualToString:call.method]) {
         NSDictionary *args = (NSDictionary *)call.arguments;
         mediaItem = args[@"mediaItem"];
-        NSString* artUri = mediaItem[@"artUri"];
-        artwork = nil;
-        if (![artUri isEqual: [NSNull null]]) {
-            NSString* artCacheFilePath = (NSString *)[NSNull null];
-            NSDictionary* extras = mediaItem[@"extras"];
-            if (![extras isEqual: [NSNull null]]) {
-                artCacheFilePath = extras[@"artCacheFile"];
+        id rawArtUri = mediaItem[@"artUri"];
+        NSString* artUri = [rawArtUri isKindOfClass:[NSString class]] ? (NSString *)rawArtUri : nil;
+        if (artUri == nil || artUri.length == 0) {
+            artwork = nil;
+            artworkArtUri = nil;
+        } else if (artwork == nil || ![artUri isEqualToString:artworkArtUri]) {
+            NSString* artCacheFilePath = nil;
+            id rawExtras = mediaItem[@"extras"];
+            if ([rawExtras isKindOfClass:[NSDictionary class]]) {
+                id rawPath = ((NSDictionary *)rawExtras)[@"artCacheFile"];
+                if ([rawPath isKindOfClass:[NSString class]]) {
+                    artCacheFilePath = (NSString *)rawPath;
+                }
             }
-            if (![artCacheFilePath isEqual: [NSNull null]]) {
+            if (artCacheFilePath != nil && artCacheFilePath.length > 0) {
 #if TARGET_OS_IPHONE
                 UIImage* artImage = [UIImage imageWithContentsOfFile:artCacheFilePath];
 #else
@@ -210,13 +249,26 @@ static NSMutableDictionary *nowPlayingInfo = nil;
 #endif
                 if (artImage != nil) {
 #if TARGET_OS_IPHONE
-                    artwork = [[MPMediaItemArtwork alloc] initWithImage: artImage];
+                    if (@available(iOS 10.0, *)) {
+                        artwork = [[MPMediaItemArtwork alloc] initWithBoundsSize:artImage.size requestHandler:^UIImage* _Nonnull(CGSize aSize) {
+                            return artImage;
+                        }];
+                    } else {
+                        artwork = [[MPMediaItemArtwork alloc] initWithImage: artImage];
+                    }
 #else
                     artwork = [[MPMediaItemArtwork alloc] initWithBoundsSize:artImage.size requestHandler:^NSImage* _Nonnull(CGSize aSize) {
                         return artImage;
                     }];
 #endif
+                    artworkArtUri = [artUri copy];
+                } else {
+                    artwork = nil;
+                    artworkArtUri = nil;
                 }
+            } else {
+                artwork = nil;
+                artworkArtUri = nil;
             }
         }
         [self updateNowPlayingInfo];
@@ -232,8 +284,24 @@ static NSMutableDictionary *nowPlayingInfo = nil;
         [commandCenter.togglePlayPauseCommand setEnabled:NO];
         [commandCenter.togglePlayPauseCommand removeTarget:nil];
         [nowPlayingInfo removeAllObjects];
-        [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = nil;
+        mediaItem = nil;
+        artwork = nil;
+        artworkArtUri = nil;
+        queueIndex = nil;
+        queueCount = nil;
+        MPNowPlayingInfoCenter *stopCenter = [MPNowPlayingInfoCenter defaultCenter];
+        stopCenter.nowPlayingInfo = nil;
+        if (@available(iOS 13.0, macOS 10.12.2, *)) {
+            stopCenter.playbackState = MPNowPlayingPlaybackStateStopped;
+        }
+#if TARGET_OS_OSX
+        if (playbackActivity != nil) {
+            [[NSProcessInfo processInfo] endActivity:playbackActivity];
+            playbackActivity = nil;
+        }
+#endif
         processingState = ApsIdle;
+        playing = NO;
         actionBits = 0;
         [self updateControls];
         _controlsUpdated = NO;
@@ -256,8 +324,11 @@ static NSMutableDictionary *nowPlayingInfo = nil;
 }
 
 - (BOOL)updateNowPlayingField:(NSString *)field value:(id)value {
-    if (![value isEqual:nowPlayingInfo[field]]) {
-        if (value != nil && value != [NSNull null]) {
+    if (value == [NSNull null]) value = nil;
+    id existing = nowPlayingInfo[field];
+    if (value == existing) return NO;
+    if (![value isEqual:existing]) {
+        if (value != nil) {
             //NSLog(@"### %@ = '%@'", field, value);
             nowPlayingInfo[field] = value;
         } else {
@@ -270,14 +341,51 @@ static NSMutableDictionary *nowPlayingInfo = nil;
 }
 
 - (void) updateNowPlayingInfo {
+    [self updateNowPlayingInfoForce:NO];
+}
+
+- (void) updateNowPlayingInfoForce:(BOOL)force {
+    MPNowPlayingInfoCenter *center = [MPNowPlayingInfoCenter defaultCenter];
+    if (mediaItem == nil && processingState == ApsIdle && !playing) {
+        [nowPlayingInfo removeAllObjects];
+        center.nowPlayingInfo = nil;
+        if (@available(iOS 13.0, macOS 10.12.2, *)) {
+            center.playbackState = MPNowPlayingPlaybackStateStopped;
+        }
+#if TARGET_OS_OSX
+        if (playbackActivity != nil) {
+            [[NSProcessInfo processInfo] endActivity:playbackActivity];
+            playbackActivity = nil;
+        }
+#endif
+        return;
+    }
     BOOL updated = NO;
+    BOOL isLive = NO;
     if (mediaItem) {
+        id liveVal = mediaItem[@"isLive"];
+        if (liveVal == nil || liveVal == [NSNull null]) {
+            NSDictionary *extras = mediaItem[@"extras"];
+            if ([extras isKindOfClass:[NSDictionary class]]) {
+                liveVal = extras[@"isLive"];
+            }
+        }
+        isLive = (liveVal != nil && liveVal != [NSNull null] && [liveVal boolValue]);
         updated |= [self updateNowPlayingField:MPMediaItemPropertyTitle value:mediaItem[@"title"]];
         updated |= [self updateNowPlayingField:MPMediaItemPropertyAlbumTitle value:mediaItem[@"album"]];
         updated |= [self updateNowPlayingField:MPMediaItemPropertyArtist value:mediaItem[@"artist"]];
+        updated |= [self updateNowPlayingField:MPMediaItemPropertyGenre value:mediaItem[@"genre"]];
+        if (@available(iOS 10.3, macOS 10.12.2, *)) {
+            id itemId = mediaItem[@"id"];
+            NSString *extId = ([itemId isKindOfClass:[NSString class]] && ((NSString *)itemId).length > 0)
+                ? (NSString *)itemId : nil;
+            updated |= [self updateNowPlayingField:MPNowPlayingInfoPropertyExternalContentIdentifier value:extId];
+        }
         NSNumber *duration = mediaItem[@"duration"];
-        if (duration == (id)[NSNull null]) duration = @(0);
-        updated |= [self updateNowPlayingField:MPMediaItemPropertyPlaybackDuration value:([NSNumber numberWithDouble: ([duration doubleValue] / 1000)])];
+        id durationValue = (!isLive && duration != nil && duration != (id)[NSNull null] && [duration doubleValue] > 0)
+            ? [NSNumber numberWithDouble:([duration doubleValue] / 1000.0)]
+            : nil;
+        updated |= [self updateNowPlayingField:MPMediaItemPropertyPlaybackDuration value:durationValue];
         if (@available(iOS 3.0, macOS 10.13.2, *)) {
             updated |= [self updateNowPlayingField:MPMediaItemPropertyArtwork value:artwork];
         }
@@ -285,22 +393,68 @@ static NSMutableDictionary *nowPlayingInfo = nil;
 
     if (@available(iOS 10.0, macOS 10.12.2, *)) {
         updated |= [self updateNowPlayingField:MPNowPlayingInfoPropertyMediaType value:@(MPNowPlayingInfoMediaTypeAudio)];
+        NSNumber *effectiveQueueIndex = nil;
+        NSNumber *effectiveQueueCount = nil;
+        if (!isLive) {
+            id rawExtras = mediaItem[@"extras"];
+            if ([rawExtras isKindOfClass:[NSDictionary class]]) {
+                id extIdx = ((NSDictionary *)rawExtras)[@"queueIndex"];
+                id extCnt = ((NSDictionary *)rawExtras)[@"queueCount"];
+                if ([extIdx isKindOfClass:[NSNumber class]]) effectiveQueueIndex = (NSNumber *)extIdx;
+                if ([extCnt isKindOfClass:[NSNumber class]]) effectiveQueueCount = (NSNumber *)extCnt;
+            }
+            if (effectiveQueueIndex == nil) effectiveQueueIndex = queueIndex;
+            if (effectiveQueueCount == nil) effectiveQueueCount = queueCount;
+        }
+        updated |= [self updateNowPlayingField:MPNowPlayingInfoPropertyPlaybackQueueIndex value:effectiveQueueIndex];
+        updated |= [self updateNowPlayingField:MPNowPlayingInfoPropertyPlaybackQueueCount value:effectiveQueueCount];
     }
-    updated |= [self updateNowPlayingField:MPNowPlayingInfoPropertyPlaybackRate value:(playing ? speed : [NSNumber numberWithDouble: 0.0])];
-    updated |= [self updateNowPlayingField:MPNowPlayingInfoPropertyDefaultPlaybackRate value:(playing ? speed : [NSNumber numberWithDouble: 0.0])];
-    updated |= [self updateNowPlayingField:MPNowPlayingInfoPropertyElapsedPlaybackTime value:[NSNumber numberWithDouble:([position doubleValue] / 1000)]];
-    MPNowPlayingInfoCenter *center = [MPNowPlayingInfoCenter defaultCenter];
+    NSNumber *normalRate = (speed != nil && speed.doubleValue > 0.0) ? speed : [NSNumber numberWithDouble: 1.0];
+    updated |= [self updateNowPlayingField:MPNowPlayingInfoPropertyPlaybackRate value:(playing ? normalRate : [NSNumber numberWithDouble: 0.0])];
+    updated |= [self updateNowPlayingField:MPNowPlayingInfoPropertyDefaultPlaybackRate value:normalRate];
+    if (isLive) {
+        updated |= [self updateNowPlayingField:MPNowPlayingInfoPropertyElapsedPlaybackTime value:nil];
+    } else {
+        double elapsedSec = [position doubleValue] / 1000.0;
+        if (playing && updateTime != nil && !force) {
+            long long nowMs = (long long)([[NSDate date] timeIntervalSince1970] * 1000.0);
+            double deltaSec = (double)(nowMs - updateTime.longLongValue) / 1000.0;
+            if (deltaSec > 0.0 && deltaSec < 3600.0) {
+                elapsedSec += deltaSec * normalRate.doubleValue;
+            }
+        }
+        NSNumber *durMs = mediaItem ? mediaItem[@"duration"] : nil;
+        if (durMs != nil && durMs != (id)[NSNull null] && [durMs doubleValue] > 0.0) {
+            double maxSec = [durMs doubleValue] / 1000.0;
+            if (elapsedSec > maxSec) elapsedSec = maxSec;
+        }
+        if (elapsedSec < 0.0) elapsedSec = 0.0;
+        updated |= [self updateNowPlayingField:MPNowPlayingInfoPropertyElapsedPlaybackTime
+                                         value:[NSNumber numberWithDouble:elapsedSec]];
+    }
 #if TARGET_OS_OSX
-    if (@available(iOS 13.0, macOS 10.12.2, *)) {
-        center.playbackState = playing ? MPNowPlayingPlaybackStatePlaying : MPNowPlayingPlaybackStatePaused;
+    if (playing && playbackActivity == nil) {
+        // Prevent App Nap AND idle system sleep while actively playing audio
+        // (still allows the display to dim/sleep normally). Released on pause/stop.
+        playbackActivity = [[NSProcessInfo processInfo]
+            beginActivityWithOptions:NSActivityUserInitiated
+                              reason:@"Auvy audio playback"];
+    } else if (!playing && playbackActivity != nil) {
+        [[NSProcessInfo processInfo] endActivity:playbackActivity];
+        playbackActivity = nil;
     }
 #endif
     if (@available(iOS 10.0, macOS 10.12.2, *)) {
-        updated |= [self updateNowPlayingField:MPNowPlayingInfoPropertyIsLiveStream value:mediaItem[@"isLive"]];
+        updated |= [self updateNowPlayingField:MPNowPlayingInfoPropertyIsLiveStream value:@(isLive)];
     }
-    if (updated) {
-        //NSLog(@"### updating nowPlayingInfo");
-        center.nowPlayingInfo = nowPlayingInfo;
+    if (updated || force) {
+        // Assign nowPlayingInfo BEFORE playbackState so MediaRemote on macOS
+        // always receives the authoritative Playing/Paused state paired with
+        // the new metadata/artwork payload (never cleared by Replace).
+        center.nowPlayingInfo = [nowPlayingInfo copy];
+    }
+    if (@available(iOS 13.0, macOS 10.12.2, *)) {
+        center.playbackState = playing ? MPNowPlayingPlaybackStatePlaying : MPNowPlayingPlaybackStatePaused;
     }
   
     // TODO: List of all unused "nowPlayingInfo" keys, we might want to use these at some point:
@@ -363,15 +517,14 @@ static NSMutableDictionary *nowPlayingInfo = nil;
             }
             break;
         case ARewind:
-            if (rewindInterval.integerValue > 0) {
-                if (enable) {
-                    [commandCenter.skipBackwardCommand addTarget: self action:@selector(skipBackward:)];
-                    int rewindIntervalInSeconds = [rewindInterval intValue]/1000;
-                    NSNumber *rewindIntervalInSec = [NSNumber numberWithInt: rewindIntervalInSeconds];
-                    commandCenter.skipBackwardCommand.preferredIntervals = @[rewindIntervalInSec];
-                } else {
-                    [commandCenter.skipBackwardCommand removeTarget:nil];
-                }
+            if (enable && rewindInterval.integerValue > 0) {
+                [commandCenter.skipBackwardCommand addTarget: self action:@selector(skipBackward:)];
+                int rewindIntervalInSeconds = [rewindInterval intValue]/1000;
+                NSNumber *rewindIntervalInSec = [NSNumber numberWithInt: rewindIntervalInSeconds];
+                commandCenter.skipBackwardCommand.preferredIntervals = @[rewindIntervalInSec];
+            } else {
+                [commandCenter.skipBackwardCommand setEnabled:NO];
+                [commandCenter.skipBackwardCommand removeTarget:nil];
             }
             break;
         case ASkipToPrevious:
@@ -389,15 +542,14 @@ static NSMutableDictionary *nowPlayingInfo = nil;
             }
             break;
         case AFastForward:
-            if (fastForwardInterval.integerValue > 0) {
-                if (enable) {
-                    [commandCenter.skipForwardCommand addTarget: self action:@selector(skipForward:)];
-                    int fastForwardIntervalInSeconds = [fastForwardInterval intValue]/1000;
-                    NSNumber *fastForwardIntervalInSec = [NSNumber numberWithInt: fastForwardIntervalInSeconds];
-                    commandCenter.skipForwardCommand.preferredIntervals = @[fastForwardIntervalInSec];
-                } else {
-                    [commandCenter.skipForwardCommand removeTarget:nil];
-                }
+            if (enable && fastForwardInterval.integerValue > 0) {
+                [commandCenter.skipForwardCommand addTarget: self action:@selector(skipForward:)];
+                int fastForwardIntervalInSeconds = [fastForwardInterval intValue]/1000;
+                NSNumber *fastForwardIntervalInSec = [NSNumber numberWithInt: fastForwardIntervalInSeconds];
+                commandCenter.skipForwardCommand.preferredIntervals = @[fastForwardIntervalInSec];
+            } else {
+                [commandCenter.skipForwardCommand setEnabled:NO];
+                [commandCenter.skipForwardCommand removeTarget:nil];
             }
             break;
         case ASetRating:

@@ -146,6 +146,9 @@ extension PlayerSystemController on PlayerNotifier {
           // session stay fully interactive while the process lives.
           androidStopForegroundOnPause: true,
           androidNotificationClickStartsActivity: true,
+          // Match AuvyAudioHandler.fastForward/rewind (15 s) for podcasts & audiobooks.
+          fastForwardInterval: Duration(seconds: 15),
+          rewindInterval: Duration(seconds: 15),
           // Android Auto shows a search button for Auvy (answered by
           // AuvyAudioHandler.search).
           androidBrowsableRootExtras: {'android.media.browse.SEARCH_SUPPORTED': true},
@@ -319,7 +322,24 @@ extension PlayerSystemController on PlayerNotifier {
     try {
       final session = await AudioSession.instance;
       _audioSession = session;
-      await session.configure(const AudioSessionConfiguration.music());
+      // Declare longFormAudio on iOS (matching Spotify/Apple Music) so AirPlay,
+      // Control Center, HomePod and Lock Screen treat Auvy as a first-class
+      // music player rather than short-form app audio.
+      await session.configure(const AudioSessionConfiguration(
+        avAudioSessionCategory: AVAudioSessionCategory.playback,
+        avAudioSessionCategoryOptions: AVAudioSessionCategoryOptions.none,
+        avAudioSessionMode: AVAudioSessionMode.defaultMode,
+        avAudioSessionRouteSharingPolicy:
+            AVAudioSessionRouteSharingPolicy.longFormAudio,
+        avAudioSessionSetActiveOptions: AVAudioSessionSetActiveOptions.none,
+        androidAudioAttributes: AndroidAudioAttributes(
+          contentType: AndroidAudioContentType.music,
+          flags: AndroidAudioFlags.none,
+          usage: AndroidAudioUsage.media,
+        ),
+        androidAudioFocusGainType: AndroidAudioFocusGainType.gain,
+        androidWillPauseWhenDucked: true,
+      ));
       // Audio focus is not requested here: taking it at launch would interrupt
       // whatever is already playing. The native player takes it when playback
       // starts (Android: requestAudioFocusIfNeeded; iOS: activatePlaybackSession).
@@ -1499,7 +1519,10 @@ extension PlayerSystemController on PlayerNotifier {
   // ==============================================================
   Future<void> _initPersistence() async {
     final prefs = await SharedPreferences.getInstance();
-    if (!mounted) return;
+    if (!mounted) {
+      if (!_persistenceReady.isCompleted) _persistenceReady.complete();
+      return;
+    }
 
     final blacklistJson    = prefs.getStringList('auvy_blacklist') ?? [];
     final userQueueJson    = prefs.getString('auvy_user_queue');
@@ -1686,6 +1709,7 @@ extension PlayerSystemController on PlayerNotifier {
     });
 
     _persistenceLoaded = true;
+    if (!_persistenceReady.isCompleted) _persistenceReady.complete();
     // Which played songs were only autoplay's picks (Home's Listen again).
     unawaited(AutoplayHeard.load());
     // A handoff that arrived during the load is taken only once this device's
@@ -1695,7 +1719,8 @@ extension PlayerSystemController on PlayerNotifier {
     final pendingHandoff = _pendingHandoff;
     _pendingHandoff = null;
 
-    if (current != null && fullQueue.isNotEmpty) {
+    if (current != null && fullQueue.isNotEmpty &&
+        !currentState.isPlaying && !currentState.isLoading) {
       try {
         final restored = Duration(milliseconds: accurateResumePosMs);
         // Keep PlayerState.position and currentPositionProvider in sync so a
@@ -1704,6 +1729,9 @@ extension PlayerSystemController on PlayerNotifier {
           currentPositionProvider.value = restored;
           currentState = currentState.copyWith(position: restored);
         }
+        // Re-check before staging a paused restore: a cold-start media
+        // resumption play() may have started playback while we awaited.
+        if (!mounted || currentState.isPlaying || currentState.isLoading) return;
         await _loadAndPlay(current, playImmediately: false,
             startFrom: accurateResumePosMs > 0 ? restored : null);
         if (accurateResumePosMs > 0) unawaited(_settleAt(current, restored, playing: false));
@@ -2472,20 +2500,8 @@ extension PlayerSystemController on PlayerNotifier {
     );
 
     final handler = _audioHandler as AuvyAudioHandler;
+    handler.syncSystemQueue(currentState.queue, currentState.currentIndex, _safeArtUri);
     handler.setCurrentMediaItem(mediaItem);
-
-    final systemQueue = currentState.queue.map((s) => MediaItem(
-        id:     s.id,
-        album:  s.albumTitle,
-        title:  s.title,
-        artist: s.artist,
-        artUri: _safeArtUri(s.image),
-      )).toList();
-
-    handler.updateQueue(systemQueue);
-    if (currentState.currentIndex >= 0) {
-      handler.setQueueIndex(currentState.currentIndex);
-    }
 
     // Prefetch the next few covers to disk, so their first publish already has
     // the image. Fire-and-forget and bounded inside warmAll; cache hits cost no
@@ -2521,11 +2537,17 @@ extension PlayerSystemController on PlayerNotifier {
     if (_audioHandler == null) return;
     // The track may have changed while the download ran.
     if (currentState.currentSong?.id != song.id) return;
-    (_audioHandler as AuvyAudioHandler).setCurrentMediaItem(MediaItem(
+    final handler = _audioHandler as AuvyAudioHandler;
+    final isRadio = song.mediaKind == MediaKind.liveStream;
+    final existing = handler.mediaItem.value;
+    final keepExisting = existing != null && existing.id == song.id;
+    handler.setCurrentMediaItem(MediaItem(
       id: song.id,
-      album: song.albumTitle.isNotEmpty ? song.albumTitle : 'Single',
-      title: song.title,
-      artist: song.artist,
+      album: isRadio
+          ? song.title
+          : (song.albumTitle.isNotEmpty ? song.albumTitle : 'Single'),
+      title: (isRadio && keepExisting) ? existing.title : song.title,
+      artist: (isRadio && keepExisting) ? existing.artist : song.artist,
       // Same fallback as _updateMediaItem: this can land before the player's first
       // tick, and a null duration would remove a seek bar already showing.
       duration: _mediaItemDuration(song, currentState.duration),

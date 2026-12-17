@@ -7,7 +7,6 @@ import 'package:auvy/presentation/desktop/desktop_hover.dart';
 import 'package:auvy/presentation/desktop/desktop_popup.dart';
 import 'package:auvy/presentation/widgets/content_menus.dart';
 import 'package:auvy/providers/intelligence_provider.dart';
-import 'package:auvy/presentation/widgets/flow_menu.dart';
 import 'package:auvy/presentation/pages/library_page.dart';
 
 import 'package:auvy/core/app_navigation.dart';
@@ -21,12 +20,15 @@ import 'package:auvy/presentation/theme/accent_tones.dart';
 import 'package:auvy/presentation/widgets/auvy_image.dart';
 import 'package:auvy/presentation/widgets/coach_marks.dart';
 import 'package:auvy/presentation/widgets/player_menu_sheet.dart';
+import 'package:auvy/presentation/widgets/queue_fly_overlay.dart';
 import 'package:auvy/presentation/widgets/queue_sheet.dart';
 import 'package:auvy/providers/account_provider.dart';
+import 'package:auvy/providers/conform_provider.dart';
 import 'package:auvy/providers/library_provider.dart';
 import 'package:auvy/providers/player_provider.dart';
 import 'package:auvy/providers/theme_provider.dart';
 import 'package:auvy/services/haptic_service.dart';
+import 'package:auvy/services/listening_policy.dart';
 
 // Auvy on a computer: Flow's look in a desktop's arrangement. The expanded
 // navigation rail as a sidebar (with the pinned playlists), a search bar over
@@ -43,8 +45,59 @@ enum DesktopPane { queue, lyrics }
 /// sits beside a page; below it the page keeps its room.
 const double roomyWidth = 1000;
 
-/// The pane beside the pages, for the session: the queue, or null when it
-/// is closed (lyrics are shown only in the player).
+/// What currently occupies the desktop center pane above the active tab page.
+///
+/// Both [player] and [lyrics] stay framed inside the center column so the left
+/// sidebar and the right Up next / Lyrics side pane remain visible alongside
+/// them. The docked bottom mini-player stays visible everywhere except when
+/// [player] is active.
+enum DesktopCenterOverlay { none, player, lyrics }
+
+/// Active desktop center-pane overlay (`none` = regular tab pages).
+final ValueNotifier<DesktopCenterOverlay> desktopCenterOverlay =
+    ValueNotifier(DesktopCenterOverlay.none);
+
+/// Where closing desktop full-page lyrics should return (`player` if opened
+/// from the player, `none` if opened from the mini-player / browsing pages).
+DesktopCenterOverlay _desktopLyricsReturnTarget = DesktopCenterOverlay.none;
+
+void openDesktopPlayer() {
+  desktopCenterOverlay.value = DesktopCenterOverlay.player;
+}
+
+void openDesktopLyrics() {
+  if (desktopCenterOverlay.value != DesktopCenterOverlay.lyrics) {
+    _desktopLyricsReturnTarget = desktopCenterOverlay.value;
+  }
+  desktopCenterOverlay.value = DesktopCenterOverlay.lyrics;
+}
+
+void toggleDesktopLyrics() {
+  if (desktopCenterOverlay.value == DesktopCenterOverlay.lyrics) {
+    closeDesktopOverlay();
+  } else {
+    openDesktopLyrics();
+  }
+}
+
+void closeDesktopOverlay() {
+  if (desktopCenterOverlay.value == DesktopCenterOverlay.lyrics) {
+    final back = _desktopLyricsReturnTarget;
+    _desktopLyricsReturnTarget = DesktopCenterOverlay.none;
+    desktopCenterOverlay.value = back;
+  } else {
+    _desktopLyricsReturnTarget = DesktopCenterOverlay.none;
+    desktopCenterOverlay.value = DesktopCenterOverlay.none;
+  }
+}
+
+void closeDesktopPlayerAndLyrics() {
+  _desktopLyricsReturnTarget = DesktopCenterOverlay.none;
+  desktopCenterOverlay.value = DesktopCenterOverlay.none;
+}
+
+/// The pane beside the pages, for the session: Up next or Lyrics, or null when
+/// it is closed.
 final ValueNotifier<DesktopPane?> desktopPane = ValueNotifier(null);
 
 /// The player's own side pane tab, kept apart from [desktopPane] so that
@@ -250,10 +303,12 @@ class FlowDesktopSidebar extends ConsumerWidget {
   /// The pinned playlists, then the most played of the rest (by the plays of
   /// the songs in them).
   static List<LibraryItem> _playlists(WidgetRef ref) {
-    final library = ref.watch(libraryProvider);
+    final (allItems, playlistSongs) = ref.watch(
+      libraryProvider.select((s) => (s.allItems, s.playlistSongs)),
+    );
     final counts = ref.watch(intelligenceProvider.select((s) => s.playCounts));
     final lists = [
-      for (final i in library.allItems)
+      for (final i in allItems)
         if (i.category == LibraryCategory.playlist && !i.isSystemFolder) i,
     ];
     final pinned = [for (final i in lists) if (i.isPinned) i];
@@ -261,7 +316,7 @@ class FlowDesktopSidebar extends ConsumerWidget {
     for (final i in lists) {
       if (i.isPinned) continue;
       var plays = 0;
-      for (final song in library.playlistSongs[i.title] ?? const <Song>[]) {
+      for (final song in playlistSongs[i.title] ?? const <Song>[]) {
         plays += counts[song.id] ?? 0;
       }
       if (plays > 0) scored.add((i, plays));
@@ -614,8 +669,7 @@ class _PlaylistCover extends StatelessWidget {
   }
 }
 
-/// Who is signed in, at the sidebar's foot; it signs out. (Settings, just
-/// above it, holds the account's page.)
+/// Direct Sign out action at the sidebar's foot (below Settings).
 class _AccountItem extends ConsumerStatefulWidget {
   const _AccountItem({required this.expanded});
   final bool expanded;
@@ -629,71 +683,12 @@ class _AccountItemState extends ConsumerState<_AccountItem> {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = _scheme(ref);
-    final account = ref.watch(accountProvider);
-    if (!account.isLoggedIn) return const SizedBox.shrink();
+    final isLoggedIn = ref.watch(accountProvider.select((a) => a.isLoggedIn));
+    if (!isLoggedIn) return const SizedBox.shrink();
     final expanded = widget.expanded;
-
-    // Sized at 28×28 with a subtle rim ring and BoxFit.cover so the circular
-    // avatar aligns cleanly with the 22 px icons above and never feels cramped
-    // against the sidebar's rounded corner.
-    final avatar = Container(
-      width: 28,
-      height: 28,
-      decoration: BoxDecoration(
-        shape: BoxShape.circle,
-        color: scheme.secondaryContainer,
-        border: Border.all(
-          color: Colors.white.withValues(alpha: _hovered ? 0.30 : 0.14),
-          width: 1.2,
-        ),
-      ),
-      child: ClipOval(
-        child: account.avatarUrl != null
-            ? Image.network(
-                account.avatarUrl!,
-                width: 28,
-                height: 28,
-                fit: BoxFit.cover,
-                errorBuilder: (_, __, ___) => Icon(
-                  Icons.person_rounded,
-                  size: 16,
-                  color: scheme.onSecondaryContainer,
-                ),
-              )
-            : Icon(Icons.person_rounded, size: 16, color: scheme.onSecondaryContainer),
-      ),
-    );
-
-    void open() {
-      HapticService.selection();
-      showFlowMenu<void>(context, builder: (sheet) => Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              FlowMenuHeader(
-                title: account.displayName ?? 'Signed in',
-                subtitle: account.email,
-                artwork: account.avatarUrl != null
-                    ? Image.network(account.avatarUrl!, fit: BoxFit.cover)
-                    : ColoredBox(
-                        color: scheme.secondaryContainer,
-                        child: Icon(Icons.person_rounded, color: scheme.onSecondaryContainer)),
-              ),
-              FlowMenuGroup(rows: [
-                FlowMenuRow(
-                  icon: Icons.logout_rounded,
-                  title: 'Sign out',
-                  destructive: true,
-                  onTap: () {
-                    Navigator.pop(sheet);
-                    confirmAndSignOut(context, ref);
-                  },
-                ),
-              ]),
-            ],
-          ));
-    }
+    final fg = _hovered
+        ? Colors.redAccent
+        : Colors.redAccent.withValues(alpha: 0.85);
 
     final pill = StreamexSidebarTile(
       borderRadius: BorderRadius.circular(10),
@@ -702,32 +697,36 @@ class _AccountItemState extends ConsumerState<_AccountItem> {
       },
       child: GestureDetector(
         behavior: HitTestBehavior.opaque,
-        onTap: open,
+        onTap: () {
+          HapticService.selection();
+          confirmAndSignOut(context, ref);
+        },
         child: Container(
           height: 42,
-          padding: EdgeInsets.symmetric(horizontal: expanded ? 10 : 0),
+          padding: EdgeInsets.symmetric(horizontal: expanded ? 12 : 0),
           child: Row(
-            mainAxisAlignment: expanded ? MainAxisAlignment.start : MainAxisAlignment.center,
+            mainAxisAlignment:
+                expanded ? MainAxisAlignment.start : MainAxisAlignment.center,
             children: [
               AnimatedScale(
-                scale: _hovered ? 1.07 : 1.0,
+                scale: _hovered ? 1.08 : 1.0,
                 duration: StreamexMotion.navDuration,
                 curve: StreamexMotion.standard,
-                child: avatar,
+                child: Icon(Icons.logout_rounded, color: fg, size: 20),
               ),
               if (expanded) ...[
-                const SizedBox(width: 10),
+                const SizedBox(width: 12),
                 Expanded(
                   child: AnimatedDefaultTextStyle(
                     duration: StreamexMotion.navDuration,
                     curve: StreamexMotion.standard,
                     style: TextStyle(
-                      color: _hovered ? scheme.onSurface : scheme.onSurfaceVariant,
+                      color: fg,
                       fontSize: 14,
                       fontWeight: FontWeight.w500,
                     ),
-                    child: Text(
-                      account.displayName ?? 'Signed in',
+                    child: const Text(
+                      'Sign out',
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                     ),
@@ -739,7 +738,7 @@ class _AccountItemState extends ConsumerState<_AccountItem> {
         ),
       ),
     );
-    return expanded ? pill : Tooltip(message: account.displayName ?? 'Account', child: pill);
+    return expanded ? pill : Tooltip(message: 'Sign out', child: pill);
   }
 }
 
@@ -770,6 +769,12 @@ class _FlowDesktopPlayerBarState extends ConsumerState<FlowDesktopPlayerBar> {
     final loading = ref.watch(playerProvider.select((p) => p.isLoading));
     final accent = ref.watch(themeProvider);
     void openPlayer() {
+      if (DesktopShell.computer(context)) {
+        if (desktopCenterOverlay.value != DesktopCenterOverlay.player) {
+          openDesktopPlayer();
+        }
+        return;
+      }
       if (AppNavigation.isPlayerOpen) return;
       Navigator.of(context).push(AppNavigation.playerRoute());
     }
@@ -777,7 +782,19 @@ class _FlowDesktopPlayerBarState extends ConsumerState<FlowDesktopPlayerBar> {
       Colors.black.withValues(alpha: 0.44),
       scheme.surfaceContainerLow,
     );
-    return MouseRegion(
+    final coverPath = overriddenArtwork(ref, song);
+    return ValueListenableBuilder<DesktopCenterOverlay>(
+      valueListenable: desktopCenterOverlay,
+      builder: (context, centerOverlay, _) {
+        final hideForOverlay = centerOverlay != DesktopCenterOverlay.none;
+        return ClipRect(
+          child: AnimatedSize(
+            duration: const Duration(milliseconds: 280),
+            curve: Curves.easeOutCubic,
+            alignment: Alignment.topCenter,
+            child: hideForOverlay
+                ? const SizedBox(width: double.infinity, height: 0)
+                : MouseRegion(
       onEnter: (_) => setState(() => _hovered = true),
       onExit: (_) => setState(() => _hovered = false),
       child: AnimatedContainer(
@@ -809,61 +826,67 @@ class _FlowDesktopPlayerBarState extends ConsumerState<FlowDesktopPlayerBar> {
                 padding: const EdgeInsets.symmetric(horizontal: 16),
                 child: Row(
         children: [
-          // Left: Spotify-style rounded-square artwork, shrink-wrapped title &
+          // Left: rounded artwork matching Appearance → Cover corners, title &
           // artist, and the Like button tucked immediately beside the text.
           Expanded(
             flex: 3,
             child: Row(
               children: [
-                Tooltip(
-                  message: 'Open player',
-                  child: StreamexTiltCard(
-                    borderRadius: BorderRadius.circular(6),
-                    maxTiltDeg: 7,
-                    hoverScale: 1.06,
-                    restBorderAlpha: 0.08,
-                    hoverBorderAlpha: 0.28,
-                    showRestShadow: false,
-                    child: InkWell(
-                      borderRadius: BorderRadius.circular(6),
-                      hoverColor: Colors.transparent,
-                      highlightColor: Colors.transparent,
-                      onTap: openPlayer,
-                      child: SizedBox(
-                        width: 56,
-                        height: 56,
-                        child: Stack(
-                          fit: StackFit.expand,
-                          children: [
-                            AuvyImage(
-                              path: song.image,
-                              width: 56,
-                              height: 56,
-                              borderRadius: 6,
-                              fit: BoxFit.cover,
-                            ),
-                            if (loading)
-                              DecoratedBox(
-                                decoration: BoxDecoration(
-                                  color: Colors.black.withValues(alpha: 0.45),
-                                  borderRadius: BorderRadius.circular(6),
+                ValueListenableBuilder<double>(
+                  valueListenable: ListeningPolicy.artworkRoundnessNotifier,
+                  builder: (context, _, _) {
+                    final artRadius = ListeningPolicy.roundArtwork(8);
+                    return Tooltip(
+                      message: 'Open player',
+                      child: StreamexTiltCard(
+                        borderRadius: BorderRadius.circular(artRadius),
+                        maxTiltDeg: 7,
+                        hoverScale: 1.06,
+                        restBorderAlpha: 0.08,
+                        hoverBorderAlpha: 0.28,
+                        showRestShadow: false,
+                        child: InkWell(
+                          borderRadius: BorderRadius.circular(artRadius),
+                          hoverColor: Colors.transparent,
+                          highlightColor: Colors.transparent,
+                          onTap: openPlayer,
+                          child: SizedBox(
+                            width: 56,
+                            height: 56,
+                            child: Stack(
+                              fit: StackFit.expand,
+                              children: [
+                                AuvyImage(
+                                  path: coverPath,
+                                  width: 56,
+                                  height: 56,
+                                  borderRadius: artRadius,
+                                  fit: BoxFit.cover,
                                 ),
-                                child: Center(
-                                  child: SizedBox(
-                                    width: 18,
-                                    height: 18,
-                                    child: CircularProgressIndicator(
-                                      strokeWidth: 2,
-                                      color: accent,
+                                if (loading)
+                                  DecoratedBox(
+                                    decoration: BoxDecoration(
+                                      color: Colors.black.withValues(alpha: 0.45),
+                                      borderRadius: BorderRadius.circular(artRadius),
+                                    ),
+                                    child: Center(
+                                      child: SizedBox(
+                                        width: 18,
+                                        height: 18,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 2,
+                                          color: accent,
+                                        ),
+                                      ),
                                     ),
                                   ),
-                                ),
-                              ),
-                          ],
+                              ],
+                            ),
+                          ),
                         ),
                       ),
-                    ),
-                  ),
+                    );
+                  },
                 ),
                 const SizedBox(width: 14),
                 Flexible(
@@ -931,13 +954,17 @@ class _FlowDesktopPlayerBarState extends ConsumerState<FlowDesktopPlayerBar> {
                       _PaneButton(
                         icon: Icons.lyrics_outlined,
                         tooltip: 'Lyrics',
-                        on: false,
-                        onTap: () => openFlowLyrics(context),
+                        on: centerOverlay == DesktopCenterOverlay.lyrics,
+                        onTap: () => DesktopShell.computer(context)
+                            ? toggleDesktopLyrics()
+                            : openFlowLyrics(context),
                       ),
-                      _PaneButton(
+                      _QueueLandingPop(
+                        key: desktopQueueButtonKey,
+                        child: _PaneButton(
                         icon: Icons.queue_music_rounded,
                         tooltip: 'Queue',
-                        on: pane == DesktopPane.queue &&
+                        on: pane != null &&
                             MediaQuery.sizeOf(context).width >= roomyWidth,
                         onTap: () {
                           if (MediaQuery.sizeOf(context).width < roomyWidth) {
@@ -951,6 +978,7 @@ class _FlowDesktopPlayerBarState extends ConsumerState<FlowDesktopPlayerBar> {
                           }
                           _togglePane(DesktopPane.queue);
                         },
+                      ),
                       ),
                     ],
                   ),
@@ -975,8 +1003,53 @@ class _FlowDesktopPlayerBarState extends ConsumerState<FlowDesktopPlayerBar> {
           ),
         ),
         ),
-        ),
       ),
+      ),
+    ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// The Queue button's small pop when an added track's ghost lands on it
+/// (the phone's mini-player artwork does the same).
+class _QueueLandingPop extends ConsumerStatefulWidget {
+  const _QueueLandingPop({super.key, required this.child});
+  final Widget child;
+
+  @override
+  ConsumerState<_QueueLandingPop> createState() => _QueueLandingPopState();
+}
+
+class _QueueLandingPopState extends ConsumerState<_QueueLandingPop>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _pop = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 320),
+  );
+
+  @override
+  void dispose() {
+    _pop.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    ref.listen<int>(miniPlayerBounceProvider, (_, _) {
+      if (!MediaQuery.disableAnimationsOf(context)) _pop.forward(from: 0);
+    });
+    return AnimatedBuilder(
+      animation: _pop,
+      builder: (context, child) {
+        // Up to 1.18x and back, eased both ways.
+        final t = _pop.value;
+        final scale = 1 + 0.18 * Curves.easeOut.transform(t < 0.5 ? t * 2 : (1 - t) * 2);
+        return Transform.scale(scale: scale, child: child);
+      },
+      child: widget.child,
     );
   }
 }
@@ -1029,13 +1102,17 @@ class _TransportState extends ConsumerState<_Transport> {
         playerProvider.select((p) => !(p.currentSong?.hasSeekablePosition ?? true)));
     final n = ref.read(playerProvider.notifier);
     Color tone(bool on) => on ? scheme.primary : scheme.onSurfaceVariant;
-    return Column(
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 4),
+      child: Column(
       mainAxisAlignment: MainAxisAlignment.center,
+      mainAxisSize: MainAxisSize.min,
       children: [
         Row(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
             IconButton(
+              visualDensity: VisualDensity.compact,
               tooltip: smartShuffle
                   ? 'Smart shuffle on'
                   : (shuffle ? 'Shuffle on' : 'Shuffle'),
@@ -1046,6 +1123,7 @@ class _TransportState extends ConsumerState<_Transport> {
               onPressed: n.cycleShuffleMode,
             ),
             IconButton(
+              visualDensity: VisualDensity.compact,
               tooltip: 'Previous (${DesktopShell.cmdName}+←)',
               icon: Icon(Icons.skip_previous_rounded, color: scheme.onSurface),
               onPressed: () => DesktopControls.previous(ref),
@@ -1088,11 +1166,13 @@ class _TransportState extends ConsumerState<_Transport> {
             ),
             const SizedBox(width: 4),
             IconButton(
+              visualDensity: VisualDensity.compact,
               tooltip: 'Next (${DesktopShell.cmdName}+→)',
               icon: Icon(Icons.skip_next_rounded, color: scheme.onSurface),
               onPressed: () => DesktopControls.next(ref),
             ),
             IconButton(
+              visualDensity: VisualDensity.compact,
               tooltip: 'Repeat',
               icon: Icon(
                 repeat == RepeatMode.one ? Icons.repeat_one_rounded : Icons.repeat_rounded,
@@ -1103,7 +1183,9 @@ class _TransportState extends ConsumerState<_Transport> {
             ),
           ],
         ),
-        const SizedBox(height: 4),
+        // A little air between the buttons and the seek bar; the bottom
+        // padding below lifts the buttons rather than lowering the bar.
+        const SizedBox(height: 6),
         if (live)
           SizedBox(
             height: 20,
@@ -1187,6 +1269,7 @@ class _TransportState extends ConsumerState<_Transport> {
           },
         ),
       ],
+    ),
     );
   }
 }
@@ -1273,27 +1356,25 @@ class _Volume extends ConsumerWidget {
 
 // ── Side pane ──────────────────────────────────────────────────────────────
 
-/// The side pane. Beside the player (Flow's PlayerSidePane): Up next or the
-/// lyrics following the song, switched by the connected toggle at its top,
-/// with the full lyrics view a button away. Beside the pages, opened from the
-/// player bar: the queue only, as lyrics belong to the player.
+/// The desktop Queue side pane, sitting cleanly alongside the active tab page,
+/// center-pane PlayerPage, or center-pane FlowLyricsPage. Lyrics have their
+/// own dedicated center-pane view from both the player and the bottom bar, so
+/// the side pane stays focused exclusively on the Up next queue.
 class FlowDesktopSidePane extends ConsumerWidget {
   const FlowDesktopSidePane(
       {super.key, required this.pane, this.inPlayer = false, this.width = defaultWidth});
   final DesktopPane pane;
 
-  /// Beside the player: the lyrics are offered and the pane stays open.
-  /// Beside a page: the queue alone, with a close button.
+  /// True only when mounted inside a standalone (non-embedded) PlayerPage.
   final bool inPlayer;
 
-  /// Beside a page the queue is kept slim, so the page keeps room for more
-  /// of its own items; beside the player it scales with the window so the
-  /// cover and controls keep generous horizontal room.
+  /// Slim beside the desktop shell so the center page / player keeps generous
+  /// horizontal room.
   final double width;
   static const double defaultWidth = 340;
 
   static double responsivePlayerWidth(double windowWidth) =>
-      (windowWidth * 0.30).clamp(360.0, 440.0);
+      (windowWidth * 0.30).clamp(340.0, 420.0);
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -1305,14 +1386,14 @@ class FlowDesktopSidePane extends ConsumerWidget {
     return Container(
       width: width,
       margin: inPlayer
-          ? const EdgeInsets.fromLTRB(0, 6, 20, 20)
-          : const EdgeInsets.fromLTRB(0, 12, 16, 16),
-      // Flow's surfaceContainer, rounded corners + subtle desktop rim.
+          ? const EdgeInsets.fromLTRB(0, 6, 16, 16)
+          : const EdgeInsets.fromLTRB(4, 8, 8, 8),
+      // Matches FlowDesktopSidebar and _DesktopCenterStage's 14 px floating card.
       decoration: BoxDecoration(
         color: bgColor,
-        borderRadius: BorderRadius.circular(inPlayer ? 24 : 28),
+        borderRadius: BorderRadius.circular(14),
         border: Border.all(
-          color: Colors.white.withValues(alpha: inPlayer ? 0.09 : 0.06),
+          color: Colors.white.withValues(alpha: inPlayer ? 0.09 : 0.065),
           width: 1,
         ),
       ),
@@ -1320,200 +1401,42 @@ class FlowDesktopSidePane extends ConsumerWidget {
       child: Column(
         children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(12, 12, 8, 8),
+            padding: const EdgeInsets.fromLTRB(16, 10, 8, 2),
             child: Row(
-              children: inPlayer
-                  ? [
-                      Expanded(child: _PaneToggle(pane: pane, scheme: scheme)),
-                      const SizedBox(width: 4),
-                      IconButton(
-                        tooltip: 'Full-screen lyrics',
-                        icon: Icon(Icons.open_in_full_rounded, color: scheme.onSurfaceVariant, size: 19),
-                        onPressed: () => openFlowLyrics(context),
-                      ),
-                    ]
-                  : [
-                      Expanded(
-                        child: Padding(
-                          padding: const EdgeInsets.only(left: 12),
-                          child: Text('Up next',
-                              style: TextStyle(color: scheme.onSurface, fontSize: 22, fontWeight: FontWeight.w400)),
-                        ),
-                      ),
-                      IconButton(
-                        tooltip: 'Close',
-                        icon: Icon(Icons.close_rounded, color: scheme.onSurfaceVariant),
-                        onPressed: () => desktopPane.value = null,
-                      ),
-                    ],
-            ),
-          ),
-          Expanded(
-            child: inPlayer && pane == DesktopPane.lyrics
-                ? const PaneLyrics()
-                : const QueueSheet(embedded: true),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-/// StreameX-upgraded connected toggle group for the desktop side pane:
-/// a single frosted glass pill glides horizontally with spring physics between
-/// `Up next` and `Lyrics`, paired with subtle 3D tilt & cursor glare on hover.
-class _PaneToggle extends StatefulWidget {
-  const _PaneToggle({required this.pane, required this.scheme});
-  final DesktopPane pane;
-  final ColorScheme scheme;
-
-  @override
-  State<_PaneToggle> createState() => _PaneToggleState();
-}
-
-class _PaneToggleState extends State<_PaneToggle>
-    with SingleTickerProviderStateMixin {
-  static const _spring = SpringDescription(mass: 1.0, stiffness: 360.0, damping: 28.0);
-  late final AnimationController _pillCtrl;
-  DesktopPane? _hovered;
-
-  double _targetFor(DesktopPane p) => p == DesktopPane.lyrics ? 1.0 : 0.0;
-
-  @override
-  void initState() {
-    super.initState();
-    _pillCtrl = AnimationController.unbounded(
-      vsync: this,
-      value: _targetFor(widget.pane),
-    );
-  }
-
-  @override
-  void didUpdateWidget(covariant _PaneToggle oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.pane != widget.pane) {
-      final target = _targetFor(widget.pane);
-      if (MediaQuery.disableAnimationsOf(context)) {
-        _pillCtrl.value = target;
-      } else {
-        final sim = SpringSimulation(_spring, _pillCtrl.value, target, _pillCtrl.velocity);
-        _pillCtrl.animateWith(sim);
-      }
-    }
-  }
-
-  @override
-  void dispose() {
-    _pillCtrl.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final scheme = widget.scheme;
-    final activeHovered = _hovered == widget.pane;
-
-    Widget option(DesktopPane value, String label, IconData icon) {
-      final on = widget.pane == value;
-      final hovered = _hovered == value;
-      final fg = on
-          ? scheme.onSecondaryContainer
-          : (hovered ? scheme.onSurface : scheme.onSurfaceVariant);
-      return Expanded(
-        child: StreamexSidebarTile(
-          borderRadius: BorderRadius.circular(18),
-          showHoverFill: !on,
-          onHoverChanged: (h) {
-            if (h) {
-              setState(() => _hovered = value);
-            } else if (_hovered == value) {
-              setState(() => _hovered = null);
-            }
-          },
-          child: GestureDetector(
-            behavior: HitTestBehavior.opaque,
-            onTap: () {
-              HapticService.selection();
-              playerPaneTab.value = value;
-            },
-            child: SizedBox(
-              height: 34,
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  AnimatedScale(
-                    scale: (!on && hovered) ? 1.08 : 1.0,
-                    duration: StreamexMotion.navDuration,
-                    curve: StreamexMotion.standard,
-                    child: Icon(icon, size: 17, color: fg),
-                  ),
-                  const SizedBox(width: 7),
-                  AnimatedDefaultTextStyle(
-                    duration: StreamexMotion.navDuration,
-                    curve: StreamexMotion.standard,
+              children: [
+                Icon(
+                  Icons.queue_music_rounded,
+                  size: 18,
+                  color: scheme.primary,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Queue',
                     style: TextStyle(
-                      color: fg,
-                      fontSize: 13.5,
-                      fontWeight: on ? FontWeight.w600 : FontWeight.w500,
-                    ),
-                    child: Text(label),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      );
-    }
-
-    return Container(
-      height: 38,
-      padding: const EdgeInsets.all(2),
-      decoration: BoxDecoration(
-        color: Colors.white.withValues(alpha: 0.045),
-        borderRadius: BorderRadius.circular(19),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.06)),
-      ),
-      child: LayoutBuilder(
-        builder: (context, box) {
-          final slotW = box.maxWidth / 2;
-          return Stack(
-            clipBehavior: Clip.none,
-            children: [
-              AnimatedBuilder(
-                animation: _pillCtrl,
-                builder: (context, child) {
-                  final left = (_pillCtrl.value * slotW).clamp(0.0, slotW);
-                  return Positioned(
-                    left: left,
-                    top: 0,
-                    bottom: 0,
-                    width: slotW,
-                    child: IgnorePointer(child: child),
-                  );
-                },
-                child: AnimatedContainer(
-                  duration: StreamexMotion.navDuration,
-                  curve: StreamexMotion.standard,
-                  decoration: BoxDecoration(
-                    color: scheme.secondaryContainer
-                        .withValues(alpha: activeHovered ? 0.88 : 0.78),
-                    borderRadius: BorderRadius.circular(17),
-                    border: Border.all(
-                      color: Colors.white.withValues(alpha: activeHovered ? 0.14 : 0.09),
+                      color: scheme.onSurface,
+                      fontSize: 16,
+                      fontWeight: FontWeight.w600,
+                      letterSpacing: -0.2,
                     ),
                   ),
                 ),
-              ),
-              Row(
-                children: [
-                  option(DesktopPane.queue, 'Up next', Icons.queue_music_rounded),
-                  option(DesktopPane.lyrics, 'Lyrics', Icons.lyrics_outlined),
-                ],
-              ),
-            ],
-          );
-        },
+                if (!inPlayer)
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    constraints: const BoxConstraints.tightFor(width: 34, height: 34),
+                    padding: EdgeInsets.zero,
+                    tooltip: 'Close queue',
+                    icon: Icon(Icons.close_rounded, color: scheme.onSurfaceVariant, size: 19),
+                    onPressed: () => desktopPane.value = null,
+                  ),
+              ],
+            ),
+          ),
+          const Expanded(
+            child: QueueSheet(embedded: true, transparentBackground: true),
+          ),
+        ],
       ),
     );
   }

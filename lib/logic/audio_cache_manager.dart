@@ -80,6 +80,45 @@ class AudioCacheManager {
 
   Directory? _cacheDir;
   Directory? _downloadDir;
+
+  /// Android: where downloads go, once decided ('public' = Music/Auvy,
+  /// 'private' = the app's own folder). Unset until the first download.
+  static const _downloadBaseKey = 'auvy_download_base_v1';
+
+  /// Set by the app's UI: explains and asks for music access. Null when there
+  /// was no screen to ask from, so nothing is decided yet.
+  static Future<bool?> Function()? askMusicFolderAccess;
+
+  Future<void>? _folderChoice;
+
+  /// Android, before the first download: asks whether downloads may go in the
+  /// Music folder, and keeps the answer. Later calls return at once.
+  Future<void> ensureDownloadFolder() {
+    if (!Platform.isAndroid) return Future.value();
+    return _folderChoice ??= _chooseDownloadFolder().whenComplete(() => _folderChoice = null);
+  }
+
+  Future<void> _chooseDownloadFolder() async {
+    if (!_isInitialized) await initialize();
+    final prefs = await SharedPreferences.getInstance();
+    if (prefs.getString(_downloadBaseKey) != null) return;
+    final ask = askMusicFolderAccess;
+    final ok = ask == null ? null : await ask();
+    if (ok == null) return; // no screen to ask from; ask next time
+    var base = 'private';
+    if (ok) {
+      final pub = Directory('/storage/emulated/0/Music/Auvy');
+      try {
+        await pub.create(recursive: true);
+        _downloadDir = pub;
+        base = 'public';
+      } catch (e) {
+        print('audio cache: could not use the Music folder ($e)');
+      }
+    }
+    await prefs.setString(_downloadBaseKey, base);
+    print('audio cache: downloads go to ${_downloadDir?.path} ($base)');
+  }
   final Map<String, CachedTrackInfo> _cacheIndex = {};
 
   /// Auto-cached song ids that must not be evicted or expired: the user's "My
@@ -185,26 +224,27 @@ class AudioCacheManager {
           from: 'Roaming AppData', to: 'Local AppData');
     }
 
-    // Ask for storage permission before using the public folder.
+    // Android: the Music/Auvy folder when music access is already granted.
+    // Nothing is asked here; the first download asks (ensureDownloadFolder),
+    // and the choice is kept so the folder never moves under existing
+    // downloads, whose paths are stored relative to it.
     bool hasPermission = true;
+    String? chosenBase;
     if (Platform.isAndroid) {
-      // Both legacy storage and Android 13+ audio permissions.
-      Map<Permission, PermissionStatus> status;
+      final prefs = await SharedPreferences.getInstance();
+      chosenBase = prefs.getString(_downloadBaseKey);
+      var granted = false;
       try {
-        status = await [Permission.storage, Permission.audio].request();
+        granted = (await Permission.storage.status).isGranted ||
+            (await Permission.audio.status).isGranted;
       } catch (e) {
-        // No screen to ask from: Android Auto starts the app with the phone
-        // locked, and asking throws "Unable to detect current Android Activity",
-        // which would abort this whole init and with it the library load (the
-        // car would show only Recently Played). Read what was already granted instead.
-        print('audio cache: no screen to ask for storage access from — using what was granted');
-        status = {
-          Permission.storage: await Permission.storage.status,
-          Permission.audio: await Permission.audio.status,
-        };
+        print('audio cache: could not read music access ($e)');
       }
-      hasPermission = status[Permission.storage] == PermissionStatus.granted ||
-                      status[Permission.audio] == PermissionStatus.granted;
+      hasPermission = granted && chosenBase != 'private';
+      if (chosenBase == null && granted) {
+        await prefs.setString(_downloadBaseKey, 'public');
+        chosenBase = 'public';
+      }
     }
 
     // Use the public folder on Android when permission was granted.
@@ -228,6 +268,14 @@ class AudioCacheManager {
     }
     
     await _loadCacheIndex();
+    // An install from before the choice was kept, with downloads in the app's
+    // own folder already: that folder is its choice.
+    if (Platform.isAndroid &&
+        chosenBase == null &&
+        _cacheIndex.values.any((i) => i.isExplicitDownload)) {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_downloadBaseKey, 'private');
+    }
     _scanCollectionCovers();
     await _cleanupExpiredCache();
     // Remove cover files orphaned by older builds (which deleted audio but not its
@@ -368,7 +416,6 @@ class AudioCacheManager {
   /// loop awaits this per track, and must not wait out the delay.
   Future<void> _saveCacheIndex({bool silent = false}) {
     if (!silent) {
-      _fileOkAt.clear();
       // After the current call stack, never inside it: [isCached] runs from
       // row builds and saves when it drops a missing file, and bumping the
       // epoch there would mark widgets dirty mid-build. (The old save had an
@@ -468,6 +515,7 @@ class AudioCacheManager {
     
     try {
       if (!_fileOk(info.filePath)) {
+        _forgetPath(info.filePath);
         try { if (file.existsSync()) file.deleteSync(); } catch (_) {}
         _cacheIndex.remove(songId);
         _invalidateUrlIndex();
@@ -508,11 +556,43 @@ class AudioCacheManager {
 
   /// Files seen on disk with content, and when. Track rows ask [isCached] and
   /// [downloadedFileExists] on every rebuild, each a stat and a length read
-  /// per row; a file confirmed a moment ago is taken as still there. Cleared
-  /// whenever the index changes (a delete goes through it), so only a file
-  /// removed outside Auvy can be missed, for at most [_fileOkTtlMs].
+  /// per row; a file confirmed a moment ago is taken as still there. Mutations
+  /// inside Auvy (deletes, moves, wipes) forget only the affected paths, so
+  /// caching one track does not force re-statting every other track on disk; a
+  /// file removed outside Auvy drops out within [_fileOkTtlMs].
   final Map<String, int> _fileOkAt = {};
   static const int _fileOkTtlMs = 15000;
+  static const int _maxDiskMemoEntries = 2000;
+
+  void _forgetPath(String path) {
+    if (path.isEmpty) return;
+    _fileOkAt.remove(path);
+    _seenOnDiskAt.remove(path);
+  }
+
+  void _clearDiskMemos() {
+    _fileOkAt.clear();
+    _seenOnDiskAt.clear();
+  }
+
+  void _markFileOk(String path) {
+    if (path.isEmpty) return;
+    final now = DateTime.now().millisecondsSinceEpoch;
+    if (_fileOkAt.length >= _maxDiskMemoEntries && !_fileOkAt.containsKey(path)) {
+      _fileOkAt.clear();
+    }
+    _fileOkAt[path] = now;
+    _markOnDisk(path, now: now);
+  }
+
+  void _markOnDisk(String path, {int? now}) {
+    if (path.isEmpty) return;
+    final ts = now ?? DateTime.now().millisecondsSinceEpoch;
+    if (_seenOnDiskAt.length >= _maxDiskMemoEntries && !_seenOnDiskAt.containsKey(path)) {
+      _seenOnDiskAt.clear();
+    }
+    _seenOnDiskAt[path] = ts;
+  }
 
   bool _fileOk(String path) {
     final now = DateTime.now().millisecondsSinceEpoch;
@@ -521,12 +601,36 @@ class AudioCacheManager {
     final f = File(path);
     final ok = f.existsSync() && f.lengthSync() > 0;
     if (ok) {
-      _fileOkAt[path] = now;
+      _markFileOk(path);
     } else {
-      _fileOkAt.remove(path);
+      _forgetPath(path);
     }
     return ok;
   }
+
+  @visibleForTesting
+  void seedCacheEntryForTest(CachedTrackInfo info) {
+    _cacheIndex[info.songId] = info;
+    _invalidateUrlIndex();
+    _downloadedMemo = null;
+    _autoCachedMemo = null;
+  }
+
+  @visibleForTesting
+  void clearCacheIndexForTest() {
+    _cacheIndex.clear();
+    _invalidateUrlIndex();
+    _clearDiskMemos();
+    _downloadedMemo = null;
+    _autoCachedMemo = null;
+  }
+
+  @visibleForTesting
+  bool isPathMemoizedForTest(String path) =>
+      _fileOkAt.containsKey(path) || _seenOnDiskAt.containsKey(path);
+
+  @visibleForTesting
+  Future<void> triggerIndexSaveForTest() => _saveCacheIndex();
 
   bool isExplicitlyDownloaded(String songId) {
     return _cacheIndex[songId]?.isExplicitDownload ?? false;
@@ -977,6 +1081,7 @@ class AudioCacheManager {
     }
   ) async {
     if (!_isInitialized) await initialize();
+    if (isExplicitDownload) await ensureDownloadFolder();
     
     final results = <bool>[];
     var savedCount = 0;
@@ -1269,6 +1374,8 @@ class AudioCacheManager {
       if (from == to) return true;
       try {
         await src.rename(to);
+        _forgetPath(from);
+        _markOnDisk(to);
         return true;
       } catch (_) {
         // Across mounts (Android's private cache → Music/Auvy) it is a copy.
@@ -1293,6 +1400,8 @@ class AudioCacheManager {
         try {
           await src.delete();
         } catch (_) {}
+        _forgetPath(from);
+        _markOnDisk(to);
         return true;
       }
     } catch (_) {
@@ -1401,6 +1510,8 @@ class AudioCacheManager {
     /// track.
     int? trackNumber,
   }) async {
+    // The first download on Android decides its folder (see ensureDownloadFolder).
+    if (isExplicitDownload) await ensureDownloadFolder();
     while (_inFlightCache[song.id] != null) {
       final inflight = _inFlightCache[song.id]!;
       if (!isExplicitDownload) return inflight;
@@ -1789,6 +1900,7 @@ class AudioCacheManager {
       // promote-only calls that found nothing, so no progress entry is left stuck.
       // Playback is unaffected: nothing is indexed, so the track keeps streaming.
       if (fileSizeBytes <= 0 || (!audioDownloadSuccess && streamUrl.isNotEmpty)) {
+        _forgetPath(filePath);
         try {
           final partial = File(filePath);
           if (filePath.isNotEmpty && await partial.exists()) await partial.delete();
@@ -1814,6 +1926,7 @@ class AudioCacheManager {
       if (fileSizeBytes > 0 && isExplicitDownload) {
         final retitled = await _retitleToRealContainer(filePath);
         if (retitled != filePath) {
+          _forgetPath(filePath);
           print("Named by container: ${retitled.split(RegExp(r'[/\\]')).last}");
           filePath = retitled;
         }
@@ -1825,6 +1938,7 @@ class AudioCacheManager {
       if (supersededPath != null &&
           fileSizeBytes > 0 &&
           supersededPath != filePath) {
+        _forgetPath(supersededPath);
         try {
           final old = File(supersededPath);
           if (old.existsSync()) await old.delete();
@@ -1837,7 +1951,7 @@ class AudioCacheManager {
           Picture? picture;
           bool writeFolderCoverFallback = false;
           if (localImagePath.isNotEmpty && File(localImagePath).existsSync()) {
-            final picBytes = File(localImagePath).readAsBytesSync();
+            final picBytes = await File(localImagePath).readAsBytes();
             final mime = sniffImageMime(picBytes);
             // MP4 covr atoms accept JPEG and PNG; embedding WebP/unknown fails
             // the whole metadata write, so keep tags and fall back to folder art.
@@ -1930,6 +2044,10 @@ class AudioCacheManager {
       );
       if (song.mediaKind == MediaKind.podcast) {
         PodcastIds.learn([song], downloaded: isExplicitDownload || (existing?.isExplicitDownload ?? false));
+      }
+      _markFileOk(filePath);
+      if (localImagePath.isNotEmpty && !localImagePath.startsWith('http')) {
+        _markOnDisk(localImagePath);
       }
       _invalidateUrlIndex();
       await _saveCacheIndex();
@@ -2245,55 +2363,73 @@ class AudioCacheManager {
     }
   }
 
-  /// When each file was last seen on disk, for [_onDisk] (Windows only).
+  /// When each file was last seen on disk, for [_onDisk].
   final Map<String, int> _seenOnDiskAt = {};
+  static int get _onDiskTtlMs => Platform.isWindows ? 120000 : 30000;
 
-  /// Whether [path] is on disk, for the checks that run over every cached
-  /// track (the Cached and Downloads lists after each song is cached, album
-  /// covers while the Library builds). On Windows a synchronous file check can
-  /// block for a long time, since antivirus scanning sits inside that call, so
-  /// a file seen there in the last two minutes is taken to be there still. A
-  /// file deleted outside the app drops out of the lists within that time.
+  /// Whether [path] is on disk, for checks that run over cached tracks, album
+  /// covers, and local artwork lookups on the UI thread.
+  ///
+  /// Memoised on every platform (longer on Windows where antivirus scans sit
+  /// inside stat calls) so caching one track does not re-stat every untouched
+  /// file on disk. Mutations inside Auvy call [_forgetPath] immediately; a file
+  /// deleted outside the app drops out within [_onDiskTtlMs].
   bool _onDisk(String path) {
-    if (!Platform.isWindows) return File(path).existsSync();
     final now = DateTime.now().millisecondsSinceEpoch;
+    final okAt = _fileOkAt[path];
+    if (okAt != null && now - okAt < _fileOkTtlMs) return true;
     final seen = _seenOnDiskAt[path];
-    if (seen != null && now - seen < 120000) return true;
+    if (seen != null && now - seen < _onDiskTtlMs) return true;
     final exists = File(path).existsSync();
     if (exists) {
-      _seenOnDiskAt[path] = now;
+      _markOnDisk(path, now: now);
     } else {
-      _seenOnDiskAt.remove(path);
+      _forgetPath(path);
     }
     return exists;
+  }
+
+  /// Lazy album-title → cover candidates index, rebuilt once per index change
+  /// so [getAlbumCoverArt] stays O(1) instead of scanning every cached track on
+  /// every Library album card build.
+  Map<String, ({List<String> localPaths, String imageUrl})>? _albumCoverIndex;
+
+  Map<String, ({List<String> localPaths, String imageUrl})> get _albumCovers {
+    final cached = _albumCoverIndex;
+    if (cached != null) return cached;
+    final idx = <String, ({List<String> localPaths, String imageUrl})>{};
+    for (final info in _cacheIndex.values) {
+      final title = info.albumTitle;
+      if (title.isEmpty || title == 'null') continue;
+      final existing = idx[title];
+      if (existing == null) {
+        idx[title] = (
+          localPaths: info.localImagePath.isNotEmpty ? [info.localImagePath] : <String>[],
+          imageUrl: info.imageUrl,
+        );
+      } else {
+        if (info.localImagePath.isNotEmpty &&
+            !existing.localPaths.contains(info.localImagePath)) {
+          existing.localPaths.add(info.localImagePath);
+        }
+        if (existing.imageUrl.isEmpty && info.imageUrl.isNotEmpty) {
+          idx[title] = (localPaths: existing.localPaths, imageUrl: info.imageUrl);
+        }
+      }
+    }
+    _albumCoverIndex = idx;
+    return idx;
   }
 
   /// Album cover art from any cached track of the album.
   String? getAlbumCoverArt(String albumTitle) {
     if (albumTitle.isEmpty || albumTitle == 'null') return null;
-    
-    // Any track of this album with local cover art.
-    final albumTrack = _cacheIndex.values.firstWhere(
-      (info) => info.albumTitle == albumTitle && 
-                info.localImagePath.isNotEmpty && 
-                _onDisk(info.localImagePath),
-      orElse: () => _cacheIndex.values.firstWhere(
-        (info) => info.albumTitle == albumTitle,
-        orElse: () => CachedTrackInfo(
-          songId: '', title: '', artist: '', albumTitle: '', 
-          imageUrl: '', localImagePath: '', filePath: '', 
-          fileSizeBytes: 0, cachedAt: DateTime.now(), 
-          lastAccessedAt: DateTime.now()
-        ),
-      ),
-    );
-    
-    if (albumTrack.localImagePath.isNotEmpty && _onDisk(albumTrack.localImagePath)) {
-      return albumTrack.localImagePath;
-    } else if (albumTrack.imageUrl.isNotEmpty) {
-      return albumTrack.imageUrl;
+    final entry = _albumCovers[albumTitle];
+    if (entry == null) return null;
+    for (final local in entry.localPaths) {
+      if (_onDisk(local)) return local;
     }
-    
+    if (entry.imageUrl.isNotEmpty) return entry.imageUrl;
     return null;
   }
  
@@ -2412,6 +2548,7 @@ class AudioCacheManager {
     if (!_cacheIndex.containsKey(songId)) return;
     try {
       final info = _cacheIndex[songId]!;
+      _forgetPath(info.filePath);
       final audioFile = File(info.filePath);
       if (audioFile.existsSync()) {
         audioFile.deleteSync();
@@ -2419,8 +2556,11 @@ class AudioCacheManager {
       }
 
       // Also remove the lyrics file.
-      final lyricsFile = File('${_cacheDir!.path}/lyrics_${_lyricsFileId(songId)}.json');
-      if (lyricsFile.existsSync()) lyricsFile.deleteSync();
+      final cacheDir = _cacheDir;
+      if (cacheDir != null) {
+        final lyricsFile = File('${cacheDir.path}/lyrics_${_lyricsFileId(songId)}.json');
+        if (lyricsFile.existsSync()) lyricsFile.deleteSync();
+      }
 
       // ...and the cover thumbnail, or evictions leave orphaned cover files behind.
       // localImagePath covers both naming schemes (cover_<id>.jpg from cacheTrack,
@@ -2436,6 +2576,7 @@ class AudioCacheManager {
           !shared &&
           !coverPath.startsWith('http') &&
           _isInsideCacheDir(coverPath)) {
+        _forgetPath(coverPath);
         final coverFile = File(coverPath);
         if (coverFile.existsSync()) coverFile.deleteSync();
       }
@@ -2644,6 +2785,11 @@ class AudioCacheManager {
       try {
         final f = File(info.filePath);
         final real = f.existsSync() ? await f.length() : 0;
+        if (real > 0) {
+          _markFileOk(info.filePath);
+        } else {
+          _forgetPath(info.filePath);
+        }
         // Re-read after the await: the entry may have been replaced meanwhile (e.g. a
         // promotion writing its real size), and writing the old value back would undo
         // that.
@@ -2864,6 +3010,7 @@ class AudioCacheManager {
         removeFromCache(id, save: false);
       }
       _cacheIndex.clear();
+      _clearDiskMemos();
       _invalidateUrlIndex();
       storageFullAt = null;
       await _saveCacheIndex();
@@ -2964,12 +3111,14 @@ class AudioCacheManager {
       }
       final old = info.localImagePath;
       if (old.isNotEmpty && !old.startsWith('http') && _isInsideCacheDir(old)) {
+        _forgetPath(old);
         try {
           final f = File(old);
           if (f.existsSync()) f.deleteSync();
         } catch (_) {}
         replaced = old;
       }
+      if (saved.isNotEmpty) _markOnDisk(saved);
       localImage = saved;
     }
     _cacheIndex[fresh.id] = CachedTrackInfo(
@@ -2997,8 +3146,7 @@ class AudioCacheManager {
  String getDisplayImage(String songId, String fallbackUrl) {
     final info = _cacheIndex[songId];
     if (info != null && info.localImagePath.isNotEmpty) {
-      final file = File(info.localImagePath);
-      if (file.existsSync()) {
+      if (_onDisk(info.localImagePath)) {
         return info.localImagePath;
       }
     }
@@ -3105,6 +3253,7 @@ class AudioCacheManager {
   void _invalidateUrlIndex() {
     _urlToLocalPath = null;
     _imageKeyToLocalPath = null;
+    _albumCoverIndex = null;
   }
 
   Map<String, String> get _urlIndex {
@@ -3185,10 +3334,12 @@ class AudioCacheManager {
     final keyFile = File(p.join(dir.path, keyName));
     if (file.existsSync() && file.lengthSync() > 0) {
       _collectionCoverFiles.add(name);
+      _markOnDisk(file.path);
       if (keyName != name && !keyFile.existsSync()) {
         try {
           await file.copy(keyFile.path);
           _collectionCoverFiles.add(keyName);
+          _markOnDisk(keyFile.path);
         } catch (_) {}
       }
       return;
@@ -3203,9 +3354,11 @@ class AudioCacheManager {
       if (bytes != null && bytes.isNotEmpty) {
         await file.writeAsBytes(bytes, flush: true);
         _collectionCoverFiles.add(name);
+        _markOnDisk(file.path);
         if (keyName != name) {
           await keyFile.writeAsBytes(bytes, flush: true);
           _collectionCoverFiles.add(keyName);
+          _markOnDisk(keyFile.path);
         }
       }
     } catch (_) {}
@@ -3221,7 +3374,7 @@ class AudioCacheManager {
     final local = _urlIndex[url];
     if (local != null) {
       if (!verifyExists) return local;
-      return File(local).existsSync() ? local : null;
+      return _onDisk(local) ? local : null;
     }
     final dir = _cacheDir;
     if (dir != null && _collectionCoverFiles.isNotEmpty) {
@@ -3229,7 +3382,7 @@ class AudioCacheManager {
       if (_collectionCoverFiles.contains(colName)) {
         final colPath = p.join(dir.path, colName);
         if (!verifyExists) return colPath;
-        return File(colPath).existsSync() ? colPath : null;
+        return _onDisk(colPath) ? colPath : null;
       }
     }
     // The same picture at another size (see [imageKey]).
@@ -3237,14 +3390,14 @@ class AudioCacheManager {
     final byKey = _imageKeyIndex[key];
     if (byKey != null) {
       if (!verifyExists) return byKey;
-      if (File(byKey).existsSync()) return byKey;
+      if (_onDisk(byKey)) return byKey;
     }
     if (dir != null && _collectionCoverFiles.isNotEmpty) {
       final keyName = 'colcover_${_lyricsFileId(key)}.jpg';
       if (_collectionCoverFiles.contains(keyName)) {
         final keyPath = p.join(dir.path, keyName);
         if (!verifyExists) return keyPath;
-        return File(keyPath).existsSync() ? keyPath : null;
+        return _onDisk(keyPath) ? keyPath : null;
       }
     }
     return null;

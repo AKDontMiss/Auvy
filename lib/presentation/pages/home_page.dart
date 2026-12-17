@@ -22,7 +22,6 @@ import 'package:auvy/presentation/pages/audiobooks_page.dart';
 import 'package:auvy/presentation/widgets/dynamic_background.dart';
 import 'package:auvy/services/updater_service.dart';
 import 'package:auvy/services/update_state.dart';
-import 'package:auvy/services/battery_optimization_service.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:auvy/data/dummy_data.dart';
 import 'package:auvy/providers/home_provider.dart';
@@ -115,13 +114,6 @@ class _HomePageState extends ConsumerState<HomePage> with TickerProviderStateMix
     });
     _scrollController.addListener(_onScroll);
     _scrollController.addListener(_maybePullRefresh);
-
-    // One-time prompt to exempt Auvy from battery optimization, which stops some
-    // devices (e.g. Samsung/One UI) cutting the network with the screen off and
-    // stalling the next track.
-    Future.delayed(const Duration(seconds: 5), () {
-      if (mounted) BatteryOptimizationService.maybePromptOnce();
-    });
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
@@ -634,6 +626,8 @@ class _HomePageState extends ConsumerState<HomePage> with TickerProviderStateMix
             child: Semantics(
               button: true,
               label: label,
+              // The InkWell's tap is excluded with its text, so the node carries it.
+              onTap: onTap,
               excludeSemantics: true,
               child: Material(
                 color: tones.secondaryContainer,

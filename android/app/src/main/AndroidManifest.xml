@@ -56,6 +56,7 @@
     <application
         android:label="Auvy"
         android:name=".AuvyApplication"
+        android:appCategory="audio"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher"
         android:networkSecurityConfig="@xml/network_security_config"
@@ -77,13 +78,10 @@
             android:name="com.google.android.gms.car.application"
             android:resource="@xml/automotive_app_desc"/>
 
-        <!-- The MediaBrowserService intent-filter below enables Android Auto, but it
-             also opts the app into Android 11+ media resumption, which can leave a
-             "resumable" media control in quick settings that keeps coming back.
-             AuvyAudioHandler.getRoot prevents that by rejecting SystemUI's `recent` root
-             while serving a real tree for Android Auto's `root`. If the lingering media
-             control ever returns, check that getRoot override first rather than
-             removing this filter.
+        <!-- MediaBrowserService enables Android Auto browsing (`root`) and Android 11+
+             media resumption (`recent`). AudioService answers `recent` from cached
+             metadata without waking Dart until the user explicitly taps Play, and
+             only trusted callers may browse.
              Its icon is Android Auto's launcher icon (the car reads the media
              service's, falling back to the app's); see ic_car_launcher.xml. -->
         <service
@@ -257,6 +255,23 @@
              singleTask guarantees one instance in one task whichever component was
              launched; repeat launches arrive through onNewIntent, which already reads
              the found-song, alarm and mic extras. -->
+        <!-- Standalone lock-screen wake-up alarm Activity. Non-exported, isolated
+             in its own task and excluded from Recents so it works independently of
+             MainActivity (like a dedicated clock app) and never appears when Auvy
+             is opened manually. -->
+        <activity
+            android:name=".AlarmActivity"
+            android:exported="false"
+            android:screenOrientation="portrait"
+            android:launchMode="singleInstance"
+            android:taskAffinity="com.auvy.app.alarm"
+            android:excludeFromRecents="true"
+            android:showWhenLocked="true"
+            android:turnScreenOn="true"
+            android:theme="@style/NormalTheme"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
+            android:hardwareAccelerated="true" />
+
         <activity
             android:name=".MainActivity"
             android:screenOrientation="portrait"
@@ -299,6 +314,14 @@
                 <data android:host="music.youtube.com" />
             </intent-filter>
 
+            <!-- auvy:// deep links (matching iOS, macOS, and Windows). -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="auvy" />
+            </intent-filter>
+
             <!-- Voice search: "play … on Auvy", for whichever assistant supports
                  Android's standard play-from-search. -->
             <intent-filter>
@@ -326,6 +349,7 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>
+                <category android:name="android.intent.category.APP_MUSIC"/>
             </intent-filter>
         </activity-alias>
         <activity-alias
@@ -340,6 +364,7 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>
+                <category android:name="android.intent.category.APP_MUSIC"/>
             </intent-filter>
         </activity-alias>
         <activity-alias
@@ -354,6 +379,7 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>
+                <category android:name="android.intent.category.APP_MUSIC"/>
             </intent-filter>
         </activity-alias>
         <activity-alias
@@ -368,6 +394,7 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>
+                <category android:name="android.intent.category.APP_MUSIC"/>
             </intent-filter>
         </activity-alias>
         <activity-alias
@@ -382,6 +409,7 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>
+                <category android:name="android.intent.category.APP_MUSIC"/>
             </intent-filter>
         </activity-alias>
         <activity-alias
@@ -396,6 +424,7 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN"/>
                 <category android:name="android.intent.category.LAUNCHER"/>
+                <category android:name="android.intent.category.APP_MUSIC"/>
             </intent-filter>
         </activity-alias>
 

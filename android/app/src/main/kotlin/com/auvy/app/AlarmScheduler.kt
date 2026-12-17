@@ -271,6 +271,9 @@ class AlarmReceiver : BroadcastReceiver() {
         // (setAlarmClock) is an allowed exemption for starting a foreground service
         // from the background.
         AlarmAudioService.firedAtElapsedMs = android.os.SystemClock.elapsedRealtime()
+        // Keep the CPU awake across the BroadcastReceiver → ForegroundService handoff
+        // so Doze cannot pause the process before startForeground posts the full-screen intent.
+        AlarmAudioService.acquireBootWakeLock(context)
         AlarmAudioService.start(context)
 
         // setAlarmClock is one-shot, so a repeating alarm must be re-armed after
@@ -280,8 +283,12 @@ class AlarmReceiver : BroadcastReceiver() {
         // which also heals any day that was lost.
         reArmRepeats(context)
 
-        val launch = Intent(context, MainActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        val launch = Intent(context, AlarmActivity::class.java).apply {
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_NO_USER_ACTION,
+            )
             putExtra(AlarmScheduler.EXTRA_ALARM, true)
         }
 

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:io' show Platform;
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:auvy/presentation/widgets/permission_guide.dart';
 import 'package:auvy/presentation/widgets/undo_toast.dart';
 import 'package:auvy/providers/download_provider.dart'; 
 import 'package:flutter/foundation.dart' show kIsWeb;
@@ -40,6 +41,7 @@ import 'package:auvy/core/native_audio_engine.dart'
     show NativeAudioEngine; 
 import 'package:auvy/presentation/pages/home_page.dart';
 import 'package:auvy/presentation/pages/library_page.dart';
+import 'package:auvy/presentation/pages/player_page.dart';
 import 'package:auvy/presentation/pages/search_page.dart';
 import 'package:auvy/presentation/widgets/auvy_nav_bar.dart';
 import 'package:auvy/presentation/widgets/coach_marks.dart';
@@ -56,7 +58,6 @@ import 'package:auvy/providers/audiobook_provider.dart';
 import 'package:auvy/presentation/pages/whats_new_page.dart';
 import 'package:auvy/services/listening_policy.dart';
 import 'package:auvy/services/alarm_service.dart';
-import 'package:auvy/presentation/pages/alarm_ringing_page.dart';
 import 'package:auvy/providers/intelligence_provider.dart';
 import 'package:auvy/data/dummy_data.dart';
 import 'package:auvy/core/app_navigation.dart';
@@ -66,6 +67,7 @@ import 'package:auvy/services/app_commands.dart';
 import 'package:auvy/presentation/desktop/desktop_shell.dart';
 import 'package:auvy/logic/audio_cache_manager.dart';
 import 'package:auvy/services/recognition_history.dart';
+import 'package:auvy/services/updater_service.dart';
 import 'package:auvy/presentation/theme/auvy_tokens.dart';
 
 class MainLayout extends ConsumerStatefulWidget {
@@ -162,6 +164,9 @@ class _MainLayoutState extends ConsumerState<MainLayout>
   bool _userChoseTab = false;
   DateTime? _lastPressedAt;
   StreamSubscription? _notificationSubscription;
+  Timer? _desktopUpdateTimer;
+  ProviderSubscription<bool>? _desktopPlayPauseSub;
+  bool _desktopUpdateDeferred = false;
 
   // One navigator key per tab, so each tab keeps its own history.
   final Map<int, GlobalKey<NavigatorState>> _navigatorKeys = {
@@ -196,10 +201,10 @@ class _MainLayoutState extends ConsumerState<MainLayout>
       // the player isn't open, so every pre-player step can declare it.
       closePlayer: () async {
         if (!mounted || !AppNavigation.isPlayerOpen) return;
-        Navigator.of(context).pop();
-        // One frame for the route to actually leave, or the step measures the
-        // mini player while the player page is still on top of it.
-        await Future<void>.delayed(const Duration(milliseconds: 260));
+        AppNavigation.closePlayer(context);
+        // Let the route / center-stage transition settle before measuring the
+        // mini player underneath.
+        await Future<void>.delayed(const Duration(milliseconds: 280));
       },
     );
   }
@@ -215,6 +220,22 @@ class _MainLayoutState extends ConsumerState<MainLayout>
       DesktopPlatform.beforeExit
         ..remove(_saveBeforeExit)
         ..add(_saveBeforeExit);
+      // Users often leave Auvy open in the macOS Dock or Windows tray for days
+      // without quitting; check periodically and on resume when idle/paused so
+      // silent auto-updates still land without cutting off active playback.
+      _desktopUpdateTimer = Timer.periodic(
+        UpdaterService.desktopAutoRecheckGap,
+        (_) => unawaited(_maybeAutoUpdateDesktop()),
+      );
+      _desktopPlayPauseSub = ref.listenManual<bool>(
+        playerProvider.select((p) => p.isPlaying),
+        (prev, next) {
+          if (prev == true && !next && _desktopUpdateDeferred) {
+            _desktopUpdateDeferred = false;
+            unawaited(_maybeAutoUpdateDesktop());
+          }
+        },
+      );
     }
     CoachTour.armedSignal.addListener(_maybeStartTour);
     accessRevokedProvider.addListener(_onRevokedSignal);
@@ -250,10 +271,9 @@ class _MainLayoutState extends ConsumerState<MainLayout>
               lib.forceRefreshAllFolders();
             },
           });
-      // Was this launch an ALARM firing? Checked here rather than in main()
-      // because starting playback needs the providers, which only exist once the
-      // widget tree is up.
-      _maybeStartAlarmPlayback();
+      // Keep tomorrow's wake-up alarm track pre-cached on disk. The ringing
+      // lock-screen UI runs independently in standalone AlarmActivity, so
+      // opening Auvy manually never pushes an alarm popup over the main app.
       _refreshAlarmTrack();
       // Answer tile captures the moment they land, rather than when the user next
       // opens the app. See _handlePendingCapture.
@@ -271,8 +291,24 @@ class _MainLayoutState extends ConsumerState<MainLayout>
       // the app would otherwise never be checked. Forced past the throttle, which exists
       // to limit mid-session checks, not the launch check.
       _maybeEjectIfRevoked(force: true);
+      // Android: the first download asks where downloads may go, with a word
+      // on why, rather than a bare prompt at launch. Only with Auvy on screen.
+      AudioCacheManager.askMusicFolderAccess = () async {
+        final ctx = AppNavigation.rootKey.currentContext;
+        if (ctx == null ||
+            WidgetsBinding.instance.lifecycleState != AppLifecycleState.resumed) {
+          return null;
+        }
+        return PermissionGuide.ensure(
+          ctx,
+          AuvyPermission.musicFiles,
+          why: 'save downloads in your Music folder, where your file manager and '
+              'other music apps can find them. Without it they stay inside Auvy',
+          accent: ref.read(themeProvider),
+        );
+      };
       // iOS: when the sideload signature runs out, and the reminders before it.
-      ref.read(signingReminderProvider.notifier).refresh();
+      ref.read(signingReminderProvider.notifier).refresh().then((_) => _maybeOfferSigningReminders());
       // What's New: a notification tap opens the page; checks start a little
       // after launch so they never compete with the first screen.
       CloudSyncService.onHeld = _onBackupHeld;
@@ -305,6 +341,8 @@ class _MainLayoutState extends ConsumerState<MainLayout>
 
   @override
   void dispose() {
+    _desktopUpdateTimer?.cancel();
+    _desktopPlayPauseSub?.close();
     DesktopPlatform.beforeExit.remove(_saveBeforeExit);
     _nav.dispose();
     WidgetsBinding.instance.removeObserver(this);
@@ -414,7 +452,6 @@ class _MainLayoutState extends ConsumerState<MainLayout>
     // when an alarm arrives while Auvy is already running in the background.
     // `consumePendingAlarm` is read-and-clear natively, so it can't fire twice.
     if (state == AppLifecycleState.resumed) {
-      _maybeStartAlarmPlayback();
       // Keep tomorrow's alarm audio on disk. Every resume, because there is no
       // background job to rely on and the alarm has to work on a morning the
       // user never opened the app the night before.
@@ -430,6 +467,9 @@ class _MainLayoutState extends ConsumerState<MainLayout>
         ..maybeCheck();
       _catchUpWithOtherDevices();
       _maybeOfferCopiedLink();
+      if (DesktopPlatform.isComputer) {
+        unawaited(_maybeAutoUpdateDesktop());
+      }
     } else if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
       // The position is saved every 15-30 s while playing; leaving the app saves
       // it exactly, in case the system ends the process.
@@ -437,6 +477,25 @@ class _MainLayoutState extends ConsumerState<MainLayout>
       // Cache index writes are coalesced; put the latest on disk now.
       AudioCacheManager().flushIndex();
     }
+  }
+
+  Future<void> _maybeAutoUpdateDesktop() async {
+    if (!mounted || !DesktopPlatform.isComputer) return;
+    if (ref.read(playerProvider).isPlaying) {
+      _desktopUpdateDeferred = true;
+      return;
+    }
+    _desktopUpdateDeferred = false;
+    await UpdaterService.maybeCheckDesktopIdleUpdate(
+      context,
+      ref.read(themeProvider),
+      isPlaying: () {
+        if (!mounted) return true;
+        final playing = ref.read(playerProvider).isPlaying;
+        if (playing) _desktopUpdateDeferred = true;
+        return playing;
+      },
+    );
   }
 
 
@@ -748,7 +807,29 @@ class _MainLayoutState extends ConsumerState<MainLayout>
     AppNavigation.pushOnActiveTab(const WhatsNewPage(), name: 'whats-new');
   }
 
-  Future<void> _maybeOpenFoundAlbum() async {
+  /// iOS, sideloaded: the expiry reminders are notifications, so a launch with
+  /// a reminder near asks iOS once, with its own prompt.
+  bool _signingOffered = false;
+  Future<void> _maybeOfferSigningReminders() async {
+    if (_signingOffered || !mounted) return;
+    final s = ref.read(signingReminderProvider);
+    if (!s.shouldOffer(DateTime.now())) return;
+    _signingOffered = true;
+    // After the first screen has settled.
+    await Future<void>.delayed(const Duration(seconds: 2));
+    if (!mounted) return;
+    final ctx = AppNavigation.rootKey.currentContext ?? context;
+    final ok = await PermissionGuide.ensure(
+      ctx,
+      AuvyPermission.notifications,
+      why: 'warn you 2 days, 1 day and 3 hours before Auvy stops opening, so you '
+          'can refresh it in SideStore in time',
+      accent: ref.read(themeProvider),
+    );
+    if (ok) await ref.read(signingReminderProvider.notifier).enable();
+  }
+
+    Future<void> _maybeOpenFoundAlbum() async {
     final query = await AudioCaptureService.consumeFoundTap();
     if (query == null || query.trim().isEmpty || !mounted) return;
     try {
@@ -863,100 +944,6 @@ class _MainLayoutState extends ConsumerState<MainLayout>
     if (want != _selectedIndex) setState(() => _selectedIndex = want);
   }
 
-  /// True while the ringing screen is on top; guards re-entrancy (see
-  /// [_maybeStartAlarmPlayback]).
-  bool _alarmScreenUp = false;
-
-  /// Takes over the wake-up music if this launch came from the alarm. The native
-  /// side answers true once per firing (read-and-clear), so a later resume can't
-  /// restart it. Picks a source in taste order, each falling back to the next,
-  /// and finally to autoplay, so the alarm never stays silent.
-  Future<void> _maybeStartAlarmPlayback() async {
-    // The alarm is usually already playing: AlarmAudioService starts it natively at
-    // the set minute, before Flutter runs. Dart takes over: find out what's ringing and
-    // how far in, stop the native player, and continue the same track in the normal
-    // pipeline (queue, artwork, controls).
-    //
-    // Re-entrancy: this runs on every resume and awaits a Navigator.push that stays
-    // pending while the alarm screen is up, so without the guard backgrounding and
-    // returning would push a second ringing screen.
-    if (_alarmScreenUp) return;
-
-    final state = await AlarmService.audioState();
-    final ringing = state['active'] == true;
-    // Read-and-clear, so a later resume can't restart the alarm music.
-    final fired = await AlarmService.consumePendingAlarm();
-    if (!mounted) return;
-
-    // Only show the screen while the alarm is actually ringing: the `fired` flag
-    // outlives the audio (stopped from the notification, or by the 15-minute cap), and
-    // a silent full-screen alarm on the next launch would just be confusing. Clean up
-    // the lock-screen flags and say nothing.
-    if (!ringing) {
-      if (fired) await AlarmService.exitAlarmScreen();
-      return;
-    }
-
-    // The screen doesn't depend on the library: it needs one song for artwork at most,
-    // and renders without it.
-    final ringingId = state['videoId'] as String?;
-    Song? ringingSong;
-    if (ringingId != null && ringingId.isNotEmpty) {
-      ringingSong = AlarmService.pickedSong?.id == ringingId
-          ? AlarmService.pickedSong
-          : _alarmPool().where((s) => s.id == ringingId).firstOrNull;
-    }
-
-    // A hardware key can stop the alarm underneath the app (volume rocker — see
-    // MainActivity.dispatchKeyEvent). Without this the audio stopped and the
-    // ringing screen stayed on a silent phone.
-    final nav = Navigator.of(context, rootNavigator: true);
-    AlarmService.listenForExternalStop();
-    AlarmService.onStoppedExternally = () {
-      if (nav.canPop()) nav.pop(AlarmAction.stop);
-    };
-
-    _alarmScreenUp = true;
-    final action = await nav
-        .push<AlarmAction>(
-      PageRouteBuilder(
-        opaque: true,
-        // No slide-in. An alarm appears; it does not arrive from the right.
-        transitionsBuilder: (_, anim, __, child) =>
-            FadeTransition(opacity: anim, child: child),
-        transitionDuration: const Duration(milliseconds: 220),
-        pageBuilder: (_, __, ___) => AlarmRingingPage(
-          song: ringingSong,
-          accent: ref.read(themeProvider),
-        ),
-      ),
-    );
-
-    // Both outcomes end in silence, AND neither starts the player.
-    // An alarm that turns itself into a listening session keeps playing while you
-    // are in the shower. Stop means stop; snooze means stop and come back.
-    _alarmScreenUp = false;
-    AlarmService.onStoppedExternally = null;
-    if (action == AlarmAction.snooze) {
-      await AlarmService.snooze();
-    } else {
-      await AlarmService.stopAudio();
-    }
-
-    // Leave nothing behind: booting Flutter for the alarm screen also brings up the
-    // media session, so tear the player down afterwards (only if nothing was playing
-    // before the alarm).
-    if (mounted && ref.read(playerProvider).currentSong == null) {
-      try {
-        ref.read(playerProvider.notifier).stopAndDismiss();
-      } catch (_) {}
-    }
-
-    // Then get out of the way, like a clock app. Native only backs out when the alarm
-    // launched the app; if Auvy was already open, it stays.
-    await AlarmService.exitAlarmScreen();
-  }
-
   /// Candidate tracks for the alarm, in taste order, each falling back to the
   /// next — an alarm that stays silent because one list happened to be empty is
   /// the failure mode that actually matters here.
@@ -1021,6 +1008,12 @@ class _MainLayoutState extends ConsumerState<MainLayout>
 
   void _navigateToPlayer() {
     if (!mounted) return;
+    if (DesktopPlatform.isComputer) {
+      if (desktopCenterOverlay.value != DesktopCenterOverlay.player) {
+        openDesktopPlayer();
+      }
+      return;
+    }
     // A PlayerPage is already showing (opened via mini-player OR a previous
     // notification tap) — bring nothing new; just keep the existing one. This is
     // what stops the player from stacking on every notification tap.
@@ -1044,6 +1037,11 @@ class _MainLayoutState extends ConsumerState<MainLayout>
 
   void _onItemTapped(int index) {
     _showNav();
+    if (DesktopPlatform.isComputer &&
+        desktopCenterOverlay.value != DesktopCenterOverlay.none) {
+      closeDesktopPlayerAndLyrics();
+      if (index == _selectedIndex) return;
+    }
     if (index == _selectedIndex) {
       // Tapping the ALREADY-SELECTED tab, in escalating order:
       //   1. inside a sub-page  → pop back to the tab's root
@@ -1154,10 +1152,14 @@ class _MainLayoutState extends ConsumerState<MainLayout>
   /// swipe, so there's a single tested traversal.
   void _handleBack() {
         // A computer: what is open above the pages closes first (a menu or a
-        // popup whose focus stayed on the pages), then the queue pane, then
-        // the tab's own pages.
+        // popup whose focus stayed on the pages), then the center player or
+        // lyrics view, then the queue pane, then the tab's own pages.
         if (DesktopShell.computer(context)) {
           if (AppNavigation.backAboveThePages()) return;
+          if (desktopCenterOverlay.value != DesktopCenterOverlay.none) {
+            closeDesktopOverlay();
+            return;
+          }
           if (desktopPane.value != null) {
             desktopPane.value = null;
             return;
@@ -1559,19 +1561,33 @@ class _MainLayoutState extends ConsumerState<MainLayout>
                     // sizes itself from the screen otherwise laid out for the
                     // whole window and ran on under the pane.
                     Expanded(
-                      child: LayoutBuilder(
-                        builder: (context, box) => MediaQuery(
-                          data: MediaQuery.of(context).copyWith(size: Size(box.maxWidth, box.maxHeight)),
-                          child: content,
-                        ),
-                      ),
+                      child: _DesktopCenterStage(content: content),
                     ),
-                    ValueListenableBuilder<DesktopPane?>(
-                      valueListenable: desktopPane,
-                      builder: (context, pane, _) =>
-                          pane == null || MediaQuery.sizeOf(context).width < roomyWidth
-                              ? const SizedBox.shrink()
-                              : FlowDesktopSidePane(pane: pane),
+                    ValueListenableBuilder<DesktopCenterOverlay>(
+                      valueListenable: desktopCenterOverlay,
+                      builder: (context, centerOverlay, _) =>
+                          ValueListenableBuilder<DesktopPane?>(
+                        valueListenable: desktopPane,
+                        builder: (context, pane, _) {
+                          // PlayerPage already fuses Queue directly into its
+                          // own desktop stage, so the standalone browsing
+                          // Queue pane yields while PlayerPage is open and
+                          // pushes browsing pages cleanly everywhere else.
+                          final showStandaloneQueue = pane != null &&
+                              centerOverlay != DesktopCenterOverlay.player &&
+                              MediaQuery.sizeOf(context).width >= roomyWidth;
+                          return ClipRect(
+                            child: AnimatedSize(
+                              duration: const Duration(milliseconds: 260),
+                              curve: Curves.easeOutCubic,
+                              alignment: Alignment.centerLeft,
+                              child: showStandaloneQueue
+                                  ? FlowDesktopSidePane(pane: pane)
+                                  : const SizedBox.shrink(),
+                            ),
+                          );
+                        },
+                      ),
                     ),
                   ],
                 ),
@@ -1688,5 +1704,185 @@ class _SameKindReplaces extends NavigatorObserver {
       }
     };
     animation.addStatusListener(listener);
+  }
+}
+
+/// The desktop shell's center column: hosts the active tab pages underneath
+/// and smoothly glides [PlayerPage] or [FlowLyricsPage] over just the center
+/// pane so [FlowDesktopSidebar] and [FlowDesktopSidePane] remain visible on
+/// either side.
+class _DesktopCenterStage extends StatefulWidget {
+  const _DesktopCenterStage({required this.content});
+  final Widget content;
+
+  @override
+  State<_DesktopCenterStage> createState() => _DesktopCenterStageState();
+}
+
+class _DesktopCenterStageState extends State<_DesktopCenterStage>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _ctrl;
+  late final Animation<double> _curved;
+  late final Animation<Offset> _slide;
+  late final Animation<double> _scale;
+  DesktopCenterOverlay _shown = desktopCenterOverlay.value;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 320),
+      reverseDuration: const Duration(milliseconds: 260),
+      value: _shown == DesktopCenterOverlay.none ? 0.0 : 1.0,
+    );
+    _curved = CurvedAnimation(
+      parent: _ctrl,
+      curve: Curves.easeOutCubic,
+      reverseCurve: Curves.easeInCubic,
+    );
+    _slide = Tween<Offset>(
+      begin: const Offset(0, 0.08),
+      end: Offset.zero,
+    ).animate(_curved);
+    _scale = Tween<double>(
+      begin: 0.985,
+      end: 1.0,
+    ).animate(_curved);
+    _ctrl.addStatusListener(_onAnimStatus);
+    desktopCenterOverlay.addListener(_onOverlayChanged);
+  }
+
+  void _onAnimStatus(AnimationStatus status) {
+    if (status == AnimationStatus.dismissed &&
+        desktopCenterOverlay.value == DesktopCenterOverlay.none &&
+        _shown != DesktopCenterOverlay.none) {
+      if (mounted) setState(() => _shown = DesktopCenterOverlay.none);
+    }
+  }
+
+  void _onOverlayChanged() {
+    if (!mounted) return;
+    final next = desktopCenterOverlay.value;
+    final instant = MediaQuery.disableAnimationsOf(context);
+    if (next == DesktopCenterOverlay.none) {
+      if (instant) {
+        _ctrl.value = 0.0;
+        setState(() => _shown = DesktopCenterOverlay.none);
+      } else {
+        _ctrl.reverse();
+      }
+      return;
+    }
+    setState(() => _shown = next);
+    if (instant) {
+      _ctrl.value = 1.0;
+    } else if (_ctrl.status != AnimationStatus.forward &&
+        _ctrl.status != AnimationStatus.completed) {
+      _ctrl.forward();
+    }
+  }
+
+  @override
+  void dispose() {
+    desktopCenterOverlay.removeListener(_onOverlayChanged);
+    _ctrl.removeStatusListener(_onAnimStatus);
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final active = desktopCenterOverlay.value != DesktopCenterOverlay.none;
+    return LayoutBuilder(
+      builder: (context, box) {
+        final mq = MediaQuery.of(context);
+        final centerMq = mq.copyWith(size: Size(box.maxWidth, box.maxHeight));
+        return Stack(
+          fit: StackFit.expand,
+          children: [
+            FadeTransition(
+              opacity: ReverseAnimation(_curved),
+              child: MediaQuery(
+                data: centerMq,
+                child: IgnorePointer(
+                  ignoring: active,
+                  child: widget.content,
+                ),
+              ),
+            ),
+            if (_shown != DesktopCenterOverlay.none)
+              Positioned.fill(
+                child: FadeTransition(
+                  opacity: _curved,
+                  child: SlideTransition(
+                    position: _slide,
+                    child: ScaleTransition(
+                      scale: _scale,
+                      child: ValueListenableBuilder<DesktopPane?>(
+                        valueListenable: desktopPane,
+                        builder: (context, pane, _) {
+                          final rightPaneShown = pane != null &&
+                              _shown != DesktopCenterOverlay.player &&
+                              (View.of(context).physicalSize.width /
+                                      View.of(context).devicePixelRatio) >=
+                                  roomyWidth;
+                          return Padding(
+                            padding: EdgeInsets.fromLTRB(
+                                4, 8, rightPaneShown ? 4 : 8, 8),
+                            child: DecoratedBox(
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(14),
+                                border: Border.all(
+                                  color: Colors.white.withValues(alpha: 0.08),
+                                ),
+                              ),
+                              child: ClipRRect(
+                                borderRadius: BorderRadius.circular(14),
+                                child: LayoutBuilder(
+                                  builder: (context, inner) => MediaQuery(
+                                    data: mq.copyWith(
+                                      size: Size(inner.maxWidth, inner.maxHeight),
+                                    ),
+                                    child: AnimatedSwitcher(
+                                      duration: const Duration(milliseconds: 240),
+                                      switchInCurve: Curves.easeOutCubic,
+                                      switchOutCurve: Curves.easeInCubic,
+                                      transitionBuilder: (child, animation) =>
+                                          FadeTransition(
+                                        opacity: animation,
+                                        child: SlideTransition(
+                                          position: Tween<Offset>(
+                                            begin: const Offset(0, 0.03),
+                                            end: Offset.zero,
+                                          ).animate(animation),
+                                          child: child,
+                                        ),
+                                      ),
+                                      child: _shown == DesktopCenterOverlay.lyrics
+                                          ? const FlowLyricsPage(
+                                              key: ValueKey('desktop_center_lyrics'),
+                                              embeddedInDesktopShell: true,
+                                            )
+                                          : const PlayerPage(
+                                              key: ValueKey('desktop_center_player'),
+                                              embeddedInDesktopShell: true,
+                                            ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          );
+                        },
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        );
+      },
+    );
   }
 }

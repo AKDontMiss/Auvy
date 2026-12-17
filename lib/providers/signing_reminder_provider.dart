@@ -3,10 +3,11 @@
 /// On iPhone Auvy is installed with SideStore, which signs it with the
 /// listener's Apple ID; on a free one the signature lasts 7 days. SideStore
 /// renews it in the background, but only while it can run with LocalDevVPN on,
-/// and when a renewal is missed Auvy simply stops opening. Two local
-/// notifications are scheduled, a quiet one a day before the expiry and a
-/// normal one 3 hours before, and a card on Home says the same once 2 days
-/// remain. A Shortcuts automation that refreshes SideStore and ends with
+/// and when a renewal is missed Auvy simply stops opening. Three local
+/// notifications are scheduled, 2 days, 1 day and 3 hours before the expiry,
+/// and a card on Home says the same once 2 days remain. Reminders are on
+/// unless turned off: Auvy asks iOS for notification permission by itself
+/// once it knows an expiry. A Shortcuts automation that refreshes SideStore and ends with
 /// "Mark Auvy as Refreshed" moves them on every run, so while it works they
 /// never arrive.
 ///
@@ -101,17 +102,31 @@ const kDefaultSigningLength = Duration(days: 7);
   return (expiresAt: expires, length: length, renewedUnseen: false);
 }
 
-/// The reminders still ahead for [expiresAt]: a quiet one a day before and a
-/// normal one 3 hours before. Two, not three: they are the net under a refresh
-/// that didn't happen, and the Home card says it too from 2 days out. Past ones
-/// are left out; the card covers the time already inside them.
+/// The reminders still ahead for [expiresAt]: 2 days, 1 day and 3 hours
+/// before. Every one shows as a banner on the lock screen; the 2-day one
+/// arrives without a sound. They are the net under a refresh that didn't
+/// happen, and SideStore is renewed by the same tap, so missing them loses
+/// both apps. Past ones are left out; the card covers the time inside them.
 List<SigningReminder> planSigningReminders(DateTime expiresAt, DateTime now) => [
-      SigningReminder('1d', expiresAt.subtract(const Duration(days: 1)),
-          'Auvy runs out tomorrow', '$_howTo, or Auvy will stop opening.',
+      SigningReminder('2d', expiresAt.subtract(const Duration(days: 2)),
+          'Refresh SideStore soon', '$_howTo. Auvy runs out in 2 days.',
           quiet: true),
+      SigningReminder('1d', expiresAt.subtract(const Duration(days: 1)),
+          'Auvy runs out tomorrow', '$_howTo, or Auvy will stop opening.'),
       SigningReminder('3h', expiresAt.subtract(const Duration(hours: 3)),
           'Auvy stops opening in 3 hours',
           '$_howTo now. Once it runs out, getting it back can take a computer.'),
+    ].where((r) => r.at.isAfter(now)).toList();
+
+/// When SideStore renewed Auvy without saying when, the real expiry could be
+/// anywhere in the next 7 days. Rather than go quiet, nudge a refresh every 3
+/// days from the moment Auvy first noticed ([since]): refreshing early costs
+/// nothing, and "I've refreshed" on either nudge sets an exact date again.
+List<SigningReminder> planUnseenRenewalNudges(DateTime since, DateTime now) => [
+      for (final d in const [3, 6])
+        SigningReminder('check${d}d', since.add(Duration(days: d)),
+            'Refresh SideStore to stay safe',
+            "Auvy can't tell when SideStore last renewed it. $_howTo, then tap I've refreshed."),
     ].where((r) => r.at.isAfter(now)).toList();
 
 /// "1 day 5 hours", "5 hours", "40 minutes".
@@ -144,7 +159,8 @@ class SigningReminderState {
   /// "notification" (the reminder's button) or "app". Null before the first.
   final String? refreshedVia;
 
-  /// Null until the listener chooses; the Home card asks once.
+  /// Null until the listener chooses, which counts as on: Auvy asks iOS for
+  /// permission by itself once it knows an expiry. False only when turned off.
   final bool? enabled;
 
   /// iOS notification permission: granted, denied or undecided.
@@ -152,6 +168,10 @@ class SigningReminderState {
 
   /// The card stage dismissed, as `expiresMs:stage`.
   final String dismissed;
+
+  /// When Auvy first found itself running past every date it knows (see
+  /// [renewedUnseen]); the safety nudges count from here.
+  final DateTime? unseenSince;
 
   const SigningReminderState({
     this.expiresAt,
@@ -161,6 +181,7 @@ class SigningReminderState {
     this.enabled,
     this.permission = 'undecided',
     this.dismissed = '',
+    this.unseenSince,
   });
 
   SigningReminderState copyWith({
@@ -177,7 +198,19 @@ class SigningReminderState {
         enabled: enabled ?? this.enabled,
         permission: permission ?? this.permission,
         dismissed: dismissed ?? this.dismissed,
+        unseenSince: unseenSince,
       );
+
+  /// A sideloaded install that hasn't chosen yet and that iOS hasn't asked:
+  /// the app explains the reminders and asks once (see main_layout), so they
+  /// arrive as notifications rather than only inside the app.
+  /// Asks iOS for notifications only once a reminder is near (4 days or less
+  /// left, before the first one at 2 days), not at the first launch.
+  bool shouldOffer(DateTime now) =>
+      enabled == null &&
+      permission == 'undecided' &&
+      (renewedUnseen ||
+          (expiresAt != null && expiresAt!.difference(now) <= const Duration(days: 4)));
 
   String dismissKey(SigningStage stage) =>
       '${expiresAt?.millisecondsSinceEpoch}:${stage.name}';
@@ -213,11 +246,13 @@ class SigningReminderNotifier extends StateNotifier<SigningReminderState> {
       final prefs = await SharedPreferences.getInstance();
       bool? enabled;
       var dismissed = '';
+      int? unseenMs;
       final raw = prefs.getString(kPrefsKey);
       if (raw != null) {
         final m = jsonDecode(raw) as Map<String, dynamic>;
         enabled = m['enabled'] as bool?;
         dismissed = m['dismissed'] as String? ?? '';
+        unseenMs = (m['unseenSince'] as num?)?.toInt();
       }
       final expiry = await _channel.invokeMapMethod<String, dynamic>('expiry');
       final permission = await _channel.invokeMethod<String>('permission') ?? 'undecided';
@@ -236,14 +271,23 @@ class SigningReminderNotifier extends StateNotifier<SigningReminderState> {
               now: DateTime.now());
       if (e != null) _length = e.length;
       if (!mounted) return;
+      final unseen = e?.renewedUnseen ?? false;
+      // Kept across launches so the nudges don't move with every resume.
+      final unseenSince = !unseen
+          ? null
+          : (unseenMs != null
+              ? DateTime.fromMillisecondsSinceEpoch(unseenMs)
+              : DateTime.now());
       state = SigningReminderState(
           expiresAt: e?.expiresAt,
-          renewedUnseen: e?.renewedUnseen ?? false,
+          renewedUnseen: unseen,
           refreshedAt: refreshedAt,
           refreshedVia: expiry?['refreshedVia'] as String?,
           enabled: enabled,
           permission: permission,
-          dismissed: dismissed);
+          dismissed: dismissed,
+          unseenSince: unseenSince);
+      if (unseenSince?.millisecondsSinceEpoch != unseenMs) await _save();
       await _schedule();
     } catch (e) {
       print('WARN: signing: could not read the signature ($e)');
@@ -253,15 +297,25 @@ class SigningReminderNotifier extends StateNotifier<SigningReminderState> {
   Future<void> _schedule() async {
     final s = state;
     final expiresAt = s.expiresAt;
-    final on = s.enabled == true && s.permission == 'granted';
-    final key = '${expiresAt?.millisecondsSinceEpoch}|$on|${s.renewedUnseen}';
+    final on = s.enabled != false && s.permission == 'granted';
+    final key = '${expiresAt?.millisecondsSinceEpoch}|$on|${s.renewedUnseen}'
+        '|${s.unseenSince?.millisecondsSinceEpoch}';
     if (key == _scheduledFor) return;
     _scheduledFor = key;
     if (s.renewedUnseen) {
-      // The old reminders count down to a date that no longer holds.
-      await _channel.invokeMethod('cancel');
+      // The old reminders count down to a date that no longer holds; nudges
+      // stand in until a refresh is confirmed.
+      final since = s.unseenSince ?? DateTime.now();
+      final nudges = on ? planUnseenRenewalNudges(since, DateTime.now()) : const <SigningReminder>[];
+      if (nudges.isEmpty) {
+        await _channel.invokeMethod('cancel');
+      } else {
+        await _channel.invokeMethod<int>('schedule', {
+          'reminders': [for (final r in nudges) r.toChannel()],
+        });
+      }
       print('signing: running past the date Auvy knows, so SideStore renewed it; '
-          'reminders wait for "I\'ve refreshed"');
+          '${nudges.length} safety nudge(s) until "I\'ve refreshed"');
       return;
     }
     if (expiresAt == null) {
@@ -272,7 +326,7 @@ class SigningReminderNotifier extends StateNotifier<SigningReminderState> {
     if (!on) {
       await _channel.invokeMethod('cancel');
       print('signing: runs out ${_stamp(expiresAt)} ($left left); reminders off'
-          '${s.enabled == true ? ' (notifications not allowed)' : ''}');
+          '${s.enabled != false ? ' (notifications not allowed)' : ''}');
       return;
     }
     final now = DateTime.now();
@@ -300,7 +354,12 @@ class SigningReminderNotifier extends StateNotifier<SigningReminderState> {
   Future<void> _save() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(
-        kPrefsKey, jsonEncode({'enabled': state.enabled, 'dismissed': state.dismissed}));
+        kPrefsKey,
+        jsonEncode({
+          'enabled': state.enabled,
+          'dismissed': state.dismissed,
+          if (state.unseenSince != null) 'unseenSince': state.unseenSince!.millisecondsSinceEpoch,
+        }));
   }
 
   /// Turns reminders on, asking iOS for permission the first time. Returns

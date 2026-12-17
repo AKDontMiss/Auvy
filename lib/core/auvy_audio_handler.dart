@@ -62,6 +62,15 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
   /// The queue as the car's Queue tab last saw it (length, position, song).
   String _queueSeen = '';
 
+  /// Bounded window of the queue published to the OS media session (Android's
+  /// Binder IPC cap is ~1 MB, so huge playlists are windowed around the active
+  /// song). `skipToQueueItem` adds `_systemQueueOffset` back to resolve the
+  /// real index in `PlayerState.queue`.
+  int _systemQueueOffset = 0;
+  String _lastSystemQueueSig = '';
+  static const int _kMaxSystemQueueItems = 200;
+  static const int _kSystemQueueLeadBack = 40;
+
   /// The last car search's results, for playing one with the rest queued.
   List<Song> _lastSearch = const [];
 
@@ -244,10 +253,13 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
          _historyNewest = newest;
          _scheduleBrowseRefresh();
        }
-       // The Queue tab follows the queue: a skip, an added song, a new list.
+       // The Queue tab and OS media session queue follow live queue edits
+       // (reorders, shuffles, additions, removals, skips), not only track changes.
+       final queueChanged = !_stopped &&
+           syncSystemQueue(state.queue, state.currentIndex);
        final queueNow =
            '${state.queue.length}:${state.currentIndex}:${state.currentSong?.id}';
-       if (queueNow != _queueSeen) {
+       if (queueChanged || queueNow != _queueSeen) {
          _queueSeen = queueNow;
          _scheduleBrowseRefresh();
        }
@@ -958,6 +970,7 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
 
   @override
   Future<void> play() async {
+    await _awaitRestoredTrack();
     if (await _shouldIgnoreExternalPlay()) {
       // Re-sync paused state to OS controls so iOS Lock Screen / Control Center
       // does not linger in an optimistic playing/spinner state on a rejected tap.
@@ -986,6 +999,14 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
       _playerNotifier.togglePlay();
     }
     broadcastState();
+  }
+
+  /// Cold media-resumption start: AudioService may replay a queued Play before
+  /// `_initPersistence()` finishes restoring `currentSong` and the queue.
+  Future<void> _awaitRestoredTrack() async {
+    if (_playerNotifier.currentState.currentSong != null) return;
+    await _playerNotifier.persistenceReady
+        .timeout(const Duration(seconds: 4), onTimeout: () {});
   }
 
   /// Who is pausing, for the log line in [pause]: set by [_runCommand] for Siri
@@ -1018,6 +1039,16 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
   Future<void> skipToPrevious() async {
     _cancelIdleKillTimer();
     await _playerNotifier.playPrevious();
+  }
+
+  @override
+  Future<void> skipToQueueItem(int index) async {
+    final q = _playerNotifier.currentState.queue;
+    final targetIndex = _systemQueueOffset + index;
+    if (targetIndex < 0 || targetIndex >= q.length) return;
+    _cancelIdleKillTimer();
+    _stopped = false;
+    await _playerNotifier.playSong(q[targetIndex], source: 'Queue');
   }
 
   @override
@@ -1976,6 +2007,7 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
     // Broadcast a final idle state with no controls, so every controller treats
     // the session as ended, then let audio_service stop the service.
     _lastBroadcastSig = null;
+    _lastSystemQueueSig = '';
     playbackState.add(playbackState.value.copyWith(
       controls: const [],
       systemActions: const {},
@@ -2070,6 +2102,8 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
     }
 
     final isRadio = state.currentSong?.mediaKind == MediaKind.liveStream;
+    final isSpokenWord = state.currentSong?.mediaKind == MediaKind.podcast ||
+        state.currentSong?.mediaKind == MediaKind.audiobook;
     final canDialRadio = isRadio && _playerNotifier.radioStations.length >= 2;
     // In the car, Spotify's layout: "+" (into a playlist) where Previous
     // was, then Next. Android Auto's small card beside the map shows two
@@ -2087,7 +2121,8 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
     final sig = '$isPlaying|$isLiked|${state.isLoading}|${state.repeatMode}|'
         '${state.isShuffle}|${state.speed}|'
         '${state.duration.inSeconds}|${state.currentSong?.id}|'
-        '$carLayout|$target|$inTarget|$canDialRadio';
+        '${state.currentIndex}|${state.queue.length}|$_systemQueueOffset|'
+        '$isRadio|$isSpokenWord|$carLayout|$target|$inTarget|$canDialRadio';
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     final posMs = state.position.inMilliseconds;
     final jumped = positionJumped(
@@ -2111,6 +2146,14 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
     final repeatMode = state.repeatMode == RepeatMode.one 
         ? AudioServiceRepeatMode.one 
         : (state.repeatMode == RepeatMode.all ? AudioServiceRepeatMode.all : AudioServiceRepeatMode.none);
+
+    final hasValidQueuePos = !isRadio &&
+        state.queue.isNotEmpty &&
+        state.currentIndex >= 0 &&
+        state.currentIndex < state.queue.length;
+    final int? activeQueueIndex = hasValidQueuePos
+        ? (state.currentIndex - _systemQueueOffset).clamp(0, state.queue.length - 1)
+        : null;
 
     playbackState.add(playbackState.value.copyWith(
       // Live radio: show prev/next when a station dial is available (>=2 stations),
@@ -2168,8 +2211,12 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
               if (!carLayout) MediaAction.skipToPrevious,
               MediaAction.setRepeatMode,
               MediaAction.setShuffleMode,
-              MediaAction.fastForward,
-              MediaAction.rewind,
+              // Only advertise skip-interval rewind/fast-forward for podcasts & audiobooks:
+              // Apple's MPRemoteCommandCenter (macOS Control Center, iOS Lock Screen,
+              // Dynamic Island, Apple Watch) replaces Previous/Next Track buttons
+              // with -15s/+15s skip icons whenever skipBackward/skipForward are enabled.
+              if (isSpokenWord) MediaAction.fastForward,
+              if (isSpokenWord) MediaAction.rewind,
               MediaAction.setRating,
             },
       // Collapsed notification: three transport buttons when a radio dial is active,
@@ -2191,13 +2238,39 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
       speed: state.speed <= 0 ? 1.0 : state.speed,
       repeatMode: repeatMode,
       shuffleMode: state.isShuffle ? AudioServiceShuffleMode.all : AudioServiceShuffleMode.none,
+      queueIndex: activeQueueIndex,
     ));
 
-    // The system seek bar also needs the item's duration, which arrives after the
-    // item is set, so refresh it here. Radio keeps a null duration (live broadcast).
+    // The system seek bar also needs the item's duration (which arrives after
+    // the item is set), and external controllers read TRACK_NUMBER / NUM_TRACKS /
+    // queueIndex / queueCount from mediaItem extras (which shift on live queue
+    // edits). Radio keeps a null duration (live broadcast).
     final mi = mediaItem.value;
-    if (mi != null && !isRadio && state.duration > Duration.zero && mi.duration != state.duration) {
-      mediaItem.add(mi.copyWith(duration: state.duration));
+    if (mi != null && !isRadio) {
+      final durationChanged =
+          state.duration > Duration.zero && mi.duration != state.duration;
+      final extras = mi.extras;
+      final queueMetaChanged = hasValidQueuePos &&
+          (extras?['queueIndex'] != state.currentIndex ||
+              extras?['queueCount'] != state.queue.length ||
+              extras?['android.media.metadata.TRACK_NUMBER'] !=
+                  state.currentIndex + 1 ||
+              extras?['android.media.metadata.NUM_TRACKS'] !=
+                  state.queue.length);
+      if (durationChanged || queueMetaChanged) {
+        mediaItem.add(mi.copyWith(
+          duration: durationChanged ? state.duration : mi.duration,
+          extras: queueMetaChanged
+              ? {
+                  ...?extras,
+                  'android.media.metadata.TRACK_NUMBER': state.currentIndex + 1,
+                  'android.media.metadata.NUM_TRACKS': state.queue.length,
+                  'queueIndex': state.currentIndex,
+                  'queueCount': state.queue.length,
+                }
+              : extras,
+        ));
+      }
     }
   }
 
@@ -2241,18 +2314,78 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
     final carArt = (currentSong != null && currentSong.id == item.id && !isLiveRadio)
         ? _songArt(currentSong)
         : (item.artUri != null && item.artUri!.scheme.startsWith('http') ? item.artUri : null);
+    final st = _playerNotifier.currentState;
+    final hasQueuePos = !isLiveRadio &&
+        st.queue.isNotEmpty &&
+        st.currentIndex >= 0 &&
+        st.currentIndex < st.queue.length;
     final updatedItem = item.copyWith(
       duration: validDuration,
-      extras: carArt == null
-          ? item.extras
-          : {
-              ...?item.extras,
-              'android.media.metadata.ALBUM_ART_URI': carArt.toString(),
-              'android.media.metadata.ART_URI': carArt.toString(),
-            },
+      extras: {
+        ...?item.extras,
+        'isLive': isLiveRadio,
+        if (carArt != null) 'android.media.metadata.ALBUM_ART_URI': carArt.toString(),
+        if (carArt != null) 'android.media.metadata.ART_URI': carArt.toString(),
+        if (hasQueuePos) 'android.media.metadata.TRACK_NUMBER': st.currentIndex + 1,
+        if (hasQueuePos) 'android.media.metadata.NUM_TRACKS': st.queue.length,
+        if (hasQueuePos) 'queueIndex': st.currentIndex,
+        if (hasQueuePos) 'queueCount': st.queue.length,
+      },
     );
     mediaItem.add(updatedItem);
     broadcastState();
+  }
+
+  /// Publishes a bounded, deduped window of [songs] around [currentIndex] to
+  /// the OS media session so huge playlists never exceed Android's 1 MB Binder
+  /// transaction limit and track skips inside the same window avoid redundant
+  /// IPC churn. Returns true when the published window actually changed.
+  bool syncSystemQueue(
+    List<Song> songs,
+    int currentIndex, [
+    Uri? Function(String)? artUriFor,
+  ]) {
+    if (songs.isEmpty) {
+      _systemQueueOffset = 0;
+      if (_lastSystemQueueSig.isNotEmpty) {
+        _lastSystemQueueSig = '';
+        updateQueue(const []);
+        return true;
+      }
+      return false;
+    }
+    final safeIdx = currentIndex.clamp(0, songs.length - 1);
+    final start = songs.length <= _kMaxSystemQueueItems
+        ? 0
+        : (safeIdx - _kSystemQueueLeadBack)
+            .clamp(0, songs.length - _kMaxSystemQueueItems);
+    final end = (start + _kMaxSystemQueueItems).clamp(0, songs.length);
+    final buf = StringBuffer()..write(start);
+    for (var i = start; i < end; i++) {
+      buf
+        ..write('\u0001')
+        ..write(songs[i].id);
+    }
+    final sig = buf.toString();
+    if (sig == _lastSystemQueueSig) return false;
+    _lastSystemQueueSig = sig;
+    _systemQueueOffset = start;
+    updateQueue([
+      for (var i = start; i < end; i++)
+        MediaItem(
+          id: songs[i].id,
+          album: songs[i].albumTitle,
+          title: songs[i].title,
+          artist: songs[i].artist,
+          artUri: _songArt(songs[i]) ??
+              (artUriFor != null
+                  ? artUriFor(songs[i].image)
+                  : (songs[i].image.startsWith('http')
+                      ? Uri.tryParse(songs[i].image)
+                      : null)),
+        ),
+    ]);
+    return true;
   }
 
   void setQueueIndex(int index) {

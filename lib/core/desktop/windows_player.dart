@@ -162,6 +162,8 @@ class WindowsPlayerHost implements ChannelHost {
       // Audio only: never open a video window for a music video's stream.
       await native.setProperty('vid', 'no');
       await native.setProperty('audio-display', 'no');
+      // Identify Auvy (not "mpv") in Windows Volume Mixer (WASAPI) and macOS CoreAudio.
+      await native.setProperty('audio-client-name', 'Auvy');
       // Never hand a web address to an external downloader (libmpv's ytdl
       // hook runs yt-dlp from the PATH): Auvy resolves every stream itself.
       await native.setProperty('ytdl', 'no');
@@ -272,12 +274,18 @@ class WindowsPlayerHost implements ChannelHost {
         await _seek((args['positionMs'] as num?)?.toInt() ?? 0);
         return null;
       case 'setSpeed':
-        _speed = (args['speed'] as num?)?.toDouble() ?? 1.0;
-        await _player?.setRate(_speed);
+        final rawSpeed = (args['speed'] as num?)?.toDouble();
+        if (rawSpeed != null && rawSpeed.isFinite) {
+          _speed = rawSpeed.clamp(0.25, 4.0);
+          await _player?.setRate(_speed);
+        }
         return null;
       case 'setVolume':
-        _volume = ((args['volume'] as num?)?.toDouble() ?? 1.0).clamp(0.0, 1.0);
-        await _applyVolume();
+        final rawVol = (args['volume'] as num?)?.toDouble();
+        if (rawVol != null && rawVol.isFinite) {
+          _volume = rawVol.clamp(0.0, 1.0);
+          await _applyVolume();
+        }
         return null;
       case 'setUpcoming':
       case 'prewarmNext':
@@ -331,8 +339,11 @@ class WindowsPlayerHost implements ChannelHost {
         await _applyVolume();
         return null;
       case 'setPitch':
-        _pitch = ((args['pitch'] as num?)?.toDouble() ?? 1.0).clamp(0.25, 4.0);
-        await _applyEffects();
+        final rawPitch = (args['pitch'] as num?)?.toDouble();
+        if (rawPitch != null && rawPitch.isFinite) {
+          _pitch = rawPitch.clamp(0.25, 4.0);
+          await _applyEffects();
+        }
         return null;
       case 'setSkipSilence':
         // See DesktopPlatform.skipSilenceUnavailable.
@@ -404,21 +415,27 @@ class WindowsPlayerHost implements ChannelHost {
       final target = url.isNotEmpty ? url : videoId;
       if (!isPublicHttpUrl(target)) {
         _note('playVideo refused non-public stream URL');
-        HostedChannels.send(channel, 'onPlayerError', {'playWhenReady': autoPlay});
+        HostedChannels.send(channel, 'onPlayerError', {'playWhenReady': _playWhenReady});
         return;
       }
+      _awaitingItem = true;
+      _sendBuffering(true);
+      await _silencePreviousSong();
+      if (_generation != generation) return;
       // mpv follows redirects unchecked: walk them here first (every hop
       // public by DNS, no https to http), as Android's radio client does.
       final resolved = await resolvePublicStreamUrl(target, userAgent: ua);
       if (_generation != generation) return;
       if (resolved == null) {
+        _awaitingItem = false;
+        _sendBuffering(false);
         _note('playVideo refused a stream redirecting to a non-public address');
-        HostedChannels.send(channel, 'onPlayerError', {'playWhenReady': autoPlay});
+        HostedChannels.send(channel, 'onPlayerError', {'playWhenReady': _playWhenReady});
         return;
       }
       _sendBuffering(false);
       await _start(resolved, videoId,
-          autoPlay: autoPlay, userAgent: ua, expectedGeneration: generation);
+          autoPlay: _playWhenReady, userAgent: ua, expectedGeneration: generation);
       return;
     }
 
@@ -573,7 +590,7 @@ class WindowsPlayerHost implements ChannelHost {
         ),
         play: autoPlay,
       );
-      if (_speed != 1.0) await player.setRate(_speed);
+      if (player.state.rate != _speed) await player.setRate(_speed);
     } finally {
       _switchingCount = math.max(0, _switchingCount - 1);
     }
@@ -1288,6 +1305,7 @@ class WindowsPlayerHost implements ChannelHost {
   /// Releases libmpv, the loopback FetchServer, HTTP pool and timers on app exit.
   Future<void> dispose() async {
     _disposed = true;
+    if (identical(_activeInstance, this)) _activeInstance = null;
     _positionTimer?.cancel();
     _positionTimer = null;
     for (final s in _subs.toList()) {

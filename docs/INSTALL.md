@@ -119,13 +119,17 @@ Good to know:
 
 * SideStore refreshes over **Wi-Fi**; its guide calls mobile data unsuitable.
   Plugging in at home usually means Wi-Fi.
+* If **Refresh All Apps** fails when the automation runs but works when you
+  run the shortcut by hand, add **Open App: SideStore** just before it. It
+  needs the phone unlocked, so use it with the charger automation rather than
+  an overnight one.
 * If a refresh takes long, SideStore may ask to be opened to finish. Open it
   once; the next run carries on.
 * If SideStore or Auvy is ever reinstalled with a different Apple ID, the
   shortcut shows their steps as unknown actions. Delete those steps and add
   them again.
-* Keep Auvy's reminders on as a safety net (**Settings → Info → SideStore
-  refresh**). While the shortcut works, they never come. On iOS 15, which has
+* Keep Auvy's notifications allowed as a safety net (**Settings → Info →
+  SideStore refresh**). While the shortcut works, they never come. On iOS 15, which has
   no **Mark Auvy as Refreshed**, tap **I've refreshed** on the reminder, or
   **I refreshed by hand** on that page, after a refresh.
 
@@ -154,19 +158,38 @@ relies on SideStore directly.
 
 ## If Auvy stops opening
 
-The 7-day signature expired without being renewed. Open SideStore and refresh
-Auvy.
+The 7-day signature expired without being renewed. Open SideStore, turn on
+LocalDevVPN and tap **Refresh All**. Auvy opens again, with everything still
+in it.
+
+**If SideStore won't open either,** both ran out together, and the phone can't
+fix that by itself. On a computer:
+
+1. Open **iloader**, connect the phone with a cable and sign in with the same
+   Apple ID as before.
+2. Install SideStore again. Choose the same Apple ID, so SideStore keeps your
+   apps list and Auvy's data stays.
+3. Open SideStore on the phone and tap **Refresh All**. If Auvy is missing from
+   **My Apps**, add it again from the Auvy source. With cloud backup on, your
+   library, history and settings come back when you sign in.
+
+**If the install fails with 0xe8008024 ("provisioning profile is banned") or
+0xe8008018 ("identity no longer valid"),** Apple has stopped accepting that
+free Apple ID for sideloading. Trying again with the same one doesn't help. Sign
+in to iloader and SideStore with a different free Apple ID, then add Auvy
+again. With cloud backup on, signing in to Auvy brings your library, history
+and settings back.
 
 To keep it from happening:
 
 * leave SideStore installed
 * let a shortcut refresh it (see [Refreshing automatically](#refreshing-automatically)),
   or open SideStore with LocalDevVPN on and tap **Refresh All** at least once a
-  week
-* let Auvy remind you: it offers on Home, or turn it on in **Settings →
-  Info → SideStore refresh**. It sends a quiet notification a day before
-  the signature runs out and another 3 hours before, even when Auvy is
-  closed.
+  week. Refreshing early never hurts.
+* allow Auvy's notifications when it asks. It warns 2 days, 1 day and 3 hours
+  before the signature runs out, as normal iOS notifications, even when Auvy
+  is closed. If SideStore renewed Auvy without telling it, it reminds you every
+  3 days to refresh until you tap **I've refreshed**.
 
 ---
 

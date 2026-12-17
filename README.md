@@ -4,12 +4,12 @@
 
 # Auvy
 
-### Music, podcasts, radio and audiobooks for Android, iPhone, Windows and Mac
+### Music, podcasts, radio and audiobooks on your phone and your computer: Android, iPhone, Mac and Windows
 
-**~151k lines of Dart** across 278 files &middot; **26 Kotlin** files on media3/ExoPlayer
+**~155k lines of Dart** across 279 files &middot; **27 Kotlin** files on media3/ExoPlayer
 &middot; **13 Swift** files on AVFoundation, **5** more for the Mac &middot; **19 C++** files in the Windows runner
 &middot; a **4.9k-line Cloudflare Worker** in front of the third-party APIs
-&middot; **2,028 tests** in 222 files
+&middot; **2,092 tests** in 229 files
 
 <br/>
 
@@ -27,11 +27,21 @@
 
 <div align="center">
 
-<img src="screenshots/home.png" width="19%" />
-<img src="screenshots/search.png" width="19%" />
-<img src="screenshots/library.png" width="19%" />
-<img src="screenshots/player.png" width="19%" />
-<img src="screenshots/lyrics.png" width="19%" />
+**On your phone** (Android and iPhone)
+
+<img src="screenshots/home.png" width="19%" alt="Home: Listen again, Speed dial and New releases" />
+<img src="screenshots/search.png" width="19%" alt="Search: genres and moods" />
+<img src="screenshots/library.png" width="19%" alt="Library: stats, history, playlists, albums and downloads" />
+<img src="screenshots/player.png" width="19%" alt="Now playing" />
+<img src="screenshots/lyrics.png" width="19%" alt="Synced lyrics" />
+
+<br/><br/>
+
+**On your computer** (Mac and Windows)
+
+<img src="screenshots/desktop_home.png" width="32%" alt="Auvy on a Mac: the sidebar with pinned playlists, Home, and the player bar" />
+<img src="screenshots/desktop_player.png" width="32%" alt="Auvy on a Mac: Now playing beside Up next" />
+<img src="screenshots/desktop_lyrics.png" width="32%" alt="Auvy on a Mac: Lyrics, with the track and controls on the left and synced lyrics on the right" />
 
 </div>
 
@@ -42,7 +52,9 @@ public-domain audiobooks. Your library stays on your device. Cloud backup is
 optional, and encrypted on the device before it is uploaded, so the store holds
 ciphertext and never the key.
 
-Android, iPhone, Windows and Mac. No ads, no tracking.
+One app for your phone and your computer: Android and iPhone, Mac and
+Windows, with the same library, history and settings on each. No ads, no
+tracking.
 
 ---
 
@@ -505,6 +517,13 @@ No analytics. No tracking. No ads. Session cookies are encrypted on disk
 (AES-256-GCM) and only ever go to the service they belong to. Diagnostic logging
 is off by default, strips anything token-shaped, and never leaves the device
 unless you export it.
+
+Auvy asks for nothing at launch. Each permission is asked with the system's own
+prompt, at the moment a feature needs it: the microphone when you identify a
+song, music-folder access on your first download (Android), notifications when
+you open What's New, and battery optimisation when music starts (Android, so
+playback isn't cut off in the background). If you've said no, Auvy tells you
+where in Settings to turn it on instead of asking again.
 
 ---
 

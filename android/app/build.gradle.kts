@@ -59,8 +59,8 @@ android {
         // not read the pubspec value), and tag the release `v<name>+<code>`, e.g.
         // v1.2.9+2090. A bare `v1.2.9` parses as build 0 and the in-app updater will
         // never offer it.
-        versionCode = 2216
-        versionName = "1.5.3"
+        versionCode = 2217
+        versionName = "1.5.4"
 
         // Only the ARM ABIs are shipped: arm64-v8a for modern phones and
         // armeabi-v7a for 32-bit ones. x86_64 (emulators, some Chromebooks) is
@@ -166,6 +166,8 @@ flutter {
 
 dependencies {
     implementation("androidx.core:core-ktx:1.19.1")
+    // Sign-in: lets LoginActivity stop WebView announcing the app on every request.
+    implementation("androidx.webkit:webkit:1.15.0")
     implementation("androidx.appcompat:appcompat:1.8.0")
     // MediaSessionCompat, for LiteralMediaKeys (a subclass of audio_service's
     // session callback). The same version audio_service uses, which it keeps to

@@ -93,7 +93,12 @@ import 'package:auvy/logic/audio_level_meter.dart';
 const double _kTopBarCentreOffset = (40 - 46) / 2;
 
 class PlayerPage extends ConsumerStatefulWidget {
-  const PlayerPage({super.key});
+  const PlayerPage({super.key, this.embeddedInDesktopShell = false});
+
+  /// True when hosted inside MainLayout's desktop center stage (alongside the
+  /// left sidebar and the unified right Up next / Lyrics side pane).
+  final bool embeddedInDesktopShell;
+
   @override
   ConsumerState<PlayerPage> createState() => _PlayerPageState();
 }
@@ -362,9 +367,21 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
 
   Animation<double>? _routeAnim;
   AnimationStatusListener? _routeStatusListener;
+  Timer? _settleTimer;
 
   void _watchRouteSettle() {
     if (!mounted) return;
+    if (widget.embeddedInDesktopShell) {
+      if (MediaQuery.disableAnimationsOf(context)) {
+        if (!_routeSettled) setState(() => _routeSettled = true);
+        return;
+      }
+      _settleTimer?.cancel();
+      _settleTimer = Timer(const Duration(milliseconds: 240), () {
+        if (mounted && !_routeSettled) setState(() => _routeSettled = true);
+      });
+      return;
+    }
     final anim = ModalRoute.of(context)?.animation;
     if (anim == null || anim.isCompleted) {
       if (mounted && !_routeSettled) setState(() => _routeSettled = true);
@@ -468,6 +485,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
     _hOffset.dispose();
     _loadingCheckTimer?.cancel();
     _loadingFailsafeTimer?.cancel();
+    _settleTimer?.cancel();
     _feedbackTimer?.cancel();
     _feedbackTimer = null;
     _seekCommitTimer?.cancel();
@@ -518,16 +536,20 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
 
   void _openLyrics() => openFlowLyrics(context);
 
-  /// Flow's lyrics page: rises over the player and fades in, the way Flow's
-  /// lyrics sheet does. Also the computer's lyrics view (the player bar's
-  /// Lyrics button), where Esc closes it.
+  /// Flow's lyrics page: on computers opens inside the desktop center stage
+  /// (replacing PlayerPage while keeping the sidebar, right side pane, and
+  /// bottom mini-player visible); on phones rises over the player.
   static void openFlowLyrics(BuildContext context) {
     HapticService.selection();
+    if (DesktopShell.computer(context)) {
+      openDesktopLyrics();
+      return;
+    }
     Navigator.of(context, rootNavigator: true).push(PageRouteBuilder<void>(
       opaque: true,
       transitionDuration: const Duration(milliseconds: 340),
       reverseTransitionDuration: const Duration(milliseconds: 260),
-      pageBuilder: (_, __, ___) => const DesktopPlayerKeys(child: _FlowLyricsPage()),
+      pageBuilder: (_, __, ___) => const DesktopPlayerKeys(child: FlowLyricsPage()),
       // Rises from the bottom edge, as Flow's lyrics sheet does. No fade: a
       // full-screen page at part opacity is drawn offscreen every frame, the
       // costliest kind of frame there is (the stutters in the perf log), while
@@ -676,8 +698,13 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
   }
 
   void _animateAndPop() {
+    if (!mounted) return;
+    if (widget.embeddedInDesktopShell) {
+      closeDesktopOverlay();
+      return;
+    }
     // The route handles the collapse animation (HydrvTransition in reverse).
-    if (mounted) Navigator.of(context).pop();
+    Navigator.of(context).pop();
   }
 
  @override
@@ -763,6 +790,10 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
             _poppingOnEmptySong = false;
             return;
           }
+          if (widget.embeddedInDesktopShell) {
+            closeDesktopPlayerAndLyrics();
+            return;
+          }
           final nav = Navigator.of(context);
           if (nav.canPop()) nav.pop();
         });
@@ -776,6 +807,10 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
             tooltip: 'Close player',
             icon: const Icon(Icons.keyboard_arrow_down_rounded, color: Colors.white),
             onPressed: () {
+              if (widget.embeddedInDesktopShell) {
+                closeDesktopPlayerAndLyrics();
+                return;
+              }
               final nav = Navigator.of(context);
               if (nav.canPop()) nav.pop();
             },
@@ -1037,8 +1072,6 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
                         });
 
                     if (isComputer) {
-                      final canShowSidePane = song.mediaKind != MediaKind.liveStream &&
-                          MediaQuery.sizeOf(context).width >= roomyWidth;
                       return Padding(
                         padding: const EdgeInsets.fromLTRB(20, 14, 20, 8),
                         child: SizedBox(
@@ -1047,7 +1080,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
                             alignment: Alignment.center,
                             children: [
                               Padding(
-                                padding: const EdgeInsets.symmetric(horizontal: 148),
+                                padding: const EdgeInsets.symmetric(horizontal: 108),
                                 child: nowPlayingBadge(),
                               ),
                               Align(
@@ -1056,7 +1089,9 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
                                   icon: Icons.keyboard_arrow_down_rounded,
                                   iconSize: 24,
                                   tooltip: 'Close player (Esc)',
-                                  onTap: () => Navigator.of(context).maybePop(),
+                                  onTap: () => widget.embeddedInDesktopShell
+                                      ? closeDesktopOverlay()
+                                      : Navigator.of(context).maybePop(),
                                 ),
                               ),
                               Align(
@@ -1076,23 +1111,6 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
                                     ),
                                     const SizedBox(width: 6),
                                     const _AudioOutputButton(desktop: true),
-                                    if (canShowSidePane) ...[
-                                      const SizedBox(width: 6),
-                                      ValueListenableBuilder<bool>(
-                                        valueListenable: playerSidePaneVisible,
-                                        builder: (context, visible, _) => _DesktopTopAction(
-                                          icon: visible
-                                              ? Icons.view_sidebar_rounded
-                                              : Icons.view_sidebar_outlined,
-                                          iconSize: 19,
-                                          active: visible,
-                                          tooltip: visible
-                                              ? 'Hide Up next & Lyrics pane'
-                                              : 'Show Up next & Lyrics pane',
-                                          onTap: () => playerSidePaneVisible.value = !visible,
-                                        ),
-                                      ),
-                                    ],
                                   ],
                                 ),
                               ),
@@ -1136,12 +1154,119 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
                     );
                   }
 
+                  if (isComputer) {
+                    final fullWindowW = widget.embeddedInDesktopShell
+                        ? View.of(context).physicalSize.width /
+                            View.of(context).devicePixelRatio
+                        : MediaQuery.sizeOf(context).width;
+                    final showFusedQueue =
+                        song.mediaKind != MediaKind.liveStream &&
+                        fullWindowW >= roomyWidth;
+                    final queueWidth =
+                        (fullWindowW * 0.255).clamp(320.0, 390.0);
+                    return SafeArea(
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Expanded(
+                            child: Column(
+                              children: [
+                                buildTopHeader(),
+                                Expanded(
+                                  child: LayoutBuilder(builder: (context, box) {
+                                    final noScrollbars =
+                                        ScrollConfiguration.of(context)
+                                            .copyWith(scrollbars: false);
+                                    const estControlsHeight = 262.0;
+                                    const gap = 22.0;
+                                    final maxSideH =
+                                        (box.maxHeight - estControlsHeight - gap - 24)
+                                            .clamp(190.0, 380.0);
+                                    final maxSideW =
+                                        (box.maxWidth - 72).clamp(190.0, 380.0);
+                                    final side =
+                                        math.min(maxSideH, maxSideW).toDouble();
+                                    final controlsW = (box.maxWidth - 64)
+                                        .clamp(320.0, 560.0)
+                                        .toDouble();
+                                    return Center(
+                                      child: ScrollConfiguration(
+                                        behavior: noScrollbars,
+                                        child: SingleChildScrollView(
+                                          physics: const ClampingScrollPhysics(),
+                                          padding: const EdgeInsets.fromLTRB(
+                                              24, 4, 24, 20),
+                                          child: SizedBox(
+                                            width: controlsW,
+                                            child: Column(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                SizedBox(
+                                                  width: side,
+                                                  height: side,
+                                                  child: Column(
+                                                      children: [artPane()]),
+                                                ),
+                                                const SizedBox(height: gap),
+                                                Consumer(
+                                                  builder: (context, ref, _) {
+                                                    final playing = ref.watch(
+                                                        playerProvider.select(
+                                                            (p) => p.isPlaying));
+                                                    return _buildDesktopControls(
+                                                      context,
+                                                      song,
+                                                      notifier,
+                                                      playing,
+                                                      repeatMode,
+                                                      themeColor,
+                                                      duration,
+                                                      showNarrowQueueButton:
+                                                          !showFusedQueue &&
+                                                              song.mediaKind !=
+                                                                  MediaKind
+                                                                      .liveStream,
+                                                    );
+                                                  },
+                                                ),
+                                              ],
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                    );
+                                  }),
+                                ),
+                              ],
+                            ),
+                          ),
+                          if (showFusedQueue)
+                            Container(
+                              width: queueWidth,
+                              decoration: BoxDecoration(
+                                color: Colors.black.withValues(alpha: 0.28),
+                                border: Border(
+                                  left: BorderSide(
+                                    color: Colors.white.withValues(alpha: 0.08),
+                                    width: 1,
+                                  ),
+                                ),
+                              ),
+                              padding: const EdgeInsets.only(top: 10),
+                              child: const QueueSheet(
+                                embedded: true,
+                                transparentBackground: true,
+                              ),
+                            ),
+                        ],
+                      ),
+                    );
+                  }
+
                   return SafeArea(
                   child: Column(
                     children: [
                       buildTopHeader(),
-                      
-                      if (!isComputer) ...[
                       // Swipe hint for the lyrics face; otherwise nothing suggests the artwork can be
                       // swiped. Deliberately quiet (a small chevron and faint label, no background), and
                       // hidden once lyrics are showing and for live radio (no lyrics face).
@@ -1159,124 +1284,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
                             : const SizedBox(height: 12, width: double.infinity),
                       ),
 
-                        artPane(),
-                        controlsPane(),
-                      ] else
-                        // Flow's wide desktop player: cover and Flow controls
-                        // balanced side-by-side without unwanted scrollbars,
-                        // with a responsive toggleable Up next / Lyrics pane.
-                        Expanded(
-                          child: ValueListenableBuilder<bool>(
-                            valueListenable: playerSidePaneVisible,
-                            builder: (context, paneVisible, _) {
-                              final windowW = MediaQuery.sizeOf(context).width;
-                              final showPane = song.mediaKind != MediaKind.liveStream &&
-                                  windowW >= roomyWidth &&
-                                  paneVisible;
-                              return Row(
-                                crossAxisAlignment: CrossAxisAlignment.stretch,
-                                children: [
-                                  Expanded(
-                                    child: LayoutBuilder(builder: (context, box) {
-                                      // Suppress Flutter's desktop Material scrollbar on
-                                      // the player canvas — the layout fits the viewport
-                                      // cleanly and only falls back to scrolling on
-                                      // unusually tiny window heights.
-                                      final noScrollbars = ScrollConfiguration.of(context)
-                                          .copyWith(scrollbars: false);
-                                      final pad = (box.maxWidth * 0.048).clamp(24.0, 56.0);
-                                      final gap = (box.maxWidth * 0.045).clamp(28.0, 56.0);
-                                      final w = box.maxWidth - pad * 2;
-                                      final h = box.maxHeight - 28;
-                                      final targetDetails =
-                                          box.maxWidth >= 960 ? 430.0 : 390.0;
-                                      if (w >= 240 + gap + 330) {
-                                        final art = math
-                                            .min(h * 0.84, w - gap - targetDetails)
-                                            .clamp(240.0, 490.0)
-                                            .toDouble();
-                                        final details = math
-                                            .min(targetDetails, w - gap - art)
-                                            .clamp(320.0, 440.0)
-                                            .toDouble();
-                                        return Padding(
-                                          padding: EdgeInsets.fromLTRB(pad, 0, pad, 24),
-                                          child: Center(
-                                            child: Row(
-                                              mainAxisSize: MainAxisSize.min,
-                                              crossAxisAlignment: CrossAxisAlignment.center,
-                                              children: [
-                                                SizedBox(
-                                                  width: art,
-                                                  height: art,
-                                                  child: Column(children: [artPane()]),
-                                                ),
-                                                SizedBox(width: gap),
-                                                SizedBox(
-                                                  width: details,
-                                                  child: ScrollConfiguration(
-                                                    behavior: noScrollbars,
-                                                    child: SingleChildScrollView(
-                                                      physics: const ClampingScrollPhysics(),
-                                                      child: controlsPane(),
-                                                    ),
-                                                  ),
-                                                ),
-                                              ],
-                                            ),
-                                          ),
-                                        );
-                                      }
-                                      // Narrow desktop window: size artwork strictly from
-                                      // remaining height so cover + controls fit cleanly
-                                      // with no scrollbar.
-                                      const estControlsHeight = 335.0;
-                                      final maxSideH = (box.maxHeight - estControlsHeight - 24)
-                                          .clamp(170.0, 380.0);
-                                      final maxSideW = (box.maxWidth - 64).clamp(170.0, 380.0);
-                                      final side = math.min(maxSideH, maxSideW).toDouble();
-                                      final column =
-                                          math.max(side, 380.0).clamp(0.0, box.maxWidth - 32);
-                                      return Center(
-                                        child: ScrollConfiguration(
-                                          behavior: noScrollbars,
-                                          child: SingleChildScrollView(
-                                            physics: const ClampingScrollPhysics(),
-                                            padding: const EdgeInsets.symmetric(vertical: 8),
-                                            child: SizedBox(
-                                              width: column,
-                                              child: Column(
-                                                mainAxisSize: MainAxisSize.min,
-                                                children: [
-                                                  SizedBox(
-                                                    width: side,
-                                                    height: side,
-                                                    child: Column(children: [artPane()]),
-                                                  ),
-                                                  const SizedBox(height: 16),
-                                                  controlsPane(),
-                                                ],
-                                              ),
-                                            ),
-                                          ),
-                                        ),
-                                      );
-                                    }),
-                                  ),
-                                  if (showPane)
-                                    ValueListenableBuilder<DesktopPane>(
-                                      valueListenable: playerPaneTab,
-                                      builder: (context, pane, _) => FlowDesktopSidePane(
-                                        pane: pane,
-                                        inPlayer: true,
-                                        width: FlowDesktopSidePane.responsivePlayerWidth(windowW),
-                                      ),
-                                    ),
-                                ],
-                              );
-                            },
-                          ),
-                        ),
+                      artPane(),
+                      controlsPane(),
                     ],
                   ),
                 );
@@ -1363,6 +1372,849 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
           QueuePullSheet(pull: _queuePull, child: QueueSheet(pull: _queuePull)),
         ],
       ),
+    );
+  }
+
+  /// Bespoke desktop-native controls for the fused Now Playing studio stage:
+  /// wide desktop proportions (up to 560 px), inline flanking seekbar
+  /// timestamps, spacious circular 5-control transport cluster, and a sleek
+  /// bottom utility & volume strip — distinct from the mobile pill layout.
+  Widget _buildDesktopControls(
+    BuildContext context,
+    Song song,
+    PlayerNotifier notifier,
+    bool isPlaying,
+    pp.RepeatMode repeatMode,
+    Color themeColor,
+    Duration duration, {
+    required bool showNarrowQueueButton,
+  }) {
+    final bool isLiveRadio = song.mediaKind == MediaKind.liveStream;
+    final bool isPodcast = song.mediaKind == MediaKind.podcast;
+    final chapters = isPodcast
+        ? (ref.watch(podcastChaptersProvider).valueOrNull ??
+            const <PodcastChapter>[])
+        : const <PodcastChapter>[];
+    final controlsColor = ref.watch(resolvedControlsColorProvider);
+    final bool isControlsBlack =
+        controlsColor.toARGB32() == 0xFF000000 ||
+            controlsColor.computeLuminance() < 0.05;
+    final Color accent = isControlsBlack ? Colors.white : controlsColor;
+    final bool isControlsLight =
+        ThemeData.estimateBrightnessForColor(controlsColor) == Brightness.light;
+    final Color playIconColor = isControlsLight ? Colors.black : Colors.white;
+
+    Widget buildDesktopTransport() {
+      if (isLiveRadio) {
+        return _buildRadioTransport(
+          context,
+          song,
+          notifier,
+          isPlaying,
+          controlsColor,
+          isControlsBlack,
+          accent,
+          playIconColor,
+          themeColor,
+        );
+      }
+      return Consumer(builder: (context, ref, _) {
+        final isShuffle = ref.watch(playerProvider.select((p) => p.isShuffle));
+        final isSmart = ref.watch(smartShuffleModeProvider);
+        final isLoop = ref.watch(playerProvider.select((s) => s.isLoopActive));
+        final repeatOn = isLoop || repeatMode != pp.RepeatMode.off;
+        final seekSec =
+            ref.watch(playerProvider.select((s) => s.seekJumpSeconds));
+        final String repeatLabel;
+        if (isLoop) {
+          repeatLabel = 'A-B loop active. Long press to configure';
+        } else {
+          switch (repeatMode) {
+            case pp.RepeatMode.off:
+              repeatLabel =
+                  'Repeat off. Click for repeat all. Hold for A-B looper';
+            case pp.RepeatMode.all:
+              repeatLabel =
+                  'Repeat all. Click for repeat one. Hold for A-B looper';
+            case pp.RepeatMode.one:
+              repeatLabel =
+                  'Repeat one. Click to turn off. Hold for A-B looper';
+          }
+        }
+
+        Widget iconBtn({
+          required IconData icon,
+          required String tooltip,
+          required VoidCallback onTap,
+          VoidCallback? onDoubleTap,
+          VoidCallback? onLongPress,
+          GestureLongPressStartCallback? onLongPressStart,
+          GestureLongPressEndCallback? onLongPressEnd,
+          VoidCallback? onLongPressCancel,
+          bool active = false,
+          double size = 22,
+          double box = 42,
+          String? badge,
+          Widget? overrideChild,
+        }) {
+          final fg = active
+              ? accent
+              : Colors.white.withValues(alpha: 0.80);
+          return Tooltip(
+            message: tooltip,
+            child: Semantics(
+              label: tooltip,
+              button: true,
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: onTap,
+                onDoubleTap: onDoubleTap,
+                onLongPress: onLongPress,
+                onLongPressStart: onLongPressStart,
+                onLongPressEnd: onLongPressEnd,
+                onLongPressCancel: onLongPressCancel,
+                child: DesktopHover(
+                  builder: (context, hovered) => AnimatedContainer(
+                    duration: const Duration(milliseconds: 160),
+                    width: box,
+                    height: box,
+                    decoration: BoxDecoration(
+                      color: active
+                          ? accent.withValues(alpha: hovered ? 0.24 : 0.16)
+                          : (hovered
+                              ? Colors.white.withValues(alpha: 0.10)
+                              : Colors.transparent),
+                      shape: BoxShape.circle,
+                    ),
+                    child: Stack(
+                      alignment: Alignment.center,
+                      children: [
+                        overrideChild ?? Icon(icon, color: fg, size: size),
+                        if (badge != null)
+                          Positioned(
+                            right: 4,
+                            top: 4,
+                            child: Text(
+                              badge,
+                              style: TextStyle(
+                                color: accent,
+                                fontSize: 8.5,
+                                fontWeight: FontWeight.w800,
+                              ),
+                            ),
+                          )
+                        else if (active)
+                          Positioned(
+                            bottom: 4,
+                            child: Container(
+                              width: 4,
+                              height: 4,
+                              decoration: BoxDecoration(
+                                color: accent,
+                                shape: BoxShape.circle,
+                              ),
+                            ),
+                          ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          );
+        }
+
+        Widget skipBtn({required bool next}) {
+          final tooltip = next
+              ? 'Next (${DesktopShell.cmdName}+→)'
+              : 'Previous (${DesktopShell.cmdName}+←)';
+          final feedback = next ? _showRightFeedback : _showLeftFeedback;
+          final speedActive = next ? _isSpeedingUp : _isSlowingDown;
+          return iconBtn(
+            icon: next ? Icons.skip_next_rounded : Icons.skip_previous_rounded,
+            tooltip: tooltip,
+            size: 30,
+            box: 46,
+            onTap: () {
+              HapticService.light();
+              _pulseSkip(next);
+              if (ref
+                  .read(listenTogetherProvider.notifier)
+                  .requestSkip(next: next)) {
+                return;
+              }
+              next ? notifier.playNext() : notifier.playPrevious();
+            },
+            onDoubleTap: () {
+              HapticService.light();
+              next ? notifier.seekForward() : notifier.seekBackward();
+              _triggerFeedback(!next);
+            },
+            onLongPressStart: (_) {
+              _speedBeforeScrub = ref.read(playerProvider).speed;
+              notifier.setSpeed(next ? 2.0 : 0.5);
+              setState(
+                  () => next ? _isSpeedingUp = true : _isSlowingDown = true);
+              HapticService.light();
+            },
+            onLongPressEnd: (_) {
+              notifier.setSpeed(_speedBeforeScrub);
+              setState(() => next
+                  ? _isSpeedingUp = false
+                  : _isSlowingDown = false);
+            },
+            onLongPressCancel: () {
+              if (_isSpeedingUp || _isSlowingDown) {
+                notifier.setSpeed(_speedBeforeScrub);
+                setState(() {
+                  _isSpeedingUp = false;
+                  _isSlowingDown = false;
+                });
+              }
+            },
+            overrideChild: feedback
+                ? _FeedbackIcon(
+                    icon: next ? Icons.forward_rounded : Icons.replay_rounded,
+                    text: next ? '+${seekSec}s' : '-${seekSec}s',
+                  )
+                : (speedActive
+                    ? _FeedbackIcon(
+                        icon: next ? Icons.fast_forward : Icons.fast_rewind,
+                        text: next ? '2x' : '0.5x',
+                      )
+                    : null),
+          );
+        }
+
+        final playBtn = Tooltip(
+          message: isPlaying ? 'Pause (Space)' : 'Play (Space)',
+          child: Semantics(
+            label: isPlaying ? 'Pause' : 'Play',
+            button: true,
+            child: AuvyBounce(
+              onTap: () {
+                HapticService.selection();
+                if (ref
+                    .read(listenTogetherProvider.notifier)
+                    .scheduleToggle()) {
+                  return;
+                }
+                notifier.togglePlay();
+              },
+              child: DesktopHover(
+                builder: (context, hovered) => AnimatedContainer(
+                  duration: const Duration(milliseconds: 200),
+                  curve: Curves.easeOutCubic,
+                  width: 58,
+                  height: 58,
+                  decoration: BoxDecoration(
+                    color: hovered
+                        ? Color.alphaBlend(
+                            Colors.white.withValues(alpha: 0.12),
+                            controlsColor,
+                          )
+                        : controlsColor,
+                    shape: BoxShape.circle,
+                    border: isControlsBlack
+                        ? Border.all(
+                            color: Colors.white.withValues(alpha: 0.28),
+                            width: 1.5,
+                          )
+                        : null,
+                    boxShadow: [
+                      BoxShadow(
+                        color: accent.withValues(alpha: hovered ? 0.36 : 0.22),
+                        blurRadius: hovered ? 22 : 14,
+                        offset: const Offset(0, 4),
+                      ),
+                    ],
+                  ),
+                  child: Icon(
+                    isPlaying
+                        ? Icons.pause_rounded
+                        : Icons.play_arrow_rounded,
+                    color: playIconColor,
+                    size: 32,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+
+        return Row(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            if (isPodcast)
+              iconBtn(
+                icon: Icons.replay_10_rounded,
+                tooltip: 'Back 10 seconds',
+                onTap: () {
+                  HapticService.light();
+                  notifier.seekBy(const Duration(seconds: -10));
+                },
+              )
+            else
+              iconBtn(
+                icon: isSmart
+                    ? Icons.auto_awesome_rounded
+                    : Icons.shuffle_rounded,
+                tooltip: isSmart
+                    ? 'Smart shuffle'
+                    : (isShuffle ? 'Shuffle on' : 'Shuffle off'),
+                active: isShuffle || isSmart,
+                onTap: () {
+                  HapticService.light();
+                  notifier.cycleShuffleMode();
+                },
+              ),
+            const SizedBox(width: 16),
+            skipBtn(next: false),
+            const SizedBox(width: 18),
+            playBtn,
+            const SizedBox(width: 18),
+            skipBtn(next: true),
+            const SizedBox(width: 16),
+            if (isPodcast)
+              iconBtn(
+                icon: Icons.forward_30_rounded,
+                tooltip: 'Forward 30 seconds',
+                onTap: () {
+                  HapticService.light();
+                  notifier.seekBy(const Duration(seconds: 30));
+                },
+              )
+            else
+              iconBtn(
+                icon: isLoop
+                    ? Icons.repeat_on_rounded
+                    : (repeatMode == pp.RepeatMode.one
+                        ? Icons.repeat_one_rounded
+                        : Icons.repeat_rounded),
+                tooltip: repeatLabel,
+                active: repeatOn,
+                badge: isLoop ? 'AB' : null,
+                onTap: () => notifier.cycleRepeatMode(),
+                onLongPress: () {
+                  HapticService.selection();
+                  showABLooperSheet(context, ref, themeColor);
+                },
+              ),
+          ],
+        );
+      });
+    }
+
+    Widget buildDesktopFooter() {
+      if (isLiveRadio) {
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            _buildRadioActions(
+                context, song, controlsColor, isControlsBlack, themeColor),
+            const SizedBox(height: 12),
+            _DesktopPlayerVolume(accent: accent),
+          ],
+        );
+      }
+
+      Widget utilityPill({
+        required IconData icon,
+        required String label,
+        required VoidCallback onTap,
+        bool active = false,
+      }) {
+        return Tooltip(
+          message: label,
+          child: Semantics(
+            label: label,
+            button: true,
+            child: AuvyBounce(
+              onTap: onTap,
+              child: DesktopHover(
+                builder: (context, hovered) => AnimatedContainer(
+                  duration: const Duration(milliseconds: 160),
+                  height: 36,
+                  padding: const EdgeInsets.symmetric(horizontal: 13),
+                  decoration: BoxDecoration(
+                    color: active
+                        ? accent.withValues(alpha: hovered ? 0.30 : 0.22)
+                        : Colors.white
+                            .withValues(alpha: hovered ? 0.12 : 0.065),
+                    borderRadius: BorderRadius.circular(18),
+                    border: Border.all(
+                      color: active
+                          ? accent.withValues(alpha: 0.38)
+                          : Colors.white
+                              .withValues(alpha: hovered ? 0.16 : 0.08),
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        icon,
+                        size: 16,
+                        color: active
+                            ? accent
+                            : Colors.white.withValues(alpha: 0.88),
+                      ),
+                      const SizedBox(width: 6),
+                      Text(
+                        label,
+                        style: TextStyle(
+                          color: active
+                              ? accent
+                              : Colors.white.withValues(alpha: 0.88),
+                          fontSize: 13,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      }
+
+      Widget utilityIcon({
+        required IconData icon,
+        required String tooltip,
+        required VoidCallback onTap,
+      }) {
+        return Tooltip(
+          message: tooltip,
+          child: Semantics(
+            label: tooltip,
+            button: true,
+            child: AuvyBounce(
+              onTap: onTap,
+              child: DesktopHover(
+                builder: (context, hovered) => AnimatedContainer(
+                  duration: const Duration(milliseconds: 160),
+                  width: 36,
+                  height: 36,
+                  decoration: BoxDecoration(
+                    color: Colors.white
+                        .withValues(alpha: hovered ? 0.12 : 0.065),
+                    shape: BoxShape.circle,
+                    border: Border.all(
+                      color: Colors.white
+                          .withValues(alpha: hovered ? 0.16 : 0.08),
+                    ),
+                  ),
+                  child: Icon(
+                    icon,
+                    size: 18,
+                    color: Colors.white.withValues(alpha: 0.88),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      }
+
+      return Consumer(builder: (context, ref, _) {
+        final speed = ref.watch(playerProvider.select((s) => s.speed));
+        final speedLabel =
+            '${speed.toStringAsFixed(2).replaceFirst(RegExp(r'\.?0+$'), '')}×';
+        return Row(
+          children: [
+            CoachAnchor(
+              id: 'player.lyrics',
+              child: utilityPill(
+                icon: Icons.lyrics_outlined,
+                label: isPodcast ? 'Transcript' : 'Lyrics',
+                onTap: _openLyrics,
+              ),
+            ),
+            if (isPodcast) ...[
+              const SizedBox(width: 8),
+              utilityPill(
+                icon: Icons.speed_rounded,
+                label: speedLabel,
+                active: speed != 1.0,
+                onTap: () {
+                  HapticService.light();
+                  showPitchTempoSheet(context, notifier, themeColor);
+                },
+              ),
+            ],
+            if (chapters.isNotEmpty) ...[
+              const SizedBox(width: 8),
+              utilityIcon(
+                icon: Icons.toc_rounded,
+                tooltip: 'Chapters',
+                onTap: () {
+                  HapticService.light();
+                  _showChaptersSheet(context, chapters, themeColor, notifier);
+                },
+              ),
+            ],
+            if (showNarrowQueueButton) ...[
+              const SizedBox(width: 8),
+              utilityIcon(
+                icon: Icons.queue_music_rounded,
+                tooltip: 'Queue',
+                onTap: () {
+                  HapticService.light();
+                  _showQueueSheet(context);
+                },
+              ),
+            ],
+            const SizedBox(width: 8),
+            utilityIcon(
+              icon: Icons.more_horiz_rounded,
+              tooltip: 'More options',
+              onTap: () => showAdaptiveSheet(
+                context: context,
+                backgroundColor: Colors.transparent,
+                isScrollControlled: true,
+                width: 324,
+                atPointer: true,
+                builder: (context) => PlayerMenuSheet(song: song),
+              ),
+            ),
+            const SizedBox(width: 14),
+            Expanded(
+              child: _DesktopPlayerVolume(accent: accent),
+            ),
+          ],
+        );
+      });
+    }
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        // 1. Track title, artist, and download/like controls.
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  _PlayerHoverLink(
+                    enabled: true,
+                    onTap: () {
+                      HapticService.light();
+                      PlayerLinks.openTitle(context, ref, song);
+                    },
+                    builder: (hovered) => Hero(
+                      tag: 'player_title_${song.id}',
+                      child: Material(
+                        color: Colors.transparent,
+                        child: MarqueeText(
+                          text: song.title,
+                          style: AuvyTokens.playerTitle.copyWith(
+                            fontSize: 25,
+                            fontWeight: FontWeight.w700,
+                            letterSpacing: -0.4,
+                            decoration:
+                                hovered ? TextDecoration.underline : null,
+                            decorationColor: Colors.white70,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 3),
+                  _buildArtistLine(context, song),
+                ],
+              ),
+            ),
+            const SizedBox(width: 14),
+            if (!isLiveRadio)
+              _LibraryCapsules(
+                song: song,
+                controlsColor: controlsColor,
+                isControlsBlack: isControlsBlack,
+              )
+            else
+              Consumer(
+                builder: (context, ref, _) {
+                  final isLiked = ref.watch(libraryProvider
+                      .select((s) => s.likedSongIds.contains(song.id)));
+                  return AuvyBounce(
+                    onTap: () {
+                      HapticService.light();
+                      ref.read(libraryProvider.notifier).toggleSongLike(song);
+                    },
+                    child: Padding(
+                      padding: const EdgeInsets.all(8.0),
+                      child: Icon(
+                        isLiked
+                            ? Icons.favorite_rounded
+                            : Icons.favorite_border_rounded,
+                        color: isLiked
+                            ? accent
+                            : accent.withValues(alpha: 0.65),
+                        size: 28,
+                      ),
+                    ),
+                  );
+                },
+              ),
+          ],
+        ),
+        SizedBox(height: isLiveRadio ? 12 : 18),
+
+        // 2. Desktop inline seekbar with flanking tabular timestamps.
+        ValueListenableBuilder<Duration>(
+          valueListenable: currentPositionProvider,
+          builder: (context, currentPos, _) {
+            if (isLiveRadio) {
+              return _RadioLiveBar(
+                isPlaying: isPlaying,
+                onAir: currentPos,
+                themeColor: themeColor,
+                onGoLive: notifier.goLiveRadio,
+              );
+            }
+            final liveProgress = (duration.inMilliseconds > 0)
+                ? (currentPos.inMilliseconds / duration.inMilliseconds)
+                    .clamp(0.0, 1.0)
+                : 0.0;
+            final currentSliderStyle = ref.watch(sliderStyleProvider);
+            return ValueListenableBuilder<double?>(
+              valueListenable: _seekPreview,
+              builder: (context, preview, ___) {
+                final progress = preview ?? liveProgress;
+                final shownPos = preview != null
+                    ? Duration(
+                        milliseconds:
+                            (duration.inMilliseconds * preview).round())
+                    : currentPos;
+                Widget activeSlider;
+                switch (currentSliderStyle) {
+                  case SliderStyle.liquid:
+                    activeSlider = AuvyFluidSlider(
+                      value: progress,
+                      isPlaying: isPlaying,
+                      activeColor: themeColor,
+                      inactiveColor: Colors.white24,
+                      onChanged: _onSeekScrub,
+                    );
+                    break;
+                  case SliderStyle.waveform:
+                    activeSlider = TrackWaveformSlider(
+                      songId: song.id,
+                      progress: progress,
+                      playhead: liveProgress,
+                      isPlaying: isPlaying,
+                      themeColor: themeColor,
+                      onChanged: _onSeekScrub,
+                    );
+                    break;
+                  case SliderStyle.material:
+                    activeSlider = MaterialThumbSlider(
+                        progress: progress,
+                        themeColor: themeColor,
+                        onChanged: _onSeekScrub);
+                    break;
+                  case SliderStyle.minimal:
+                    activeSlider = MinimalSlider(
+                        progress: progress,
+                        themeColor: themeColor,
+                        onChanged: _onSeekScrub);
+                    break;
+                  case SliderStyle.comet:
+                    activeSlider = CometSlider(
+                        progress: progress,
+                        themeColor: themeColor,
+                        isPlaying: isPlaying,
+                        onChanged: _onSeekScrub);
+                    break;
+                  case SliderStyle.elastic:
+                    activeSlider = ElasticSlider(
+                        progress: progress,
+                        themeColor: themeColor,
+                        onChanged: _onSeekScrub);
+                    break;
+                  case SliderStyle.pulse:
+                    activeSlider = PulseSlider(
+                        progress: progress,
+                        themeColor: themeColor,
+                        isPlaying: isPlaying,
+                        onChanged: _onSeekScrub);
+                    break;
+                  case SliderStyle.flow:
+                    activeSlider = FlowSlider(
+                        progress: progress,
+                        themeColor: themeColor,
+                        onChanged: _onSeekScrub);
+                    break;
+                  case SliderStyle.segmented:
+                    activeSlider = SegmentedSlider(
+                        progress: progress,
+                        themeColor: themeColor,
+                        onChanged: _onSeekScrub);
+                    break;
+                  case SliderStyle.timeline:
+                    activeSlider = TimelineSlider(
+                        progress: progress,
+                        themeColor: themeColor,
+                        onChanged: _onSeekScrub);
+                    break;
+                }
+
+                final adRanges = <List<double>>[];
+                final tickFracs = <double>[];
+                PodcastChapter? adNow;
+                if (isPodcast &&
+                    duration.inMilliseconds > 0 &&
+                    chapters.isNotEmpty) {
+                  for (final c in chapters) {
+                    final s = (c.start.inMilliseconds / duration.inMilliseconds)
+                        .clamp(0.0, 1.0)
+                        .toDouble();
+                    if (s > 0.001 && s < 0.999) tickFracs.add(s);
+                    if (!c.isAd) continue;
+                    final e = ((c.end ?? duration).inMilliseconds /
+                            duration.inMilliseconds)
+                        .clamp(0.0, 1.0)
+                        .toDouble();
+                    if (e > s) adRanges.add([s, e]);
+                    if (currentPos >= c.start &&
+                        currentPos < (c.end ?? duration)) {
+                      adNow = c;
+                    }
+                  }
+                }
+                final Duration? adEnd =
+                    adNow == null ? null : (adNow.end ?? duration);
+                final timeStyle = AuvyTokens.figure.copyWith(
+                  color: AuvyTokens.textSecondary,
+                  fontSize: 12.5,
+                );
+                final isStalled =
+                    ref.watch(playerProvider.select((p) => p.isStalled));
+
+                return Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    if (adNow != null)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: AuvyBounce(
+                          onTap: () {
+                            HapticService.light();
+                            if (adEnd != null) notifier.seek(adEnd);
+                          },
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 14, vertical: 6),
+                            decoration: BoxDecoration(
+                              color: Colors.redAccent.withValues(alpha: 0.14),
+                              borderRadius: BorderRadius.circular(30),
+                              border: Border.all(
+                                  color:
+                                      Colors.redAccent.withValues(alpha: 0.4)),
+                            ),
+                            child: const Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(Icons.fast_forward_rounded,
+                                    color: Colors.redAccent, size: 15),
+                                SizedBox(width: 4),
+                                Text('Skip sponsor',
+                                    style: TextStyle(
+                                        color: Colors.redAccent,
+                                        fontSize: AuvyTokens.fontXs,
+                                        fontWeight: FontWeight.w500)),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.center,
+                      children: [
+                        GestureDetector(
+                          onLongPress: () {
+                            HapticService.medium();
+                            showPitchTempoSheet(context, notifier, themeColor);
+                          },
+                          child: SizedBox(
+                            width: 46,
+                            child: Text(
+                              shownPos.toMmSs(),
+                              style: timeStyle,
+                              textAlign: TextAlign.left,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: adRanges.isEmpty && tickFracs.isEmpty
+                              ? activeSlider
+                              : Stack(
+                                  alignment: Alignment.center,
+                                  children: [
+                                    activeSlider,
+                                    Positioned.fill(
+                                      child: IgnorePointer(
+                                        child: CustomPaint(
+                                          painter: _ChapterMarkPainter(
+                                            adRanges: adRanges,
+                                            ticks: tickFracs,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                        ),
+                        const SizedBox(width: 8),
+                        GestureDetector(
+                          onLongPress: () {
+                            HapticService.medium();
+                            showPitchTempoSheet(context, notifier, themeColor);
+                          },
+                          child: SizedBox(
+                            width: 46,
+                            child: Text(
+                              duration.toMmSs(),
+                              style: timeStyle,
+                              textAlign: TextAlign.right,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    if (isStalled)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 6),
+                        child: Text(
+                          ref.watch(connectivityProvider
+                                  .select((c) => c.isOffline))
+                              ? 'Offline — waiting for connection'
+                              : 'Reconnecting…',
+                          style: timeStyle.copyWith(
+                            color: themeColor,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ),
+                  ],
+                );
+              },
+            );
+          },
+        ),
+        const SizedBox(height: 18),
+
+        // 3. Desktop 5-control circular studio transport.
+        buildDesktopTransport(),
+        const SizedBox(height: 20),
+
+        // 4. Desktop utility + inline volume footer bar.
+        buildDesktopFooter(),
+      ],
     );
   }
 
@@ -2122,31 +2974,27 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
       }
 
       final isComputer = DesktopShell.computer(context);
-      final hasSidePane = isComputer && MediaQuery.sizeOf(context).width >= roomyWidth;
+      final fullWindowW = widget.embeddedInDesktopShell
+          ? View.of(context).physicalSize.width / View.of(context).devicePixelRatio
+          : MediaQuery.sizeOf(context).width;
+      final hasSidePane = isComputer && fullWindowW >= roomyWidth;
 
-      return ValueListenableBuilder<bool>(
+      return ValueListenableBuilder<DesktopPane?>(
+        valueListenable: desktopPane,
+        builder: (context, shellPane, _) => ValueListenableBuilder<bool>(
         valueListenable: playerSidePaneVisible,
         builder: (context, paneOpen, _) => ValueListenableBuilder<DesktopPane>(
           valueListenable: playerPaneTab,
           builder: (context, activePane, _) {
+            final queueChecked = widget.embeddedInDesktopShell
+                ? (hasSidePane && shellPane == DesktopPane.queue)
+                : (hasSidePane && paneOpen);
             final segments = <_Segment>[
               _Segment(
                 icon: Icons.lyrics_outlined,
                 label: isEpisode ? 'Transcript' : 'Lyrics',
-                checked: hasSidePane && paneOpen && activePane == DesktopPane.lyrics,
-                onTap: () {
-                  if (hasSidePane) {
-                    HapticService.selection();
-                    if (paneOpen && activePane == DesktopPane.lyrics) {
-                      playerSidePaneVisible.value = false;
-                    } else {
-                      playerPaneTab.value = DesktopPane.lyrics;
-                      playerSidePaneVisible.value = true;
-                    }
-                    return;
-                  }
-                  _openLyrics();
-                },
+                checked: false,
+                onTap: _openLyrics,
                 anchorId: 'player.lyrics',
               ),
               if (isEpisode) ...[
@@ -2216,9 +3064,18 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
               _Segment(
                 icon: Icons.queue_music_rounded,
                 label: 'Queue',
-                checked: hasSidePane && paneOpen && activePane == DesktopPane.queue,
+                checked: queueChecked,
                 onTap: () {
                   HapticService.light();
+                  if (widget.embeddedInDesktopShell) {
+                    if (hasSidePane) {
+                      desktopPane.value =
+                          shellPane == DesktopPane.queue ? null : DesktopPane.queue;
+                      return;
+                    }
+                    _showQueueSheet(context);
+                    return;
+                  }
                   if (hasSidePane) {
                     if (paneOpen && activePane == DesktopPane.queue) {
                       playerSidePaneVisible.value = false;
@@ -2297,6 +3154,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
               ],
             );
           },
+        ),
         ),
       );
     });
@@ -3517,17 +4375,22 @@ class _FeedbackIcon extends StatelessWidget { final IconData icon; final String 
 /// at the top, the lyrics in the middle, and back, play/pause and the menu at
 /// the bottom. The lyrics body and its tools (translation, sync) are the
 /// artwork face's.
-class _FlowLyricsPage extends ConsumerStatefulWidget {
-  const _FlowLyricsPage();
+class FlowLyricsPage extends ConsumerStatefulWidget {
+  const FlowLyricsPage({super.key, this.embeddedInDesktopShell = false});
+
+  /// True when hosted inside MainLayout's desktop center stage (replacing
+  /// PlayerPage while keeping the sidebar, side pane, and bottom mini-player).
+  final bool embeddedInDesktopShell;
 
   @override
-  ConsumerState<_FlowLyricsPage> createState() => _FlowLyricsPageState();
+  ConsumerState<FlowLyricsPage> createState() => _FlowLyricsPageState();
 }
 
-class _FlowLyricsPageState extends ConsumerState<_FlowLyricsPage> {
+class _FlowLyricsPageState extends ConsumerState<FlowLyricsPage> {
   /// The sync row at the bottom ("Adjust sync" in the menu).
   bool _showSync = false;
   bool _autoPopping = false;
+  double? _lyricsSeekDrag;
 
   /// Pinged to start choosing lines to share ("Share lyrics" in the menu).
   final ValueNotifier<int> _share = ValueNotifier(0);
@@ -3551,7 +4414,12 @@ class _FlowLyricsPageState extends ConsumerState<_FlowLyricsPage> {
       if (!_autoPopping) {
         _autoPopping = true;
         WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted && Navigator.of(context).canPop()) {
+          if (!mounted) return;
+          if (widget.embeddedInDesktopShell) {
+            closeDesktopPlayerAndLyrics();
+            return;
+          }
+          if (Navigator.of(context).canPop()) {
             Navigator.of(context).pop();
           }
         });
@@ -3562,6 +4430,18 @@ class _FlowLyricsPageState extends ConsumerState<_FlowLyricsPage> {
     final notifier = ref.read(playerProvider.notifier);
     final tones = AccentTones.of(ref.watch(playerColorProvider));
     final transcript = song.mediaKind == MediaKind.podcast;
+    final isComputer = DesktopShell.computer(context);
+
+    if (isComputer) {
+      return _buildDesktopLyricsStudio(
+        context,
+        song: song,
+        lyricsAsync: lyricsAsync,
+        notifier: notifier,
+        tones: tones,
+        transcript: transcript,
+      );
+    }
 
     return Scaffold(
       backgroundColor: tones.page,
@@ -3587,8 +4467,9 @@ class _FlowLyricsPageState extends ConsumerState<_FlowLyricsPage> {
                   ]),
           ),
           SafeArea(
-            // A computer: the lyrics in a readable centred column, not
-            // stretched across the window.
+            // A computer: the lyrics in a readable centred column inside the
+            // available center pane (not sized from the whole window when
+            // embedded alongside the sidebar and queue pane).
             minimum: EdgeInsets.symmetric(
                 horizontal: DesktopShell.computer(context)
                     ? ((MediaQuery.sizeOf(context).width - 760) / 2).clamp(0.0, double.infinity)
@@ -3685,7 +4566,9 @@ class _FlowLyricsPageState extends ConsumerState<_FlowLyricsPage> {
                         label: 'Close lyrics',
                         color: Colors.white.withValues(alpha: 0.16),
                         iconColor: Colors.white,
-                        onTap: () => Navigator.of(context).pop(),
+                        onTap: () => widget.embeddedInDesktopShell
+                            ? closeDesktopOverlay()
+                            : Navigator.of(context).pop(),
                       ),
                       const Spacer(),
                       Consumer(builder: (context, ref, _) {
@@ -3732,6 +4615,628 @@ class _FlowLyricsPageState extends ConsumerState<_FlowLyricsPage> {
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  /// Bespoke desktop-native split-stage Lyrics Studio: continuous ambient
+  /// artwork glow edge-to-edge, left Now Playing rail (artwork, title/artist,
+  /// seekbar, transport, inline volume & options), right spacious synced
+  /// lyrics stage with zero desktop scrollbar.
+  Widget _buildDesktopLyricsStudio(
+    BuildContext context, {
+    required Song song,
+    required AsyncValue<LyricsData?> lyricsAsync,
+    required PlayerNotifier notifier,
+    required AccentTones tones,
+    required bool transcript,
+  }) {
+    final accent = tones.primary;
+    final duration = ref.watch(playerProvider.select((p) => p.duration));
+    final isLiveRadio = song.mediaKind == MediaKind.liveStream;
+    final noScrollbars =
+        ScrollConfiguration.of(context).copyWith(scrollbars: false);
+
+    Widget buildLyricsBody(String bg) {
+      return lyricsAsync.when(
+        data: (l) {
+          if (l == null || (!l.instrumental && l.lines.isEmpty)) {
+            return NoLyricsView(song: song, fetchFailed: true);
+          }
+          if (l.instrumental) {
+            return NoLyricsView(song: song, fetchFailed: false);
+          }
+          return ValueListenableBuilder<Duration>(
+            valueListenable: currentPositionProvider,
+            builder: (context, pos, _) => LyricsViewer(
+              syncMode: _showSync,
+              lyrics: l,
+              currentPosition: pos,
+              onLineTapped: (t) => notifier.playFrom(t),
+              flowStyle: true,
+              accent: accent,
+              shareRequest: _share,
+              edgeColor: null,
+            ),
+          );
+        },
+        loading: () => Center(
+          child: CircularProgressIndicator(color: accent),
+        ),
+        error: (_, _) => NoLyricsView(song: song, fetchFailed: true),
+      );
+    }
+
+    Widget buildSyncArea() {
+      return Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (transcript &&
+              !_showSync &&
+              (lyricsAsync.asData?.value?.lines.isNotEmpty ?? false))
+            Padding(
+              padding: const EdgeInsets.fromLTRB(32, 0, 32, 8),
+              child: _TranscriptNote(
+                hint: 'Tap here to line it up.',
+                onTap: () => setState(() => _showSync = true),
+              ),
+            ),
+          AnimatedSize(
+            duration: const Duration(milliseconds: 220),
+            curve: Curves.easeOutCubic,
+            child: _showSync
+                ? Padding(
+                    padding: const EdgeInsets.fromLTRB(32, 4, 32, 16),
+                    child: Container(
+                      padding: const EdgeInsets.fromLTRB(16, 10, 10, 10),
+                      decoration: BoxDecoration(
+                        color: Colors.black.withValues(alpha: 0.34),
+                        borderRadius: BorderRadius.circular(16),
+                        border: Border.all(
+                          color: Colors.white.withValues(alpha: 0.08),
+                        ),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Text(
+                            transcript
+                                ? 'Click the line being said to sync it, or nudge'
+                                : 'Click the line being sung to sync it, or nudge',
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              color: Colors.white.withValues(alpha: 0.72),
+                              fontSize: 12,
+                            ),
+                          ),
+                          const SizedBox(height: 6),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: transcript
+                                    ? const _LyricSyncBar(transcript: true)
+                                    : const _LyricSyncBar(),
+                              ),
+                              IconButton(
+                                tooltip: 'Hide',
+                                icon: const Icon(Icons.close_rounded,
+                                    color: Colors.white70, size: 19),
+                                onPressed: () =>
+                                    setState(() => _showSync = false),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  )
+                : const SizedBox(width: double.infinity),
+          ),
+        ],
+      );
+    }
+
+    Widget buildLeftTrackRail(double railWidth) {
+      final artSize = (railWidth - 48).clamp(185.0, 276.0);
+      return Container(
+        width: railWidth,
+        decoration: BoxDecoration(
+          color: Colors.black.withValues(alpha: 0.24),
+          border: Border(
+            right: BorderSide(
+              color: Colors.white.withValues(alpha: 0.08),
+              width: 1,
+            ),
+          ),
+        ),
+        child: Column(
+          children: [
+            // Top bar inside left rail: Back, LYRICS label, Options
+            Padding(
+              padding: const EdgeInsets.fromLTRB(18, 16, 18, 8),
+              child: Row(
+                children: [
+                  _DesktopTopAction(
+                    icon: Icons.arrow_back_rounded,
+                    iconSize: 20,
+                    tooltip: 'Back (Esc)',
+                    onTap: () => widget.embeddedInDesktopShell
+                        ? closeDesktopOverlay()
+                        : Navigator.of(context).pop(),
+                  ),
+                  Expanded(
+                    child: Text(
+                      transcript ? 'TRANSCRIPT' : 'LYRICS',
+                      textAlign: TextAlign.center,
+                      style: const TextStyle(
+                        color: Color(0xCCFFFFFF),
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: 1.5,
+                      ),
+                    ),
+                  ),
+                  _DesktopTopAction(
+                    icon: Icons.more_horiz_rounded,
+                    iconSize: 20,
+                    tooltip: 'Lyrics options',
+                    onTap: () =>
+                        _showActions(context, lyricsAsync.valueOrNull),
+                  ),
+                ],
+              ),
+            ),
+            Expanded(
+              child: LayoutBuilder(
+                builder: (context, railBox) => SingleChildScrollView(
+                  physics: const ClampingScrollPhysics(),
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(minHeight: railBox.maxHeight),
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(24, 16, 24, 24),
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          // Artwork, with the controls directly beneath it; the
+                          // pair sits centred in the rail as one group.
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 22),
+                            child: ValueListenableBuilder<double>(
+                              valueListenable:
+                                  ListeningPolicy.artworkRoundnessNotifier,
+                              builder: (context, _, _) {
+                                final coverPath = overriddenArtwork(ref, song);
+                                final r = ListeningPolicy.playerArtworkRadius
+                                    .clamp(0.0, artSize / 2);
+                                return Container(
+                                  width: artSize,
+                                  height: artSize,
+                                  decoration: BoxDecoration(
+                                    borderRadius: BorderRadius.circular(r),
+                                    boxShadow: [
+                                      BoxShadow(
+                                        color:
+                                            Colors.black.withValues(alpha: 0.44),
+                                        blurRadius: 32,
+                                        offset: const Offset(0, 14),
+                                      ),
+                                    ],
+                                  ),
+                                  child: ClipRRect(
+                                    borderRadius: BorderRadius.circular(r),
+                                    child: AuvyImage(
+                                      path: coverPath,
+                                      width: artSize,
+                                      height: artSize,
+                                      borderRadius: r,
+                                      fit: BoxFit.cover,
+                                    ),
+                                  ),
+                                );
+                              },
+                            ),
+                          ),
+                          Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              // Title + clickable artist + Like
+                              Row(
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                _PlayerHoverLink(
+                                  enabled: true,
+                                  onTap: () {
+                                    HapticService.light();
+                                    PlayerLinks.openTitle(context, ref, song);
+                                  },
+                                  builder: (hovered) => MarqueeText(
+                                    text: song.title,
+                                    style: AuvyTokens.playerTitle.copyWith(
+                                      fontSize: 20,
+                                      fontWeight: FontWeight.w700,
+                                      letterSpacing: -0.3,
+                                      decoration: hovered
+                                          ? TextDecoration.underline
+                                          : null,
+                                      decorationColor: Colors.white70,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(height: 3),
+                                _PlayerHoverLink(
+                                  enabled: true,
+                                  onTap: () {
+                                    final refs = song.artists
+                                        .where((a) => a.name.trim().isNotEmpty)
+                                        .toList();
+                                    final artistId =
+                                        refs.isNotEmpty ? refs.first.id : '';
+                                    PlayerLinks.openArtist(
+                                        context, ref, song.artist, artistId);
+                                  },
+                                  builder: (hovered) => Text(
+                                    song.artist,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      color: Colors.white.withValues(
+                                          alpha: hovered ? 0.94 : 0.72),
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.w400,
+                                      decoration: hovered
+                                          ? TextDecoration.underline
+                                          : null,
+                                      decorationColor: Colors.white60,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Consumer(builder: (context, ref, _) {
+                            final isLiked = ref.watch(libraryProvider.select(
+                                (s) => s.likedSongIds.contains(song.id)));
+                            return Tooltip(
+                              message: isLiked ? 'Remove like' : 'Like',
+                              child: AuvyBounce(
+                                onTap: () {
+                                  HapticService.light();
+                                  ref
+                                      .read(libraryProvider.notifier)
+                                      .toggleSongLike(song);
+                                },
+                                child: DesktopHover(
+                                  builder: (context, hovered) =>
+                                      AnimatedContainer(
+                                    duration:
+                                        const Duration(milliseconds: 160),
+                                    width: 36,
+                                    height: 36,
+                                    decoration: BoxDecoration(
+                                      color: Colors.white.withValues(
+                                          alpha: hovered ? 0.14 : 0.06),
+                                      shape: BoxShape.circle,
+                                    ),
+                                    child: Icon(
+                                      isLiked
+                                          ? Icons.favorite_rounded
+                                          : Icons.favorite_border_rounded,
+                                      color: isLiked
+                                          ? accent
+                                          : Colors.white
+                                              .withValues(alpha: 0.80),
+                                      size: 19,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            );
+                          }),
+                        ],
+                      ),
+                      const SizedBox(height: 16),
+                      // Compact desktop seekbar (smooth preview while dragging, commit on release)
+                      if (!isLiveRadio)
+                        ValueListenableBuilder<Duration>(
+                          valueListenable: currentPositionProvider,
+                          builder: (context, pos, _) {
+                            final totalMs = duration.inMilliseconds;
+                            final liveFrac = totalMs > 0
+                                ? (pos.inMilliseconds / totalMs)
+                                    .clamp(0.0, 1.0)
+                                : 0.0;
+                            final progress = _lyricsSeekDrag ?? liveFrac;
+                            final shownPos = _lyricsSeekDrag != null && totalMs > 0
+                                ? Duration(
+                                    milliseconds:
+                                        (_lyricsSeekDrag! * totalMs).round())
+                                : pos;
+                            final timeStyle = AuvyTokens.figure.copyWith(
+                              color: Colors.white.withValues(alpha: 0.65),
+                              fontSize: 11.5,
+                            );
+                            return Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                SliderTheme(
+                                  data: SliderThemeData(
+                                    trackHeight: 3.5,
+                                    activeTrackColor: accent,
+                                    inactiveTrackColor:
+                                        Colors.white.withValues(alpha: 0.18),
+                                    thumbColor: Colors.white,
+                                    overlayShape:
+                                        SliderComponentShape.noOverlay,
+                                    thumbShape: const RoundSliderThumbShape(
+                                        enabledThumbRadius: 5.5),
+                                  ),
+                                  child: Slider(
+                                    value: progress.clamp(0.0, 1.0),
+                                    onChanged: totalMs <= 0
+                                        ? null
+                                        : (v) => setState(
+                                            () => _lyricsSeekDrag = v),
+                                    onChangeEnd: totalMs <= 0
+                                        ? null
+                                        : (v) {
+                                            setState(
+                                                () => _lyricsSeekDrag = null);
+                                            notifier.seek(Duration(
+                                                milliseconds:
+                                                    (v * totalMs).round()));
+                                          },
+                                  ),
+                                ),
+                                const SizedBox(height: 4),
+                                Row(
+                                  mainAxisAlignment:
+                                      MainAxisAlignment.spaceBetween,
+                                  children: [
+                                    Text(shownPos.toMmSs(), style: timeStyle),
+                                    Text(duration.toMmSs(), style: timeStyle),
+                                  ],
+                                ),
+                              ],
+                            );
+                          },
+                        ),
+                      const SizedBox(height: 14),
+                      // Circular Previous / Play-Pause / Next cluster
+                      Consumer(builder: (context, ref, _) {
+                        final playing = ref
+                            .watch(playerProvider.select((p) => p.isPlaying));
+                        Widget skip({required bool next}) => Tooltip(
+                              message: next ? 'Next' : 'Previous',
+                              child: AuvyBounce(
+                                onTap: () {
+                                  HapticService.light();
+                                  if (ref
+                                      .read(listenTogetherProvider.notifier)
+                                      .requestSkip(next: next)) {
+                                    return;
+                                  }
+                                  next
+                                      ? notifier.playNext()
+                                      : notifier.playPrevious();
+                                },
+                                child: DesktopHover(
+                                  builder: (context, hovered) =>
+                                      AnimatedContainer(
+                                    duration:
+                                        const Duration(milliseconds: 160),
+                                    width: 42,
+                                    height: 42,
+                                    decoration: BoxDecoration(
+                                      color: hovered
+                                          ? Colors.white.withValues(alpha: 0.10)
+                                          : Colors.transparent,
+                                      shape: BoxShape.circle,
+                                    ),
+                                    child: Icon(
+                                      next
+                                          ? Icons.skip_next_rounded
+                                          : Icons.skip_previous_rounded,
+                                      color: Colors.white.withValues(alpha: 0.88),
+                                      size: 28,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            );
+                        return Row(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            skip(next: false),
+                            const SizedBox(width: 18),
+                            Tooltip(
+                              message: playing ? 'Pause (Space)' : 'Play (Space)',
+                              child: Semantics(
+                                label: playing ? 'Pause' : 'Play',
+                                button: true,
+                                child: AuvyBounce(
+                                  onTap: () {
+                                    HapticService.selection();
+                                    if (ref
+                                        .read(listenTogetherProvider.notifier)
+                                        .scheduleToggle()) {
+                                      return;
+                                    }
+                                    notifier.togglePlay();
+                                  },
+                                  child: DesktopHover(
+                                    builder: (context, hovered) =>
+                                        AnimatedContainer(
+                                      duration:
+                                          const Duration(milliseconds: 180),
+                                      width: 52,
+                                      height: 52,
+                                      decoration: BoxDecoration(
+                                        color: hovered
+                                            ? Color.alphaBlend(
+                                                Colors.white
+                                                    .withValues(alpha: 0.12),
+                                                accent)
+                                            : accent,
+                                        shape: BoxShape.circle,
+                                        boxShadow: [
+                                          BoxShadow(
+                                            color: accent.withValues(
+                                                alpha: hovered ? 0.36 : 0.22),
+                                            blurRadius: hovered ? 20 : 12,
+                                            offset: const Offset(0, 4),
+                                          ),
+                                        ],
+                                      ),
+                                      child: Icon(
+                                        playing
+                                            ? Icons.pause_rounded
+                                            : Icons.play_arrow_rounded,
+                                        color: tones.onPrimary,
+                                        size: 28,
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 18),
+                            skip(next: true),
+                          ],
+                        );
+                      }),
+                      const SizedBox(height: 18),
+                      _DesktopPlayerVolume(accent: accent),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return Scaffold(
+      backgroundColor: tones.page,
+      resizeToAvoidBottomInset: false,
+      body: ScrollConfiguration(
+        behavior: noScrollbars,
+        child: ValueListenableBuilder<String>(
+          valueListenable: FlowLyricsPrefs.background,
+          builder: (context, bg, _) => Stack(
+            fit: StackFit.expand,
+            children: [
+              // Continuous edge-to-edge desktop backdrop (cover blur or soft
+              // radial accent glow over deep canvas).
+              if (bg == 'cover') ...[
+                _BakedBlur(
+                  key: ValueKey('desk_lyr_${song.image}'),
+                  path: song.image,
+                  sigma: 48,
+                  zoom: 1.4,
+                  decodeWidth: 240,
+                ),
+                const ColoredBox(color: Color(0x8F000000)),
+              ] else
+                DecoratedBox(
+                  decoration: BoxDecoration(
+                    gradient: RadialGradient(
+                      center: const Alignment(-0.55, -0.35),
+                      radius: 1.25,
+                      colors: [
+                        Color.alphaBlend(
+                          accent.withValues(alpha: 0.16),
+                          tones.page,
+                        ),
+                        tones.page,
+                      ],
+                    ),
+                  ),
+                ),
+              SafeArea(
+                child: LayoutBuilder(
+                  builder: (context, box) {
+                    final wide = box.maxWidth >= 760;
+                    if (!wide) {
+                      return Column(
+                        children: [
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(18, 14, 18, 6),
+                            child: Row(
+                              children: [
+                                _DesktopTopAction(
+                                  icon: Icons.arrow_back_rounded,
+                                  iconSize: 20,
+                                  tooltip: 'Back (Esc)',
+                                  onTap: () => widget.embeddedInDesktopShell
+                                      ? closeDesktopOverlay()
+                                      : Navigator.of(context).pop(),
+                                ),
+                                Expanded(
+                                  child: Padding(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 12),
+                                    child: _LyricsTrackPill(
+                                        song: song, accent: accent),
+                                  ),
+                                ),
+                                _DesktopTopAction(
+                                  icon: Icons.more_horiz_rounded,
+                                  iconSize: 20,
+                                  tooltip: 'Lyrics options',
+                                  onTap: () => _showActions(
+                                      context, lyricsAsync.valueOrNull),
+                                ),
+                              ],
+                            ),
+                          ),
+                          Expanded(
+                            child: Padding(
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 24),
+                              child: buildLyricsBody(bg),
+                            ),
+                          ),
+                          buildSyncArea(),
+                        ],
+                      );
+                    }
+                    final railWidth =
+                        (box.maxWidth * 0.30).clamp(300.0, 360.0);
+                    return Row(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        buildLeftTrackRail(railWidth),
+                        Expanded(
+                          child: Column(
+                            children: [
+                              Expanded(
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 40),
+                                  child: buildLyricsBody(bg),
+                                ),
+                              ),
+                              buildSyncArea(),
+                            ],
+                          ),
+                        ),
+                      ],
+                    );
+                  },
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -4028,10 +5533,16 @@ class _SegmentButton extends StatelessWidget {
     final onAccent = ThemeData.estimateBrightnessForColor(accent) == Brightness.light
         ? Colors.black
         : Colors.white;
+    // excludeSemantics drops the GestureDetector's actions, so the node
+    // carries them itself; without them VoiceOver and TalkBack read the
+    // segment as a dimmed, disabled switch.
     final btn = Semantics(
       label: segment.label,
       button: true,
       toggled: segment.checked,
+      enabled: true,
+      onTap: segment.onTap,
+      onLongPress: segment.onLongPress,
       excludeSemantics: true,
       child: DesktopHover(
         builder: (context, hovered) => GestureDetector(
@@ -5187,14 +6698,12 @@ class _DesktopTopAction extends StatelessWidget {
     required this.tooltip,
     required this.onTap,
     this.iconSize = 20,
-    this.active = false,
   });
 
   final IconData icon;
   final String tooltip;
   final VoidCallback onTap;
   final double iconSize;
-  final bool active;
 
   @override
   Widget build(BuildContext context) {
@@ -5212,19 +6721,17 @@ class _DesktopTopAction extends StatelessWidget {
               height: 38,
               alignment: Alignment.center,
               decoration: BoxDecoration(
-                color: active
-                    ? Colors.white.withValues(alpha: hovered ? 0.22 : 0.14)
-                    : Colors.white.withValues(alpha: hovered ? 0.14 : 0.06),
+                color: Colors.white.withValues(alpha: hovered ? 0.14 : 0.06),
                 borderRadius: BorderRadius.circular(19),
                 border: Border.all(
-                  color: Colors.white.withValues(alpha: hovered || active ? 0.18 : 0.08),
+                  color: Colors.white.withValues(alpha: hovered ? 0.18 : 0.08),
                   width: 1,
                 ),
               ),
               child: Icon(
                 icon,
                 size: iconSize,
-                color: hovered || active ? Colors.white : Colors.white.withValues(alpha: 0.80),
+                color: hovered ? Colors.white : Colors.white.withValues(alpha: 0.80),
               ),
             ),
           ),
@@ -5653,6 +7160,21 @@ class _LyricsSwipeHintState extends State<_LyricsSwipeHint>
 class PlayerLinks {
   PlayerLinks._();
 
+  /// Safely closes the player / lyrics host before opening a detail page on
+  /// the active tab. On desktop, embedded center-pane overlays live directly
+  /// inside MainLayout (on the root Navigator), so calling raw
+  /// `Navigator.pop(context)` would pop MainLayout itself and leave a blank
+  /// background!
+  static void _dismissHost(BuildContext context) {
+    if (DesktopShell.computer(context) &&
+        desktopCenterOverlay.value != DesktopCenterOverlay.none) {
+      closeDesktopPlayerAndLyrics();
+      return;
+    }
+    final nav = Navigator.of(context);
+    if (nav.canPop()) nav.pop();
+  }
+
   /// The title: the episode's show, the stations browser, the book, or the
   /// album.
   static void openTitle(BuildContext context, WidgetRef ref, Song song) {
@@ -5667,7 +7189,7 @@ class PlayerLinks {
     }
     if (isRadio) {
       // Station name → back to the stations browser.
-      Navigator.pop(context);
+      _dismissHost(context);
       AppNavigation.pushOnActiveTab(const RadioPage(),
           name: AppNavigation.radioTag);
       return;
@@ -5675,11 +7197,11 @@ class PlayerLinks {
     if (song.mediaKind == MediaKind.audiobook) {
       // Chapter title → its book's page, not an album page for
       // the audiobook marker.
-      Navigator.pop(context);
+      _dismissHost(context);
       openAudiobookOfSong(ref, song);
       return;
     }
-    Navigator.pop(context); // 1. Close the PlayerPage
+    _dismissHost(context); // 1. Close the PlayerPage / desktop center overlay
     final album = Album(
       id: song.albumId.isNotEmpty ? song.albumId : song.id,
       title: song.albumTitle.isNotEmpty ? song.albumTitle : song.title,
@@ -5701,9 +7223,10 @@ class PlayerLinks {
   static Future<void> openShow(BuildContext context, WidgetRef ref, Song episode) async {
     final show = await showForEpisodeSong(episode);
     if (!context.mounted || show == null) return;
-    // The player lives on the ROOT navigator, so route onto the active tab and
-    // close the player — otherwise the show page would open UNDER it.
-    Navigator.pop(context);
+    // The player lives on the ROOT navigator (or desktop center stage), so
+    // route onto the active tab and close the player — otherwise the show page
+    // would open UNDER it.
+    _dismissHost(context);
     openPodcastShow(context, show, ref.read(themeProvider), fromRootRoute: true);
   }
 
@@ -5721,7 +7244,7 @@ class PlayerLinks {
     if (kind == MediaKind.podcast ||
         kind == MediaKind.liveStream ||
         kind == MediaKind.audiobook) {
-      Navigator.pop(context);
+      _dismissHost(context);
       AppNavigation.pushOnActiveTab(
         kind == MediaKind.podcast
             ? const PodcastPage()
@@ -5739,7 +7262,7 @@ class PlayerLinks {
     if (id.startsWith('UC')) {
       final pseudo = Song(id: id, title: name, artist: name, image: '');
       if (context.mounted) {
-        Navigator.pop(context);
+        _dismissHost(context);
         AppNavigation.pushOnActiveTab(ArtistPage(artist: pseudo),
             name: AppNavigation.artistTag(pseudo));
       }
@@ -5753,7 +7276,7 @@ class PlayerLinks {
         await svc.resolveArtistIdForTrack(current?.title ?? '', name);
     if (resolvedId != null && resolvedId.startsWith('UC') && context.mounted) {
       final pseudo = Song(id: resolvedId, title: name, artist: name, image: '');
-      Navigator.pop(context);
+      _dismissHost(context);
       AppNavigation.pushOnActiveTab(ArtistPage(artist: pseudo),
           name: AppNavigation.artistTag(pseudo));
       return;
@@ -5764,7 +7287,7 @@ class PlayerLinks {
     // name, and opening their page from "View artist" is silently wrong.
     final match = SearchService.pickArtistMatch(results, name, (s) => s.title);
     if (match != null && context.mounted) {
-      Navigator.pop(context);
+      _dismissHost(context);
       AppNavigation.pushOnActiveTab(ArtistPage(artist: match),
           name: AppNavigation.artistTag(match));
     }
@@ -5773,52 +7296,6 @@ class PlayerLinks {
 
 /// Opens Flow's full lyrics view (see the player's lyrics page).
 void openFlowLyrics(BuildContext context) => _PlayerPageState.openFlowLyrics(context);
-
-/// The lyrics in the side pane beside the computer's player (Flow's
-/// PlayerSidePane): the synced lines on the page's own colour, a tap on a line
-/// seeking to it. The full view (sources, timing, sharing) is the pane's
-/// open-in-full button.
-class PaneLyrics extends ConsumerWidget {
-  const PaneLyrics({super.key});
-
-  @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final song = ref.watch(playerProvider.select((s) => s.currentSong));
-    if (song == null) return const SizedBox.shrink();
-    final lyricsAsync = ref.watch(lyricsProvider);
-    final tones = AccentTones.of(ref.watch(playerColorProvider));
-    final notifier = ref.read(playerProvider.notifier);
-    return Container(
-      margin: const EdgeInsets.fromLTRB(6, 0, 6, 8),
-      decoration: BoxDecoration(
-        color: Colors.transparent,
-        borderRadius: BorderRadius.circular(18),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: lyricsAsync.when(
-        data: (l) {
-          if (l == null || (!l.instrumental && l.lines.isEmpty)) {
-            return NoLyricsView(song: song, fetchFailed: true);
-          }
-          if (l.instrumental) return NoLyricsView(song: song, fetchFailed: false);
-          return ValueListenableBuilder<Duration>(
-            valueListenable: currentPositionProvider,
-            builder: (context, pos, _) => LyricsViewer(
-              lyrics: l,
-              currentPosition: pos,
-              onLineTapped: (t) => notifier.playFrom(t),
-              flowStyle: true,
-              accent: tones.primary,
-              edgeColor: tones.scheme.surfaceContainer.withValues(alpha: 0.72),
-            ),
-          );
-        },
-        loading: () => Center(child: CircularProgressIndicator(color: tones.primary)),
-        error: (_, _) => NoLyricsView(song: song, fetchFailed: true),
-      ),
-    );
-  }
-}
 
 /// Darkens [child] while [darken], and draws it plainly otherwise: a
 /// ColorFiltered, even a no-op one, renders its child offscreen on every frame.
