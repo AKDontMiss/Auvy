@@ -19,6 +19,7 @@ import 'package:auvy/presentation/pages/settings_page.dart';
 import 'package:auvy/presentation/theme/accent_tones.dart';
 import 'package:auvy/presentation/widgets/auvy_image.dart';
 import 'package:auvy/presentation/widgets/coach_marks.dart';
+import 'package:auvy/presentation/widgets/seek_hover.dart';
 import 'package:auvy/presentation/widgets/player_menu_sheet.dart';
 import 'package:auvy/presentation/widgets/queue_fly_overlay.dart';
 import 'package:auvy/presentation/widgets/queue_sheet.dart';
@@ -758,8 +759,38 @@ class FlowDesktopPlayerBar extends ConsumerStatefulWidget {
   ConsumerState<FlowDesktopPlayerBar> createState() => _FlowDesktopPlayerBarState();
 }
 
+/// A part of the player bar that holds controls: it takes every click in its
+/// area (a click between two buttons does nothing, instead of falling through
+/// to the bar and opening the player), and tells the bar while the pointer is
+/// over it. A button inside still gets its own click: the deepest tap wins.
+class _ControlZone extends StatelessWidget {
+  const _ControlZone({required this.onHover, required this.child});
+  final ValueChanged<bool> onHover;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => MouseRegion(
+        // The plain arrow between controls; the hand is for what clicks.
+        cursor: SystemMouseCursors.basic,
+        onEnter: (_) => onHover(true),
+        onExit: (_) => onHover(false),
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () {},
+          child: child,
+        ),
+      );
+}
+
 class _FlowDesktopPlayerBarState extends ConsumerState<FlowDesktopPlayerBar> {
   bool _hovered = false;
+
+  /// How many control zones (see [_ControlZone]) the pointer is in: over
+  /// none, a click opens the player, and the bar says so.
+  int _overControls = 0;
+
+  void _onControlHover(bool over) =>
+      setState(() => _overControls = (_overControls + (over ? 1 : -1)).clamp(0, 8));
 
   @override
   Widget build(BuildContext context) {
@@ -783,6 +814,9 @@ class _FlowDesktopPlayerBarState extends ConsumerState<FlowDesktopPlayerBar> {
       scheme.surfaceContainerLow,
     );
     final coverPath = overriddenArtwork(ref, song);
+    // The pointer is where a click opens the player (not over a control).
+    final openHover = _hovered && _overControls == 0;
+    Widget zone(Widget child) => _ControlZone(onHover: _onControlHover, child: child);
     return ValueListenableBuilder<DesktopCenterOverlay>(
       valueListenable: desktopCenterOverlay,
       builder: (context, centerOverlay, _) {
@@ -796,24 +830,31 @@ class _FlowDesktopPlayerBarState extends ConsumerState<FlowDesktopPlayerBar> {
                 ? const SizedBox(width: double.infinity, height: 0)
                 : MouseRegion(
       onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() => _hovered = false),
+      onExit: (_) => setState(() {
+        _hovered = false;
+        _overControls = 0;
+      }),
       child: AnimatedContainer(
         duration: StreamexMotion.navDuration,
         curve: StreamexMotion.standard,
         decoration: BoxDecoration(
-          color: barBg,
+          // Lit only where a click opens the player, so it is plain which
+          // clicks do that and which press a control.
+          color: openHover
+              ? Color.alphaBlend(Colors.white.withValues(alpha: 0.04), barBg)
+              : barBg,
           border: Border(
             top: BorderSide(
-              color: Colors.white.withValues(alpha: _hovered ? 0.16 : 0.08),
+              color: Colors.white.withValues(alpha: openHover ? 0.20 : 0.08),
               width: 1,
             ),
           ),
         ),
         child: Material(
           type: MaterialType.transparency,
-          // A click on open space in the bar opens the full player; its
-          // buttons, seek bar and links keep their own clicks. Hover/splash
-          // stay transparent so the bar never washes out its contents.
+          // A click on the cover or open space opens the full player. The
+          // controls sit in _ControlZones, which take every click in their
+          // area, so a click just beside a button never opens the player.
           child: InkWell(
             onTap: openPlayer,
             mouseCursor: SystemMouseCursors.click,
@@ -863,6 +904,24 @@ class _FlowDesktopPlayerBarState extends ConsumerState<FlowDesktopPlayerBar> {
                                   borderRadius: artRadius,
                                   fit: BoxFit.cover,
                                 ),
+                                // Over the open-the-player area: says what a
+                                // click does.
+                                if (!loading)
+                                  AnimatedOpacity(
+                                    opacity: openHover ? 1 : 0,
+                                    duration: const Duration(milliseconds: 140),
+                                    child: DecoratedBox(
+                                      decoration: BoxDecoration(
+                                        color: Colors.black.withValues(alpha: 0.40),
+                                        borderRadius: BorderRadius.circular(artRadius),
+                                      ),
+                                      child: const Center(
+                                        child: Icon(Icons.keyboard_arrow_up_rounded,
+                                            semanticLabel: 'Open player',
+                                            color: Colors.white, size: 28),
+                                      ),
+                                    ),
+                                  ),
                                 if (loading)
                                   DecoratedBox(
                                     decoration: BoxDecoration(
@@ -890,7 +949,8 @@ class _FlowDesktopPlayerBarState extends ConsumerState<FlowDesktopPlayerBar> {
                 ),
                 const SizedBox(width: 14),
                 Flexible(
-                  child: Column(
+                  child: zone(Column(
+                    mainAxisSize: MainAxisSize.min,
                     mainAxisAlignment: MainAxisAlignment.center,
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
@@ -906,11 +966,15 @@ class _FlowDesktopPlayerBarState extends ConsumerState<FlowDesktopPlayerBar> {
                         onTap: () => ContentMenus.openArtist(context, ref, song),
                       ),
                     ],
-                  ),
+                  )),
                 ),
                 const SizedBox(width: 10),
                 // Like button placed snugly next to the title & artist, like Spotify.
-                Consumer(builder: (context, ref, _) {
+                zone(Padding(
+                  // A wider target than the 34 px button: a near miss does
+                  // nothing rather than open the player.
+                  padding: const EdgeInsets.all(5),
+                  child: Consumer(builder: (context, ref, _) {
                   final liked = ref.watch(libraryProvider.select((s) => s.likedSongIds.contains(song.id)));
                   return StreamexTiltCard(
                     borderRadius: BorderRadius.circular(18),
@@ -934,15 +998,16 @@ class _FlowDesktopPlayerBarState extends ConsumerState<FlowDesktopPlayerBar> {
                     ),
                   );
                 }),
+                )),
               ],
             ),
           ),
           // The transport and the seek bar.
-          const Expanded(flex: 4, child: _Transport()),
+          Expanded(flex: 4, child: zone(const _Transport())),
           // Volume, panes, menu.
           Expanded(
             flex: 3,
-            child: Row(
+            child: zone(Row(
               mainAxisAlignment: MainAxisAlignment.end,
               children: [
                 // The one part that gives way in a narrow window (see _Volume).
@@ -996,7 +1061,7 @@ class _FlowDesktopPlayerBarState extends ConsumerState<FlowDesktopPlayerBar> {
                   ),
                 ),
               ],
-            ),
+            )),
           ),
         ],
             ),
@@ -1085,6 +1150,7 @@ class _Transport extends ConsumerStatefulWidget {
 }
 
 class _TransportState extends ConsumerState<_Transport> {
+  bool _seekHovered = false;
   double? _dragValue;
 
   @override
@@ -1220,14 +1286,23 @@ class _TransportState extends ConsumerState<_Transport> {
                 ),
                 const SizedBox(width: 10),
                 Expanded(
-                  child: SliderTheme(
+                  // Taller than the track so a click a little off it seeks
+                  // instead of opening the player; hovered, it says so.
+                  child: SeekHover(
+                    total: duration,
+                    color: scheme.primary,
+                    inset: _seekHovered ? 7 : 6,
+                    onHoverChanged: (h) => setState(() => _seekHovered = h),
+                    child: SizedBox(
+                    height: 24,
+                    child: SliderTheme(
                     data: SliderThemeData(
-                      trackHeight: 4,
+                      trackHeight: _seekHovered ? 5 : 4,
                       activeTrackColor: scheme.primary,
                       inactiveTrackColor: scheme.surfaceContainerHighest,
                       thumbColor: scheme.primary,
                       overlayShape: SliderComponentShape.noOverlay,
-                      thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
+                      thumbShape: RoundSliderThumbShape(enabledThumbRadius: _seekHovered ? 7 : 6),
                     ),
                     child: Slider(
                       value: at.clamp(0.0, 1.0),
@@ -1241,6 +1316,8 @@ class _TransportState extends ConsumerState<_Transport> {
                               n.seek(Duration(milliseconds: (v * total).round()));
                             },
                     ),
+                  ),
+                  ),
                   ),
                 ),
                 const SizedBox(width: 10),
@@ -1324,7 +1401,14 @@ class _Volume extends ConsumerWidget {
           if (sliderWidth >= 48) ...[
           SizedBox(
             width: sliderWidth,
-            child: SliderTheme(
+            height: 24,
+            // Hovered: the level a click sets, as on the seek bar. It also
+            // follows a drag, so the slider's own drag bubble is off.
+            child: SeekHover.level(
+              color: scheme.onSurfaceVariant,
+              inset: 6,
+              level: (f) => '${(f * 100).round()}%',
+              child: SliderTheme(
               data: SliderThemeData(
                 trackHeight: 4,
                 activeTrackColor: scheme.onSurfaceVariant,
@@ -1332,10 +1416,7 @@ class _Volume extends ConsumerWidget {
                 thumbColor: scheme.onSurface,
                 overlayShape: SliderComponentShape.noOverlay,
                 thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
-                // The level in a bubble above the thumb while it is held.
-                showValueIndicator: ShowValueIndicator.onDrag,
-                valueIndicatorColor: scheme.inverseSurface,
-                valueIndicatorTextStyle: TextStyle(color: scheme.onInverseSurface, fontSize: 12),
+                showValueIndicator: ShowValueIndicator.never,
               ),
               child: Slider(
                 value: volume,
@@ -1343,6 +1424,7 @@ class _Volume extends ConsumerWidget {
                 semanticFormatterCallback: (v) => 'Volume ${(v * 100).round()}%',
                 onChanged: set,
               ),
+            ),
             ),
           ),
           const SizedBox(width: 8),

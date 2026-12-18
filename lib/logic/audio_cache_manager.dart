@@ -1,6 +1,7 @@
 // Local storage for audio, cover art and lyrics: the auto-cache, user
 // downloads, and the index that describes them.
 import 'dart:io';
+import 'package:auvy/logic/song_details_completion.dart' show hasKnownLength;
 import 'package:auvy/services/event_log.dart';
 import 'dart:convert';
 import 'dart:async';
@@ -715,6 +716,8 @@ class AudioCacheManager {
               albumId: info.albumId,
               releaseDate: info.releaseDate,
               episodeGuid: info.episodeGuid,
+              // Song's own default when the record has no length.
+              duration: info.duration.isNotEmpty ? info.duration : '0:00',
             )).toList();
   }
 
@@ -2041,6 +2044,7 @@ class AudioCacheManager {
         cachedAt: existing?.cachedAt ?? DateTime.now(),
         lastAccessedAt: DateTime.now(),
         isExplicitDownload: isExplicitDownload || (existing?.isExplicitDownload ?? false),
+        duration: hasKnownLength(song.duration) ? song.duration : (existing?.duration ?? ''),
       );
       if (song.mediaKind == MediaKind.podcast) {
         PodcastIds.learn([song], downloaded: isExplicitDownload || (existing?.isExplicitDownload ?? false));
@@ -3134,6 +3138,7 @@ class AudioCacheManager {
       cachedAt: info.cachedAt,
       lastAccessedAt: info.lastAccessedAt,
       isExplicitDownload: info.isExplicitDownload,
+      duration: hasKnownLength(fresh.duration) ? fresh.duration : info.duration,
     );
     _invalidateUrlIndex();
     await _saveCacheIndex(silent: silent);
@@ -3447,6 +3452,9 @@ class CachedTrackInfo {
   final DateTime cachedAt;
   final DateTime lastAccessedAt;
   final bool isExplicitDownload;
+  /// The song's length as shown ("3:20"), '' when unknown. Kept so Downloads
+  /// can show lengths and a total without a network lookup.
+  final String duration;
 
   CachedTrackInfo({
     required this.songId,
@@ -3463,6 +3471,7 @@ class CachedTrackInfo {
     required this.cachedAt,
     required this.lastAccessedAt,
     this.isExplicitDownload = false,
+    this.duration = '',
   });
 
   // Copy with changes; JSON (de)serialisation below.
@@ -3491,6 +3500,7 @@ class CachedTrackInfo {
       fileSizeBytes: fileSizeBytes ?? this.fileSizeBytes, cachedAt: cachedAt,
       lastAccessedAt: lastAccessedAt ?? this.lastAccessedAt,
       isExplicitDownload: isExplicitDownload ?? this.isExplicitDownload,
+      duration: duration,
     );
   }
 
@@ -3519,6 +3529,7 @@ class CachedTrackInfo {
       'cachedAt': cachedAt.toIso8601String(),
       'lastAccessedAt': lastAccessedAt.toIso8601String(),
       'isExplicitDownload': isExplicitDownload,
+      if (duration.isNotEmpty) 'duration': duration,
     };
   }
 
@@ -3569,6 +3580,7 @@ class CachedTrackInfo {
       cachedAt: DateTime.parse(json['cachedAt']),
       lastAccessedAt: DateTime.parse(json['lastAccessedAt']),
       isExplicitDownload: isExplicit,
+      duration: (json['duration'] ?? '').toString(),
     );
   }
 }

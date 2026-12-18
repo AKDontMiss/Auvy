@@ -1,6 +1,8 @@
+import 'dart:math' as math;
 // lib/services/search_service.dart
 
 import 'dart:async';
+import 'package:auvy/services/search_ranker.dart';
 import 'package:auvy/services/catalog_api_client.dart';
 import 'package:auvy/services/database_service.dart';
 import 'package:auvy/data/dummy_data.dart';
@@ -52,18 +54,113 @@ class SearchService {
     }
   }
 
+  // YouTube Music's Videos filter, where uploads by listeners live (mashups,
+  // edits, slowed/sped-up versions) that the Songs filter never returns.
+  static const String _videosParam = 'EgWKAQIQAWoKEAkQChAFEAMQBA%3D%3D';
+  // Community playlists (made by listeners), beside the Featured ones.
+  static const String _communityPlaylistsParam = 'EgeKAQQoAEABagwQDhAKEAMQBRAJEAQ%3D';
+
+  /// The channel (UC…) of whoever uploaded [title] as [name], for a listener
+  /// upload saved without it: from a Videos search for both. Null when no
+  /// result credits a channel by that name.
+  Future<String?> uploaderChannelId(String title, String name) async {
+    final n = name.toLowerCase().trim();
+    if (n.isEmpty) return null;
+    try {
+      final r = await _innerTubeClient.search('$title $name', params: _videosParam);
+      for (final item in (r['items'] as List? ?? const [])) {
+        for (final a in ((item as Map)['artists'] as List? ?? const [])) {
+          if (a is! Map) continue;
+          final id = (a['id'] ?? '').toString();
+          if (id.startsWith('UC') && (a['name'] ?? '').toString().toLowerCase().trim() == n) {
+            return id;
+          }
+        }
+      }
+    } catch (e) {
+      print('WARN: uploader lookup failed: $e');
+    }
+    return null;
+  }
+
+  /// What YouTube Music's own unfiltered search says about [query]: its Top
+  /// result (`{id, kind}`, a hint SearchRanker weighs), any spelling
+  /// correction (`{query, applied}`), and the listener uploads it lists, its
+  /// Top result first when that is one (see [withHintUploads]). Empty when
+  /// the request fails.
+  Future<({Map<String, String>? top, Map<String, String>? correction, List<Song> uploads})>
+      youtubeHints(String query) async {
+    try {
+      final r = await _innerTubeClient.search(query);
+      final top = r['topCard'];
+      final fix = r['correction'];
+      final topItem = r['topCardItem'];
+      final listed = [
+        if (topItem is Map) Map<String, dynamic>.from(topItem),
+        for (final e in (r['items'] as List? ?? const []))
+          if (e is Map) Map<String, dynamic>.from(e),
+      ];
+      final seen = <String>{};
+      final uploads = [
+        for (final m in listed)
+          if (m['type'] == 'track' &&
+              (m['musicVideoType'] ?? '').toString().contains('UGC') &&
+              !isShortItem(m) &&
+              seen.add((m['id'] ?? '').toString()))
+            _mapJsonToSong(m),
+      ].where((s) => s.id.isNotEmpty).toList();
+      return (
+        top: top is Map ? Map<String, String>.from(top) : null,
+        correction: fix is Map ? Map<String, String>.from(fix) : null,
+        uploads: uploads,
+      );
+    } catch (e) {
+      print('WARN: search hints lookup failed: $e');
+      return (top: null, correction: null, uploads: const <Song>[]);
+    }
+  }
+
+  /// [tracks] with the listener uploads YouTube Music's unfiltered search
+  /// listed ([uploads], from [youtubeHints]). When no catalogue track covers
+  /// half the query (a mashup or edit that only exists as uploads), up to
+  /// three that do go in front; otherwise only YouTube Music's own Top
+  /// result ([topId]) is added, at the end, for the ranker to weigh. Other
+  /// uploads that cover less than half the query are never added.
+  static List<Song> withHintUploads(
+      String query, List<Song> tracks, List<Song> uploads, {String? topId}) {
+    if (uploads.isEmpty || _queryWords(query).length < 2) return tracks;
+    double cover(Song s) => queryCoverage(query, {'title': s.title, 'artist': s.artist});
+    final have = {for (final t in tracks) t.id};
+    // YouTube Music's own Top result is trusted from a third of the query.
+    final fresh = uploads
+        .where((u) => !have.contains(u.id) && cover(u) >= (u.id == topId ? 0.3 : 0.5))
+        .toList();
+    if (fresh.isEmpty) return tracks;
+    final best = tracks.isEmpty ? 0.0 : tracks.take(5).map(cover).reduce(math.max);
+    if (best < 0.5) return [...fresh.take(3), ...tracks];
+    final top = fresh.where((u) => u.id == topId).toList();
+    return top.isEmpty ? tracks : [...tracks, top.first];
+  }
+
+  /// [includeCommunity]: for the search box only. Track searches also bring
+  /// in listener uploads that match the query closely (see
+  /// [communityMatches]); internal lookups (radio seeds, stream matching,
+  /// artist pages) keep to the catalogue.
   Future<SearchCategoricalResult> executeScopedSearch(
     String query, {
     required SearchContextScope scope,
     String? continuationToken,
     bool rethrowErrors = false,
+    bool includeCommunity = false,
   }) async {
+    final community = includeCommunity &&
+        (scope == SearchContextScope.tracks || scope == SearchContextScope.playlists);
     // The video mode is part of the key so the audio-only and video-allowed
     // result sets are cached separately (the FILTERED list is what's stored).
     // Key on the RAW query/token, NOT their hashCode: hashCode collisions were
     // serving a DIFFERENT query's cached results (rare, and near-impossible to
     // diagnose in the field). The DB key column is TEXT, so length is fine.
-    final cacheKey = "search:${scope.name}:${processVideos ? 'v' : 'a'}:$query:${continuationToken ?? 'init'}";
+    final cacheKey = "search:${scope.name}${community ? '+c2' : ''}:${processVideos ? 'v' : 'a'}:$query:${continuationToken ?? 'init'}";
 
     // History isn't written here: executeScopedSearch is called from many internal
     // places (artist lookups, radio seeds, home feed, onboarding, album→artist
@@ -83,6 +180,7 @@ class SearchService {
       }
     }
 
+    var communityIds = const <String>{};
     try {
       Map<String, dynamic> rawResponse;
 
@@ -91,7 +189,47 @@ class SearchService {
       } else {
         // Send the scope filter so the correct result type comes back (was computed
         // but never passed before — the cause of mixed/incorrect search hits).
+        // The Videos search runs beside the Songs one, not after it; for
+        // playlists, the Community search beside the Featured one.
+        final videos = community
+            ? _innerTubeClient
+                .search(query,
+                    params: scope == SearchContextScope.tracks
+                        ? _videosParam
+                        : _communityPlaylistsParam)
+                .then<Map<String, dynamic>?>((r) => r)
+                .catchError((Object e) {
+                print('WARN: community search failed: $e');
+                return null;
+              })
+            : Future<Map<String, dynamic>?>.value(null);
         rawResponse = await _innerTubeClient.search(query, params: _getParamForScope(scope));
+        final videoResponse = await videos;
+        if (videoResponse != null && scope == SearchContextScope.playlists) {
+          final featured = (rawResponse['items'] as List? ?? const []);
+          final seen = {for (final e in featured) (e as Map)['id']};
+          rawResponse = {
+            ...rawResponse,
+            'items': byQueryMatch(query, [
+              ...featured,
+              for (final e in (videoResponse['items'] as List? ?? const []))
+                if (seen.add((e as Map)['id'])) e,
+            ]),
+          };
+        } else if (videoResponse != null) {
+          final audioItems = [
+            for (final e in (rawResponse['items'] as List? ?? const []))
+              Map<String, dynamic>.from(e as Map),
+          ];
+          final merged = communityMerge(query, audioItems, [
+            for (final e in (videoResponse['items'] as List? ?? const []))
+              Map<String, dynamic>.from(e as Map),
+          ]);
+          rawResponse = {...rawResponse, 'items': merged.items};
+          // Exempt from the audio-only filter below: listener uploads have
+          // no audio version, so dropping them hid the song itself.
+          communityIds = merged.communityIds;
+        }
       }
 
       List<dynamic> itemsList = rawResponse['items'] ?? [];
@@ -107,7 +245,8 @@ class SearchService {
         // that let music videos through with the setting off).
         itemsList = _filterPreferAudio(
             itemsList.map((e) => Map<String, dynamic>.from(e as Map)).toList(),
-            allowVideos: processVideos);
+            allowVideos: processVideos,
+            keep: communityIds);
       }
 
       final List<Map<String, dynamic>> rawMaps = [];
@@ -197,11 +336,12 @@ class SearchService {
   /// that leaves fewer (or zero) results. With videos allowed they're merely
   /// sorted after the audio versions.
   List<Map<String, dynamic>> _filterPreferAudio(List<Map<String, dynamic>> items,
-      {bool allowVideos = false}) {
+      {bool allowVideos = false, Set<String> keep = const {}}) {
     final audio = <Map<String, dynamic>>[];
     final video = <Map<String, dynamic>>[];
     for (final m in items) {
-      (isVideoItem(m) ? video : audio).add(m);
+      // A listener upload [communityMerge] chose is kept where it was put.
+      (isVideoItem(m) && !keep.contains(m['id']) ? video : audio).add(m);
     }
     // Applied HERE as well as in applyAudioOnly: search does not pass through
     // that choke point (see the removed explicit-filter note above), and a filter
@@ -212,6 +352,88 @@ class SearchService {
     }
     // STRICT audio-only: videos are never shown, not even as a fallback.
     return audio;
+  }
+
+  // Words that join a mashup's parts or credit a guest; a title rarely
+  // repeats them the way the query spells them ("x" vs "X" vs "×").
+  static const Set<String> _joinWords = {'x', 'ft', 'feat', 'vs', 'and', 'with', 'by', 'the', 'a'};
+
+  static List<String> _queryWords(String text) => SearchRanker.normalize(text)
+      .split(' ')
+      .where((w) => w.isNotEmpty && !_joinWords.contains(w))
+      .toList();
+
+  /// The share of [query]'s words found in [m]'s title and artist, 0 to 1.
+  static double queryCoverage(String query, Map<String, dynamic> m) {
+    final words = _queryWords(query);
+    if (words.isEmpty) return 0;
+    final have = SearchRanker.normalize('${m['title'] ?? ''} ${m['artist'] ?? ''}')
+        .split(' ')
+        .toSet();
+    return words.where(have.contains).length / words.length;
+  }
+
+  /// [items] in three tiers, each kept in its given order: those whose title
+  /// and author cover half the query or more, then those that match some of
+  /// it, then the rest. YouTube Music's featured playlists come before the
+  /// community ones and often match nothing ("'70s Rock" for a mashup).
+  static List<dynamic> byQueryMatch(String query, List<dynamic> items) {
+    if (_queryWords(query).isEmpty) return items;
+    int tier(dynamic e) {
+      final c = e is Map ? queryCoverage(query, Map<String, dynamic>.from(e)) : 0.0;
+      return c >= 0.5 ? 0 : (c > 0 ? 1 : 2);
+    }
+
+    final tiers = [<dynamic>[], <dynamic>[], <dynamic>[]];
+    for (final e in items) {
+      tiers[tier(e)].add(e);
+    }
+    return [...tiers[0], ...tiers[1], ...tiers[2]];
+  }
+
+  /// Listener uploads on YouTube (UGC: mashups, edits, slowed versions,
+  /// covers) that match [query] closely: most of its words are in the title
+  /// or channel, it isn't a Short, and the catalogue hasn't the same title
+  /// already. Official music videos (OMV) are left out: their audio version
+  /// is in the Songs results. Needs a query of two words or more, so one-word
+  /// searches stay with the catalogue.
+  static List<Map<String, dynamic>> communityMatches(
+      String query, List<Map<String, dynamic>> videos, List<Map<String, dynamic>> audio,
+      {int max = 4}) {
+    if (_queryWords(query).length < 2) return const [];
+    final catalogue = {
+      for (final a in audio) SearchRanker.normalize(cleanDisplayTitle((a['title'] ?? '').toString())),
+    };
+    final out = <Map<String, dynamic>>[];
+    for (final v in videos) {
+      if (out.length >= max) break;
+      if ((v['id'] ?? '').toString().isEmpty || v['type'] != 'track') continue;
+      if (!(v['musicVideoType'] ?? '').toString().contains('UGC')) continue;
+      if (isShortItem(v)) continue;
+      if (queryCoverage(query, v) < 0.75) continue;
+      final title = SearchRanker.normalize(cleanDisplayTitle((v['title'] ?? '').toString()));
+      if (catalogue.contains(title)) continue;
+      out.add(v);
+    }
+    return out;
+  }
+
+  /// The Songs results with [communityMatches] added: in front when one
+  /// covers the whole query and no catalogue track does (the song only exists
+  /// as an upload), after the catalogue otherwise.
+  static ({List<Map<String, dynamic>> items, Set<String> communityIds}) communityMerge(
+      String query, List<Map<String, dynamic>> audio, List<Map<String, dynamic>> videos) {
+    final picks = communityMatches(query, videos, audio);
+    if (picks.isEmpty) return (items: audio, communityIds: const {});
+    final ids = {for (final p in picks) (p['id'] ?? '').toString()};
+    final audioIds = {for (final a in audio) a['id']};
+    final fresh = picks.where((p) => !audioIds.contains(p['id'])).toList();
+    final bestAudio = audio.isEmpty
+        ? 0.0
+        : audio.take(5).map((a) => queryCoverage(query, a)).reduce(math.max);
+    final strong = fresh.where((p) => queryCoverage(query, p) >= 0.9 && bestAudio < 0.9).toList();
+    final rest = fresh.where((p) => !strong.contains(p)).toList();
+    return (items: [...strong, ...audio, ...rest], communityIds: ids);
   }
 
   Song _mapJsonToSong(Map<String, dynamic> json) {
@@ -1872,6 +2094,26 @@ class SearchService {
   Future<List<String>> getSearchSuggestions(String input) =>
       _innerTubeClient.getSearchSuggestions(input);
 
+  /// What to show as you type beside the completions (after
+  /// [getSearchSuggestions] for the same [input]): songs, never videos in
+  /// audio-only mode, then artists and albums; at most [max].
+  List<({String kind, Song song})> suggestionItems(String input, {int max = 4}) {
+    final out = <({String kind, Song song})>[];
+    for (final m in _innerTubeClient.cachedSuggestionItems(input)) {
+      final type = (m['type'] ?? '').toString();
+      if (type == 'track') {
+        final mvt = (m['musicVideoType'] ?? '').toString();
+        final isVideo = mvt.isNotEmpty && mvt != 'MUSIC_VIDEO_TYPE_ATV';
+        if (isVideo && !processVideos) continue;
+      } else if (type != 'artist' && type != 'album') {
+        continue;
+      }
+      out.add((kind: type, song: _mapJsonToSong(m)));
+      if (out.length == max) break;
+    }
+    return out;
+  }
+
   /// Artists YouTube Music lists under "Fans might also like", the same shelf the
   /// artist page shows, so the app agrees with itself about who is related. Feeds
   /// the "discovery" share of recommendation pools (see
@@ -2017,6 +2259,10 @@ class SearchService {
     final featured = <Album>[];
     final playlists = <Song>[];
     final related = <Song>[];
+    // A channel's Videos shelf as published, before the audio-only filter:
+    // for a listener's channel (an uploader, no songs or releases of its own)
+    // these uploads are what the page is for. See below the loop.
+    var uploads = <Map<String, dynamic>>[];
 
     void classifyAlbum(Map<String, dynamic> m) {
       final album = _itemToAlbum(m);
@@ -2032,6 +2278,24 @@ class SearchService {
 
     for (final section in sections) {
       final title = (section['title'] ?? '').toString().toLowerCase();
+      if (title.contains('video') && uploads.isEmpty) {
+        uploads = (section['items'] as List? ?? [])
+            .map((e) => Map<String, dynamic>.from(e as Map))
+            .where((m) => m['type'] == 'track' && (m['id'] ?? '').toString().isNotEmpty)
+            .toList();
+        final more = (section['moreBrowseId'] ?? '').toString();
+        if (more.isNotEmpty && uploads.isNotEmpty) {
+          try {
+            final resp = await _innerTubeClient.getBrowse(more,
+                params: (section['moreParams'] ?? '').toString(), maxPages: 3);
+            final all = (resp['items'] as List? ?? [])
+                .map((e) => Map<String, dynamic>.from(e as Map))
+                .where((m) => m['type'] == 'track' && (m['id'] ?? '').toString().isNotEmpty)
+                .toList();
+            if (all.length > uploads.length) uploads = all;
+          } catch (_) {}
+        }
+      }
       // applyAudioOnly: in audio-only mode the artist "Videos" shelf (and any
       // stray OMV/UGC card) is dropped before shelves are classified below.
       final items = applyAudioOnly((section['items'] as List? ?? [])
@@ -2099,6 +2363,13 @@ class SearchService {
           }
         }
       }
+    }
+
+    // An uploader's channel: no songs, albums or singles, only uploads. Shown
+    // as its tracks even in audio-only mode (each plays as audio, as any
+    // upload found in search does); an artist's music videos stay dropped.
+    if (topTracks.isEmpty && albums.isEmpty && singles.isEmpty && uploads.isNotEmpty) {
+      topTracks.addAll(uploads.map(_mapJsonToSong));
     }
 
     final headerName = (page['name'] ?? '').toString();

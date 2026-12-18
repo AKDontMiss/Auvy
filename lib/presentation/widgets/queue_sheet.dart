@@ -99,6 +99,11 @@ class QueueSheet extends ConsumerStatefulWidget {
 class _QueueSheetState extends ConsumerState<QueueSheet>
     with SingleTickerProviderStateMixin {
   Timer? _undoTimer;
+  // When Undo last gave way to Clear: a tap meant for Undo that lands just
+  // after must not clear the queue.
+  DateTime _undoEndedAt = DateTime.fromMillisecondsSinceEpoch(0);
+  static const _undoWindow = Duration(seconds: 5);
+  static const _clearGrace = Duration(milliseconds: 1200);
 
   /// Recently played sits folded behind one row, so opening the queue goes
   /// straight to what is playing. [_historyOpen] is the user's choice;
@@ -212,11 +217,14 @@ class _QueueSheetState extends ConsumerState<QueueSheet>
     ref.listen(lastRemovedItemProvider, (previous, next) {
       _undoTimer?.cancel();
       if (next != null) {
-        _undoTimer = Timer(const Duration(seconds: 3), () {
+        _undoTimer = Timer(_undoWindow, () {
           if (mounted) {
+            _undoEndedAt = DateTime.now();
             ref.read(lastRemovedItemProvider.notifier).state = null;
           }
         });
+      } else if (previous != null) {
+        _undoEndedAt = DateTime.now();
       }
     });
 
@@ -540,7 +548,11 @@ class _QueueSheetState extends ConsumerState<QueueSheet>
                       // on desktop, SwipeActionTile surfaces Add to Playlist / View Album /
                       // Queue as hover buttons + right-click context menu instead of a
                       // mouse-hostile Dismissible.
-                      if (isHistory) {
+                      // Stepped back over with Previous: up next, so the same
+                      // View album / Remove from queue as the queued rows. They
+                      // live in history, not the queue (removeFromHistoryAhead).
+                      final bool isAhead = zone == 'ahead';
+                      if (isHistory || isAhead) {
                         void openAlbum() {
                           HapticService.light();
                           final album = ContentMenus.buildAlbumForSong(song);
@@ -577,6 +589,74 @@ class _QueueSheetState extends ConsumerState<QueueSheet>
                                   ? Icons.queue_music
                                   : Icons.remove_circle_outline,
                               color: themeColor);
+                        }
+
+                        // A listener's Up next is the host's, so only the
+                        // person playing can take one out.
+                        final canRemoveAhead = isAhead &&
+                            ref.read(listenTogetherProvider).role != LtRole.guest;
+                        void removeAhead() {
+                          HapticService.medium();
+                          if (notifier.removeFromHistoryAhead(song.id)) {
+                            AnimatedToast.show(context,
+                                text: "Removed from queue",
+                                icon: Icons.remove_circle_outline,
+                                color: themeColor);
+                          }
+                        }
+
+                        if (isAhead && DesktopShell.computer(context)) {
+                          return SwipeActionTile(
+                            key: ValueKey('ahead_desk_${song.id}_$index'),
+                            swipeId: 'ahead_${song.id}_$index',
+                            flyImageUrl: song.image,
+                            onLongPress: () => ContentMenus.showSongMenu(context, song, ref),
+                            leftAction: SwipeAction(
+                              icon: Icons.album_outlined,
+                              label: song.isSpokenWord ? 'View show' : 'View album',
+                              color: themeColor,
+                              onTap: (_) => openAlbum(),
+                            ),
+                            extraDesktopActions: [
+                              SwipeAction(
+                                icon: Icons.playlist_add_rounded,
+                                label: 'Add to playlist',
+                                color: themeColor,
+                                onTap: (_) => showAddToPlaylistSheet(context, ref, song, themeColor),
+                              ),
+                            ],
+                            rightAction: canRemoveAhead
+                                ? SwipeAction(
+                                    icon: Icons.remove_circle_outline_rounded,
+                                    label: 'Remove from queue',
+                                    color: Colors.redAccent,
+                                    onTap: (_) => removeAhead(),
+                                  )
+                                : null,
+                            child: tile,
+                          );
+                        }
+                        if (isAhead) {
+                          return Dismissible(
+                            key: ValueKey('ahead_${song.id}'),
+                            direction: canRemoveAhead
+                                ? DismissDirection.horizontal
+                                : DismissDirection.startToEnd,
+                            confirmDismiss: (dir) async {
+                              if (dir == DismissDirection.startToEnd) {
+                                openAlbum();
+                                return false;
+                              }
+                              return true;
+                            },
+                            onDismissed: (_) => removeAhead(),
+                            background: _buildSwipeAction(Alignment.centerLeft,
+                                Icons.album_outlined, themeColor, "View album"),
+                            secondaryBackground: _buildSwipeAction(Alignment.centerRight,
+                                Icons.playlist_remove_rounded, themeColor, "Remove",
+                                remove: true),
+                            child: tile,
+                          );
                         }
 
                         if (DesktopShell.computer(context)) {
@@ -805,7 +885,7 @@ class _QueueSheetState extends ConsumerState<QueueSheet>
   Widget _buildHeader(BuildContext context, WidgetRef ref, int upcomingCount,
       bool isShuffle, Color themeColor, RemovedQueueItem? lastRemoved) {
     final showUndo = lastRemoved != null &&
-        DateTime.now().difference(lastRemoved.timestamp).inSeconds < 3;
+        DateTime.now().difference(lastRemoved.timestamp) < _undoWindow;
     final isSmartShuffle = ref.watch(smartShuffleModeProvider);
 
     // Dragging the header RESIZES the sheet, and only dismisses if you pull it
@@ -924,7 +1004,14 @@ class _QueueSheetState extends ConsumerState<QueueSheet>
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
+                      // One line, always. With Undo beside the header icons
+                      // (after a removal) the desktop queue pane left this
+                      // column a few pixels, and the title wrapped a letter
+                      // per line.
                       const Text("UP NEXT",
+                          maxLines: 1,
+                          softWrap: false,
+                          overflow: TextOverflow.fade,
                           style: TextStyle(
                               color: Colors.white,
                               fontSize: AuvyTokens.fontLg,
@@ -933,39 +1020,15 @@ class _QueueSheetState extends ConsumerState<QueueSheet>
                       const SizedBox(height: 2),
                       Text(
                         upcomingCount == 1 ? "1 track" : "$upcomingCount tracks",
+                        maxLines: 1,
+                        softWrap: false,
+                        overflow: TextOverflow.fade,
                         style: const TextStyle(
                             color: AuvyTokens.textSecondary,
                             fontSize: AuvyTokens.fontXs),
                       ),
                     ],
                   ),
-                ),
-                AnimatedSwitcher(
-                  duration: const Duration(milliseconds: 250),
-                  child: showUndo
-                      ? Padding(
-                          key: const ValueKey('undo_button'),
-                          padding: const EdgeInsets.only(right: 8),
-                          child: _HeaderPill(
-                            icon: Icons.undo_rounded,
-                            label: "Undo",
-                            color: themeColor,
-                            filled: true,
-                            onTap: () {
-                              HapticService.light();
-                              // A listener's undo puts the track back into the SHARED queue: undoing
-                              // locally would restore it on this device only, and the next mirror
-                              // would take it straight back out again.
-                              final lt = ref.read(listenTogetherProvider.notifier);
-                              if (lt.requestQueueAdd(lastRemoved.song, playNext: true)) {
-                                ref.read(lastRemovedItemProvider.notifier).state = null;
-                              } else {
-                                ref.read(playerProvider.notifier).undoRemoveFromQueue();
-                              }
-                            },
-                          ),
-                        )
-                      : const SizedBox.shrink(key: ValueKey('no_undo')),
                 ),
                 // Shuffle cycles: off → shuffle → smart shuffle.
                 _HeaderIcon(
@@ -1015,18 +1078,47 @@ class _QueueSheetState extends ConsumerState<QueueSheet>
                     },
                   );
                 }),
-                if (upcomingCount > 0) ...[
+                // Undo takes Clear's place for its few seconds rather than
+                // joining the row: beside Clear it left UP NEXT a few pixels
+                // in the desktop queue pane (and Clear isn't wanted right
+                // after a removal anyway).
+                if (showUndo || upcomingCount > 0) ...[
                   const SizedBox(width: 6),
-                  _HeaderPill(
-                    icon: Icons.clear_all_rounded,
-                    label: "Clear",
-                    color: Colors.white70,
-                    onTap: () {
-                      HapticService.medium();
-                      if (!ref.read(listenTogetherProvider.notifier).requestQueueClear()) {
-                        ref.read(playerProvider.notifier).clearAllQueue();
-                      }
-                    },
+                  AnimatedSwitcher(
+                    duration: const Duration(milliseconds: 250),
+                    child: showUndo
+                        ? _HeaderPill(
+                                key: const ValueKey('undo_button'),
+                                icon: Icons.undo_rounded,
+                                label: "Undo",
+                                color: themeColor,
+                                filled: true,
+                                onTap: () {
+                                  HapticService.light();
+                                  // A listener's undo puts the track back into the SHARED queue: undoing
+                                  // locally would restore it on this device only, and the next mirror
+                                  // would take it straight back out again.
+                                  final lt = ref.read(listenTogetherProvider.notifier);
+                                  if (lt.requestQueueAdd(lastRemoved.song, playNext: true)) {
+                                    ref.read(lastRemovedItemProvider.notifier).state = null;
+                                  } else {
+                                    ref.read(playerProvider.notifier).undoRemoveFromQueue();
+                                  }
+                                },
+                              )
+                        : _HeaderPill(
+                            key: const ValueKey('clear_button'),
+                            icon: Icons.clear_all_rounded,
+                            label: "Clear",
+                            color: Colors.white70,
+                            onTap: () {
+                              if (DateTime.now().difference(_undoEndedAt) < _clearGrace) return;
+                              HapticService.medium();
+                              if (!ref.read(listenTogetherProvider.notifier).requestQueueClear()) {
+                                ref.read(playerProvider.notifier).clearAllQueue();
+                              }
+                            },
+                          ),
                   ),
                 ],
               ],
@@ -1292,16 +1384,22 @@ class _HeaderIcon extends StatelessWidget {
     final tones = AccentTones.of(activeColor);
     const full = Radius.circular(21);
     const edge = Radius.circular(6);
+    // On a computer, hovered: lighter, with the hand pointer, as Clear is.
+    return DesktopHover(
+      builder: (context, hovered) {
+    final base = lit ? tones.primary : tones.secondaryContainer;
     return GestureDetector(
       // Swallow taps while busy so a second press cannot re-enter the work. The
       // caller also guards, but the button should not even look tappable here.
       onTap: busy ? null : onTap,
       behavior: HitTestBehavior.opaque,
       child: AnimatedContainer(
-        duration: const Duration(milliseconds: 160),
+        duration: const Duration(milliseconds: 140),
         width: 52, height: 42,
         decoration: BoxDecoration(
-          color: lit ? tones.primary : tones.secondaryContainer,
+          color: hovered && !busy
+              ? Color.alphaBlend(Colors.white.withOpacity(0.16), base)
+              : base,
           borderRadius: BorderRadius.horizontal(
               left: side == _Side.left ? full : edge,
               right: side == _Side.right ? full : edge),
@@ -1318,6 +1416,8 @@ class _HeaderIcon extends StatelessWidget {
             : Icon(icon, size: 20, color: lit ? tones.onPrimary : tones.onSecondaryContainer),
       ),
     );
+      },
+    );
   }
 }
 
@@ -1327,32 +1427,43 @@ class _HeaderPill extends StatelessWidget {
   final Color color;
   final bool filled;
   final VoidCallback onTap;
-  const _HeaderPill({required this.icon, required this.label, required this.color, this.filled = false, required this.onTap});
+  const _HeaderPill({super.key, required this.icon, required this.label, required this.color, this.filled = false, required this.onTap});
 
   @override
   Widget build(BuildContext context) {
-    return GestureDetector(
-      onTap: onTap,
-      behavior: HitTestBehavior.opaque,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-        decoration: BoxDecoration(
-          color: filled ? color.withOpacity(0.16) : Colors.white.withOpacity(0.08),
-          borderRadius: BorderRadius.circular(21),
-        ),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(icon, size: 16, color: filled ? color : Colors.white70),
-            const SizedBox(width: 4),
-            Text(label,
-                style: TextStyle(
-                    color: filled ? color : Colors.white70,
-                    fontSize: AuvyTokens.fontXs,
-                    fontWeight: FontWeight.w600)),
-          ],
-        ),
-      ),
+    // On a computer, hovered: the hand pointer and a brighter pill, as the
+    // header's other buttons show they can be clicked.
+    return DesktopHover(
+      builder: (context, hovered) {
+        final fg = filled ? color : (hovered ? Colors.white : Colors.white70);
+        return GestureDetector(
+          onTap: onTap,
+          behavior: HitTestBehavior.opaque,
+          child: AnimatedContainer(
+            duration: const Duration(milliseconds: 140),
+            curve: Curves.easeOut,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+            decoration: BoxDecoration(
+              color: filled
+                  ? color.withOpacity(hovered ? 0.26 : 0.16)
+                  : Colors.white.withOpacity(hovered ? 0.16 : 0.08),
+              borderRadius: BorderRadius.circular(21),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(icon, size: 16, color: fg),
+                const SizedBox(width: 4),
+                Text(label,
+                    style: TextStyle(
+                        color: fg,
+                        fontSize: AuvyTokens.fontXs,
+                        fontWeight: FontWeight.w600)),
+              ],
+            ),
+          ),
+        );
+      },
     );
   }
 }
@@ -1548,30 +1659,30 @@ class _QueueItemTile extends ConsumerWidget {
       ),
     );
   }
+}
 
-  /// Flow's queue swipe background: one block in the action's tone (the
-  /// error container colour for a removal, the tertiary one otherwise), its
-  /// icon and label side by side at the edge the row left.
-  Widget _buildSwipeAction(Alignment alignment, IconData icon, Color accent, String label,
-      {bool remove = false}) {
-    final scheme = AccentTones.of(accent).scheme;
-    final bg = remove ? scheme.errorContainer : scheme.tertiaryContainer;
-    final fg = remove ? scheme.onErrorContainer : scheme.onTertiaryContainer;
-    return Container(
-      margin: const EdgeInsets.symmetric(horizontal: 14, vertical: 3),
-      padding: const EdgeInsets.symmetric(horizontal: 24),
-      alignment: alignment,
-      decoration: BoxDecoration(color: bg, borderRadius: BorderRadius.circular(14)),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Icon(icon, color: fg, size: 24),
-          const SizedBox(width: 8),
-          Text(label, style: TextStyle(color: fg, fontSize: 14, fontWeight: FontWeight.w500)),
-        ],
-      ),
-    );
-  }
+/// Flow's queue swipe background: one block in the action's tone (the
+/// error container colour for a removal, the tertiary one otherwise), its
+/// icon and label side by side at the edge the row left.
+Widget _buildSwipeAction(Alignment alignment, IconData icon, Color accent, String label,
+    {bool remove = false}) {
+  final scheme = AccentTones.of(accent).scheme;
+  final bg = remove ? scheme.errorContainer : scheme.tertiaryContainer;
+  final fg = remove ? scheme.onErrorContainer : scheme.onTertiaryContainer;
+  return Container(
+    margin: const EdgeInsets.symmetric(horizontal: 14, vertical: 3),
+    padding: const EdgeInsets.symmetric(horizontal: 24),
+    alignment: alignment,
+    decoration: BoxDecoration(color: bg, borderRadius: BorderRadius.circular(14)),
+    child: Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Icon(icon, color: fg, size: 24),
+        const SizedBox(width: 8),
+        Text(label, style: TextStyle(color: fg, fontSize: 14, fontWeight: FontWeight.w500)),
+      ],
+    ),
+  );
 }
 
 /// The pulled queue's list while the sheet is below full height: held still,

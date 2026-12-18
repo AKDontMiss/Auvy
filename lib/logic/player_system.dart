@@ -18,6 +18,10 @@ double _savedPitch(SharedPreferences prefs) {
 Future<void>? _alarmPrepInFlight;
 List<Song>? _alarmPrepNext;
 
+/// AudioService.init runs once per process: it keeps one handler, and its
+/// own guard against a second call is an assert, gone in release builds.
+bool _mediaControlsStarted = false;
+
 // Pending timer that reports a stall once it has lasted long enough.
 // Top-level because this file is an extension (see _fadeGeneration in
 // player_playback.dart).
@@ -127,6 +131,18 @@ extension PlayerSystemController on PlayerNotifier {
   // MEDIA CONTROLS  (lock screen / notification)
   // ==============================================================
   Future<void> _initMediaControls() async {
+    // Out of the constructor first. On Windows audio_service has no platform
+    // side and its configure step is a SynchronousFuture, so without this the
+    // builder below ran INSIDE PlayerNotifier's constructor: AuvyAudioHandler
+    // listens to homeProvider, which listens to playerProvider, which wasn't
+    // built yet. A release build doesn't catch that cycle; it built another
+    // player, and so on ~300 deep until the stack overflowed, leaving every
+    // half-built player alive with its timers, listeners and restore (the
+    // Windows app's lag and memory). Elsewhere configure is a platform call
+    // and already yielded.
+    await Future<void>.delayed(Duration.zero);
+    if (!mounted || _mediaControlsStarted) return;
+    _mediaControlsStarted = true;
     try {
       _audioHandler = await AudioService.init(
         builder: () => AuvyAudioHandler(this),
@@ -1976,6 +1992,24 @@ extension PlayerSystemController on PlayerNotifier {
     _saveSettings();
   }
 
+  /// Takes a track stepped back over with Previous out of Up next.
+  ///
+  /// Those tracks are history[0 .. cursor-1] and Next walks them. Deleting the
+  /// track from history would also drop it from Recently played, though it
+  /// did play, so it moves to just behind the track playing instead: still in
+  /// history, no longer ahead. Returns false if it isn't one of them.
+  bool removeFromHistoryAhead(String songId) {
+    final moved = moveOutOfHistoryAhead(currentState.history, _navIndex, songId);
+    if (moved == null) return false;
+    _navIndex = moved.cursor;
+    // The track warmed up as next may have been this one.
+    _preloadedSongId = null;
+    _preloadGen++;
+    currentState = currentState.copyWith(history: moved.history, historyCursor: _navIndex);
+    _saveSettings();
+    return true;
+  }
+
   /// Restores a song into session history (Undo from History page).
   void restoreSessionHistory(Song song, {int? playedAtMs, String? device}) {
     if (currentState.history.any((s) => s.id == song.id)) return;
@@ -3199,4 +3233,18 @@ extension PlayerSystemController on PlayerNotifier {
       print('ERROR: Download failed: $e');
     }
   }
+}
+
+/// [removeFromHistoryAhead]'s list change: [id] leaves history[0 .. cursor-1]
+/// (Up next) for the slot just behind the playing track, history[cursor].
+/// Null when [id] isn't ahead of the cursor.
+({List<Song> history, int cursor})? moveOutOfHistoryAhead(
+    List<Song> history, int cursor, String id) {
+  if (cursor <= 0 || cursor >= history.length) return null;
+  final i = history.indexWhere((s) => s.id == id);
+  if (i < 0 || i >= cursor) return null;
+  final next = [...history];
+  final song = next.removeAt(i);
+  next.insert(cursor, song);
+  return (history: next, cursor: cursor - 1);
 }

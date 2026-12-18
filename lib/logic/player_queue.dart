@@ -1272,6 +1272,16 @@ extension PlayerQueueController on PlayerNotifier {
       final prevNext = _upNextId();
       try {
         final newQueue = [if (currentState.currentSong != null) currentState.currentSong!];
+        // Kept like a single removal, so the queue's Undo brings it all back.
+        ref.read(lastRemovedItemProvider.notifier).state = RemovedQueueItem(
+          song:          currentState.queue[1],
+          index:         1,
+          timestamp:     DateTime.now(),
+          userQueue:     List.from(currentState.userQueue),
+          contextQueue:  List.from(currentState.contextQueue),
+          autoplayQueue: List.from(currentState.autoplayQueue),
+          originalQueue: List.from(currentState.originalQueue),
+        );
 
         currentState = currentState.copyWith(
           userQueue:         [],

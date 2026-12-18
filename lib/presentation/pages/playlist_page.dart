@@ -1,5 +1,6 @@
 import 'package:auvy/services/app_commands.dart';
 import 'package:auvy/presentation/widgets/search_back_scope.dart';
+import 'package:auvy/presentation/widgets/queue_sheet.dart' show askQueueLengths, queueLengthsProvider;
 import 'package:auvy/providers/keep_for.dart';
 import 'package:auvy/presentation/widgets/collection_menu_rows.dart';
 import 'package:auvy/presentation/desktop/desktop_wide.dart';
@@ -1138,11 +1139,12 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
   /// the live track list on every build. Some rows have no duration (imported files,
   /// older saved rows), so the label is prefixed with "~" when a track didn't
   /// contribute.
-  String _totalDurationLabel(List<Song> tracks) {
+  String _totalDurationLabel(List<Song> tracks, [Map<String, String> found = const {}]) {
     int total = 0;
     int counted = 0;
     for (final t in tracks) {
-      final secs = _durationSeconds(t.duration);
+      // A length looked up since (see askQueueLengths) when the row has none.
+      final secs = _durationSeconds(hasKnownLength(t.duration) ? t.duration : (found[t.id] ?? ''));
       if (secs <= 0) continue;
       total += secs;
       counted++;
@@ -1168,7 +1170,10 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
   Widget _buildPremiumHeader(String title, String subtitle, String imagePath,
       bool isEditable, Color themeColor, List<Song> tracks) {
     final int trackCount = tracks.length;
-    final String durationLabel = _totalDurationLabel(tracks);
+    // Rows saved without a length (downloads, imports) are looked up once, so
+    // the total isn't a "~3 min" for five songs.
+    askQueueLengths(ProviderScope.containerOf(context, listen: false), tracks);
+    final String durationLabel = _totalDurationLabel(tracks, ref.watch(queueLengthsProvider));
     // A larger cover and title in the computer layout, as Sonara's and Cider's
     // collection pages have.
     // On a phone the cover is centred above the words, after Flow's

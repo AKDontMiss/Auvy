@@ -7,6 +7,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show MethodChannel;
 import 'package:auvy/core/utils/safe_network.dart';
+import 'package:auvy/core/net/app_token.dart';
 import 'package:auvy/logic/session_cookie_manager.dart';
 import 'package:http/http.dart' as http;
 import 'package:auvy/services/http_pool.dart';
@@ -148,6 +149,19 @@ class UpdaterService {
   }
 
   /// A trusted host and a Windows setup installer (`.exe`, e.g.
+  /// What proves an approved account to Auvy's server for a download: the
+  /// YouTube session cookie, and the app token. A Windows PC got 401 for the
+  /// 1.5.4 installer with the cookie alone (the server couldn't resolve an
+  /// account from it), so it never updated; the token, issued at sign-in and
+  /// checked against the account's approval, doesn't depend on the cookie.
+  /// Only for [updateHost]: the next hop is a GitHub URL, which must get neither.
+  static Future<Map<String, String>> updateServerHeaders() async {
+    final out = <String, String>{...AuvyAppToken.header};
+    final cookie = await SessionCookieManager().getCookieHeader();
+    if (cookie != null && cookie.isNotEmpty) out['X-Auvy-Cookie'] = cookie;
+    return out;
+  }
+
   /// `Auvy-Setup-1.5.1.exe` or `app-release.exe`).
   static bool isWindowsInstallerUrl(String url) {
     if (!isTrustedReleaseUrl(url)) return false;
@@ -393,10 +407,7 @@ class UpdaterService {
     while (true) {
       final req = http.Request('GET', Uri.parse(url))..followRedirects = false;
       if (Uri.parse(url).host == updateHost) {
-        final cookie = await SessionCookieManager().getCookieHeader();
-        if (cookie != null && cookie.isNotEmpty) {
-          req.headers['X-Auvy-Cookie'] = cookie;
-        }
+        req.headers.addAll(await UpdaterService.updateServerHeaders());
       }
       final resp = await client.send(req).timeout(const Duration(seconds: 20));
       if (resp.statusCode >= 300 && resp.statusCode < 400) {
@@ -505,10 +516,7 @@ class UpdaterService {
         final request = http.Request('GET', Uri.parse(url))
           ..followRedirects = false;
         if (Uri.parse(url).host == updateHost) {
-          final cookie = await SessionCookieManager().getCookieHeader();
-          if (cookie != null && cookie.isNotEmpty) {
-            request.headers['X-Auvy-Cookie'] = cookie;
-          }
+          request.headers.addAll(await UpdaterService.updateServerHeaders());
         }
         response = await client.send(request).timeout(
           const Duration(minutes: 2),
@@ -1426,10 +1434,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
         // hop is a signed GitHub URL on a different host, and sending a YouTube
         // credential there would be a leak.
         if (Uri.parse(url).host == UpdaterService.updateHost) {
-          final cookie = await SessionCookieManager().getCookieHeader();
-          if (cookie != null && cookie.isNotEmpty) {
-            request.headers['X-Auvy-Cookie'] = cookie;
-          }
+          request.headers.addAll(await UpdaterService.updateServerHeaders());
         }
         response = await client.send(request).timeout(
           const Duration(minutes: 2),

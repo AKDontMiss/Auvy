@@ -24,7 +24,22 @@ class SearchState {
   /// so offline, parse errors and throttling aren't all shown as "no results".
   final String? error;
 
+  /// YouTube Music's own Top result for [query] (`{id, kind}`), a hint
+  /// SearchRanker weighs; null when it gave none.
+  final Map<String, String>? youtubeTop;
+
+  /// YouTube Music's spelling correction of [query] (`{query, applied}`):
+  /// applied, the results are already for it; otherwise only offered.
+  final Map<String, String>? correction;
+
+  /// The text the results were found for: the corrected query when YouTube
+  /// applied one, else [query]. What the ranker scores against.
+  String get effectiveQuery =>
+      correction?['applied'] == 'true' ? (correction?['query'] ?? query) : query;
+
   SearchState({
+    this.youtubeTop,
+    this.correction,
     this.query = '',
     this.tracks = const [],
     this.albums = const [],
@@ -53,8 +68,16 @@ class SearchState {
     // `error: null` cannot clear a field through `??`, so a successful search
     // needs a way to say "no error" explicitly.
     bool clearError = false,
+    Map<String, String>? youtubeTop,
+    bool clearYoutubeTop = false,
+    Map<String, String>? correction,
   }) {
     return SearchState(
+      // Belongs to one search: kept only while the query is unchanged.
+      correction: correction ??
+          (clearYoutubeTop || (query != null && query != this.query) ? null : this.correction),
+      // clearYoutubeTop: take [youtubeTop] as given, null included.
+      youtubeTop: clearYoutubeTop ? youtubeTop : (youtubeTop ?? this.youtubeTop),
       query: query ?? this.query,
       tracks: tracks ?? this.tracks,
       albums: albums ?? this.albums,
@@ -132,6 +155,9 @@ class SearchNotifier extends StateNotifier<SearchState> {
             trimmed,
             scope: scope,
             rethrowErrors: true,
+            // The search box: listener uploads (mashups, edits) that match
+            // closely come with the songs.
+            includeCommunity: true,
           );
         } catch (e) {
           failedScopes++;
@@ -140,12 +166,15 @@ class SearchNotifier extends StateNotifier<SearchState> {
         }
       }
 
+      // YouTube Music's own pick, beside the four searches.
+      final hintsFuture = _searchService.youtubeHints(trimmed);
       final results = await Future.wait([
         runScope(SearchContextScope.tracks),
         runScope(SearchContextScope.albums),
         runScope(SearchContextScope.artists),
         runScope(SearchContextScope.playlists),
       ]);
+      final hints = await hintsFuture;
       if (failedScopes == results.length && firstError != null) {
         throw firstError!;
       }
@@ -157,11 +186,15 @@ class SearchNotifier extends StateNotifier<SearchState> {
       if (!mounted) return;
       state = state.copyWith(
         query: trimmed,
-        tracks: results[0].items,
+        tracks: SearchService.withHintUploads(trimmed, results[0].items, hints.uploads,
+            topId: hints.top?['kind'] == 'track' ? hints.top!['id'] : null),
         albums: results[1].items,
         artists: results[2].items,
         playlists: results[3].items,
         isLoading: false,
+        youtubeTop: hints.top,
+        correction: hints.correction,
+        clearYoutubeTop: true,
       );
       print('Search: search #$currentId for $logQuery completed (${results[0].items.length} tracks, ${results[1].items.length} albums)');
       await loadHistory();
@@ -253,6 +286,14 @@ final searchSuggestionsProvider =
   if (superseded) return const [];
 
   return service.getSearchSuggestions(q);
+});
+
+/// Songs, artists and albums for what is being typed, from the same request
+/// as its completions (so it waits for them, debounce included).
+final searchSuggestionItemsProvider =
+    FutureProvider.family.autoDispose<List<({String kind, Song song})>, String>((ref, query) async {
+  await ref.watch(searchSuggestionsProvider(query).future);
+  return ref.read(searchServiceProvider).suggestionItems(query.trim());
 });
 
 

@@ -128,7 +128,9 @@ class SettingsToggleRow extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final available = unavailableReason == null;
-    final row = InkWell(
+    // One element for screen readers: the switch is read with the row's title
+    // and subtitle ("Offline mode, …, switch, off"), not as a bare "switch".
+    final row = MergeSemantics(child: InkWell(
       onTap: available ? () => onChanged(!value) : null,
       hoverColor: DesktopShell.computer(context) ? Colors.transparent : null,
       highlightColor: DesktopShell.computer(context) ? Colors.transparent : null,
@@ -170,7 +172,7 @@ class SettingsToggleRow extends ConsumerWidget {
         ),
         ),
       ),
-    );
+    ));
     return available
         ? StreamexRowHover(borderRadius: BorderRadius.circular(14), child: row)
         : row;

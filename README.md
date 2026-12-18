@@ -6,10 +6,10 @@
 
 ### Music, podcasts, radio and audiobooks on your phone and your computer: Android, iPhone, Mac and Windows
 
-**~155k lines of Dart** across 279 files &middot; **27 Kotlin** files on media3/ExoPlayer
+**~156k lines of Dart** across 280 files &middot; **27 Kotlin** files on media3/ExoPlayer
 &middot; **13 Swift** files on AVFoundation, **5** more for the Mac &middot; **19 C++** files in the Windows runner
 &middot; a **4.9k-line Cloudflare Worker** in front of the third-party APIs
-&middot; **2,092 tests** in 229 files
+&middot; **2,148 tests** in 241 files
 
 <br/>
 
@@ -329,6 +329,7 @@ instruction was wrong.
 | | |
 |---|---|
 | Music | YouTube Music's catalogue: songs, albums, artists, playlists |
+| Community | Listeners' uploads (mashups, edits, mixes) and community playlists show up in search, and an uploader opens as a page of their uploads |
 | Podcasts | Your shows and their new episodes (with one-tap play), continue listening, charts and categories, resume positions, show notes and transcripts with timing sync. The player has back 10 s, forward 30 s and speed |
 | Radio | Thousands of live internet stations: popular in your country, trending, by genre or country, or by name |
 | Audiobooks | The whole LibriVox catalogue (about 21,600 free books): sort, language and genre, saved books, continue listening, chapter progress |
@@ -369,6 +370,7 @@ instruction was wrong.
 | Weekly Discovery | A new playlist every Monday of songs you haven't saved, sized to how much and how widely you listen |
 | What's New | New releases from artists you follow (with a dedicated Albums, EPs & Singles grid from Home) and new episodes of your podcasts, with optional notifications |
 | Moods and genres | Picks for this time of day and the genres you play, then browse by feel |
+| Search | Typos corrected ("Showing results for…"), YouTube Music's own top pick, and songs and artists while you type |
 | Charts | What's big now |
 | Taste slider | How adventurous recommendations should be |
 

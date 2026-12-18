@@ -66,7 +66,10 @@ final artistProvider = FutureProvider.autoDispose.family<ArtistData?, ArtistPage
         cacheAge != null &&
         (hasReleaseSince(items, cachedData.name, cachedAtMs, nowMs) ||
             hasReleaseSince(items, artistName, cachedAtMs, nowMs));
-    if (!missesRelease) {
+    // Saved with no tracks at all (an uploader's page from before their
+    // uploads were shown): fetched again rather than kept for three days.
+    final trackless = !offline && cachedData.topTracks.isEmpty;
+    if (!missesRelease && !trackless) {
       print("Using cached artist data for $idToUse (${cacheAge?.inDays ?? 0} days old)");
       // Shown at once, then checked against YouTube Music in the background;
       // a changed discography replaces it on screen (see _revalidateArtist).

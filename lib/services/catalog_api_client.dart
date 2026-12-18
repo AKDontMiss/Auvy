@@ -324,6 +324,16 @@ class CatalogApiClient {
   /// Cached, because it runs on every keystroke and prefixes repeat as the user
   /// edits. Callers must also debounce: the cache stops repeat requests, not first
   /// ones. Returns [] on any failure so typing is never interrupted.
+  /// The songs, artists and albums the completions for [input] came with:
+  /// read from what [getSearchSuggestions] cached, so no request of its own.
+  List<Map<String, dynamic>> cachedSuggestionItems(String input) {
+    final hit = _metaCache.get('suggest:${input.trim().toLowerCase()}');
+    final items = hit?['items'];
+    return items is List
+        ? [for (final e in items) if (e is Map) Map<String, dynamic>.from(e)]
+        : const [];
+  }
+
   Future<List<String>> getSearchSuggestions(String input) async {
     final q = input.trim();
     if (q.isEmpty) return const [];
@@ -339,8 +349,10 @@ class CatalogApiClient {
       });
       final suggestions =
           await compute(CatalogApiParser.decodeAndSuggestions, body);
-      if (suggestions.isNotEmpty) {
-        _metaCache.put(key, {'suggestions': suggestions});
+      final items =
+          await compute(CatalogApiParser.decodeAndSuggestionItems, body);
+      if (suggestions.isNotEmpty || items.isNotEmpty) {
+        _metaCache.put(key, {'suggestions': suggestions, 'items': items});
       }
       return suggestions;
     } catch (_) {

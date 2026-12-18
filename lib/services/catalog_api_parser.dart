@@ -36,7 +36,141 @@ class CatalogApiParser {
     final res = _collect(raw);
     final vd = _dig(raw, ['responseContext', 'visitorData']);
     if (vd is String && vd.isNotEmpty) res['visitorData'] = vd;
+    final top = topCard(raw);
+    if (top != null) res['topCard'] = top;
+    final topItem = topCardItem(raw);
+    if (topItem != null) res['topCardItem'] = topItem;
+    final fix = correction(raw);
+    if (fix != null) res['correction'] = fix;
     return res;
+  }
+
+  /// A spelling correction in a search response: `{query, applied}`, applied
+  /// being 'true' when the results are already for the corrected query
+  /// ("Showing results for …") and 'false' when it is only offered ("Did
+  /// you mean …"). Null when there is none.
+  static Map<String, String>? correction(dynamic raw) {
+    Map<String, String>? found;
+    void walk(dynamic node) {
+      if (found != null) return;
+      if (node is List) {
+        for (final e in node) {
+          walk(e);
+        }
+      } else if (node is Map) {
+        for (final (key, applied) in const [
+          ('showingResultsForRenderer', 'true'),
+          ('didYouMeanRenderer', 'false'),
+        ]) {
+          final r = node[key];
+          if (r is Map) {
+            final runs = _dig(r, ['correctedQuery', 'runs']);
+            final q = runs is List
+                ? runs.map((e) => e is Map ? (e['text'] ?? '').toString() : '').join().trim()
+                : '';
+            if (q.isNotEmpty) found = {'query': q, 'applied': applied};
+            return;
+          }
+        }
+        for (final v in node.values) {
+          walk(v);
+        }
+      }
+    }
+
+    walk(raw);
+    return found;
+  }
+
+  /// YouTube Music's own "Top result" card in an unfiltered search
+  /// (`musicCardShelfRenderer`): `{id, kind}`, kind being track, artist,
+  /// album or playlist. Null when there is none.
+  static Map<String, String>? topCard(dynamic raw) {
+    final card = _findCard(raw);
+    if (card == null) return null;
+    final runs = _dig(card, ['title', 'runs']);
+    final nav = runs is List && runs.isNotEmpty && runs.first is Map
+        ? (runs.first as Map)['navigationEndpoint']
+        : null;
+    final videoId = _dig(nav, ['watchEndpoint', 'videoId']);
+    if (videoId is String && videoId.isNotEmpty) return {'id': videoId, 'kind': 'track'};
+    final browseId = _dig(nav, ['browseEndpoint', 'browseId']);
+    if (browseId is! String || browseId.isEmpty) return null;
+    final page = (_dig(nav, [
+              'browseEndpoint',
+              'browseEndpointContextSupportedConfigs',
+              'browseEndpointContextMusicConfig',
+              'pageType'
+            ]) ??
+            '')
+        .toString();
+    final kind = page.contains('ARTIST')
+        ? 'artist'
+        : page.contains('ALBUM')
+            ? 'album'
+            : page.contains('PLAYLIST')
+                ? 'playlist'
+                : '';
+    return kind.isEmpty ? null : {'id': browseId, 'kind': kind};
+  }
+
+  /// The Top result card as a track item, when it is a track: often the one
+  /// upload YouTube Music rates best for the query and not in any of the
+  /// filtered lists. Null for an artist, album or playlist card.
+  static Map<String, dynamic>? topCardItem(dynamic raw) {
+    final card = _findCard(raw);
+    if (card == null) return null;
+    final runs = _dig(card, ['title', 'runs']);
+    if (runs is! List || runs.isEmpty || runs.first is! Map) return null;
+    final first = runs.first as Map;
+    final watch = _dig(first, ['navigationEndpoint', 'watchEndpoint']);
+    final videoId = _dig(watch, ['videoId']);
+    if (videoId is! String || videoId.isEmpty) return null;
+    final title = runs.map((r) => r is Map ? (r['text'] ?? '').toString() : '').join().trim();
+    if (title.isEmpty) return null;
+    final subRuns = _dig(card, ['subtitle', 'runs']);
+    final meta = _artistAlbumFromRuns(subRuns);
+    final type = _dig(watch, ['watchEndpointMusicSupportedConfigs', 'watchEndpointMusicConfig', 'musicVideoType']);
+    return {
+      'id': videoId,
+      'videoId': videoId,
+      'type': 'track',
+      'title': title,
+      'artist': meta.artist,
+      'artists': meta.artists,
+      'album': meta.album,
+      'albumId': meta.albumId,
+      'thumbnail': _thumbnail(card),
+      'durationMs': _durationFromRuns(subRuns) ?? 0,
+      'isExplicit': false,
+      'musicVideoType': type is String ? type : '',
+      'viewCount': _viewCountFromRuns(subRuns),
+      'source': 'youtube',
+    };
+  }
+
+  static Map? _findCard(dynamic raw) {
+    Map? card;
+    void walk(dynamic node) {
+      if (card != null) return;
+      if (node is List) {
+        for (final e in node) {
+          walk(e);
+        }
+      } else if (node is Map) {
+        final c = node['musicCardShelfRenderer'];
+        if (c is Map) {
+          card = c;
+          return;
+        }
+        for (final v in node.values) {
+          walk(v);
+        }
+      }
+    }
+
+    walk(raw);
+    return card;
   }
 
   /// Query completions from `music/get_search_suggestions`. Reads only the text
@@ -44,6 +178,33 @@ class CatalogApiParser {
   /// `musicResponsiveListItemRenderer`, which [_collect] already understands if a
   /// richer UI ever wants them. A suggestion arrives as runs split around the typed
   /// part ("the week" + "nd"), so the runs are joined.
+  /// The songs, artists, albums and playlists a partial search suggests
+  /// beside its completions (the second section of
+  /// `music/get_search_suggestions`), parsed as search items are.
+  static List<Map<String, dynamic>> decodeAndSuggestionItems(String body) {
+    final out = <Map<String, dynamic>>[];
+    void walk(dynamic node) {
+      if (node is List) {
+        for (final e in node) {
+          walk(e);
+        }
+      } else if (node is Map) {
+        final r = node['musicResponsiveListItemRenderer'];
+        if (r is Map) {
+          final m = _parseMusicResponsiveListItem(r);
+          if (m != null && (m['id'] ?? '').toString().isNotEmpty) out.add(m);
+          return;
+        }
+        for (final v in node.values) {
+          walk(v);
+        }
+      }
+    }
+
+    walk(jsonDecode(body));
+    return out;
+  }
+
   static List<String> decodeAndSuggestions(String body) {
     final raw = jsonDecode(body);
     final out = <String>[];
@@ -839,7 +1000,9 @@ class CatalogApiParser {
           .toString()
           .toUpperCase();
       final bid = (_dig(run, ['navigationEndpoint', 'browseEndpoint', 'browseId']) ?? '').toString();
-      if (pt.contains('ARTIST')) {
+      // A listener upload credits its uploader's channel (USER_CHANNEL), which
+      // opens like an artist: their uploads and playlists.
+      if (pt.contains('ARTIST') || pt.contains('USER_CHANNEL')) {
         artists.add(text);
         artistRefs.add({'name': text, 'id': bid});
       } else if (pt.contains('ALBUM') || pt.contains('AUDIOBOOK')) {

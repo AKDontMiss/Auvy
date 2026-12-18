@@ -184,7 +184,55 @@ class _SearchPageState extends ConsumerState<SearchPage> with SingleTickerProvid
   Object? _splitFromAlbums;
   Object? _splitFromPlaylists;
   Object? _splitFromAffinities;
+  Object? _splitFromTop;
   RankedSearchResults? _ranked;
+
+  /// A spelling correction belongs to the results of the text in the field.
+  bool _correctionShown(SearchState s) =>
+      s.correction != null &&
+      !s.isLoading &&
+      s.query.isNotEmpty &&
+      s.query.trim() == _searchController.text.trim();
+
+  /// "Showing results for blinding lights" when YouTube corrected the query,
+  /// or "Did you mean blinding lights?" (a tap searches it) when it only
+  /// offered the correction.
+  Widget _correctionLine(SearchState s, Color themeColor) {
+    final fixed = s.correction!['query']!;
+    final applied = s.correction!['applied'] == 'true';
+    final base = TextStyle(
+        color: Colors.white.withValues(alpha: 0.6), fontSize: AuvyTokens.fontSm);
+    final strong = TextStyle(
+        color: applied ? Colors.white : themeColor,
+        fontWeight: FontWeight.w700,
+        fontStyle: FontStyle.italic);
+    final line = Text.rich(
+      key: const ValueKey('search_correction'),
+      TextSpan(style: base, children: [
+        TextSpan(text: applied ? 'Showing results for ' : 'Did you mean '),
+        TextSpan(text: fixed, style: strong),
+        if (!applied) const TextSpan(text: '?'),
+      ]),
+      maxLines: 2,
+      overflow: TextOverflow.ellipsis,
+    );
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 4, 20, 8),
+      child: Align(
+        alignment: Alignment.centerLeft,
+        child: applied
+            ? line
+            : MouseRegion(
+                cursor: SystemMouseCursors.click,
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: () => _handleRecentSearchTap(fixed),
+                  child: line,
+                ),
+              ),
+      ),
+    );
+  }
 
   void _handleRecentSearchTap(String query) {
     _completionsOpen = false;
@@ -257,6 +305,8 @@ class _SearchPageState extends ConsumerState<SearchPage> with SingleTickerProvid
                 opacity: _swapFade,
                 sliver: SliverMainAxisGroup(slivers: [
                   _buildSuggestions(themeColor),
+                  if (_correctionShown(searchState))
+                    SliverToBoxAdapter(child: _correctionLine(searchState, themeColor)),
                   ..._buildSliverResults(searchState, themeColor),
                 ]),
               ),
@@ -281,6 +331,13 @@ class _SearchPageState extends ConsumerState<SearchPage> with SingleTickerProvid
       state.artists.isEmpty &&
       state.albums.isEmpty &&
       state.playlists.isEmpty) {
+    // Nothing searched for this text yet (it's being typed; the completions
+    // above are what to show): "No results found" read as a verdict on a
+    // search that never ran.
+    if (state.error == null &&
+        state.query.trim() != _searchController.text.trim()) {
+      return const [];
+    }
     return [
       SliverToBoxAdapter(
         child: Container(
@@ -320,15 +377,19 @@ class _SearchPageState extends ConsumerState<SearchPage> with SingleTickerProvid
   RankedSearchResults _rankState(SearchState state) {
     final trackAffinities = ref.watch(
         intelligenceProvider.select((s) => s.trackAffinities));
-    final effectiveQuery =
-        state.query.isNotEmpty ? state.query : _searchController.text.trim();
+    // Scored against what the results were found for: YouTube's spelling
+    // correction when it applied one ("blindng lihgts" → "blinding lights").
+    final effectiveQuery = state.query.isNotEmpty
+        ? state.effectiveQuery
+        : _searchController.text.trim();
     final bool cacheFresh = _ranked != null &&
         _rankedQuery == effectiveQuery &&
         identical(_splitFromSongs, state.songs) &&
         identical(_splitFromArtists, state.artists) &&
         identical(_splitFromAlbums, state.albums) &&
         identical(_splitFromPlaylists, state.playlists) &&
-        identical(_splitFromAffinities, trackAffinities);
+        identical(_splitFromAffinities, trackAffinities) &&
+        identical(_splitFromTop, state.youtubeTop);
     if (cacheFresh) return _ranked!;
 
     final ranked = SearchRanker.rank(
@@ -338,6 +399,7 @@ class _SearchPageState extends ConsumerState<SearchPage> with SingleTickerProvid
       albums: state.albums,
       playlists: state.playlists,
       trackAffinities: trackAffinities,
+      youtubeTop: state.youtubeTop,
     );
     _rankedQuery = effectiveQuery;
     _splitFromSongs = state.songs;
@@ -345,6 +407,7 @@ class _SearchPageState extends ConsumerState<SearchPage> with SingleTickerProvid
     _splitFromAlbums = state.albums;
     _splitFromPlaylists = state.playlists;
     _splitFromAffinities = trackAffinities;
+    _splitFromTop = state.youtubeTop;
     _ranked = ranked;
     print('search results ranked: ${ranked.songs.length} song(s), '
         '${ranked.artists.length} artist(s), ${ranked.albums.length} album(s) — '
@@ -748,6 +811,9 @@ return TweenAnimationBuilder<double>(
     song: song,
     onTap: () {
       FocusScope.of(context).unfocus();
+      // A computer's completions follow this, not focus: a song played from
+      // them (or below them) closes them.
+      if (_completionsOpen) setState(() => _completionsOpen = false);
       HapticService.selection();
       _safeNavigate(() {
       ref.read(playerProvider.notifier).playSong(
@@ -1071,13 +1137,32 @@ return TweenAnimationBuilder<double>(
         .where((s) => s.toLowerCase() != query.trim().toLowerCase())
         .take(6)
         .toList();
-    if (shown.isEmpty) return const SliverToBoxAdapter(child: SizedBox.shrink());
+    // Songs, artists and albums already: one click plays or opens them.
+    final things =
+        ref.watch(searchSuggestionItemsProvider(query)).asData?.value ??
+            const <({String kind, Song song})>[];
+    if (shown.isEmpty && things.isEmpty) {
+      return const SliverToBoxAdapter(child: SizedBox.shrink());
+    }
+    final songs = [for (final t in things) if (t.kind == 'track') t.song];
 
     return SliverToBoxAdapter(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           _rowsBox(context, shown.length, (i) => _buildSuggestionRow(shown[i], themeColor)),
+          for (final t in things)
+            KeyedSubtree(
+              key: ValueKey('suggest_item_${t.song.id}'),
+              child: switch (t.kind) {
+                'artist' => Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    child: _buildArtistListItem(t.song),
+                  ),
+                'album' => _buildSwipeableAlbumTile(t.song, themeColor),
+                _ => _buildTrackTile(t.song, songs, songs.indexOf(t.song), themeColor),
+              },
+            ),
           Padding(
             padding: const EdgeInsets.fromLTRB(20, 6, 20, 10),
             child: Divider(color: Colors.white.withOpacity(0.07), height: 1),

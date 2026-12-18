@@ -154,6 +154,13 @@ class ContentMenus {
     for (final a in song.artists) {
       if (a.id.startsWith('UC') && sameName(a.name, name)) return a.id;
     }
+    // A listener upload saved before its uploader's channel was kept: the
+    // channel it came from, asked first so a like-named artist can't win.
+    final upload = song.musicVideoType.contains('UGC');
+    if (upload) {
+      final uploader = await search.uploaderChannelId(song.title, name);
+      if (uploader != null) return uploader;
+    }
     final resolved = await search.resolveArtistIdForTrack(song.title, name);
     return (resolved != null && resolved.startsWith('UC')) ? resolved : name;
   }
@@ -377,13 +384,7 @@ class _SongActions {
     HapticService.medium();
     Navigator.pop(menu);
     if (downloaded) {
-      // Deletes the on-disk file too (removeFromCache unlinks it).
-      AudioCacheManager().removeFromCache(song.id);
-      ref.read(libraryProvider.notifier).refreshDownloadsFolder();
-      AnimatedToast.show(menu,
-          text: 'Download removed',
-          icon: Icons.delete_outline_rounded,
-          color: Colors.orangeAccent);
+      removeSongDownload(ref, song);
       return;
     }
     AnimatedToast.show(menu,
@@ -562,4 +563,11 @@ class _ArtistPickerSheet extends StatelessWidget {
 
 // Shared micro-widgets
 
-
+/// Removes [song]'s download from this device (the file too; removeFromCache
+/// unlinks it) and refreshes Downloads. Shared by every Download button that
+/// shows a song as downloaded, so none of them is a dead "Downloaded".
+void removeSongDownload(WidgetRef ref, Song song) {
+  AudioCacheManager().removeFromCache(song.id);
+  ref.read(libraryProvider.notifier).refreshDownloadsFolder();
+  AnimatedToast.message('Download removed');
+}

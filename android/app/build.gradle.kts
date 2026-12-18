@@ -59,8 +59,8 @@ android {
         // not read the pubspec value), and tag the release `v<name>+<code>`, e.g.
         // v1.2.9+2090. A bare `v1.2.9` parses as build 0 and the in-app updater will
         // never offer it.
-        versionCode = 2217
-        versionName = "1.5.4"
+        versionCode = 2218
+        versionName = "1.5.5"
 
         // Only the ARM ABIs are shipped: arm64-v8a for modern phones and
         // armeabi-v7a for 32-bit ones. x86_64 (emulators, some Chromebooks) is

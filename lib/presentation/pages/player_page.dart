@@ -1,5 +1,6 @@
 import 'dart:io' show Platform;
 import 'dart:math' as math;
+import 'package:auvy/presentation/widgets/seek_hover.dart';
 import 'package:auvy/presentation/widgets/sleep_timer_sheet.dart';
 
 import 'package:flutter/foundation.dart' show kIsWeb;
@@ -69,6 +70,7 @@ import 'package:auvy/data/podcast_model.dart';
 import 'package:auvy/providers/podcast_extras_provider.dart';
 import 'package:auvy/presentation/widgets/listen_together_sheet.dart';
 import 'package:auvy/presentation/widgets/animated_toast.dart';
+import 'package:auvy/presentation/widgets/content_menus.dart' show removeSongDownload;
 import 'package:auvy/providers/listen_together_provider.dart';
 import 'package:auvy/providers/connectivity_provider.dart';
 import 'package:auvy/presentation/widgets/ab_looper_sheet.dart';
@@ -2061,6 +2063,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
                         onChanged: _onSeekScrub);
                     break;
                 }
+                // On a computer: the pointer is over the seek bar (see SeekHover).
+                activeSlider = SeekHover(total: duration, color: themeColor, child: activeSlider);
 
                 final adRanges = <List<double>>[];
                 final tickFracs = <double>[];
@@ -2380,6 +2384,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
                 case SliderStyle.segmented: activeSlider = SegmentedSlider(progress: progress, themeColor: themeColor, onChanged: _onSeekScrub); break;
                 case SliderStyle.timeline: activeSlider = TimelineSlider(progress: progress, themeColor: themeColor, onChanged: _onSeekScrub); break;
               }
+              // On a computer: the pointer is over the seek bar (see SeekHover).
+              activeSlider = SeekHover(total: duration, color: themeColor, child: activeSlider);
 
               final timeStyle = AuvyTokens.figure.copyWith(color: AuvyTokens.textSecondary);
 
@@ -5666,9 +5672,24 @@ class _LibraryCapsules extends ConsumerWidget {
               tooltip: downloaded ? 'Downloaded' : 'Download track',
               radius: BorderRadius.horizontal(
                   left: Radius.circular(outerR), right: const Radius.circular(6)),
-              onTap: () {
-                // The same call and guard as the player menu's Download.
-                if (downloaded) return;
+              onTap: () async {
+                if (downloaded) {
+                  // Asked first: this big button is easy to brush, and the
+                  // file is gone once removed.
+                  final ok = await showDialog<bool>(
+                    context: context,
+                    builder: (d) => AlertDialog(
+                      title: const Text('Remove download?'),
+                      content: Text('"${song.title}" will no longer play offline.'),
+                      actions: [
+                        TextButton(onPressed: () => Navigator.pop(d, false), child: const Text('Keep')),
+                        TextButton(onPressed: () => Navigator.pop(d, true), child: const Text('Remove')),
+                      ],
+                    ),
+                  );
+                  if (ok == true) removeSongDownload(ref, song);
+                  return;
+                }
                 HapticService.light();
                 ref.read(playerProvider.notifier).downloadSong(song);
                 AnimatedToast.message('Downloading ${song.title}');
@@ -6145,6 +6166,10 @@ class _AuvyBounceState extends State<AuvyBounce> with SingleTickerProviderStateM
   late AnimationController _controller;
   late Animation<double> _scaleAnimation;
 
+  /// A mouse is over it: lifted a little, so it reads as clickable whatever
+  /// its shape (a press still shrinks it).
+  bool _hovered = false;
+
   @override
   void initState() {
     super.initState();
@@ -6191,6 +6216,14 @@ class _AuvyBounceState extends State<AuvyBounce> with SingleTickerProviderStateM
     // Listener catches the RAW touch instantly, ignoring any double-tap delays!
     return MouseRegion(
       cursor: SystemMouseCursors.click,
+      // Only button-sized: a lift on a wide row or banner would jump.
+      onEnter: (_) {
+        final w = context.size?.width ?? double.infinity;
+        if (w <= 200) setState(() => _hovered = true);
+      },
+      onExit: (_) {
+        if (_hovered) setState(() => _hovered = false);
+      },
       child: Listener(
         onPointerDown: (_) => _shrink(),
         onPointerUp: (_) => _restore(),
@@ -6208,7 +6241,12 @@ class _AuvyBounceState extends State<AuvyBounce> with SingleTickerProviderStateM
           onLongPressCancel: widget.onLongPressCancel,
           child: ScaleTransition(
             scale: _scaleAnimation,
-            child: widget.child,
+            child: AnimatedScale(
+              scale: _hovered ? 1.06 : 1.0,
+              duration: const Duration(milliseconds: 140),
+              curve: Curves.easeOut,
+              child: widget.child,
+            ),
           ),
         ),
       ),
@@ -6840,7 +6878,12 @@ class _DesktopPlayerVolume extends ConsumerWidget {
             ),
             const SizedBox(width: 8),
             Expanded(
-              child: SliderTheme(
+              // Hovered: the level a click sets (see SeekHover).
+              child: SeekHover.level(
+                color: accent,
+                inset: 5.5,
+                level: (f) => '${(f * 100).round()}%',
+                child: SliderTheme(
                 data: SliderThemeData(
                   trackHeight: 3.5,
                   activeTrackColor: accent.withValues(alpha: 0.90),
@@ -6854,6 +6897,7 @@ class _DesktopPlayerVolume extends ConsumerWidget {
                   semanticFormatterCallback: (v) => 'Volume ${(v * 100).round()}%',
                   onChanged: setVol,
                 ),
+              ),
               ),
             ),
             const SizedBox(width: 8),

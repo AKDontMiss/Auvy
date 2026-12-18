@@ -386,6 +386,11 @@ class SearchRanker {
     return -math.min(penalty, 48.0);
   }
 
+  /// An id without YouTube's browse prefix for playlists ("VL…"), so a
+  /// playlist matches whichever form it was listed under.
+  static String _bareId(String id) =>
+      id.startsWith('VL') && id.length > 2 ? id.substring(2) : id;
+
   static String _primaryArtist(String artist) {
     final first = artist
         .split(_artistSplit)
@@ -435,7 +440,15 @@ class SearchRanker {
     required List<Song> albums,
     required List<Song> playlists,
     Map<String, double> trackAffinities = const {},
+    Map<String, String>? youtubeTop,
   }) {
+    // YouTube Music's own Top result (its unfiltered search's card): a strong
+    // vote for what was meant, weighed with the text match rather than
+    // obeyed, so a typo-tolerant or exact match can still win.
+    final topId = _bareId(youtubeTop?['id'] ?? '');
+    final topKind = youtubeTop?['kind'] ?? '';
+    bool isTop(Song s, String kind) =>
+        topId.isNotEmpty && topKind == kind && _bareId(s.id) == topId;
     final trimmedQuery = query.trim();
     final normQuery = normalize(trimmedQuery);
     final wantsAlbum = _albumIntent.hasMatch(trimmedQuery);
@@ -467,9 +480,10 @@ class SearchRanker {
           : 0.0;
       final intentBonus = wantsSong ? 14.0 : 0.0;
       final audioBonus = s.isMusicVideo ? -8.0 : 3.0;
+      final topBonus = isTop(s, 'track') ? 18.0 : 0.0;
       scoredSongs.add((
         item: s,
-        score: match + prior + pop + affinityBonus + intentBonus + audioBonus + variantAdj,
+        score: match + prior + pop + affinityBonus + intentBonus + audioBonus + variantAdj + topBonus,
         index: i,
       ));
     }
@@ -488,7 +502,7 @@ class SearchRanker {
       final variantAdj = _variantAdjustment(trimmedQuery, a.title, '');
       scoredArtists.add((
         item: a,
-        score: match + prior + variantAdj,
+        score: match + prior + variantAdj + (isTop(a, 'artist') ? 18.0 : 0.0),
         match: match,
         index: i,
       ));
@@ -509,7 +523,7 @@ class SearchRanker {
       final intentBonus = wantsAlbum ? 22.0 : 0.0;
       scoredAlbums.add((
         item: alb,
-        score: match + prior + intentBonus + variantAdj,
+        score: match + prior + intentBonus + variantAdj + (isTop(alb, 'album') ? 18.0 : 0.0),
         match: match,
         index: i,
       ));
@@ -532,7 +546,7 @@ class SearchRanker {
       final intentBonus = wantsPlaylist ? 24.0 : 0.0;
       scoredPlaylists.add((
         item: pl,
-        score: match + prior + intentBonus,
+        score: match + prior + intentBonus + (isTop(pl, 'playlist') ? 18.0 : 0.0),
         index: i,
       ));
     }
@@ -564,6 +578,14 @@ class SearchRanker {
       if (best.index >= 2) {
         topScore -= 14;
       }
+      // Hardly the name typed ("Given up on me x i was never there" gave The
+      // Weeknd, top of the artist list only for one of the songs in the
+      // query): an artist that doesn't match isn't the result, however high
+      // YouTube listed it.
+      if (best.match < 45) {
+        topScore -= 30;
+      }
+      if (isTop(best.item, 'artist')) topScore += 22;
       candidates.add(RankedTopResult(type: 'artist', data: best.item, score: topScore));
     }
 
@@ -584,6 +606,7 @@ class SearchRanker {
       if (songTitleMatch >= 95 && parsePopularityCount(best.item.viewCount) >= 10000000) {
         topScore += 14;
       }
+      if (isTop(best.item, 'track')) topScore += 22;
       candidates.add(RankedTopResult(type: 'song', data: best.item, score: topScore));
     }
 
@@ -602,6 +625,7 @@ class SearchRanker {
       if (best.match >= 92 && best.index <= 1 && (!topSongExact || wantsAlbum)) {
         topScore += 16;
       }
+      if (isTop(best.item, 'album')) topScore += 22;
       candidates.add(RankedTopResult(type: 'album', data: best.item, score: topScore));
     }
 
@@ -609,7 +633,8 @@ class SearchRanker {
       final best = scoredPlaylists.first;
       // Playlists only win Top Result when explicitly requested or clearly best
       // (no strong artist/song/album match).
-      final topScore = best.score - (wantsPlaylist ? 0.0 : 18.0);
+      final topScore = best.score - (wantsPlaylist ? 0.0 : 18.0) +
+          (isTop(best.item, 'playlist') ? 22.0 : 0.0);
       candidates.add(RankedTopResult(type: 'playlist', data: best.item, score: topScore));
     }
 

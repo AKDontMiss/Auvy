@@ -200,8 +200,11 @@ class PlayerMenuSheet extends ConsumerWidget {
                 label: isDownloaded ? 'Downloaded' : 'Download',
                 checked: isDownloaded,
                 onTap: () {
-                  if (isDownloaded) return;
                   close();
+                  if (isDownloaded) {
+                    removeSongDownload(ref, song);
+                    return;
+                  }
                   ref.read(playerProvider.notifier).downloadSong(song);
                 },
               ),

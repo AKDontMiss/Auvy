@@ -526,6 +526,16 @@ class MyApp extends ConsumerWidget {
       builder: (context, child) => DynamicBackground(
           child: DesktopPlatform.isComputer ? DesktopToast.layer(_ComputerBack(child: child!)) : child!),
       theme: ThemeData(
+        // No tooltip boxes anywhere: the buttons already say what they do in
+        // the app, and the box only repeated it. The text stays the
+        // button's name for screen readers.
+        // Hovered buttons (InkWell, IconButton, TextButton …) visibly lit:
+        // Flutter's own 4% barely showed on the dark surfaces.
+        hoverColor: Colors.white.withValues(alpha: 0.08),
+        tooltipTheme: const TooltipThemeData(
+          waitDuration: Duration(days: 1),
+          triggerMode: TooltipTriggerMode.manual,
+        ),
         brightness: Brightness.dark,
         primaryColor: primaryColor,
         colorScheme: ColorScheme.dark(

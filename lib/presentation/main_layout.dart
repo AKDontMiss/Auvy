@@ -1555,7 +1555,11 @@ class _MainLayoutState extends ConsumerState<MainLayout>
                 child: Row(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    FlowDesktopSidebar(currentIndex: _selectedIndex, onTab: _onItemTapped),
+                    FlowDesktopSidebar(
+                        currentIndex: _selectedIndex,
+                        // Search from the sidebar puts the cursor in the field,
+                        // as Ctrl+F does: on a computer you click it and type.
+                        onTab: (i) => i == 1 ? _desktopSearch() : _onItemTapped(i)),
                     // The pages see the room they really have: beside the
                     // sidebar and, when it is open, the side pane. A page that
                     // sizes itself from the screen otherwise laid out for the

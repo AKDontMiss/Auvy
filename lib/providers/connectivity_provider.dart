@@ -158,8 +158,13 @@ class ConnectivityNotifier extends StateNotifier<ConnectivityState> {
       // would rebuild every connectivity consumer for nothing.
       final changed =
           isConnected != state.isConnected || isWifi != state.isWifi;
+      // A "no network" still waiting out its grace is a change too: the state
+      // still says connected, so without this the reconnect that cancels it
+      // returned here, the timer fired anyway and the app stayed offline
+      // with the network up.
+      final pendingOffline = _offlineTimer?.isActive ?? false;
       if (!_sawFirstEvent) _sawFirstEvent = true;
-      else if (!changed) return;
+      else if (!changed && !(isConnected && pendingOffline)) return;
 
       // A late event can arrive after the notifier was disposed (a provider rebuild
       // on sign-in or restore).
@@ -175,6 +180,7 @@ class ConnectivityNotifier extends StateNotifier<ConnectivityState> {
           state = state.copyWith(isConnected: false, isWifi: false, lastDisconnected: DateTime.now());
           ListeningPolicy.offlineMode = state.isOffline;
           print("WARN: Gone offline");
+          _startRecheck();
         });
         return;
       }
@@ -182,6 +188,7 @@ class ConnectivityNotifier extends StateNotifier<ConnectivityState> {
       _offlineTimer?.cancel();
       _offlineTimer = null;
       if (wasPendingOffline && state.isConnected && isWifi == state.isWifi) return; // a blip
+      _stopRecheck();
       state = state.copyWith(isConnected: true, isWifi: isWifi);
       ListeningPolicy.offlineMode = state.isOffline;
       print("Back online: ${isWifi ? 'WiFi' : 'Mobile Data'}");
@@ -194,11 +201,48 @@ class ConnectivityNotifier extends StateNotifier<ConnectivityState> {
     // Started unawaited by the constructor, so the notifier may be disposed by now
     // (a rebuild on sign-in or restore); writing state would throw.
     if (!mounted) return;
+    _applyCheck(results);
+  }
+
+  /// A direct reading (the start-up check or a recheck), not an event: it
+  /// settles any pending "no network" and is applied at once.
+  void _applyCheck(List<ConnectivityResult> results) {
+    final connected = anyConnected(results);
+    if (connected) {
+      _offlineTimer?.cancel();
+      _offlineTimer = null;
+      _stopRecheck();
+    } else {
+      _startRecheck();
+    }
+    if (connected == state.isConnected && anyWifi(results) == state.isWifi) return;
     state = state.copyWith(
-      isConnected: anyConnected(results),
+      isConnected: connected,
       isWifi: anyWifi(results),
+      lastDisconnected: connected ? null : DateTime.now(),
     );
     ListeningPolicy.offlineMode = state.isOffline;
+  }
+
+  /// While offline the network is read again every [recheckEvery]. The
+  /// platform's events are the main signal, but if the one saying it came
+  /// back is missed (sleep, a VPN changing routes), this ends the offline
+  /// state instead of it lasting until the next network change.
+  static const Duration recheckEvery = Duration(seconds: 20);
+  Timer? _recheckTimer;
+
+  void _startRecheck() {
+    if (_recheckTimer?.isActive ?? false) return;
+    _recheckTimer = Timer.periodic(recheckEvery, (_) async {
+      final results = await _connectivity.checkConnectivity();
+      if (!mounted) return;
+      _applyCheck(results);
+    });
+  }
+
+  void _stopRecheck() {
+    _recheckTimer?.cancel();
+    _recheckTimer = null;
   }
 
   /// Online if any reported interface is live (see the note in the listener).
@@ -239,6 +283,7 @@ class ConnectivityNotifier extends StateNotifier<ConnectivityState> {
   void dispose() {
     _connectivitySub?.cancel();
     _offlineTimer?.cancel();
+    _recheckTimer?.cancel();
     super.dispose();
   }
 

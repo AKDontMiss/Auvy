@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:auvy/providers/theme_provider.dart';
 import 'package:auvy/services/haptic_service.dart';
+import 'package:auvy/presentation/desktop/desktop_hover.dart';
 import 'package:auvy/presentation/theme/accent_tones.dart';
 
 /// The app's one selectable pill: Home's moods, the library filters, the hub
@@ -44,7 +45,9 @@ class AuvyPill extends ConsumerWidget {
     return Semantics(
       button: true,
       selected: selected,
-      child: GestureDetector(
+      // On a computer, hovered: filled lightly (selected: a lighter tone),
+      // with the hand pointer.
+      child: DesktopHover(builder: (context, hovered) => GestureDetector(
         behavior: HitTestBehavior.opaque,
         onTap: () {
           HapticService.selection();
@@ -56,10 +59,16 @@ class AuvyPill extends ConsumerWidget {
           padding: EdgeInsets.only(left: selected || icon != null ? 8 : 14, right: dropdown ? 6 : 14),
           alignment: Alignment.center,
           decoration: BoxDecoration(
-            color: selected ? tones.secondaryContainer : Colors.transparent,
+            color: selected
+                ? (hovered
+                    ? Color.alphaBlend(Colors.white.withValues(alpha: 0.12), tones.secondaryContainer)
+                    : tones.secondaryContainer)
+                : (hovered ? Colors.white.withValues(alpha: 0.10) : Colors.transparent),
             borderRadius: BorderRadius.circular(8),
             border: Border.all(
-                color: selected ? Colors.transparent : Colors.white.withValues(alpha: 0.24)),
+                color: selected
+                    ? Colors.transparent
+                    : Colors.white.withValues(alpha: hovered ? 0.40 : 0.24)),
           ),
           child: Row(
             mainAxisSize: MainAxisSize.min,
@@ -82,7 +91,7 @@ class AuvyPill extends ConsumerWidget {
             ],
           ),
         ),
-      ),
+      )),
     );
   }
 
