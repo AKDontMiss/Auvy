@@ -235,10 +235,7 @@ class _SongMenuSheet extends ConsumerWidget {
       AnimatedToast.message('${artist.name} radio stopped');
       return;
     }
-    AnimatedToast.show(context,
-        text: 'Starting ${artist.name} radio…',
-        icon: Icons.radio_rounded,
-        color: themeColor);
+    AnimatedToast.message('Starting ${artist.name} radio…');
     final queued = await player.startArtistRadio(
       artistId: artist.id.isNotEmpty ? artist.id : artist.name,
       artistName: artist.name,
@@ -273,7 +270,7 @@ class _SongMenuSheet extends ConsumerWidget {
               ),
               trailing: _HeaderLikeButton(song: song, themeColor: themeColor),
             ),
-            _PrimaryActions(song: song, themeColor: themeColor),
+            _PrimaryActions(song: song, themeColor: themeColor, parentContext: parentContext),
             FlowMenuGroup(title: 'Playback', rows: [
               // A song's; an episode or a chapter has no radio.
               if (song.mediaKind == MediaKind.music)
@@ -314,7 +311,7 @@ class _SongMenuSheet extends ConsumerWidget {
                 title: "Don't play this again",
                 supporting: 'Keeps it out of mixes and autoplay',
                 destructive: true,
-                onTap: () => _SongActions.hide(context, ref, song),
+                onTap: () => _SongActions.hide(context, parentContext, ref, song),
               ),
             ]),
             FlowMenuGroup(title: 'More', rows: [
@@ -346,13 +343,14 @@ class _SongActions {
   static void playNext(
       BuildContext menu, BuildContext parent, WidgetRef ref, Song song, Color themeColor) {
     HapticService.selection();
+    final lt = ref.read(listenTogetherProvider.notifier);
+    final player = ref.read(playerProvider.notifier);
     Navigator.pop(menu);
-    if (!ref.read(listenTogetherProvider.notifier).requestQueueAdd(song, playNext: true)) {
-      ref.read(playerProvider.notifier).addToQueueNext(song);
+    if (!lt.requestQueueAdd(song, playNext: true)) {
+      player.addToQueueNext(song);
     }
-    if (!QueueFlyOverlay.flyFrom(parent, imageUrl: song.image)) {
-      AnimatedToast.show(menu,
-          text: 'Playing next', icon: Icons.queue_play_next_rounded, color: themeColor);
+    if (!parent.mounted || !QueueFlyOverlay.flyFrom(parent, imageUrl: song.image)) {
+      AnimatedToast.message('Playing next');
     }
   }
 
@@ -360,20 +358,20 @@ class _SongActions {
       BuildContext menu, BuildContext parent, WidgetRef ref, Song song, Color themeColor) {
     HapticService.selection();
     // Read before the add, so the message says whether it was already queued.
-    final already = ref.read(playerProvider.notifier).isPendingInQueue(song);
+    final lt = ref.read(listenTogetherProvider.notifier);
+    final player = ref.read(playerProvider.notifier);
+    final already = player.isPendingInQueue(song);
     Navigator.pop(menu);
-    if (!ref.read(listenTogetherProvider.notifier).requestQueueAdd(song)) {
-      ref.read(playerProvider.notifier).addToQueue(song);
+    if (!lt.requestQueueAdd(song)) {
+      player.addToQueue(song);
     }
     // Same fly-to-mini-player ghost as swipe-to-queue; toast only when there's
     // no mini-player to fly to. A no-op always gets the toast — the ghost would
     // read as "done".
     if (already) {
-      AnimatedToast.show(menu,
-          text: 'Already in queue', icon: Icons.playlist_add_check, color: themeColor);
-    } else if (!QueueFlyOverlay.flyFrom(parent, imageUrl: song.image)) {
-      AnimatedToast.show(menu,
-          text: 'Added to queue', icon: Icons.check_circle, color: themeColor);
+      AnimatedToast.message('Already in queue');
+    } else if (!parent.mounted || !QueueFlyOverlay.flyFrom(parent, imageUrl: song.image)) {
+      AnimatedToast.message('Added to queue');
     }
   }
 
@@ -382,27 +380,30 @@ class _SongActions {
   static Future<void> download(
       BuildContext menu, WidgetRef ref, Song song, bool downloaded) async {
     HapticService.medium();
+    final library = downloaded ? ref.read(libraryProvider.notifier) : null;
     Navigator.pop(menu);
     if (downloaded) {
-      removeSongDownload(ref, song);
+      AudioCacheManager().removeFromCache(song.id);
+      library!.refreshDownloadsFolder();
+      AnimatedToast.message('Download removed');
       return;
     }
-    AnimatedToast.show(menu,
-        text: 'Downloading...', icon: Icons.downloading_rounded, color: Colors.blueAccent);
+    AnimatedToast.message('Downloading...');
     // Report the outcome of the download.
     final r = await DownloadHelper.downloadCollection([song]);
     AnimatedToast.message(r.summary);
   }
 
-  static void share(BuildContext menu, Song song, Color themeColor) {
+  static void share(BuildContext menu, BuildContext parent, Song song, Color themeColor) {
     HapticService.selection();
     Navigator.pop(menu);
-    showSharePostcardDialog(menu, song, themeColor);
+    if (parent.mounted) showSharePostcardDialog(parent, song, themeColor);
   }
 
-  static void addToPlaylist(BuildContext menu, WidgetRef ref, Song song, Color themeColor) {
+  static void addToPlaylist(
+      BuildContext menu, BuildContext parent, WidgetRef ref, Song song, Color themeColor) {
     Navigator.pop(menu);
-    _SongMenuSheet._showAddToPlaylistSheet(menu, ref, song, themeColor);
+    if (parent.mounted) _SongMenuSheet._showAddToPlaylistSheet(parent, ref, song, themeColor);
   }
 
   static void viewAlbum(BuildContext menu, BuildContext parent, WidgetRef ref, Song song) {
@@ -417,13 +418,13 @@ class _SongActions {
 
   static void details(BuildContext menu, BuildContext parent, WidgetRef ref, Song song) {
     Navigator.pop(menu);
-    showSongDetailsSheet(parent, ref, song);
+    if (parent.mounted) showSongDetailsSheet(parent, ref, song);
   }
 
   static Future<void> artwork(
       BuildContext menu, WidgetRef ref, Song song, bool hasOverride) async {
-    Navigator.pop(menu);
     final notifier = ref.read(artworkOverrideProvider.notifier);
+    Navigator.pop(menu);
     if (hasOverride) {
       await notifier.clearOverride(song.id);
       AnimatedToast.message('Artwork reset');
@@ -438,16 +439,12 @@ class _SongActions {
   static Future<void> radio(BuildContext menu, WidgetRef ref, Color themeColor, Song song) =>
       _SongMenuSheet._startSongRadio(menu, ref, themeColor, song);
 
-  static void hide(BuildContext menu, WidgetRef ref, Song song) {
+  static void hide(BuildContext menu, BuildContext parent, WidgetRef ref, Song song) {
     HapticService.heavy();
+    final player = ref.read(playerProvider.notifier);
     Navigator.pop(menu);
-    ref.read(playerProvider.notifier).dontRecommend(song);
-    AnimatedToast.show(
-      menu,
-      text: '${song.title} hidden',
-      icon: Icons.block_rounded,
-      color: Colors.redAccent,
-    );
+    player.dontRecommend(song);
+    AnimatedToast.message('${song.title} hidden');
   }
 }
 
@@ -458,7 +455,12 @@ class _SongActions {
 class _PrimaryActions extends ConsumerWidget {
   final Song song;
   final Color themeColor;
-  const _PrimaryActions({required this.song, required this.themeColor});
+  final BuildContext parentContext;
+  const _PrimaryActions({
+    required this.song,
+    required this.themeColor,
+    required this.parentContext,
+  });
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -470,7 +472,7 @@ class _PrimaryActions extends ConsumerWidget {
           FlowPrimaryAction(
             icon: Icons.playlist_add_rounded,
             label: 'Add to playlist',
-            onTap: () => _SongActions.addToPlaylist(context, ref, song, themeColor),
+            onTap: () => _SongActions.addToPlaylist(context, parentContext, ref, song, themeColor),
           ),
           // One button, two states: a downloaded song offers to remove the
           // download rather than a dead "Download".
@@ -484,7 +486,7 @@ class _PrimaryActions extends ConsumerWidget {
           FlowPrimaryAction(
             icon: Icons.share_outlined,
             label: 'Share',
-            onTap: () => _SongActions.share(context, song, themeColor),
+            onTap: () => _SongActions.share(context, parentContext, song, themeColor),
           ),
         ]);
       },

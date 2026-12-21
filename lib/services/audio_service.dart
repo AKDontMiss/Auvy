@@ -4,7 +4,9 @@
 // de-duplication and circuit breaking. Keeps the public surface callers use
 // (`getStreamWithFallback`, `markVideoAsFailed`, `dispose`).
 
+import 'package:auvy/core/utils/safe_network.dart';
 import 'package:auvy/services/catalog_api_client.dart';
+import 'package:auvy/services/listening_policy.dart';
 import 'package:auvy/logic/podcast_ids.dart';
 import 'package:auvy/services/stream_resolver.dart';
 import 'package:auvy/services/search_service.dart';
@@ -56,18 +58,22 @@ class AudioService {
     /// own video is unavailable be played from another upload of the song.
     String knownLength = '',
   }) async {
+    if (ListeningPolicy.offlineMode) return null;
+
     // DIRECT URLs: podcast episode audio (RSS enclosure .mp3) and live radio
     // streams already ARE the playable URL — their id IS an http(s) URL. They
     // must NOT go through YouTube resolution (which rejected them and then
     // searched YouTube for the title, failed, and returned null — the reason
     // podcasts and radio "didn't work"). Hand the URL straight to the player.
     if (id.startsWith('http://') || id.startsWith('https://')) {
+      final directUrl = PodcastIds.streamUrl(id);
+      if (!isPublicHttpUrl(directUrl)) return null;
       // A real UA, not '' — the native layer sets the header verbatim and some
       // icecast/podcast CDNs reject requests with a blank User-Agent.
       return {
         // A podcast episode keeps its first URL as its id; the feed may have
         // moved it since (see PodcastIds).
-        'url': PodcastIds.streamUrl(id),
+        'url': directUrl,
         'user_agent':
             'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
         'source': 'direct',

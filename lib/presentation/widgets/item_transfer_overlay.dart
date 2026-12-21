@@ -88,7 +88,7 @@ class ItemTransferOverlay {
         imageUrl: imageUrl,
         accent: accent,
         onDone: () {
-          entry.remove();
+          if (entry.mounted) entry.remove();
           HapticService.light();
         },
       ),

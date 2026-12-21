@@ -215,7 +215,7 @@ class ActivityLog {
     // diagnostic context that makes the line worth keeping.
     s = s.replaceAllMapped(
         RegExp(
-            r'((?:token|cookie|secret|password|api[_-]?key|authorization|sapisid)\s*[:=]\s*)(\S+)',
+            r'((?:token|cookie|secret|password|api[_-]?key|enc[_-]?key|authorization|sapisid)\s*[:=]\s*)(\S+)',
             caseSensitive: false),
         (m) => '${m[1]}[redacted]');
 

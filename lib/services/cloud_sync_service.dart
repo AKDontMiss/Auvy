@@ -1118,6 +1118,38 @@ class CloudSyncService {
     }
   }
 
+  /// Pre-opens every sealed shard in [snap] in a single background isolate pass
+  /// so multi-device shard merges never block the UI thread on AES-GCM decrypt.
+  Future<void> _preopenShardsOffThread(
+      QuerySnapshot<Map<String, dynamic>> snap) async {
+    if (_encrypter == null || _keyBytes == null) return;
+    final toOpen = <String, String>{};
+    final slotToShard = <String, String>{};
+    for (final d in snap.docs) {
+      final sealed = d.data()['sealed'];
+      if (sealed is! String || !sealed.startsWith(_encMarkerV2)) continue;
+      final memo = _openedShards[d.id];
+      if (memo != null && memo.$1 == sealed) continue;
+      final slot = shardSlot(d.id);
+      toOpen[slot] = sealed;
+      slotToShard[slot] = d.id;
+    }
+    if (toOpen.isEmpty) return;
+    final decoded = await _decodeAllOffThread(toOpen);
+    for (final entry in decoded.entries) {
+      final shardId = slotToShard[entry.key];
+      final plain = entry.value;
+      final sealed = toOpen[entry.key];
+      if (shardId == null || plain == null || sealed == null) continue;
+      try {
+        final d = jsonDecode(plain);
+        final payload =
+            d is Map ? Map<String, dynamic>.from(d) : const <String, dynamic>{};
+        _openedShards[shardId] = (sealed, payload);
+      } catch (_) {}
+    }
+  }
+
   /// [_shardPayload]'s opened shards, by shard id, with the sealed text each was
   /// opened from. A shard holds one entry per device, so this stays small.
   final Map<String, (String, Map<String, dynamic>)> _openedShards = {};
@@ -1489,6 +1521,8 @@ class CloudSyncService {
       } else {
         _shardSnap = await shards.get();
         try {
+          if (reset()) return;
+          await _preopenShardsOffThread(_shardSnap!);
           if (reset()) return;
           merged = await mergeHistoryShards(localHistory);
           if (reset()) return;

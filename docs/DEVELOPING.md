@@ -164,7 +164,7 @@ Notes:
 - Bump `version:` in `pubspec.yaml` **and** `versionCode` / `versionName` in
   `android/app/build.gradle.kts`. `versionCode` must only ever increase: Android
   won't install a lower one over a higher one.
-- Tag GitHub releases with the version, e.g. `v1.5.5`, and raise the version
+- Tag GitHub releases with the version, e.g. `v1.5.6`, and raise the version
   for every release: the in-app updater compares versions, and a tag without a
   build reads as build 0, so a rebuild under the same version is not offered.
 - A release carries `app-release.apk` (Android), `app-release.ipa` (signed ad

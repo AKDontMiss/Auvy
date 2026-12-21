@@ -5,6 +5,7 @@ import 'package:auvy/core/net/app_token.dart';
 import 'package:auvy/core/utils/safe_network.dart';
 import 'package:auvy/data/audiobook_model.dart';
 import 'package:auvy/services/http_pool.dart';
+import 'package:auvy/services/listening_policy.dart';
 import 'package:auvy/services/updater_service.dart' show UpdaterService;
 
 /// How a browse list is ordered.
@@ -66,6 +67,7 @@ class AudiobookService {
 
   /// GETs an Archive search through the Worker, falling back to direct.
   static Future<String?> _fetchSearch(String query) async {
+    if (ListeningPolicy.offlineMode) return null;
     try {
       final bytes = await readHttpBytesBounded(
         _http,
@@ -263,6 +265,7 @@ class AudiobookService {
     if (id.isEmpty) return listed;
     final hit = _bookCache[id];
     if (hit != null) return hit;
+    if (ListeningPolicy.offlineMode) return listed;
     try {
       final bytes = await readHttpBytesBounded(
         _http,

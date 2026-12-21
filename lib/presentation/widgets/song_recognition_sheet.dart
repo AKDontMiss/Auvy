@@ -230,7 +230,9 @@ class _SongRecognitionSheetState extends ConsumerState<_SongRecognitionSheet>
       // for consent and record the wrong moment.
       final pcm = pendingPcm ??
           await AudioCaptureService.capture(seconds: 8.0);
-      if (!mounted) return RecognitionOutcome.error('Cancelled.');
+      if (pendingPcm == null && !mounted) {
+        return RecognitionOutcome.error('Cancelled.');
+      }
       return await _service.recognizeFromPcm(
         pcm,
         onPhase: (p) {
@@ -261,7 +263,8 @@ class _SongRecognitionSheetState extends ConsumerState<_SongRecognitionSheet>
                 'That app blocks audio capture. Auvy can listen through the '
                 'microphone instead once microphone access is on.');
           }
-          if (mounted) setState(() => _viaMicFallback = true);
+          if (!mounted) return RecognitionOutcome.error('Cancelled.');
+          setState(() => _viaMicFallback = true);
           return await _service.recognize(
             onPhase: (p) {
               if (mounted) setState(() => _phase = p);

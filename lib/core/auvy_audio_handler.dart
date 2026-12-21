@@ -223,8 +223,15 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
     _activeInstance = this;
     // Android Auto only exists on Android; avoid a 10 s channel wake-up on iOS/desktop.
     if (Platform.isAndroid) {
-      // Lives as long as the handler (the whole process).
-      Timer.periodic(const Duration(seconds: 10), (_) => _checkCar());
+      // Lives as long as the handler (the whole process). Skip idle wake-ups
+      // when paused/stopped and not in a car; play() and getChildren() probe
+      // immediately when Android Auto connects.
+      Timer.periodic(const Duration(seconds: 10), (_) {
+        if (!_inCar && (_stopped || !_playerNotifier.currentState.isPlaying)) {
+          return;
+        }
+        _checkCar();
+      });
       _checkCar();
     }
     SharedPreferences.getInstance().then((p) {
@@ -970,6 +977,7 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
 
   @override
   Future<void> play() async {
+    if (Platform.isAndroid) _checkCar();
     await _awaitRestoredTrack();
     if (await _shouldIgnoreExternalPlay()) {
       // Re-sync paused state to OS controls so iOS Lock Screen / Control Center
@@ -1048,7 +1056,7 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
     if (targetIndex < 0 || targetIndex >= q.length) return;
     _cancelIdleKillTimer();
     _stopped = false;
-    await _playerNotifier.playSong(q[targetIndex], source: 'Queue');
+    _playerNotifier.jumpToQueueIndex(targetIndex);
   }
 
   @override
@@ -1084,7 +1092,8 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
 
   @override
   Future<void> fastForward([Duration interval = const Duration(seconds: 15)]) async {
-    final currentPos = _playerNotifier.currentState.position;
+    final livePos = currentPositionProvider.value;
+    final currentPos = livePos > Duration.zero ? livePos : _playerNotifier.currentState.position;
     final duration = _playerNotifier.currentState.duration;
     final newPos = currentPos + interval;
     print('AuvyAudioHandler: fastForward +$interval ($currentPos -> $newPos)');
@@ -1093,7 +1102,8 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
 
   @override
   Future<void> rewind([Duration interval = const Duration(seconds: 15)]) async {
-    final currentPos = _playerNotifier.currentState.position;
+    final livePos = currentPositionProvider.value;
+    final currentPos = livePos > Duration.zero ? livePos : _playerNotifier.currentState.position;
     final newPos = currentPos - interval;
     print('AuvyAudioHandler: rewind -$interval ($currentPos -> $newPos)');
     await seek(newPos < Duration.zero ? Duration.zero : newPos);
@@ -1122,6 +1132,7 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
   @override
   Future<List<MediaItem>> getChildren(String parentMediaId,
       [Map<String, dynamic>? options]) async {
+    if (Platform.isAndroid) _checkCar();
     // Diagnostics: how long each car list takes and how often the car asks.
     final sw = Stopwatch()..start();
     final out = await _children(parentMediaId, options);
@@ -1744,6 +1755,7 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
     if (mediaId == _resumeMediaId) {
       _cancelIdleKillTimer();
       _stopped = false;
+      await _awaitRestoredTrack();
       final live = _playerNotifier.currentState.currentSong;
       if (live != null) {
         await play();
@@ -1838,8 +1850,15 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
     _cancelIdleKillTimer();
     _stopped = false;
     if (folderId == _folderQueue) {
-      // Within the queue, as the app's queue rows do; the queue stays.
-      await _playerNotifier.playSong(songs[index], source: 'Queue');
+      // Within the queue, as the app's queue rows do; preserve context/repeat
+      // and jump cleanly instead of toggling pause on index 0.
+      final qIdx = _playerNotifier.currentState.queue
+          .indexWhere((s) => s.id == songs[index].id);
+      if (qIdx >= 0) {
+        _playerNotifier.jumpToQueueIndex(qIdx);
+      } else {
+        await _playerNotifier.playSong(songs[index], source: 'Queue');
+      }
       return;
     }
     await _playerNotifier.playSong(

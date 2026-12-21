@@ -12,6 +12,7 @@ import 'dart:convert';
 import 'package:auvy/core/utils/html_entities.dart';
 import 'package:http/http.dart' as http;
 import 'package:auvy/services/http_pool.dart';
+import 'package:auvy/services/listening_policy.dart';
 import 'package:auvy/data/dummy_data.dart';
 import 'package:auvy/core/backend_config.dart';
 
@@ -51,6 +52,9 @@ class ArtistMetadataService {
   /// is caught and logged like any other failure.
   Future<http.Response> _get(Uri uri,
       {Duration timeout = const Duration(seconds: 5)}) async {
+    if (ListeningPolicy.offlineMode) {
+      return http.Response('{}', 503);
+    }
     final method = uri.queryParameters['method'] ??
         (uri.path.endsWith('/batch') ? 'batch' : 'unknown');
     // When the upstream Last.fm API key or egress is rejected (HTTP 403/503),

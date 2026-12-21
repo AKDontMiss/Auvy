@@ -8,6 +8,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:auvy/services/http_pool.dart';
+import 'package:auvy/services/listening_policy.dart';
 import 'package:auvy/core/image_cache_manager.dart';
 import 'package:auvy/core/utils/safe_network.dart';
 import 'package:auvy/data/dummy_data.dart';
@@ -573,6 +574,7 @@ class AlarmService {
       } catch (_) {}
 
       // 3. Fetch over the network with SSRF + magic-byte validation.
+      if (ListeningPolicy.offlineMode) return source;
       final resolvedUrl = await resolvePublicStreamUrl(source);
       if (resolvedUrl == null) return source;
       final req = http.Request('GET', Uri.parse(resolvedUrl))
@@ -581,18 +583,25 @@ class AlarmService {
           .getClient()
           .send(req)
           .timeout(const Duration(seconds: 12));
-      if (res.statusCode != 200) return source;
-      if ((res.contentLength ?? 0) > _maxAlarmCoverBytes) return source;
-      final bytes = <int>[];
-      await for (final chunk in res.stream.timeout(const Duration(seconds: 12))) {
-        if (bytes.length + chunk.length > _maxAlarmCoverBytes) return source;
-        bytes.addAll(chunk);
+      if (res.statusCode != 200 || (res.contentLength ?? 0) > _maxAlarmCoverBytes) {
+        await res.stream.drain<void>().catchError((_) {});
+        return source;
       }
-      if (bytes.isEmpty || !isValidImageMagic(bytes)) return source;
+      final bytes = await readStreamedBytesBounded(
+        res,
+        maxBytes: _maxAlarmCoverBytes,
+        timeout: const Duration(seconds: 12),
+      );
+      if (bytes == null || bytes.isEmpty || !isValidImageMagic(bytes)) return source;
       await tmp.writeAsBytes(bytes, flush: true);
       await tmp.rename(dst.path);
       return dst.path;
     } catch (_) {
+      try {
+        final dst = await _alarmCoverFile();
+        final tmp = File('${dst.path}.part');
+        if (tmp.existsSync()) tmp.deleteSync();
+      } catch (_) {}
       return source;
     }
   }
@@ -641,7 +650,9 @@ class AlarmService {
       final src = File(sourcePath);
       if (!src.existsSync() || src.lengthSync() <= 0) return false;
       final dst = await _alarmFile();
-      await src.copy(dst.path);
+      final tmp = File('${dst.path}.part');
+      await src.copy(tmp.path);
+      await tmp.rename(dst.path);
       await _recordPrepared(song, dst.path);
       // Logged like the download path. Without this the copy — the FAST, common
       // case for an already-cached track — completed silently, which made a
@@ -650,6 +661,11 @@ class AlarmService {
       return true;
     } catch (e) {
       print('WARN: alarm track copy failed: $e');
+      try {
+        final dst = await _alarmFile();
+        final tmp = File('${dst.path}.part');
+        if (tmp.existsSync()) tmp.deleteSync();
+      } catch (_) {}
       return false;
     }
   }
@@ -705,6 +721,7 @@ class AlarmService {
   static const int _maxAlarmAudioBytes = 32 * 1024 * 1024;
 
   static Future<bool> storeFromUrl(Song song, String url, String? userAgent) async {
+    if (ListeningPolicy.offlineMode) return false;
     final resolvedUrl = await resolvePublicStreamUrl(url, userAgent: userAgent);
     if (resolvedUrl == null) {
       print('WARN: alarm track download refused (non-public URL)');
@@ -736,10 +753,12 @@ class AlarmService {
           .send(request)
           .timeout(const Duration(seconds: 30));
       if (response.statusCode != 200 && response.statusCode != 206) {
+        await response.stream.drain<void>().catchError((_) {});
         print('WARN: alarm track download refused (${response.statusCode})');
         return false;
       }
       if ((response.contentLength ?? 0) > _maxAlarmAudioBytes) {
+        await response.stream.drain<void>().catchError((_) {});
         print('WARN: alarm track exceeds size limit');
         return false;
       }

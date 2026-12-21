@@ -58,6 +58,8 @@ class GrowingFileDataSource(
     private var opened = false
 
     override fun open(dataSpec: DataSpec): Long {
+        try { file?.close() } catch (_: Exception) {}
+        file = null
         uri = dataSpec.uri
         transferInitializing(dataSpec)
         generation = progress.generation

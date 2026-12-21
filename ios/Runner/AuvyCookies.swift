@@ -88,6 +88,7 @@ final class AuvyCookies: NSObject {
     private func readCookies(urlString: String, result: @escaping FlutterResult) {
         guard let url = URL(string: urlString),
               url.scheme?.lowercased() == "https",
+              url.user == nil, url.password == nil,
               let rawHost = url.host?.lowercased(),
               rawHost == "youtube.com" || rawHost.hasSuffix(".youtube.com") else {
             result(""); return
@@ -286,7 +287,9 @@ final class AuvyLoginController: UIViewController, WKNavigationDelegate {
     /// Google's and YouTube's own hosts, over https: where sign-in happens.
     /// The same list as Android's LoginActivity.isSignInHost.
     static func isSignInHost(_ url: URL) -> Bool {
-        guard url.scheme?.lowercased() == "https", let host = url.host?.lowercased() else { return false }
+        guard url.scheme?.lowercased() == "https",
+              url.user == nil, url.password == nil,
+              let host = url.host?.lowercased() else { return false }
         let suffixes = ["youtube.com", "gstatic.com", "googleusercontent.com", "googleapis.com",
                         "ggpht.com", "google.com", "withgoogle.com", "googlesource.com"]
         if suffixes.contains(where: { host == $0 || host.hasSuffix("." + $0) }) { return true }

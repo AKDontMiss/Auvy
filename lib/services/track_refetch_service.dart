@@ -12,6 +12,7 @@ import 'package:auvy/providers/artwork_override_provider.dart';
 import 'package:auvy/providers/library_provider.dart';
 import 'package:auvy/providers/player_provider.dart';
 import 'package:auvy/providers/search_provider.dart';
+import 'package:auvy/services/listening_policy.dart';
 import 'package:auvy/services/lyrics_service.dart';
 import 'package:auvy/services/search_service.dart';
 import 'package:auvy/logic/media_artwork_cache.dart';
@@ -83,6 +84,9 @@ class TrackRefetchService {
     // Live radio, podcasts, and audiobooks have no YouTube Music catalogue entry —
     // searching for their title would return random music and corrupt metadata.
     if (song.mediaKind != MediaKind.music) {
+      return const TrackRefetchOutcome(notFound: true);
+    }
+    if (ListeningPolicy.offlineMode) {
       return const TrackRefetchOutcome(notFound: true);
     }
 

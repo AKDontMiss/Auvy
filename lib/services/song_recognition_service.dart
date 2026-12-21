@@ -18,6 +18,7 @@ import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 import 'package:record/record.dart';
 import 'package:auvy/services/http_pool.dart';
+import 'package:auvy/services/listening_policy.dart';
 
 import 'package:auvy/logic/recognition/audio_fingerprint.dart';
 
@@ -185,6 +186,7 @@ class SongRecognitionService {
     Uint8List pcm, {
     void Function(RecognitionPhase)? onPhase,
   }) async {
+    if (_disposed) return RecognitionOutcome.error('Cancelled.');
     _cancelled = false;
     try {
       if (pcm.length < _recordingSampleRate) {
@@ -223,9 +225,14 @@ class SongRecognitionService {
 
   Future<void> dispose() async {
     _disposed = true;
+    _cancelled = true;
+    _activeWake?.call();
+    _activeWake = null;
     level.dispose();
+    final rec = _rec;
+    _rec = null;
     try {
-      await _rec?.dispose();
+      await rec?.dispose();
     } catch (_) {}
   }
 
@@ -237,6 +244,7 @@ class SongRecognitionService {
   /// [RecognitionOutcome] describing success / no-match / error.
   Future<RecognitionOutcome> recognize(
       {void Function(RecognitionPhase)? onPhase}) async {
+    if (_disposed) return RecognitionOutcome.error('Cancelled.');
     _cancelled = false;
     StreamSubscription<Uint8List>? sub;
 
@@ -246,6 +254,7 @@ class SongRecognitionService {
         return RecognitionOutcome.error(
             'Auvy can\'t use the microphone. Turn it on for Auvy in Settings, then try again.');
       }
+      if (_disposed || _cancelled) return RecognitionOutcome.error('Cancelled.');
 
       onPhase?.call(RecognitionPhase.listening);
       final stream = await _recorder.startStream(const RecordConfig(
@@ -385,12 +394,17 @@ class SongRecognitionService {
       // freezing on the last level.
       _setLevel(null);
       try {
-        if (await _recorder.isRecording()) await _recorder.stop();
+        final rec = _rec;
+        if (rec != null && await rec.isRecording()) await rec.stop();
       } catch (_) {}
     }
   }
   Future<RecognitionOutcome> _queryFingerprintService(
       String signature, int sampleDurationMs) async {
+    if (ListeningPolicy.offlineMode) {
+      return RecognitionOutcome.error(
+          'Offline mode is on. Turn it off to identify songs.');
+    }
     final uuid1 = _uuidV4().toUpperCase();
     final uuid2 = _uuidV4();
     final timestamp = DateTime.now().millisecondsSinceEpoch ~/ 1000;

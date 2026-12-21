@@ -136,6 +136,7 @@ final class AuvyCommands: NSObject, FlutterSceneLifeCycleDelegate {
             if let ch = self.channel, self.dartReady {
                 ch.invokeMethod("run", arguments: ["command": command, "args": marked])
             } else {
+                if self.pending.count >= 32 { self.pending.removeFirst() }
                 self.pending.append((UUID(), command, marked, Date()))
             }
         }

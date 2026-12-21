@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:io' show InternetAddress, Platform;
 import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:connectivity_plus/connectivity_plus.dart';
@@ -46,13 +47,15 @@ class ConnectivityState {
     bool? isWifi,
     DataSaverMode? dataSaverMode,
     DateTime? lastDisconnected,
+    bool clearLastDisconnected = false,
     bool? isInOfflineMode,
   }) {
     return ConnectivityState(
       isConnected: isConnected ?? this.isConnected,
       isWifi: isWifi ?? this.isWifi,
       dataSaverMode: dataSaverMode ?? this.dataSaverMode,
-      lastDisconnected: lastDisconnected ?? this.lastDisconnected,
+      lastDisconnected:
+          clearLastDisconnected ? null : (lastDisconnected ?? this.lastDisconnected),
       isInOfflineMode: isInOfflineMode ?? this.isInOfflineMode,
     );
   }
@@ -189,7 +192,11 @@ class ConnectivityNotifier extends StateNotifier<ConnectivityState> {
       _offlineTimer = null;
       if (wasPendingOffline && state.isConnected && isWifi == state.isWifi) return; // a blip
       _stopRecheck();
-      state = state.copyWith(isConnected: true, isWifi: isWifi);
+      state = state.copyWith(
+        isConnected: true,
+        isWifi: isWifi,
+        clearLastDisconnected: true,
+      );
       ListeningPolicy.offlineMode = state.isOffline;
       print("Back online: ${isWifi ? 'WiFi' : 'Mobile Data'}");
     });
@@ -216,12 +223,85 @@ class ConnectivityNotifier extends StateNotifier<ConnectivityState> {
       _startRecheck();
     }
     if (connected == state.isConnected && anyWifi(results) == state.isWifi) return;
+    final wasOffline = !state.isConnected;
+    final wifi = anyWifi(results);
     state = state.copyWith(
       isConnected: connected,
-      isWifi: anyWifi(results),
+      isWifi: wifi,
       lastDisconnected: connected ? null : DateTime.now(),
+      clearLastDisconnected: connected,
     );
     ListeningPolicy.offlineMode = state.isOffline;
+    if (wasOffline && connected) {
+      print("Back online: ${wifi ? 'WiFi' : 'Mobile Data'}");
+    }
+  }
+
+  /// Lightweight DNS check used only when the OS connectivity plugin reports
+  /// `none` while Manual Offline Mode is off. Windows NCSI (after Modern
+  /// Standby or with a VPN/Tailscale) and macOS NWPathMonitor after long sleep
+  /// can stay stuck at `none` even when real internet traffic flows.
+  @visibleForTesting
+  static Future<bool> Function() reachabilityProbe = _defaultReachabilityProbe;
+
+  static Future<bool> _defaultReachabilityProbe() async {
+    try {
+      final addrs = await InternetAddress.lookup('music.youtube.com')
+          .timeout(const Duration(seconds: 2));
+      return addrs.isNotEmpty;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool>? _recheckInFlight;
+
+  /// Re-reads the platform connectivity state now and, if the plugin still
+  /// claims offline while Manual Offline Mode is off, verifies with a real DNS
+  /// lookup. Call on app resume and before refusing an explicit uncached play.
+  Future<bool> recheckNow() {
+    if (state.isInOfflineMode) return Future.value(false);
+    final pending = _recheckInFlight;
+    if (pending != null) return pending;
+    final fut = _recheckNowInner().whenComplete(() => _recheckInFlight = null);
+    _recheckInFlight = fut;
+    return fut;
+  }
+
+  Future<bool> _recheckNowInner() async {
+    if (!mounted || state.isInOfflineMode) return false;
+    try {
+      final results = await _connectivity.checkConnectivity();
+      if (!mounted) return false;
+      _applyCheck(results);
+    } catch (_) {}
+    if (!mounted || state.isInOfflineMode) return false;
+    if (!state.isConnected) {
+      await _verifyReachableIfOffline();
+    }
+    return mounted && state.hasInternet;
+  }
+
+  Future<void> _verifyReachableIfOffline() async {
+    if (!mounted || state.isConnected || state.isInOfflineMode) return;
+    final reachable = await reachabilityProbe();
+    if (!mounted || !reachable || state.isInOfflineMode || state.isConnected) {
+      return;
+    }
+    _offlineTimer?.cancel();
+    _offlineTimer = null;
+    _stopRecheck();
+    // On desktop an unmetered link is the norm; on mobile preserve whatever
+    // metered state we last knew so data-saver rules aren't weakened.
+    final wifi =
+        (Platform.isMacOS || Platform.isWindows || Platform.isLinux) ? true : state.isWifi;
+    state = state.copyWith(
+      isConnected: true,
+      isWifi: wifi,
+      clearLastDisconnected: true,
+    );
+    ListeningPolicy.offlineMode = state.isOffline;
+    print("Back online: verified via DNS (OS connectivity reported none)");
   }
 
   /// While offline the network is read again every [recheckEvery]. The
@@ -230,17 +310,34 @@ class ConnectivityNotifier extends StateNotifier<ConnectivityState> {
   /// state instead of it lasting until the next network change.
   static const Duration recheckEvery = Duration(seconds: 20);
   Timer? _recheckTimer;
+  Timer? _fastVerifyTimer;
 
   void _startRecheck() {
+    if (state.isInOfflineMode) return;
     if (_recheckTimer?.isActive ?? false) return;
+    // Fast one-shot DNS check 1.5s after entering offline: cures bogus Windows
+    // NCSI / VPN / macOS NWPathMonitor `none` flips before the offline banner
+    // settles, while still honoring genuine disconnects and Manual Offline Mode.
+    _fastVerifyTimer?.cancel();
+    if (!state.isInOfflineMode) {
+      _fastVerifyTimer = Timer(const Duration(milliseconds: 1500), () {
+        if (!mounted || state.isConnected || state.isInOfflineMode) return;
+        unawaited(_verifyReachableIfOffline());
+      });
+    }
     _recheckTimer = Timer.periodic(recheckEvery, (_) async {
       final results = await _connectivity.checkConnectivity();
       if (!mounted) return;
       _applyCheck(results);
+      if (!state.isConnected && !state.isInOfflineMode) {
+        await _verifyReachableIfOffline();
+      }
     });
   }
 
   void _stopRecheck() {
+    _fastVerifyTimer?.cancel();
+    _fastVerifyTimer = null;
     _recheckTimer?.cancel();
     _recheckTimer = null;
   }
@@ -274,6 +371,13 @@ class ConnectivityNotifier extends StateNotifier<ConnectivityState> {
     DevicePresenceService.setOfflineMode(next);
     state = state.copyWith(isInOfflineMode: next);
     ListeningPolicy.offlineMode = state.isOffline;
+    if (next) {
+      _fastVerifyTimer?.cancel();
+      _fastVerifyTimer = null;
+      _stopRecheck();
+    } else if (!state.isConnected) {
+      unawaited(recheckNow());
+    }
     print("Offline Mode: ${next ? 'ON' : 'OFF'}");
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(kOfflineMode, next);
@@ -283,6 +387,7 @@ class ConnectivityNotifier extends StateNotifier<ConnectivityState> {
   void dispose() {
     _connectivitySub?.cancel();
     _offlineTimer?.cancel();
+    _fastVerifyTimer?.cancel();
     _recheckTimer?.cancel();
     super.dispose();
   }

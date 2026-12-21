@@ -1473,14 +1473,25 @@ class MainActivity : AudioServiceActivity() {
             // where the alias onStop had to spare finally gets disabled.
             AlternateIconManager.syncFromPrefs(applicationContext)
         }
-        // The early-dismiss Runnable captures this Activity (it touches lastToast),
-        // so a pending one would hold it for up to its visible window after
-        // destroy. Trivial in duration, but a posted callback outliving its
-        // Activity is exactly the kind of thing that is invisible until it is not.
-        toastDismiss?.let { toastHandler.removeCallbacks(it) }
+        // Clear every pending callback posted to toastHandler (including early
+        // toast dismissal and the delayed applyTaskIcon pass) so nothing runs on
+        // a destroyed Activity.
+        toastHandler.removeCallbacksAndMessages(null)
         toastDismiss = null
         lastToast?.cancel()
         lastToast = null
+        pendingLoginResult?.let {
+            try { it.success(false) } catch (_: Exception) {}
+        }
+        pendingLoginResult = null
+        pendingPickResult?.let {
+            try { it.success(null) } catch (_: Exception) {}
+        }
+        pendingPickResult = null
+        pendingCaptureResult?.let {
+            try { it.error("DESTROYED", "Activity destroyed before capture completed", null) } catch (_: Exception) {}
+        }
+        pendingCaptureResult = null
         outputWatcher?.let { cb ->
             try {
                 val am = getSystemService(android.content.Context.AUDIO_SERVICE)

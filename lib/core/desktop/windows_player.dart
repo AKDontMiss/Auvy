@@ -302,7 +302,10 @@ class WindowsPlayerHost implements ChannelHost {
       case 'drainAudioBytes':
         return _fetcher?.drainAudioBytes() ?? 0;
       case 'clearUrlCache':
-        // URLs are asked for when a fetch needs one and never kept here.
+        // URLs are asked for when a fetch needs one and never kept here; still
+        // recycle TrackFetcher's HTTP pool so dead sockets after sleep/wake or
+        // network switches are dropped immediately.
+        _fetcher?.resetHttpClient();
         return null;
       case 'repairAudioFile':
         // Only iOS misreads YouTube's fragmented MP4s; mpv reads them right.
@@ -450,7 +453,8 @@ class WindowsPlayerHost implements ChannelHost {
     if (ready != null) {
       _note('playVideo $videoId: on disk, starting from the file');
       _sendBuffering(false);
-      await _start(ready.path, videoId, autoPlay: autoPlay, expectedGeneration: generation);
+      await _start(ready.path, videoId,
+          autoPlay: _playWhenReady, expectedGeneration: generation);
       if (_generation == generation) {
         HostedChannels.send(channel, 'onFetched', {'videoId': videoId});
       }
@@ -475,7 +479,8 @@ class WindowsPlayerHost implements ChannelHost {
         if (done != null) {
           _note('playVideo $videoId: on disk, starting from the file');
           _sendBuffering(false);
-          await _start(done.path, videoId, autoPlay: autoPlay, expectedGeneration: generation);
+          await _start(done.path, videoId,
+              autoPlay: _playWhenReady, expectedGeneration: generation);
           if (_generation == generation) {
             HostedChannels.send(channel, 'onFetched', {'videoId': videoId});
           }
@@ -491,7 +496,8 @@ class WindowsPlayerHost implements ChannelHost {
       }
       _note('playVideo $videoId: playing while it is fetched');
       _sendBuffering(false);
-      await _start(address, videoId, autoPlay: autoPlay, expectedGeneration: generation);
+      await _start(address, videoId,
+          autoPlay: _playWhenReady, expectedGeneration: generation);
       // Do NOT await `fetched` here (C6): handle('playVideo') returns as soon as
       // playback starts so Dart updates UI/cache/preload immediately while the
       // remainder of the file downloads in the background.
@@ -668,6 +674,10 @@ class WindowsPlayerHost implements ChannelHost {
     _awaitingItem = false;
     _itemEnded = false;
     _heldStartMs = 0;
+    _pendingSeekMs = null;
+    _waitingForOutput = null;
+    _outputReopenAttempts = 0;
+    _lastPlaying = false;
     _generation++;
     _currentVideoId = '';
     _itemVideoId = '';
@@ -904,6 +914,27 @@ class WindowsPlayerHost implements ChannelHost {
     }
     if (_itemUri.startsWith('http')) {
       invalidateResolvedStreamUrl(_itemUri);
+      // If mpv could not connect to our local loopback FetchServer (e.g.
+      // socket dropped across sleep/wake), close and clear it so the next start
+      // binds a fresh loopback listener. Avoid tearing it down on ordinary
+      // HTTP 404s ("Failed to open"), where the server itself is healthy.
+      if (_itemUri.startsWith('http://127.0.0.1:') &&
+          RegExp('connection refused|could not connect|timed out|reset by peer',
+                  caseSensitive: false)
+              .hasMatch(error)) {
+        final dead = _fetchServer;
+        _fetchServer = null;
+        if (dead != null) unawaited(dead.close());
+      }
+    }
+    // Long tracks (>20 min) stop local fetching and hand over to direct
+    // streaming inside `fetched.then(...)`. Suppress the transient loopback
+    // error emitted when FetchServer closes the stream so Dart does not race
+    // that handover with heal/skip.
+    if (_itemUri.startsWith('http://127.0.0.1:') &&
+        (_fetcher?.isLong(_itemVideoId) ?? false)) {
+      _note('suppressing loopback error during long-track streaming handover');
+      return;
     }
     if (_errorSentGeneration == _generation) return;
     _errorSentGeneration = _generation;

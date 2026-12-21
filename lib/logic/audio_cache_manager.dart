@@ -864,13 +864,14 @@ class AudioCacheManager {
         if (_cacheIndex.containsKey(id)) continue;
 
         // Read embedded tags (best-effort).
-        String title = '', artist = '', album = '';
+        String title = '', artist = '', album = '', duration = '';
         String localImagePath = '';
         try {
           final meta = await MetadataGod.readMetadata(file: path);
           title = (meta.title ?? '').trim();
           artist = (meta.artist ?? '').trim();
           album = (meta.album ?? '').trim();
+          duration = formatDurationMs(meta.durationMs);
           final picBytes = meta.picture?.data;
           if (picBytes != null &&
               picBytes.isNotEmpty &&
@@ -942,6 +943,7 @@ class AudioCacheManager {
           cachedAt: DateTime.now(),
           lastAccessedAt: DateTime.now(),
           isExplicitDownload: true, // treated as a download: offline + shown in Downloads
+          duration: duration,
         );
         _invalidateUrlIndex();
         imported++;
@@ -977,6 +979,20 @@ class AudioCacheManager {
       print("WARN: Device scan failed (grant 'All files access'?): $e");
     }
     return imported;
+  }
+
+  /// Formats an embedded tag duration in milliseconds as `m:ss` (or `h:mm:ss`),
+  /// returning `''` when absent, non-finite, or non-positive.
+  static String formatDurationMs(num? durationMs) {
+    if (durationMs == null || !durationMs.isFinite || durationMs <= 0) return '';
+    final totalSecs = (durationMs / 1000).round();
+    if (totalSecs <= 0) return '';
+    final hours = totalSecs ~/ 3600;
+    final mins = (totalSecs % 3600) ~/ 60;
+    final secs = totalSecs % 60;
+    final ss = secs.toString().padLeft(2, '0');
+    if (hours > 0) return '$hours:${mins.toString().padLeft(2, '0')}:$ss';
+    return '$mins:$ss';
   }
 
   /// Folder pictures already copied this scan, by folder, so an album's tracks
@@ -3488,6 +3504,7 @@ class CachedTrackInfo {
     String? releaseDate,
     String? episodeGuid,
     String? filePath,
+    String? duration,
   }) {
     return CachedTrackInfo(
       songId: songId, title: title, artist: artist,
@@ -3500,7 +3517,7 @@ class CachedTrackInfo {
       fileSizeBytes: fileSizeBytes ?? this.fileSizeBytes, cachedAt: cachedAt,
       lastAccessedAt: lastAccessedAt ?? this.lastAccessedAt,
       isExplicitDownload: isExplicitDownload ?? this.isExplicitDownload,
-      duration: duration,
+      duration: duration ?? this.duration,
     );
   }
 

@@ -68,6 +68,7 @@ void FollowSystemThemeInMenus() {
   constexpr int kAllowDark = 1;  // dark when Windows' apps are set to dark
   if (set_mode != nullptr) set_mode(kAllowDark);
   if (flush != nullptr) flush();
+  ::FreeLibrary(uxtheme);
 }
 
 // Marks that the first-hide notification was shown, in the app's own data
@@ -147,6 +148,10 @@ void TrayIcon::SetNowPlaying(const NowPlaying& now) {
 void TrayIcon::HintOnFirstHide() {
   const std::wstring marker = HintMarker();
   if (marker.empty() || ::GetFileAttributesW(marker.c_str()) != INVALID_FILE_ATTRIBUTES) return;
+  const auto sep = marker.find_last_of(L'\\');
+  if (sep != std::wstring::npos) {
+    ::SHCreateDirectoryExW(nullptr, marker.substr(0, sep).c_str(), nullptr);
+  }
   // Shown only once it can be remembered, so it never repeats on every close.
   HANDLE file = ::CreateFileW(marker.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
                               FILE_ATTRIBUTE_NORMAL, nullptr);

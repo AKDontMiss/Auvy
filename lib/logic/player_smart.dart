@@ -1649,7 +1649,6 @@ extension PlayerSmartController on PlayerNotifier {
   /// callback about twice a second; the `_isPreloading` / `_preloadedSongId`
   /// guards keep repeat calls cheap.
   Future<void> _preloadNextTrack() async {
-    if (!_shouldPreloadNext()) return;
     if (_isPreloading ||
         currentState.queue.isEmpty ||
         currentState.repeatMode == RepeatMode.one) return;
@@ -1699,11 +1698,13 @@ extension PlayerSmartController on PlayerNotifier {
         : currentState.queue.length > nextIndex && currentState.queue[nextIndex].id == id;
 
     // A next track that is already on disk is prepared immediately instead of
-    // waiting out the first seconds of playback. After a skip the position is 0,
-    // so without this nothing is prepared and a second quick skip falls back to a
-    // full load. The wait exists to avoid a stream lookup and a download for
-    // tracks that get skipped; a local file costs neither.
+    // waiting out the first seconds of playback or being blocked by offline /
+    // data saver: a local file costs no network and keeps downloaded albums
+    // gapless everywhere.
     final nextIsOnDisk = _cacheManager.isCached(song.id);
+    final canUseNetwork = _shouldPreloadNext();
+    if (!nextIsOnDisk && !canUseNetwork) return;
+
     final earlyEnough = position.inSeconds >= 8 || nextIsOnDisk;
     final inLeadWindow =
         remaining.inSeconds <= _preloadLeadSeconds && remaining.inSeconds > 0;
@@ -1716,7 +1717,7 @@ extension PlayerSmartController on PlayerNotifier {
     // lookup) would be wasted. The position tick re-enters about twice
     // a second, so waiting needs no timer. Exceptions: inside the lead window there
     // is no time to wait, and a cached track costs no network.
-    if (!inLeadWindow && !_cacheManager.isCached(song.id)) {
+    if (!inLeadWindow && !nextIsOnDisk) {
       final now = DateTime.now();
       if (_nextSettleId != song.id) {
         _nextSettleId = song.id;
@@ -1752,7 +1753,8 @@ extension PlayerSmartController on PlayerNotifier {
         // auto-advance bypasses playSong's audio-only swap, so a music video must be
         // swapped for its audio version here, in the queue too, so the native
         // transition's id matches queue[1].
-        if (currentState.gaplessPlayback &&
+        if (canUseNetwork &&
+            currentState.gaplessPlayback &&
             !viaHistory &&
             !currentState.processVideosEnabled &&
             !_cacheManager.isCached(upcoming.id)) {
@@ -1772,6 +1774,28 @@ extension PlayerSmartController on PlayerNotifier {
                     // mergeConformedAudio.
                     : SearchService.mergeConformedAudio(upcoming, a));
             if (!mounted || gen != _preloadGen) return;
+            if (audio != null && audio.id == currentState.currentSong?.id) {
+              // The video twin resolves to the song already playing: drop it from
+              // upcoming lanes instead of queuing a back-to-back duplicate.
+              final dupId = upcoming.id;
+              final newUser = currentState.userQueue.where((s) => s.id != dupId).toList();
+              final newCtx = currentState.contextQueue.where((s) => s.id != dupId).toList();
+              final newAuto = currentState.autoplayQueue.where((s) => s.id != dupId).toList();
+              currentState = currentState.copyWith(
+                userQueue: newUser,
+                contextQueue: newCtx,
+                autoplayQueue: newAuto,
+                queue: [
+                  if (currentState.currentSong != null) currentState.currentSong!,
+                  ...newUser,
+                  ...newCtx,
+                  ...newAuto,
+                ],
+                userQueueEndIndex: newUser.length,
+              );
+              _preloadedSongId = null;
+              return;
+            }
             if (audio != null && audio.id != upcoming.id) {
               _swapInQueues(upcoming, audio);
               upcoming = audio;
@@ -1798,7 +1822,7 @@ extension PlayerSmartController on PlayerNotifier {
               );
             }
           }
-        } else if (!_cacheManager.isCached(upcoming.id)) {
+        } else if (canUseNetwork && !_cacheManager.isCached(upcoming.id)) {
           // Use the same quality flag and bitrate ceiling as the main resolver. An
           // instant skip plays the warmed format as is, so if the preload picked a
           // different format, a later mid-track re-resolve would fetch a different file
@@ -1855,6 +1879,7 @@ extension PlayerSmartController on PlayerNotifier {
       }
 
       if (!mounted || gen != _preloadGen || !stillNext(upcoming.id)) return;
+      if (!canUseNetwork) return;
 
       // 2) Lyrics, ready when the next track starts. Best-effort (music only).
       if (!upcoming.isSpokenWord && !_isLiveRadio(upcoming)) {
@@ -2055,9 +2080,16 @@ extension PlayerSmartController on PlayerNotifier {
 
       // Offline: healing needs the network, so don't blame the track. Hold the
       // position, arm a retry, and let the connectivity listener fire it as soon as
-      // the network is back. The heal counters are left alone, so a genuinely broken
-      // stream still gets its full retries once there is a network.
-      if (!ref.read(connectivityProvider).hasInternet) {
+      // the network is back. If Manual Offline Mode is off, verify live
+      // reachability first so a stale OS connectivity plugin doesn't park Heal
+      // on a 20s "Reconnecting…" loop after wake.
+      var healConn = ref.read(connectivityProvider);
+      if (!healConn.hasInternet && !healConn.isInOfflineMode) {
+        await ref.read(connectivityProvider.notifier).recheckNow();
+        if (!mounted || currentState.currentSong?.id != currentSong.id) return;
+        healConn = ref.read(connectivityProvider);
+      }
+      if (!healConn.hasInternet) {
         final holdFrom = resumeFrom ?? currentState.position;
         final wantPlaying = intendedPlaying ?? currentState.isPlaying;
         print('heal deferred — no network. Holding '
@@ -2195,16 +2227,21 @@ extension PlayerSmartController on PlayerNotifier {
       }
 
       // Two attempts before giving up, so one flaky resolve doesn't skip the track.
+      // Heal #1 and Heal #2 (which flips quality tier) start with the ungated
+      // primary clients (indices 0 then 1); only Heal #3 rotates to alternate
+      // client families first so we don't burn the resolve deadline on gated
+      // fallbacks before reaching the primary client.
       Map<String, dynamic>? stream;
       for (int attempt = 1; attempt <= 2; attempt++) {
         // Drop the stale cached URL and resolve a fresh one.
         _audioService.markVideoAsFailed(currentSong.id);
+        final startIdx = _healCount <= 2 ? (attempt - 1) : (attempt == 1 ? 2 : 0);
         stream = await _audioService.getStreamWithFallback(
           currentSong.id, currentSong.title, currentSong.artist,
           knownLength: currentSong.duration,
           lowQuality: healLow,
           maxBitrate: bitrateDecision.ceilingBps,
-          clientStartIndex: (_healCount - 1) + (attempt - 1),
+          clientStartIndex: startIdx,
           isStillWanted: () => mounted && currentState.currentSong?.id == currentSong.id,
         );
         final url = stream?['url'];

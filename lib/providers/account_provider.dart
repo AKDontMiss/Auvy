@@ -1312,6 +1312,7 @@ class AccountNotifier extends StateNotifier<AccountState> {
         if (resp == null) {
           throw lastError ?? TimeoutException('worker unreachable');
         }
+        if (authEpoch != _authEpoch) return false;
         logEvent('cloud: worker replied in '
             '${DateTime.now().difference(tWorker).inMilliseconds}ms');
         if (resp.statusCode != 200) {
@@ -1370,18 +1371,28 @@ class AccountNotifier extends StateNotifier<AccountState> {
           return false;
         }
         await fb_auth.FirebaseAuth.instance.signInWithCustomToken(token);
+        if (authEpoch != _authEpoch) {
+          AuvyAppToken.set(null);
+          unawaited(fb_auth.FirebaseAuth.instance.signOut().catchError((_) {}));
+          return false;
+        }
         CloudSyncService.instance.setBackupEncKey(encKey);
         // Remembered so the NEXT launch does not have to mint one. See
         // _rememberCloudCredential.
         await _rememberCloudCredential(cookie, uid, encKey);
         // Never let this account see data left behind by a previous one.
         await _ensureLocalDataBelongsTo(uid, sessionTag: _cookieTag(cookie));
+        if (authEpoch != _authEpoch) return false;
         // Timed on THIS path, not just the anonymous fallback. The fallback's
         // timer never printed a line, because it only runs when no worker URL is
         // configured, so the slowest phase of a slow login was the one
         // phase with no measurement on it.
         final restoreStarted = DateTime.now();
         final restored = await CloudSyncService.instance.activateAndRestore(uid);
+        if (authEpoch != _authEpoch) {
+          CloudSyncService.instance.deactivate();
+          return false;
+        }
         logEvent('cloud: activateAndRestore took '
             '${DateTime.now().difference(restoreStarted).inMilliseconds}ms');
         print('enableCloudBackup[C1]: SECURE session uid=${uid.substring(0, 12)}… '
@@ -1452,9 +1463,15 @@ class AccountNotifier extends StateNotifier<AccountState> {
           '(hash of YT identity, not the encryption key) — activating restore');
 
       // Never let this account see data left behind by a previous one.
+      if (authEpoch != _authEpoch) return false;
       await _ensureLocalDataBelongsTo(backupKey);
+      if (authEpoch != _authEpoch) return false;
       final tRestore = DateTime.now();
       final restored = await CloudSyncService.instance.activateAndRestore(backupKey);
+      if (authEpoch != _authEpoch) {
+        CloudSyncService.instance.deactivate();
+        return false;
+      }
       logEvent('cloud: activateAndRestore took '
           '${DateTime.now().difference(tRestore).inMilliseconds}ms → $restored');
       if (restored) {
@@ -1542,7 +1559,9 @@ class AccountNotifier extends StateNotifier<AccountState> {
     'auvy_detected_downloads_enriched_v1',
     'auvy_ctx_id', 'auvy_ctx_type', 'auvy_ctx_title',
     'player_resume_song', 'player_resume_position_ms',
-    'player_resume_source', 'player_resume_context_title',
+    'player_resume_source', 'player_resume_location',
+    'player_resume_context_title',
+    'auvy_clipboard_offered',
     // Per-user content state.
     'auvy_lyric_offsets', 'auvy_podcast_positions', 'auvy_podcast_taste_genres',
     'auvy_blacklist',
@@ -2081,6 +2100,7 @@ class AccountNotifier extends StateNotifier<AccountState> {
     bool force = false,
     String? fallbackIdentity,
   }) async {
+    final authEpoch = _authEpoch;
     try {
       // Respect an explicit sign-out. This runs at startup when no account is saved,
       // which is the state logout leaves; clearing the platform cookie store is
@@ -2120,6 +2140,7 @@ class AccountNotifier extends StateNotifier<AccountState> {
             return false;
           }
         }
+        if (!mounted || authEpoch != _authEpoch) return false;
         print('registerAccountFromSession: account_menu gave nothing — '
             'using the identity the Worker verified instead');
         state = state.copyWith(
@@ -2134,6 +2155,7 @@ class AccountNotifier extends StateNotifier<AccountState> {
         await _saveAccount();
         print('OK: YouTube session registered (fallback): ${_maskIdentity(fb)}');
         await _ensureLocalDataBelongsToSession(fb);
+        if (!mounted || authEpoch != _authEpoch) return false;
         enableCloudBackup(interactive: false).catchError((Object e) {
           print('background cloud activation failed: ${e.runtimeType}');
           return false;
@@ -2150,6 +2172,7 @@ class AccountNotifier extends StateNotifier<AccountState> {
       // present, else the @handle, else the display name.
       final id = email.isNotEmpty ? email : (handle.isNotEmpty ? handle : name);
       if (id.isEmpty) return false;
+      if (!mounted || authEpoch != _authEpoch) return false;
 
       state = state.copyWith(
         youtube: AuthSession(
@@ -2172,6 +2195,7 @@ class AccountNotifier extends StateNotifier<AccountState> {
       // no network needed. The cloud path's check only runs after the Worker approves,
       // so a refused account would otherwise see the previous account's library.
       await _ensureLocalDataBelongsToSession(id);
+      if (!mounted || authEpoch != _authEpoch) return false;
       // Startup auto-registration: silent only (no unprompted account picker); the login
       // gate triggers interactive sign-in separately.
       //

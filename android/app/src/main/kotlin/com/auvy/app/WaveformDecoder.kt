@@ -9,7 +9,9 @@ import android.net.Uri
 import android.util.Log
 import java.nio.ByteOrder
 import java.util.concurrent.Callable
-import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 /**
  * The real waveform of a track for the player's waveform slider: its loudness
@@ -42,16 +44,18 @@ object WaveformDecoder {
     private const val MIN_PART_US = 12L * 1_000_000
 
     /**
-     * Threads for the stretches after the first (which runs on the caller's),
-     * below playback and the UI. Created on demand and ended after a minute
-     * unused, so nothing lingers.
+     * Bounded pool for parallel stretches (below playback and UI priority),
+     * capping concurrent MediaCodec instances during rapid skips and ending
+     * threads after a minute unused.
      */
-    private val pool = Executors.newCachedThreadPool { r ->
+    private val pool = ThreadPoolExecutor(
+        PARTS, PARTS, 60L, TimeUnit.SECONDS, LinkedBlockingQueue(),
+    ) { r ->
         Thread({
             android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND)
             r.run()
-        }, "waveform-part")
-    }
+        }, "waveform-part").apply { isDaemon = true }
+    }.apply { allowCoreThreadTimeOut(true) }
 
     private class Totals(buckets: Int) {
         val sums = DoubleArray(buckets)
@@ -137,6 +141,7 @@ object WaveformDecoder {
             val info = MediaCodec.BufferInfo()
             var floatPcm = false
             var inputDone = false
+            var noMoreSamples = false
             var outputDone = false
             var emptyOutputPolls = 0
             // Every free input buffer is filled and every ready output taken each
@@ -148,6 +153,11 @@ object WaveformDecoder {
                 while (!inputDone) {
                     val inIndex = decoder.dequeueInputBuffer(0)
                     if (inIndex < 0) break
+                    if (noMoreSamples) {
+                        decoder.queueInputBuffer(inIndex, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                        inputDone = true
+                        break
+                    }
                     val buffer = decoder.getInputBuffer(inIndex)!!
                     val size = extractor.readSampleData(buffer, 0)
                     // The stretch ends at the first frame past it (or the file's end).
@@ -156,14 +166,15 @@ object WaveformDecoder {
                         inputDone = true
                     } else {
                         decoder.queueInputBuffer(inIndex, 0, size, extractor.sampleTime, 0)
-                        extractor.advance()
+                        if (!extractor.advance()) noMoreSamples = true
                     }
                 }
                 var outIndex = decoder.dequeueOutputBuffer(info, TIMEOUT_US)
                 if (outIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                    // Guard against buggy hardware/OEM codecs that never emit
-                    // BUFFER_FLAG_END_OF_STREAM after input EOS (300 × 10ms ≈ 3s).
-                    if (inputDone && ++emptyOutputPolls >= 300) return null
+                    // Guard against buggy/stalled hardware codecs whether or not
+                    // input EOS was reached (300 × 10ms ≈ 3s after EOS, 500 ≈ 5s mid-stream).
+                    val limit = if (inputDone) 300 else 500
+                    if (++emptyOutputPolls >= limit) return null
                 } else {
                     emptyOutputPolls = 0
                 }

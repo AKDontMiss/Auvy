@@ -38,7 +38,19 @@ class StreamResolver {
   String? _lastFailedVideoId;
 
   static final RegExp _videoIdRe = RegExp(r'^[A-Za-z0-9_-]{11}$');
+  static final RegExp _expireRe = RegExp(r'[?&]expire=(\d+)');
   bool _isVideoId(String id) => _videoIdRe.hasMatch(id);
+
+  /// True if [url] carries a googlevideo `expire=` epoch that has already
+  /// elapsed or is within 60 seconds of expiry.
+  static bool _isExpiredUrl(String? url) {
+    if (url == null || url.isEmpty) return true;
+    final m = _expireRe.firstMatch(url);
+    if (m == null) return false;
+    final expSec = int.tryParse(m.group(1)!);
+    if (expSec == null || expSec <= 0) return false;
+    return expSec * 1000 <= DateTime.now().millisecondsSinceEpoch + 60000;
+  }
 
   /// Resolves a video id to `{url, userAgent, mimeType, bitrate, contentLength,
   /// videoId, source}` or null. Cached, de-duplicated and breaker-guarded.
@@ -58,7 +70,10 @@ class StreamResolver {
     final cacheKey = _keyFor(videoId, lowQuality, maxBitrate, preferMp4);
 
     final cached = _cache.get(cacheKey);
-    if (cached != null) return cached;
+    if (cached != null) {
+      if (!_isExpiredUrl(cached['url'])) return cached;
+      _cache.remove(cacheKey);
+    }
 
     // Key in-flight dedup with clientStartIndex so a retry rotating to a
     // different client does not join an in-flight resolve on client 0.

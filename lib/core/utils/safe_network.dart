@@ -73,16 +73,39 @@ bool _isPrivateIp(InternetAddress ip) {
     }
     if (allZeroPrefix && (raw[15] == 0 || raw[15] == 1)) return true;
 
-    // IPv4-mapped IPv6 (::ffff:a.b.c.d)
-    var isV4Mapped = true;
+    // IPv4-mapped IPv6 (::ffff:a.b.c.d) and IPv4-compatible IPv6 (::a.b.c.d)
+    var isZero10 = true;
     for (var i = 0; i < 10; i++) {
       if (raw[i] != 0) {
-        isV4Mapped = false;
+        isZero10 = false;
         break;
       }
     }
-    if (isV4Mapped && raw[10] == 0xff && raw[11] == 0xff) {
+    if (isZero10 &&
+        ((raw[10] == 0xff && raw[11] == 0xff) ||
+            (raw[10] == 0x00 && raw[11] == 0x00))) {
       return _isPrivateIpv4Bytes(raw[12], raw[13], raw[14], raw[15]);
+    }
+
+    // NAT64 well-known prefix (64:ff9b::/96) embedding an IPv4 address
+    if (raw[0] == 0x00 &&
+        raw[1] == 0x64 &&
+        raw[2] == 0xff &&
+        raw[3] == 0x9b &&
+        raw[4] == 0 &&
+        raw[5] == 0 &&
+        raw[6] == 0 &&
+        raw[7] == 0 &&
+        raw[8] == 0 &&
+        raw[9] == 0 &&
+        raw[10] == 0 &&
+        raw[11] == 0) {
+      return _isPrivateIpv4Bytes(raw[12], raw[13], raw[14], raw[15]);
+    }
+
+    // 6to4 (2002::/16) embedding an IPv4 address in bytes 2..5
+    if (raw[0] == 0x20 && raw[1] == 0x02) {
+      return _isPrivateIpv4Bytes(raw[2], raw[3], raw[4], raw[5]);
     }
 
     // Unique local fc00::/7
@@ -154,13 +177,18 @@ Future<Uint8List?> readHttpBytesBounded(
   int maxRedirects = 5,
 }) async {
   var current = uri;
+  var startedHttps = current.scheme == 'https';
   for (var hop = 0; hop <= maxRedirects; hop++) {
     if (!isPublicHttpUrl(current.toString())) return null;
     if (!await hostResolvesPublic(current.host)) return null;
     final req = http.Request('GET', current)..followRedirects = false;
-    // Only to the host they were meant for: a redirect elsewhere must not
-    // receive a token or cookie meant for the first host.
-    if (headers != null && current.host == uri.host) req.headers.addAll(headers);
+    // Only to the exact origin they were meant for (scheme + host + port):
+    // a redirect to another host, port, or plaintext HTTP must never receive
+    // a token or cookie meant for the initial origin.
+    final sameOrigin = current.scheme == uri.scheme &&
+        current.host.toLowerCase() == uri.host.toLowerCase() &&
+        current.port == uri.port;
+    if (headers != null && sameOrigin) req.headers.addAll(headers);
     final streamed = await client.send(req).timeout(timeout);
     if (streamed.statusCode >= 300 && streamed.statusCode < 400) {
       await streamed.stream.drain<void>().catchError((_) {});
@@ -168,7 +196,10 @@ Future<Uint8List?> readHttpBytesBounded(
       if (location == null || location.isEmpty || hop == maxRedirects) {
         return null;
       }
-      current = current.resolve(location);
+      final next = current.resolve(location);
+      if (startedHttps && next.scheme != 'https') return null;
+      if (next.scheme == 'https') startedHttps = true;
+      current = next;
       continue;
     }
     if (streamed.statusCode != 200) {

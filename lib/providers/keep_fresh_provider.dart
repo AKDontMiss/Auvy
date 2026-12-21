@@ -191,16 +191,19 @@ class KeepFreshNotifier extends StateNotifier<KeepFreshState> {
   /// Turns Keep fresh on and fills the playlist straight away.
   Future<bool> enable(String title, FreshCadence cadence) async {
     await _ready;
+    if (!mounted) return false;
     if (isOn(title)) return setCadence(title, cadence).then((_) => true);
     state = state.copyWith(
         playlists: {...state.playlists, title: FreshPlaylist(cadence: cadence)});
     await _save();
+    if (!mounted) return false;
     print('keep fresh: on for "$title" (${cadence.name})');
     return refreshPlaylist(title, force: true);
   }
 
   Future<void> setCadence(String title, FreshCadence cadence) async {
     await _ready;
+    if (!mounted) return;
     final entry = state.playlists[title];
     if (entry == null || entry.cadence == cadence) return;
     state = state.copyWith(
@@ -212,6 +215,7 @@ class KeepFreshNotifier extends StateNotifier<KeepFreshState> {
   /// Turns Keep fresh off, taking back the suggestions not kept or liked.
   Future<void> disable(String title) async {
     await _ready;
+    if (!mounted) return;
     final entry = state.playlists[title];
     if (entry == null) return;
     final lib = _ref.read(libraryProvider);
@@ -227,6 +231,7 @@ class KeepFreshNotifier extends StateNotifier<KeepFreshState> {
           want: 0, random: math.Random());
       _ref.read(libraryProvider.notifier).applyFreshRotation(title, plan.playlist, const []);
     }
+    if (!mounted) return;
     state = state.copyWith(playlists: {...state.playlists}..remove(title));
     await _save();
     print('keep fresh: off for "$title" — ${reserve.length} of yours back, '
@@ -236,6 +241,7 @@ class KeepFreshNotifier extends StateNotifier<KeepFreshState> {
   /// Makes a suggestion permanent: it stops rotating.
   Future<void> keep(String title, String songId) async {
     await _ready;
+    if (!mounted) return;
     final entry = state.playlists[title];
     if (entry == null || !entry.suggestionIds.contains(songId)) return;
     state = state.copyWith(playlists: {

@@ -51,7 +51,7 @@ class PodcastExtrasService {
         timeout: const Duration(seconds: 10),
       );
       if (bytes == null) return [];
-      final data = jsonDecode(utf8.decode(bytes));
+      final data = jsonDecode(utf8.decode(bytes, allowMalformed: true));
       final raw = (data is Map ? data['chapters'] : null) as List? ?? [];
       final chapters = <PodcastChapter>[];
       for (final c in raw) {

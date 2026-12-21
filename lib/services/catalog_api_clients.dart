@@ -191,6 +191,26 @@ class CatalogApiClients {
     supportsAuth: false,
   );
 
+  /// visionOS on www.youtube.com — fallback host for non-music YouTube channel
+  /// uploads and host-specific bot challenges while sharing the same ungated
+  /// stream format and `visionos` source toggle.
+  static const CatalogApiClientInfo visionOsWeb = CatalogApiClientInfo(
+    sourceKey: 'visionos',
+    clientName: 'VISIONOS',
+    clientVersion: '0.1',
+    clientId: '101',
+    userAgent:
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 '
+        '(KHTML, like Gecko) Version/18.0 Safari/605.1.15',
+    apiUrl: _ytApi,
+    origin: _ytOrigin,
+    osName: 'visionOS',
+    osVersion: '1.3.21O771',
+    deviceMake: 'Apple',
+    deviceModel: 'RealityDevice14,1',
+    supportsAuth: false,
+  );
+
   /// Android YouTube client — reliable fallback that returns direct audio URLs
   /// without bot-check LOGIN_REQUIRED refusals and supports signed-in requests.
   static const CatalogApiClientInfo android = CatalogApiClientInfo(
@@ -301,6 +321,7 @@ class CatalogApiClients {
   /// Settings → Sound → Stream sources.
   static const List<CatalogApiClientInfo> allStreamClients = [
     visionOs,
+    visionOsWeb,
     android,
     androidVr161,
     androidVr143,

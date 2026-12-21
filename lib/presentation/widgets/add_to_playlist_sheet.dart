@@ -137,13 +137,7 @@ class _AddToPlaylistSheetState extends ConsumerState<_AddToPlaylistSheet> {
     final removed = _removeAll(playlistTitle);
     Navigator.pop(context);
     if (!removed) return;
-    AnimatedToast.show(
-      context,
-      text: 'Removed from $playlistTitle',
-      icon: Icons.playlist_remove_rounded,
-      color: widget.themeColor,
-      startOffset: widget.toastOrigin,
-    );
+    AnimatedToast.message('Removed from $playlistTitle');
   }
 
   void _add(String playlistTitle) {
@@ -158,13 +152,8 @@ class _AddToPlaylistSheetState extends ConsumerState<_AddToPlaylistSheet> {
           origin: widget.toastOrigin);
     }
     Navigator.pop(context);
-    AnimatedToast.show(
-      context,
-      text: added ? 'Added to $playlistTitle' : 'Already in $playlistTitle',
-      icon: added ? Icons.playlist_add_check_rounded : Icons.info_outline,
-      color: widget.themeColor,
-      startOffset: widget.toastOrigin,
-    );
+    AnimatedToast.message(
+        added ? 'Added to $playlistTitle' : 'Already in $playlistTitle');
   }
 
   Future<void> _createAndAdd() async {
@@ -186,13 +175,7 @@ class _AddToPlaylistSheetState extends ConsumerState<_AddToPlaylistSheet> {
         accent: widget.themeColor,
         origin: widget.toastOrigin);
     Navigator.pop(context);
-    AnimatedToast.show(
-      context,
-      text: 'Created $title',
-      icon: Icons.playlist_add_check_rounded,
-      color: widget.themeColor,
-      startOffset: widget.toastOrigin,
-    );
+    AnimatedToast.message('Created $title');
   }
 
   Future<String?> _askForName() {

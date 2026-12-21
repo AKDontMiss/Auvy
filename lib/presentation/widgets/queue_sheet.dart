@@ -1738,6 +1738,7 @@ final Set<String> _queueLengthsAsked = {};
 /// Looks up, in one batch, the lengths of [songs] that have none (YouTube
 /// songs only), and adds what it finds to [queueLengthsProvider].
 void askQueueLengths(ProviderContainer container, Iterable<Song> songs) {
+  if (ListeningPolicy.offlineMode) return;
   final ids = <String>[
     for (final s in songs)
       if (s.id.length == 11 &&

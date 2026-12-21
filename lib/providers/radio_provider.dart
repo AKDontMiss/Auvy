@@ -132,9 +132,10 @@ class PinnedRadioStationsNotifier extends StateNotifier<List<RadioStation>> {
   }
 
   Future<void> _persist() async {
+    final snapshot = List<RadioStation>.of(state);
     try {
       final prefs = await SharedPreferences.getInstance();
-      final encoded = jsonEncode(state.map((s) => s.toJson()).toList());
+      final encoded = jsonEncode(snapshot.map((s) => s.toJson()).toList());
       await prefs.setString(_prefKey, encoded);
     } catch (_) {}
   }

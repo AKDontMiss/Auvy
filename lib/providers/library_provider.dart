@@ -6,6 +6,7 @@ import 'package:auvy/services/event_log.dart';
 import 'dart:async';
 import 'dart:io' show File;
 import 'package:auvy/services/http_pool.dart';
+import 'package:auvy/services/listening_policy.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -1199,7 +1200,11 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
               unawaited(DownloadHelper.forgetJob(jobKey));
               return;
             }
-            // Don't clobber another active download banner; defer briefly.
+            // Defer retries while offline or another download banner is active.
+            if (ListeningPolicy.offlineMode) {
+              scheduleRetry(const Duration(minutes: 2));
+              return;
+            }
             if (ref.read(downloadProvider).isDownloading) {
               scheduleRetry(const Duration(seconds: 30));
               return;
@@ -1969,6 +1974,10 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
                 i.category == LibraryCategory.album && i.title == album.title);
             if (!stillExists) {
               unawaited(DownloadHelper.forgetJob(jobKey));
+              return;
+            }
+            if (ListeningPolicy.offlineMode) {
+              scheduleRetry(const Duration(minutes: 2));
               return;
             }
             if (ref.read(downloadProvider).isDownloading) {

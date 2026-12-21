@@ -240,6 +240,8 @@ extension PlayerQueueController on PlayerNotifier {
     await _lockMutation(() async {
       final prevNext = _upNextId();
       try {
+        // Re-check inside the lock: a queued mutation may have shrunk the queue.
+        if (index <= 0 || index >= currentState.queue.length) return;
         final songToRemove = currentState.queue[index];
 
         ref.read(lastRemovedItemProvider.notifier).state = RemovedQueueItem(
@@ -459,6 +461,20 @@ extension PlayerQueueController on PlayerNotifier {
     if (index == 0) {
       final cur = currentState.currentSong;
       if (cur != null && _nativeLoadedSongId != cur.id) {
+        _allowOneResolve();
+        CatalogApiClient.forgetRefusal(cur.id);
+        _consecutiveErrors = 0;
+        _autoAdvanceFailStreak = 0;
+        _gateFailStreak = 0;
+        PlayerSmartController._healCount = 0;
+        PlayerSmartController._healNetHoldCount = 0;
+        _pendingNetworkRetry = null;
+        _pendingRetryIsStall = false;
+        _recoveryTimer?.cancel();
+        _stallTimer?.cancel();
+        if (currentState.isStalled) {
+          currentState = currentState.copyWith(isStalled: false);
+        }
         unawaited(_loadAndPlay(cur, playImmediately: true, startFrom: Duration.zero));
         return;
       }
@@ -500,13 +516,26 @@ extension PlayerQueueController on PlayerNotifier {
     _playDebounceTimer?.cancel();
     _lyricsDwellTimer?.cancel();
     _recoveryTimer?.cancel();
+    _stallTimer?.cancel();
     _pendingNetworkRetry = null;
+    _pendingRetryIsStall = false;
+    _allowOneResolve();
+    CatalogApiClient.forgetRefusal(jumpedSong.id);
+    _consecutiveErrors = 0;
+    _autoAdvanceFailStreak = 0;
+    _gateFailStreak = 0;
+    PlayerSmartController._healCount = 0;
+    PlayerSmartController._healNetHoldCount = 0;
+    _pendingSeekTarget = null;
+    _pendingSeekAt = null;
     _currentPlayRecorded = false;
     _navIndex = 0;
     _preloadedSongId = null;
     _isPreloading = false;
     _preloadGen++;
     NativeAudioEngine.clearUpcoming();
+    NativeAudioEngine.expectTrack(jumpedSong.id);
+    PrecisePlayhead.instance.reset();
     currentPositionProvider.value = Duration.zero;
     if (currentState.loopStart != null || currentState.loopEnd != null) {
       clearLoopRegion();
@@ -535,6 +564,7 @@ extension PlayerQueueController on PlayerNotifier {
     currentState = currentState.copyWith(
       currentSong:       jumpedSong,
       currentIndex:      0,
+      isStalled:         false,
       history:           nextHistory,
       historyPlayedAt:   Map<String, int>.from(_historyPlayedAt),
       historyPlayedDevice: Map<String, String>.from(_historyPlayedDevice),
@@ -1271,6 +1301,8 @@ extension PlayerQueueController on PlayerNotifier {
     await _lockMutation(() async {
       final prevNext = _upNextId();
       try {
+        // Re-check inside the lock: another queued clear/removal may have emptied upcoming.
+        if (currentState.queue.length <= 1) return;
         final newQueue = [if (currentState.currentSong != null) currentState.currentSong!];
         // Kept like a single removal, so the queue's Undo brings it all back.
         ref.read(lastRemovedItemProvider.notifier).state = RemovedQueueItem(

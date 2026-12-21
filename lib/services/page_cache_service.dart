@@ -4,6 +4,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:auvy/data/dummy_data.dart';
 import 'package:auvy/data/artist_model.dart';
+import 'package:auvy/services/listening_policy.dart';
 
 class PageCacheService {
   static const String _homeDataKey = 'cached_home_data';
@@ -54,6 +55,7 @@ class PageCacheService {
   
   /// Cache home page data
   Future<void> cacheHomeData(Map<String, dynamic> data) async {
+    if (ListeningPolicy.privateSession) return;
     try {
       final prefs = await SharedPreferences.getInstance();
       await _writeHomeFile(jsonEncode(data));
@@ -178,6 +180,7 @@ class PageCacheService {
 
   /// Cache artist page data
   Future<void> cacheArtistData(String artistId, ArtistData data) async {
+    if (ListeningPolicy.privateSession) return;
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(artistCacheKey(artistId), jsonEncode(data.toJson()));
@@ -229,6 +232,7 @@ class PageCacheService {
 
   /// Cache album tracks
   Future<void> cacheAlbumTracks(String albumId, List<Song> tracks) async {
+    if (ListeningPolicy.privateSession) return;
     try {
       final prefs = await SharedPreferences.getInstance();
       final tracksJson = tracks.map((s) => s.toMap()).toList();
@@ -271,6 +275,7 @@ class PageCacheService {
 
   /// Persist a decoded-JSON section under [key] (e.g. 'album_versions:`<id>`').
   Future<void> cacheSection(String key, Object jsonValue) async {
+    if (ListeningPolicy.privateSession) return;
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString('$_sectionPrefix$key', jsonEncode(jsonValue));

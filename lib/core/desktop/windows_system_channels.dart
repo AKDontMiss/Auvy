@@ -81,13 +81,24 @@ List<ChannelHost> windowsSystemChannels() => [
               p.normalize((await ComputerFolders.downloads()).path),
               p.normalize(p.join((await ComputerFolders.userDownloads()).path, 'Auvy')),
             ];
+            String canonDir(String dirPath) {
+              try {
+                final d = Directory(dirPath);
+                if (d.existsSync()) return p.normalize(d.resolveSymbolicLinksSync());
+              } catch (_) {}
+              return p.normalize(dirPath);
+            }
+            final canonRoots = allowedRoots.map(canonDir).toList();
             String target = allowedRoots.first;
             if (asked.isNotEmpty) {
               final normAsked = p.normalize(asked);
-              final isAllowed = allowedRoots.any((root) =>
-                  normAsked == root || p.isWithin(root, normAsked));
-              if (isAllowed && Directory(normAsked).existsSync()) {
-                target = normAsked;
+              if (Directory(normAsked).existsSync()) {
+                final realAsked = canonDir(normAsked);
+                final isAllowed = canonRoots.any((root) =>
+                    realAsked == root || p.isWithin(root, realAsked));
+                if (isAllowed) {
+                  target = realAsked;
+                }
               }
             }
             await Directory(target).create(recursive: true);
@@ -311,7 +322,10 @@ Future<String?> _saveToDownloads(String name, Object? bytes) async {
   // Windows reserved device names so the channel only writes safe filenames
   // inside Downloads/Auvy.
   final leaf = name.split(RegExp(r'[/\\]')).last.trim();
-  final safeName = leaf.replaceAll(RegExp(r'[:\x00-\x1f*?"<>|]'), '_').trim();
+  final safeName = leaf
+      .replaceAll(RegExp(r'[:\x00-\x1f*?"<>|]'), '_')
+      .trim()
+      .replaceAll(RegExp(r'[.\s]+$'), '');
   if (safeName.isEmpty ||
       safeName == '.' ||
       safeName == '..' ||
@@ -466,7 +480,12 @@ class _Win32 {
           if (_verQueryValue(buf!.cast(), q, valPtr!, lenPtr!) != 0 &&
               valPtr.value != nullptr &&
               lenPtr.value > 0) {
-            return valPtr.value.cast<Utf16>().toDartString();
+            final maxUnits = size ~/ 2;
+            final count = lenPtr.value > maxUnits ? maxUnits : lenPtr.value;
+            return valPtr.value
+                .cast<Utf16>()
+                .toDartString(length: count)
+                .replaceAll('\u0000', '');
           }
         } finally {
           calloc.free(q);

@@ -1045,9 +1045,9 @@ class _ScrobbleRowState extends ConsumerState<_ScrobbleRow> {
   }
 
   Future<void> _edit() async {
-    final controller = TextEditingController(
-        text: await ScrobbleService.instance.readToken() ?? '');
+    final initialToken = await ScrobbleService.instance.readToken() ?? '';
     if (!mounted) return;
+    final controller = TextEditingController(text: initialToken);
     final action = await showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(

@@ -740,6 +740,17 @@ class NativePlayerManager(context: Context, private val channel: MethodChannel) 
             }
             override fun onPlayerError(error: PlaybackException) {
                 android.util.Log.e("AuvyPlayer", "onPlayerError code=${error.errorCodeName} msg=${error.message} playWhenReady=${p.playWhenReady}")
+                // A >20-minute track discovered to be too long to pre-fetch stops
+                // GrowingFileDataSource right as fetchThenPlay's main-thread callback
+                // hands it over to buildResolvingSource. Suppress the transient
+                // FetchStoppedException so Dart doesn't start a duplicate heal.
+                val activeStreaming = streamingVideo
+                if (activeStreaming != null &&
+                    activeStreaming == p.currentMediaItem?.mediaId &&
+                    TrackFetcher.isLong(activeStreaming)) {
+                    android.util.Log.i("AuvyPlayer", "suppressing onPlayerError during long-track streaming handover")
+                    return
+                }
                 // A fetched file that can't be read (an I/O or parsing error) is
                 // deleted, so the heal Dart starts fetches the song again rather
                 // than replay the same file.

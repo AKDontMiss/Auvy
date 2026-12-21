@@ -4,6 +4,7 @@
 #include <flutter_windows.h>
 
 #include <algorithm>
+#include <cstring>
 #include <optional>
 
 #include "app_messages.h"
@@ -194,12 +195,17 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   }
   switch (message) {
     case WM_COPYDATA: {
+      if (quitting_) return FALSE;
       const auto* cds = reinterpret_cast<const COPYDATASTRUCT*>(lparam);
       if (cds != nullptr && cds->dwData == kAuvyOpenUrlCopyData &&
-          cds->lpData != nullptr && cds->cbData > 0 && cds->cbData <= 4096) {
+          cds->lpData != nullptr && cds->cbData > 7 && cds->cbData <= 4096) {
         const std::string url(static_cast<const char*>(cds->lpData), cds->cbData);
-        if (media_session_) media_session_->SendOpenUrl(url);
-        return TRUE;
+        // Only accept clean auvy:// deep links with no embedded NUL bytes.
+        if (url.find('\0') == std::string::npos &&
+            ::_strnicmp(url.c_str(), "auvy://", 7) == 0) {
+          if (media_session_) media_session_->SendOpenUrl(url);
+          return TRUE;
+        }
       }
       break;
     }

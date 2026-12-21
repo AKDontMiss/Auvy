@@ -58,7 +58,7 @@ class ForeignBackupReader {
     final bytes = await file.readAsBytes();
     final archive = ZipDecoder().decodeBytes(bytes, verify: false);
     for (final f in archive.files) {
-      final name = f.name.split('/').last;
+      final name = f.name.split(RegExp(r'[/\\]')).last;
       if (_dbEntryNames.contains(name)) return f.name;
     }
     // Any other single .db entry — a fork may have renamed its database, and a
@@ -93,7 +93,7 @@ class ForeignBackupReader {
       final archive = ZipDecoder().decodeBytes(bytes);
       ArchiveFile? dbEntry;
       for (final f in archive.files) {
-        final base = f.name.split('/').last;
+        final base = f.name.split(RegExp(r'[/\\]')).last;
         if (_dbEntryNames.contains(base)) {
           dbEntry = f;
           break;

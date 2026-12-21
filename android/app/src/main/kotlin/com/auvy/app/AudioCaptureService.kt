@@ -242,6 +242,7 @@ class AudioCaptureService : Service() {
 
     private fun acquireProjection(resultCode: Int, data: Intent): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+        releaseProjection()
         return try {
             val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE)
                     as MediaProjectionManager

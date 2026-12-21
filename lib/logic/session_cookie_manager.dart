@@ -273,16 +273,26 @@ class SessionCookieManager {
   Map<String, String> parseCookies(String rawCookies) {
     final Map<String, String> cookies = {};
 
+    void putSafe(Object? rawName, Object? rawVal) {
+      if (rawName == null || rawVal == null) return;
+      final name = rawName.toString().replaceAll(RegExp(r'[\r\n\x00;]'), '').trim();
+      final val = rawVal.toString().replaceAll(RegExp(r'[\r\n\x00]'), '').trim();
+      if (name.isEmpty) return;
+      cookies[name] = val;
+    }
+
     try {
       final json = jsonDecode(rawCookies);
       if (json is List) {
         for (var cookie in json) {
-          if (cookie['name'] != null && cookie['value'] != null) {
-            cookies[cookie['name']] = cookie['value'];
+          if (cookie is Map && cookie['name'] != null && cookie['value'] != null) {
+            putSafe(cookie['name'], cookie['value']);
           }
         }
       } else if (json is Map) {
-        cookies.addAll(Map<String, String>.from(json));
+        for (final e in json.entries) {
+          putSafe(e.key, e.value);
+        }
       }
     } catch (e) {
       // Netscape format or plain text, line by line.
@@ -295,7 +305,7 @@ class SessionCookieManager {
         if (line.contains('\t')) {
           final parts = line.split('\t');
           if (parts.length >= 7) {
-            cookies[parts[5]] = parts[6];
+            putSafe(parts[5], parts[6]);
           }
         } else {
           // Semicolon-separated. Split on the first '=' only: values often contain '='
@@ -305,7 +315,7 @@ class SessionCookieManager {
             final p = pair.trim();
             final i = p.indexOf('=');
             if (i > 0) {
-              cookies[p.substring(0, i).trim()] = p.substring(i + 1).trim();
+              putSafe(p.substring(0, i), p.substring(i + 1));
             }
           }
         }
@@ -323,7 +333,7 @@ class SessionCookieManager {
       final payload = await _encryptString(jsonEncode(cookies));
       await prefs.setString(_cookieKey, payload);
       await prefs.setInt(_lastValidatedKey, DateTime.now().millisecondsSinceEpoch);
-      _cachedCookies = cookies;
+      _cachedCookies = Map<String, String>.from(cookies);
       // A signed-in session was saved: remember it so the login page stays away until
       // the user signs out.
       if (_containsAuthCookie(cookies)) await _markSessionActive();

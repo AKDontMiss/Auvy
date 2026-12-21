@@ -62,7 +62,12 @@ class DownloadState {
 class DownloadNotifier extends StateNotifier<DownloadState> {
   DownloadNotifier() : super(const DownloadState());
 
+  int _activeBatches = 0;
+  int _accumulatedFailures = 0;
+
   void startDownload(int total, String name, {String kind = ''}) {
+    if (_activeBatches == 0) _accumulatedFailures = 0;
+    _activeBatches++;
     state = DownloadState(
       isDownloading: true,
       totalTracks: total,
@@ -92,14 +97,20 @@ class DownloadNotifier extends StateNotifier<DownloadState> {
   }
 
   /// Hides the banner. Called by the owner of the work from a `finally`, so every
-  /// way out of a download (including early failures) clears the indicator.
+  /// way out of a download (including early failures) clears the indicator once
+  /// all overlapping batches finish.
   void finishDownload({int failed = 0}) {
     if (!state.isDownloading) return;
+    _accumulatedFailures += failed;
+    if (_activeBatches > 0) _activeBatches--;
+    if (_activeBatches > 0) return;
+    final totalFailed = _accumulatedFailures;
+    _accumulatedFailures = 0;
     state = state.copyWith(
       isDownloading: false,
       downloadedTracks: 0,
       totalTracks: 0,
-      failedTracks: failed,
+      failedTracks: totalFailed,
     );
   }
 }

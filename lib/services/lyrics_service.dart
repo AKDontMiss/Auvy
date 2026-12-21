@@ -65,6 +65,7 @@ class _LyricsEdge {
     Map<String, String> directHeaders = const {},
     Duration directTimeout = const Duration(seconds: 6),
   }) async {
+    if (ListeningPolicy.offlineMode) return null;
     if (_usable) {
       try {
         final uri = Uri.parse('https://${UpdaterService.updateHost}/lyrics')
@@ -911,6 +912,7 @@ class LyricsService {
   }
 
   Future<LyricsData?> _getPodcastDescription(String track, String artist) async {
+    if (ListeningPolicy.offlineMode) return null;
     try {
       final uri = Uri.parse('https://itunes.apple.com/search?term=${Uri.encodeComponent(artist)}&media=podcast&limit=5');
       final response = await HttpPool().getClient().get(uri).timeout(const Duration(seconds: 8));

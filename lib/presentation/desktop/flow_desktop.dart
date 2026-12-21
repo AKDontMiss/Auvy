@@ -48,10 +48,10 @@ const double roomyWidth = 1000;
 
 /// What currently occupies the desktop center pane above the active tab page.
 ///
-/// Both [player] and [lyrics] stay framed inside the center column so the left
-/// sidebar and the right Up next / Lyrics side pane remain visible alongside
-/// them. The docked bottom mini-player stays visible everywhere except when
-/// [player] is active.
+/// Both [player] and [lyrics] stay framed inside the center column beside the
+/// left sidebar. The docked bottom mini-player stays visible only while
+/// browsing (`none`), and the standalone browsing Queue pane is dismissed when
+/// opening [lyrics].
 enum DesktopCenterOverlay { none, player, lyrics }
 
 /// Active desktop center-pane overlay (`none` = regular tab pages).
@@ -69,6 +69,12 @@ void openDesktopPlayer() {
 void openDesktopLyrics() {
   if (desktopCenterOverlay.value != DesktopCenterOverlay.lyrics) {
     _desktopLyricsReturnTarget = desktopCenterOverlay.value;
+  }
+  // Dismiss the standalone browsing Queue pane so desktop Lyrics gets the full
+  // studio canvas and closing Lyrics returns cleanly to browsing without the
+  // Queue sliding back open.
+  if (desktopPane.value != null) {
+    desktopPane.value = null;
   }
   desktopCenterOverlay.value = DesktopCenterOverlay.lyrics;
 }
@@ -117,7 +123,13 @@ final ValueNotifier<bool> playerSidePaneVisible = ValueNotifier(false);
 /// the rail.
 final ValueNotifier<bool> desktopSidebarExpanded = ValueNotifier(true);
 
-void _togglePane(DesktopPane p) => desktopPane.value = desktopPane.value == p ? null : p;
+void _togglePane(DesktopPane p) {
+  final opening = desktopPane.value != p;
+  if (opening && desktopCenterOverlay.value == DesktopCenterOverlay.lyrics) {
+    closeDesktopPlayerAndLyrics();
+  }
+  desktopPane.value = opening ? p : null;
+}
 
 // ── Sidebar ────────────────────────────────────────────────────────────────
 
@@ -1002,66 +1014,90 @@ class _FlowDesktopPlayerBarState extends ConsumerState<FlowDesktopPlayerBar> {
               ],
             ),
           ),
-          // The transport and the seek bar.
-          Expanded(flex: 4, child: zone(const _Transport())),
-          // Volume, panes, menu.
+          // The transport and the seek bar — shrink-wrapped to max 620 px so
+          // open space flanking the controls on wide windows still opens the
+          // full player.
+          Expanded(
+            flex: 4,
+            child: Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 620),
+                child: zone(const _Transport()),
+              ),
+            ),
+          ),
+          // Volume, panes, expand, menu — right-aligned inside their own tight
+          // zone so empty space to the left of the volume control stays part
+          // of the open-player click area.
           Expanded(
             flex: 3,
-            child: zone(Row(
-              mainAxisAlignment: MainAxisAlignment.end,
-              children: [
-                // The one part that gives way in a narrow window (see _Volume).
-                const Flexible(child: _Volume()),
-                ValueListenableBuilder<DesktopPane?>(
-                  valueListenable: desktopPane,
-                  builder: (context, pane, _) => Row(
-                    children: [
-                      _PaneButton(
-                        icon: Icons.lyrics_outlined,
-                        tooltip: 'Lyrics',
-                        on: centerOverlay == DesktopCenterOverlay.lyrics,
-                        onTap: () => DesktopShell.computer(context)
-                            ? toggleDesktopLyrics()
-                            : openFlowLyrics(context),
-                      ),
-                      _QueueLandingPop(
-                        key: desktopQueueButtonKey,
-                        child: _PaneButton(
-                        icon: Icons.queue_music_rounded,
-                        tooltip: 'Queue',
-                        on: pane != null &&
-                            MediaQuery.sizeOf(context).width >= roomyWidth,
-                        onTap: () {
-                          if (MediaQuery.sizeOf(context).width < roomyWidth) {
-                            showAdaptiveSheet(
-                              context: context,
-                              backgroundColor: Colors.transparent,
-                              isScrollControlled: true,
-                              builder: (_) => const QueueSheet(),
-                            );
-                            return;
-                          }
-                          _togglePane(DesktopPane.queue);
-                        },
-                      ),
-                      ),
-                    ],
+            child: Align(
+              alignment: Alignment.centerRight,
+              child: zone(Row(
+                mainAxisSize: MainAxisSize.min,
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  // The one part that gives way in a narrow window (see _Volume).
+                  const Flexible(child: _Volume()),
+                  ValueListenableBuilder<DesktopPane?>(
+                    valueListenable: desktopPane,
+                    builder: (context, pane, _) => Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        _PaneButton(
+                          icon: Icons.lyrics_outlined,
+                          tooltip: 'Lyrics',
+                          on: centerOverlay == DesktopCenterOverlay.lyrics,
+                          onTap: () => DesktopShell.computer(context)
+                              ? toggleDesktopLyrics()
+                              : openFlowLyrics(context),
+                        ),
+                        _QueueLandingPop(
+                          key: desktopQueueButtonKey,
+                          child: _PaneButton(
+                          icon: Icons.queue_music_rounded,
+                          tooltip: 'Queue',
+                          on: pane != null &&
+                              MediaQuery.sizeOf(context).width >= roomyWidth,
+                          onTap: () {
+                            if (MediaQuery.sizeOf(context).width < roomyWidth) {
+                              showAdaptiveSheet(
+                                context: context,
+                                backgroundColor: Colors.transparent,
+                                isScrollControlled: true,
+                                builder: (_) => const QueueSheet(),
+                              );
+                              return;
+                            }
+                            _togglePane(DesktopPane.queue);
+                          },
+                        ),
+                        ),
+                        if (MediaQuery.sizeOf(context).width >= 900)
+                          _PaneButton(
+                            icon: Icons.open_in_full_rounded,
+                            tooltip: 'Open player',
+                            on: false,
+                            onTap: openPlayer,
+                          ),
+                      ],
+                    ),
                   ),
-                ),
-                IconButton(
-                  tooltip: 'More',
-                  icon: Icon(Icons.more_vert_rounded, color: scheme.onSurfaceVariant),
-                  onPressed: () => showAdaptiveSheet(
-                    context: context,
-                    backgroundColor: Colors.transparent,
-                    isScrollControlled: true,
-                    width: 324,
-                    atPointer: true,
-                    builder: (_) => PlayerMenuSheet(song: song),
+                  IconButton(
+                    tooltip: 'More',
+                    icon: Icon(Icons.more_vert_rounded, color: scheme.onSurfaceVariant),
+                    onPressed: () => showAdaptiveSheet(
+                      context: context,
+                      backgroundColor: Colors.transparent,
+                      isScrollControlled: true,
+                      width: 324,
+                      atPointer: true,
+                      builder: (_) => PlayerMenuSheet(song: song),
+                    ),
                   ),
-                ),
-              ],
-            )),
+                ],
+              )),
+            ),
           ),
         ],
             ),

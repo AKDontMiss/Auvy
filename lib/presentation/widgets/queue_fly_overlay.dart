@@ -88,11 +88,15 @@ class QueueFlyOverlay {
         accent: accent,
         reverse: reverse,
         onDone: () {
-          entry.remove();
+          if (entry.mounted) entry.remove();
           // Only an arrival bumps the bar; a track leaving taps on take-off.
           if (!reverse) {
             HapticService.light();
-            container.read(miniPlayerBounceProvider.notifier).state++;
+            try {
+              container.read(miniPlayerBounceProvider.notifier).state++;
+            } catch (_) {
+              // ProviderContainer already disposed during teardown/sign-out.
+            }
           }
         },
       ),

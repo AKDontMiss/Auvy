@@ -37,6 +37,7 @@ class LoginActivity : Activity() {
     /** Google's and YouTube's own hosts, over https: where sign-in happens. */
     private fun isSignInHost(uri: android.net.Uri): Boolean {
         if (!uri.scheme.equals("https", ignoreCase = true)) return false
+        if (!uri.userInfo.isNullOrEmpty()) return false
         val host = (uri.host ?: return false).lowercase()
         val suffixes = listOf(
             "youtube.com", "gstatic.com", "googleusercontent.com", "googleapis.com",
@@ -320,10 +321,10 @@ class LoginActivity : Activity() {
         webView.evaluateJavascript(js, null)
     }
 
-    /// The host of an https URL, lower-cased; null for anything else.
+    /// The host of an https URL without embedded credentials, lower-cased; null for anything else.
     private fun httpsHost(url: String): String? = try {
         android.net.Uri.parse(url)
-            .takeIf { it.scheme.equals("https", ignoreCase = true) }
+            .takeIf { it.scheme.equals("https", ignoreCase = true) && it.userInfo.isNullOrEmpty() }
             ?.host?.lowercase()
     } catch (_: Exception) {
         null

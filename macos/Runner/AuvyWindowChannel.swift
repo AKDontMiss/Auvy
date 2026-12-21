@@ -118,7 +118,12 @@ final class AuvyWindowChannel: NSObject {
             var written = 0
             while written < raw.count {
                 let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
-                if n <= 0 { ok = false; break }
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    ok = false
+                    break
+                }
+                if n == 0 { ok = false; break }
                 written += n
             }
         }

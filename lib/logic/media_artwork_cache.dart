@@ -4,6 +4,7 @@ import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:auvy/core/image_cache_manager.dart';
+import 'package:auvy/services/listening_policy.dart';
 
 /// Local files for media-notification artwork.
 ///
@@ -79,6 +80,7 @@ class MediaArtworkCache {
       final cm = CustomImageCacheManager();
       // Check the cache first so a hit never touches the network.
       FileInfo? info = await cm.getFileFromCache(url);
+      if (info == null && ListeningPolicy.offlineMode) return null;
       info ??= await cm.downloadFile(url);
       final path = info.file.path;
       final file = File(path);

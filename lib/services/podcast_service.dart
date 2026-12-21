@@ -6,6 +6,7 @@ import 'package:auvy/core/utils/safe_network.dart';
 import 'package:auvy/services/updater_service.dart' show UpdaterService;
 import 'package:auvy/logic/stall_watchdog.dart';
 import 'package:auvy/services/http_pool.dart';
+import 'package:auvy/services/listening_policy.dart';
 import 'package:auvy/services/catalog_api_clients.dart';
 import 'package:auvy/logic/bookmark_keys.dart' show normalizeEpisodeGuid;
 
@@ -517,6 +518,7 @@ class PodcastService {
     Uri url, {
     Duration timeout = const Duration(seconds: 15),
   }) async {
+    if (ListeningPolicy.offlineMode) return null;
     try {
       final res = await HttpPool().getClient().get(url).timeout(timeout);
       if (res.statusCode == 200) {
@@ -528,6 +530,7 @@ class PodcastService {
 
   Future<List<PodcastEpisode>?> _episodesViaWorker(
       PodcastShow show, int limit) async {
+    if (ListeningPolicy.offlineMode) return null;
     try {
       final uri = Uri.parse('https://${UpdaterService.updateHost}/podcast'
           '?url=${Uri.encodeQueryComponent(show.feedUrl)}'
@@ -602,7 +605,7 @@ class PodcastService {
   static const int _workerEpisodeCap = 300;
 
   Future<List<PodcastEpisode>> _episodesDirect(PodcastShow show, int limit) async {
-    if (!isPublicHttpUrl(show.feedUrl)) return [];
+    if (ListeningPolicy.offlineMode || !isPublicHttpUrl(show.feedUrl)) return [];
 
     try {
       final cacheBuster = DateTime.now().millisecondsSinceEpoch;

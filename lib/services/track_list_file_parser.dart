@@ -51,7 +51,7 @@ class TrackListFileParser {
         // A Spotify export is many JSON files in one zip; every file that yields tracks
         // contributes, so one import covers playlists and likes.
         for (final entry in archive.files) {
-          final name = entry.name.split('/').last;
+          final name = entry.name.split(RegExp(r'[/\\]')).last;
           final lowerName = name.toLowerCase();
           final isJson = lowerName.endsWith('.json');
           final isCsv = lowerName.endsWith('.csv') || lowerName.endsWith('.tsv');

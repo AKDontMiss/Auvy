@@ -145,7 +145,7 @@ its backend.
 ## Packaging for SideStore
 
 ```sh
-./tool/release_ios.sh 1.5.5    # -> build/sideload/app-release.ipa + source.json
+./tool/release_ios.sh 1.5.6    # -> build/sideload/app-release.ipa + source.json
 ```
 
 It builds the committed code (commit first) in a neutral folder, because

@@ -233,6 +233,8 @@ extension PlayerSystemController on PlayerNotifier {
       final typeSwitched = !connState.isInOfflineMode && connState.isConnected && connState.isWifi != wasWifi;
       if (typeSwitched || reconnected) {
         print('Network ${reconnected ? 'reconnected' : 'type switched'} — invalidating all cached stream URLs');
+        HttpPool().resetConnections();
+        CatalogApiClient.clearVisitorMintCooldown();
         _audioService.invalidateAllStreams();
         // Let the near-end warm-up run again on the new network.
         _preloadedSongId = null;
@@ -372,15 +374,20 @@ extension PlayerSystemController on PlayerNotifier {
             case AudioInterruptionType.duck:
               // Brief dip (navigation prompt, notification): lower the volume.
               print('Audio interruption: ducking volume');
+              _fadeGeneration++;
               NativeAudioEngine.setVolume(currentState.volume * 0.3);
               break;
             case AudioInterruptionType.pause:
-              // Transient loss (call, voice assistant): pause and remember to resume when
-              // the interruption ends.
+              // Transient loss (call, voice assistant): pause (or abort an
+              // in-flight load) and remember to resume when the interruption ends.
               if (currentState.isPlaying) {
                 _playInterrupted = true;
                 print('Audio interruption began (pause): pausing and arming auto-resume');
                 togglePlay(haptic: false);
+              } else if (currentState.isLoading) {
+                _playInterrupted = true;
+                print('Audio interruption began (pause) while loading: aborting pending load and arming auto-resume');
+                _abortPendingLoad();
               }
               break;
             case AudioInterruptionType.unknown:
@@ -392,6 +399,10 @@ extension PlayerSystemController on PlayerNotifier {
                 _playInterrupted = Platform.isIOS;
                 print('Audio interruption began (unknown, isIOS: ${Platform.isIOS}): pausing (armed: $_playInterrupted)');
                 togglePlay(haptic: false);
+              } else if (currentState.isLoading) {
+                _playInterrupted = Platform.isIOS;
+                print('Audio interruption began (unknown, isIOS: ${Platform.isIOS}) while loading: aborting pending load (armed: $_playInterrupted)');
+                _abortPendingLoad();
               }
               break;
           }
@@ -399,6 +410,7 @@ extension PlayerSystemController on PlayerNotifier {
           switch (event.type) {
             case AudioInterruptionType.duck:
               print('Audio interruption ended: restoring volume');
+              _fadeGeneration++;
               NativeAudioEngine.setVolume(currentState.volume);
               break;
             case AudioInterruptionType.pause:
@@ -442,14 +454,17 @@ extension PlayerSystemController on PlayerNotifier {
 
       _subscriptions.add(session.becomingNoisyEventStream.listen((_) {
         // Headphones unplugged. Also cancel any pending interruption resume (both
-        // Dart's 1s timer and Android's native resumeOnFocusGain), so unplugging
-        // during a call never blasts the speaker when the call ends.
+        // Dart's 1s timer and Android's native resumeOnFocusGain), and abort any
+        // in-flight load so a track finishing resolution never blasts the speaker.
         print('Audio becoming noisy: headphones unplugged, pausing immediately');
         _playInterrupted = false;
         _interruptionGeneration++;
         if (currentState.isPlaying) {
           _pausedByDeviceLoss = DateTime.now();
           togglePlay(haptic: false);
+        } else if (currentState.isLoading) {
+          _pausedByDeviceLoss = DateTime.now();
+          _abortPendingLoad();
         } else {
           NativeAudioEngine.pause();
         }
@@ -516,6 +531,14 @@ extension PlayerSystemController on PlayerNotifier {
           _pausedByDeviceLoss = DateTime.now();
           print('Output device disconnected — pausing');
           togglePlay(haptic: false);
+          return;
+        }
+        if (lostHeadphone && currentState.isLoading) {
+          _playInterrupted = false;
+          _interruptionGeneration++;
+          _pausedByDeviceLoss = DateTime.now();
+          print('Output device disconnected while loading — aborting pending load');
+          _abortPendingLoad();
           return;
         }
         // Log why nothing happened. Native's own becoming-noisy pause often wins the
@@ -668,6 +691,7 @@ extension PlayerSystemController on PlayerNotifier {
   }
 
   Future<void> _persistPositionOnly() async {
+    if (ListeningPolicy.privateSession) return;
     try {
       final prefs = await SharedPreferences.getInstance();
       final ms = currentPositionProvider.value.inMilliseconds;
@@ -783,8 +807,17 @@ extension PlayerSystemController on PlayerNotifier {
         // The cooldown check for a refusing account (see _maxNoStreamStreak) comes
         // first, so a refusal costs one comparison instead of a sweep of every client.
         // Respect Manual Offline Mode and real offline state before hitting
-        // network or penalising the no-stream backoff streak.
-        if (ref.read(connectivityProvider).isOffline) {
+        // network or penalising the no-stream backoff streak. If the OS plugin
+        // reports offline while Manual Offline Mode is off, verify live
+        // reachability first so a stuck desktop connectivity plugin doesn't
+        // starve native stream resolution.
+        var connNow = ref.read(connectivityProvider);
+        if (connNow.isOffline && !connNow.isInOfflineMode) {
+          await ref.read(connectivityProvider.notifier).recheckNow();
+          if (!mounted) return null;
+          connNow = ref.read(connectivityProvider);
+        }
+        if (connNow.isOffline) {
           print('Offline: native stream resolve suppressed for $videoId');
           return null;
         }
@@ -1048,6 +1081,7 @@ extension PlayerSystemController on PlayerNotifier {
       // already false by now and would reload the track paused.
       onError: (playWhenReady) {
         if (!mounted) return;
+        _errorSeq++;
         // Native failed to load or play this track — clear the loaded stamp so a
         // later Play tap reloads instead of resuming an empty or previous item.
         _nativeLoadedSongId = null;
@@ -1056,6 +1090,19 @@ extension PlayerSystemController on PlayerNotifier {
             ? livePos
             : (currentState.position > Duration.zero ? currentState.position : Duration.zero);
         print('onError: native playback error (intendedPlaying=$playWhenReady, pos=${pos.inSeconds}s)');
+        if (playWhenReady == false && !currentState.isPlaying) {
+          // A paused handoff or background preload failed before anyone pressed
+          // Play: leave the song parked cleanly at its saved position so a
+          // later Play tap cold-loads it fresh (via _nativeLoadedSongId == null)
+          // instead of burning retries, auto-skipping the queue, or tripping
+          // the refusal back-off while paused.
+          currentState = currentState.copyWith(
+            isLoading: false,
+            isPlaying: false,
+            isStalled: false,
+          );
+          return;
+        }
         handleStreamLeaseExpiration(intendedPlaying: playWhenReady, resumeFrom: pos);
       },
       onPosition: (position, duration, isPlaying) {
@@ -1860,6 +1907,8 @@ extension PlayerSystemController on PlayerNotifier {
     final current = songs[i];
     final rest = songs.sublist(i + 1);
     final position = Duration(milliseconds: target.positionMs);
+    NativeAudioEngine.expectTrack(current.id);
+    PrecisePlayhead.instance.reset();
     currentState = currentState.copyWith(
       currentSong: current,
       queue: [current, ...rest],
@@ -2074,15 +2123,17 @@ extension PlayerSystemController on PlayerNotifier {
     await prefs.setString('auvy_original_queue',
         jsonEncode(currentState.originalQueue.map((s) => s.toMap()).toList()));
 
-    if (currentState.currentSong != null) {
-      await prefs.setString('auvy_current_song',
-          jsonEncode(currentState.currentSong!.toMap()));
-    } else {
-      await prefs.remove('auvy_current_song');
-    }
+    if (!ListeningPolicy.privateSession) {
+      if (currentState.currentSong != null) {
+        await prefs.setString('auvy_current_song',
+            jsonEncode(currentState.currentSong!.toMap()));
+      } else {
+        await prefs.remove('auvy_current_song');
+      }
 
-    await prefs.setInt(
-        'auvy_position', currentState.position.inMilliseconds);
+      await prefs.setInt(
+          'auvy_position', currentState.position.inMilliseconds);
+    }
     await prefs.setBool('auvy_shuffle', currentState.isShuffle);
     await prefs.setInt('auvy_loop', currentState.repeatMode.index);
     await prefs.setDouble('auvy_volume', currentState.volume);
@@ -2126,20 +2177,22 @@ extension PlayerSystemController on PlayerNotifier {
     await prefs.setBool('auvy_pause_on_zero_volume', currentState.pauseOnZeroVolume);
     
     try {
-      if (currentState.currentSong != null) {
-        await prefs.setString('player_resume_song', jsonEncode(currentState.currentSong!.toMap()));
-        await prefs.setInt('player_resume_position_ms', currentState.position.inMilliseconds);
-        await prefs.setString('player_resume_source', currentState.playbackSource);
-        // The location name that pairs with the source above (see
-        // _restoreResumeState).
-        await prefs.setString('player_resume_location', currentState.locationName ?? '');
-        await prefs.setString('player_resume_context_title', currentState.contextTitle ?? '');
-      } else {
-        await prefs.remove('player_resume_song');
-        await prefs.remove('player_resume_position_ms');
-        await prefs.remove('player_resume_source');
-        await prefs.remove('player_resume_location');
-        await prefs.remove('player_resume_context_title');
+      if (!ListeningPolicy.privateSession) {
+        if (currentState.currentSong != null) {
+          await prefs.setString('player_resume_song', jsonEncode(currentState.currentSong!.toMap()));
+          await prefs.setInt('player_resume_position_ms', currentState.position.inMilliseconds);
+          await prefs.setString('player_resume_source', currentState.playbackSource);
+          // The location name that pairs with the source above (see
+          // _restoreResumeState).
+          await prefs.setString('player_resume_location', currentState.locationName ?? '');
+          await prefs.setString('player_resume_context_title', currentState.contextTitle ?? '');
+        } else {
+          await prefs.remove('player_resume_song');
+          await prefs.remove('player_resume_position_ms');
+          await prefs.remove('player_resume_source');
+          await prefs.remove('player_resume_location');
+          await prefs.remove('player_resume_context_title');
+        }
       }
       // Keep the podcast bookmark fresh too, so an app kill mid-episode still
       // resumes correctly next time.
@@ -2364,9 +2417,17 @@ extension PlayerSystemController on PlayerNotifier {
         if (mounted && currentState.currentSong != null && currentState.currentSong?.id == failedId && !_isProcessingTransition) {
           print('Retrying "${currentState.currentSong?.title}" (attempt $_consecutiveErrors)');
           if (oneRealTry) _allowOneResolve();
+          // Preserve playback position across transient mid-track errors so a
+          // retry resumes where audio dropped rather than restarting from 0:00.
+          final livePos = currentPositionProvider.value;
+          final resumePos = livePos > Duration.zero ? livePos : currentState.position;
           // Resume only if playback was running when the error hit (keeps a paused
           // launch paused, resumes after a mid-song drop).
-          _loadAndPlay(currentState.currentSong!, playImmediately: wasPlaying);
+          _loadAndPlay(
+            currentState.currentSong!,
+            playImmediately: wasPlaying,
+            startFrom: resumePos > Duration.zero ? resumePos : null,
+          );
         }
       }
       _pendingNetworkRetry = retry;
@@ -2912,6 +2973,8 @@ extension PlayerSystemController on PlayerNotifier {
         // The native pause is fire-and-forget: give it a moment to take effect
         // before the volume goes back up, or the tail end blasts at 100%.
         await Future<void>.delayed(const Duration(milliseconds: 400));
+      } else if (currentState.isLoading) {
+        _abortPendingLoad();
       }
       if (!mounted) return;
       // Re-armed meanwhile: the new timer owns the volume now.
@@ -3094,8 +3157,18 @@ extension PlayerSystemController on PlayerNotifier {
     // Report every level but act only once, so recovery can't turn into a loop of
     // its own.
     if (_silentTicks != _silentTicksToReport) return;
-    if (!ref.read(connectivityProvider).hasInternet) {
+    final cachedLocally =
+        !_isLiveRadio(song) && AudioCacheManager().getCachedPath(song.id) != null;
+    final conn = ref.read(connectivityProvider);
+    if (!cachedLocally && !conn.hasInternet) {
       print('…offline, so the existing hold-for-reconnect owns this one');
+      // Reset the tick counter so recovery can fire again if connectivity
+      // returns while playback is still stuck, and trigger a live reachability
+      // check when Manual Offline Mode is off in case the OS plugin is stale.
+      _silentTicks = 0;
+      if (!conn.isInOfflineMode) {
+        unawaited(ref.read(connectivityProvider.notifier).recheckNow());
+      }
       return;
     }
     print('…forcing a clean reload, since nothing else has claimed it');
@@ -3153,6 +3226,19 @@ extension PlayerSystemController on PlayerNotifier {
     });
   }
 
+  /// Cancels an in-flight track load/debounce (`isLoading && !isPlaying`) so an
+  /// automated pause (headphone unplug, phone call, sleep timer) never lets a
+  /// resolving track start playing moments later.
+  void _abortPendingLoad() {
+    _playDebounceTimer?.cancel();
+    _playSeq++;
+    _isProcessingTransition = false;
+    NativeAudioEngine.pause();
+    if (mounted) {
+      currentState = currentState.copyWith(isLoading: false, isPlaying: false);
+    }
+  }
+
   void _restoreVolumeAfterSleepFade() {
     _sleepFadeTimer?.cancel();
     _sleepFadeTimer = null;
@@ -3188,6 +3274,8 @@ extension PlayerSystemController on PlayerNotifier {
     try {
       await NativeAudioEngine.stop();
     } catch (_) {}
+    NativeAudioEngine.expectTrack(null);
+    PrecisePlayhead.instance.reset();
     _nativeLoadedSongId = null;
     _stallTimer?.cancel();
     _stallTimer = null;

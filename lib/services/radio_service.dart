@@ -5,6 +5,7 @@ import 'package:auvy/core/net/app_token.dart';
 import 'package:auvy/core/utils/safe_network.dart';
 import 'package:auvy/services/updater_service.dart' show UpdaterService;
 import 'package:auvy/services/http_pool.dart';
+import 'package:auvy/services/listening_policy.dart';
 
 /// One country in the radio directory, with how many stations it actually has.
 class RadioCountry {
@@ -42,6 +43,7 @@ class RadioService {
   static const int _maxResponseBytes = 4 * 1024 * 1024;
 
   Future<String?> _get(String path) async {
+    if (ListeningPolicy.offlineMode) return null;
     try {
       final bytes = await readHttpBytesBounded(
         HttpPool().getClient(),

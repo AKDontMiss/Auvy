@@ -95,9 +95,37 @@ object SafeNativeNet {
                 val m11 = raw[11].toInt() and 0xFF
                 if ((m10 == 0 && m11 == 0) || (m10 == 0xFF && m11 == 0xFF)) return false
             }
+            // Check NAT64 well-known prefix (64:ff9b::/96) embedding an IPv4 address
+            if (b0 == 0x00 && b1 == 0x64 &&
+                (raw[2].toInt() and 0xFF) == 0xFF && (raw[3].toInt() and 0xFF) == 0x9B &&
+                (4 until 12).all { raw[it].toInt() == 0 }
+            ) {
+                return isPublicIpv4Bytes(
+                    raw[12].toInt() and 0xFF, raw[13].toInt() and 0xFF,
+                    raw[14].toInt() and 0xFF, raw[15].toInt() and 0xFF,
+                )
+            }
+            // Check 6to4 (2002::/16) embedding an IPv4 address in bytes 2..5
+            if (b0 == 0x20 && b1 == 0x02) {
+                return isPublicIpv4Bytes(
+                    raw[2].toInt() and 0xFF, raw[3].toInt() and 0xFF,
+                    raw[4].toInt() and 0xFF, raw[5].toInt() and 0xFF,
+                )
+            }
             return true
         }
         return false
+    }
+
+    private fun isPublicIpv4Bytes(b0: Int, b1: Int, b2: Int, b3: Int): Boolean {
+        if (b0 == 0 || b0 == 10 || b0 == 127) return false
+        if (b0 == 100 && b1 in 64..127) return false // CGNAT
+        if (b0 == 169 && b1 == 254) return false     // link-local
+        if (b0 == 172 && b1 in 16..31) return false  // RFC1918
+        if (b0 == 192 && b1 == 168) return false     // RFC1918
+        if (b0 == 198 && (b1 == 18 || b1 == 19)) return false // benchmark
+        if (b0 >= 224) return false                  // multicast / reserved
+        return true
     }
 
     /**
@@ -160,8 +188,26 @@ object SafeNativeNet {
     }
 
     /**
+     * Computes a power-of-two `inSampleSize` so normal images stay crisp around
+     * [maxDim] on the short side while extreme-aspect-ratio images (e.g.
+     * `10000 x 100`) are also bounded so neither edge exceeds `maxDim * 2`.
+     */
+    internal fun computeSampleSize(w: Int, h: Int, maxDim: Int): Int {
+        if (w <= 0 || h <= 0 || maxDim <= 0) return 1
+        var sample = 1
+        while (
+            ((w / (sample * 2)) >= maxDim && (h / (sample * 2)) >= maxDim) ||
+            (maxOf(w, h) / sample) > maxDim * 2
+        ) {
+            sample *= 2
+        }
+        return sample
+    }
+
+    /**
      * Decodes a downsampled [Bitmap] bounded to roughly [maxDim] px on its
-     * shortest edge so large/malicious images cannot trigger OOM.
+     * shortest edge (and at most `maxDim * 2` on its longest edge) so large or
+     * extreme-aspect-ratio images cannot trigger OOM.
      */
     fun decodeSampledBitmap(bytes: ByteArray, maxDim: Int): Bitmap? {
         return try {
@@ -170,11 +216,7 @@ object SafeNativeNet {
             val w = bounds.outWidth
             val h = bounds.outHeight
             if (w <= 0 || h <= 0) return null
-            var sample = 1
-            while ((w / (sample * 2)) >= maxDim && (h / (sample * 2)) >= maxDim) {
-                sample *= 2
-            }
-            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+            val opts = BitmapFactory.Options().apply { inSampleSize = computeSampleSize(w, h, maxDim) }
             BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
         } catch (_: OutOfMemoryError) {
             null
@@ -190,11 +232,7 @@ object SafeNativeNet {
             val w = bounds.outWidth
             val h = bounds.outHeight
             if (w <= 0 || h <= 0) return null
-            var sample = 1
-            while ((w / (sample * 2)) >= maxDim && (h / (sample * 2)) >= maxDim) {
-                sample *= 2
-            }
-            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+            val opts = BitmapFactory.Options().apply { inSampleSize = computeSampleSize(w, h, maxDim) }
             BitmapFactory.decodeFile(path, opts)
         } catch (_: OutOfMemoryError) {
             null

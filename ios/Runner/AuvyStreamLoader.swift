@@ -515,6 +515,9 @@ final class AuvyStreamLoader: NSObject {
             }
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             if status == 403 || status == 400 || status == 416 || status == 410 { return .rejected }
+            // A server that ignores Range on a non-zero offset returns HTTP 200
+            // starting at byte 0; appending that at `offset` would corrupt the file.
+            if status == 200 && offset > 0 { return .rejected }
             if status < 200 || status >= 300 {
                 return .failed(NSError(domain: "auvy", code: status, userInfo: nil))
             }
@@ -530,16 +533,58 @@ final class AuvyStreamLoader: NSObject {
 
     /// The real size of what this URL serves, from Content-Range on a tiny probe.
     ///
-    /// `Content-Range: bytes 0-1/5440259` names the total after the slash. Falls
-    /// back to nil (keep the declared value) if the server answers without one.
+    /// `Content-Range: bytes 0-1/5440259` names the total after the slash. Uses a
+    /// header-only probe delegate that cancels immediately on response headers so a
+    /// server ignoring Range and replying 200 never buffers a multi-MB body in RAM.
+    /// Falls back to nil (keep the declared value) if the server answers without one.
+    private final class RangeProbeDelegate: NSObject, URLSessionDataDelegate {
+        var httpResponse: HTTPURLResponse?
+        let done = DispatchSemaphore(value: 0)
+        func urlSession(_ session: URLSession, dataTask: URLSessionDataTask,
+                        didReceive response: URLResponse,
+                        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+            httpResponse = response as? HTTPURLResponse
+            completionHandler(.cancel)
+        }
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            done.signal()
+        }
+    }
+
     private func probeTotalLength(_ src: AuvyStreamSource, cancelled: () -> Bool = { false }) -> Int64? {
-        let (_, response, error) = syncGet(url: src.url, range: (0, 1), userAgent: src.userAgent, cancelled: cancelled)
-        guard error == nil, let http = response as? HTTPURLResponse else { return nil }
-        guard let range = http.value(forHTTPHeaderField: "Content-Range"),
-              let slash = range.lastIndex(of: "/") else { return nil }
-        let total = range[range.index(after: slash)...].trimmingCharacters(in: .whitespaces)
-        guard let value = Int64(total), value > 0 else { return nil }
-        return value
+        if cancelled() { return nil }
+        let delegate = RangeProbeDelegate()
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 10
+        cfg.waitsForConnectivity = false
+        let probeSession = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+        defer { probeSession.invalidateAndCancel() }
+        var req = URLRequest(url: src.url)
+        req.setValue("bytes=0-1", forHTTPHeaderField: "Range")
+        if let ua = src.userAgent, !ua.isEmpty {
+            req.setValue(ua, forHTTPHeaderField: "User-Agent")
+        }
+        let task = probeSession.dataTask(with: req)
+        task.resume()
+        let deadline = ProcessInfo.processInfo.systemUptime + 12.0
+        while delegate.done.wait(timeout: .now() + 0.1) == .timedOut {
+            if cancelled() || ProcessInfo.processInfo.systemUptime >= deadline {
+                task.cancel()
+                return nil
+            }
+        }
+        guard let http = delegate.httpResponse else { return nil }
+        if let range = http.value(forHTTPHeaderField: "Content-Range"),
+           let slash = range.lastIndex(of: "/") {
+            let total = range[range.index(after: slash)...].trimmingCharacters(in: .whitespaces)
+            if let value = Int64(total), value > 0 { return value }
+        }
+        if http.statusCode == 200,
+           let lenStr = http.value(forHTTPHeaderField: "Content-Length"),
+           let value = Int64(lenStr), value > 0 {
+            return value
+        }
+        return nil
     }
 
     /// Resolve and remember, for the lazy path where nothing was seeded.

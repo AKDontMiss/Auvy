@@ -57,7 +57,16 @@ class FetchServer {
     try {
       final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
       _server = server;
-      server.listen((req) => unawaited(_serve(req)), onError: (_) {});
+      server.listen(
+        (req) => unawaited(_serve(req)),
+        onError: (_) {},
+        onDone: () {
+          if (identical(_server, server)) {
+            _server = null;
+            _binding = null;
+          }
+        },
+      );
       return server;
     } catch (_) {
       _binding = null;

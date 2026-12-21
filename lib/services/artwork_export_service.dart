@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:auvy/core/utils/safe_network.dart';
 import 'package:auvy/services/http_pool.dart';
+import 'package:auvy/services/listening_policy.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'package:auvy/data/dummy_data.dart';
@@ -77,15 +78,21 @@ class ArtworkExportService {
     }
   }
 
-  /// Strip characters Android's filesystem rejects, and cap the length (some
-  /// titles are a sentence long, and ext4 allows 255 bytes).
+  static final RegExp _winReservedName =
+      RegExp(r'^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$', caseSensitive: false);
+
+  /// Strip characters Android/Windows filesystems reject, trailing dots,
+  /// Windows reserved device names, and cap the length (ext4 allows 255 bytes).
   static String _safeName(String raw) {
-    final cleaned = raw
+    var cleaned = raw
         .replaceAll(RegExp(r'[<>:"/\\|?*\x00-\x1F]'), '')
         .replaceAll(RegExp(r'\s+'), ' ')
         .trim();
-    final short = cleaned.length > 80 ? cleaned.substring(0, 80).trim() : cleaned;
-    return short.isEmpty ? 'cover' : short;
+    if (cleaned.length > 80) cleaned = cleaned.substring(0, 80).trim();
+    cleaned = cleaned.replaceAll(RegExp(r'[.\s]+$'), '');
+    if (cleaned.isEmpty) return 'cover';
+    if (_winReservedName.hasMatch(cleaned)) return '${cleaned}_';
+    return cleaned;
   }
 
   /// Saves a PNG made in the app (a share card) beside the covers, named
@@ -102,6 +109,9 @@ class ArtworkExportService {
   /// Requests the artwork at its largest size: the displayed URL usually carries
   /// a CDN size parameter (`=w544-h544`), which would save a thumbnail.
   static Future<({String? path, String? error})> saveCover(Song song) async {
+    if (ListeningPolicy.offlineMode) {
+      return (path: null, error: 'Offline mode is on');
+    }
     final raw = song.image;
     if (!isPublicHttpUrl(raw)) {
       return (path: null, error: 'No cover art for this track');
@@ -131,7 +141,7 @@ class ArtworkExportService {
           timeout: const Duration(seconds: 20),
         );
       }
-      if (bytes == null || bytes.isEmpty) {
+      if (bytes == null || bytes.isEmpty || !isValidImageMagic(bytes)) {
         return (path: null, error: "Couldn't download the cover");
       }
 
@@ -139,11 +149,13 @@ class ArtworkExportService {
       // paths ending in .jpg, and some galleries won't open a mislabelled file.
       final b = bytes;
       String ext = '.jpg';
-      if (b.length > 12) {
+      if (b.length >= 12) {
         if (b[0] == 0x89 && b[1] == 0x50) {
           ext = '.png';
         } else if (b[8] == 0x57 && b[9] == 0x45 && b[10] == 0x42 && b[11] == 0x50) {
           ext = '.webp';
+        } else if (b[0] == 0x47 && b[1] == 0x49 && b[2] == 0x46 && b[3] == 0x38) {
+          ext = '.gif';
         }
       }
 

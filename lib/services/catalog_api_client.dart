@@ -120,6 +120,7 @@ class CatalogApiClient {
     _chainRefusalsInARow = 0;
     _lastChainRefusalVideoId = null;
     lastRefusal = null;
+    _visitorMintFailedUntil = null;
   }
 
   /// Forgets [videoId]'s refusal, so a song the listener chose is judged by a
@@ -144,6 +145,25 @@ class CatalogApiClient {
   static bool _signInCouldHelp(String status) =>
       status == 'LOGIN_REQUIRED' || status.startsWith('AGE_') || status == 'CONTENT_CHECK_REQUIRED';
 
+  /// True when a guest player refusal is YouTube's bot / visitor-id challenge
+  /// rather than a genuinely removed, region-locked, or age-restricted video.
+  static bool isBotRefusal(String status, String reason) {
+    if (status != 'UNPLAYABLE' && status != 'LOGIN_REQUIRED') return false;
+    final r = reason.toLowerCase();
+    // Age/content/members/private gates cannot be cured by a guest visitor id;
+    // let them reach the signed-in fallback pass instead.
+    if (r.contains('your age') ||
+        r.contains('age-restricted') ||
+        r.contains('inappropriate') ||
+        r.contains('members-only') ||
+        r.contains('private')) {
+      return false;
+    }
+    return r.contains('not a bot') ||
+        (status == 'UNPLAYABLE' &&
+            (r.contains('confirm you') || r.contains('sign in')));
+  }
+
   // Tunable network budgets
   // These were hardcoded literals scattered across the methods below. An
   // interactive audio app must fail over FAST rather than hang, so they're
@@ -167,11 +187,14 @@ class CatalogApiClient {
   static void clearCaches() {
     _metaCache.clear();
     _visitorData = null;
+    _visitorObtainedAtMs = 0;
     _visitorEpoch++;
     // Clear the persisted copy too, or _ensureVisitor reads it back on the next
     // request and signing in or out can't get a fresh anonymous session.
     _visitorRestoreTried = false;
     _visitorRestoreFuture = null;
+    _visitorMintFuture = null;
+    _visitorMintFailedUntil = null;
     _visitorClearFuture = SharedPreferences.getInstance().then((p) async {
       await p.remove(_kVisitorPref);
       await p.remove(_kVisitorAtPref);
@@ -553,6 +576,11 @@ class CatalogApiClient {
     // A refused visitor id is replaced at most once per resolve (see the
     // rejection branch below); this is the client it was renewed for.
     CatalogApiClientInfo? renewedFor;
+    // Bot-check refusals on a guest client that usually serves guests (e.g.
+    // VISIONOS returning UNPLAYABLE — "Sign in to confirm you're not a bot")
+    // are cured by minting a fresh visitor id and retrying, up to twice per
+    // resolve.
+    int botRenewals = 0;
     // Guest clients that demanded a sign-in for this video (see _signInStreak).
     final signInAskedBy = <String>{};
     // The first guest answer whose URL was refused past the opening of the file
@@ -606,6 +634,29 @@ class CatalogApiClient {
           final reason = CatalogApiParser.playabilityReason(raw);
           print('${client.clientName}${authed ? " (signed in)" : ""}: playability=$status'
               '${reason.isEmpty ? "" : " — $reason"}');
+          // A guest client that normally serves without login (notably VISIONOS)
+          // can get bot-challenged or rejected as UNPLAYABLE on a specific
+          // visitor id bucket. Minting a clean visitor id from YouTube and
+          // retrying immediately resolves the track instead of falling through
+          // to PO-token-gated clients.
+          final bool visionOsUnplayableBucket =
+              client.clientName == 'VISIONOS' && status == 'UNPLAYABLE';
+          if (!authed &&
+              botRenewals < 2 &&
+              (isBotRefusal(status, reason) || visionOsUnplayableBucket) &&
+              (_signInStreak[client.clientName] ?? 0) < _alwaysDemandsSignIn &&
+              !abandoned() &&
+              DateTime.now().isBefore(deadline)) {
+            botRenewals++;
+            final prevVd = _visitorData;
+            final freshVd = await _mintFreshVisitorId();
+            if (freshVd != null && freshVd.isNotEmpty && freshVd != prevVd) {
+              print('${client.clientName}: bot/visitor challenge ($status) — '
+                  'minted fresh visitor id (try $botRenewals/2) and retrying');
+              ci--;
+              continue;
+            }
+          }
           refusals.add(status);
           if (!authed && status == 'LOGIN_REQUIRED') signInAskedBy.add(client.clientName);
           continue;
@@ -665,9 +716,11 @@ class CatalogApiClient {
         // the cause (a retired client, a request field): stop renewing for an
         // hour, or every song would cost two extra requests and a new id.
         if (!authed && renewedFor == client && rejectsVisitor(e)) {
-          _visitorRenewalPausedUntil = DateTime.now().add(const Duration(hours: 1));
-          print('${client.clientName}: a fresh visitor id was refused the same '
-              'way — the id is not the cause; not renewing it again for 1 h');
+          if (botRenewals == 0) {
+            _visitorRenewalPausedUntil = DateTime.now().add(const Duration(hours: 1));
+            print('${client.clientName}: a fresh visitor id was refused the same '
+                'way — the id is not the cause; not renewing it again for 1 h');
+          }
         }
         final renewalPaused = _visitorRenewalPausedUntil != null &&
             DateTime.now().isBefore(_visitorRenewalPausedUntil!);
@@ -679,31 +732,55 @@ class CatalogApiClient {
           renewedFor = client;
           print('${client.clientName}: YouTube refused the visitor id — dropping '
               'it and asking for a fresh one');
-          _forgetVisitor();
-          Map<String, dynamic>? freshRaw;
-          try {
-            freshRaw = _captureVisitor(await _postPlayer(client, videoId));
-          } catch (_) {}
-          // If the renewal reply already returned a playable stream, validate and
-          // reuse it directly instead of spending a duplicate round-trip.
-          if (freshRaw != null && CatalogApiParser.playabilityStatus(freshRaw) == 'OK') {
-            final details = freshRaw['videoDetails'];
-            final answeredFor = details is Map ? '${details['videoId'] ?? ''}' : '';
-            if (answeredFor.isEmpty || answeredFor == videoId) {
-              final fmt = _bestAudioFormat(freshRaw,
-                  lowQuality: lowQuality, maxBitrate: maxBitrate, preferMp4: preferMp4);
-              final url = (fmt?['url'] ?? '').toString();
-              if (url.isNotEmpty &&
-                  isPublicHttpUrl(url, httpsOnly: true) &&
-                  await _validateStreamUrl(url, client.userAgent,
-                      contentLength: _audioContentLength(fmt!, url))) {
-                print('${client.clientName}: stream OK (${fmt['bitrate']} bps)');
-                return _resolved(client, freshRaw, fmt, url, videoId);
+          // YouTube occasionally assigns a freshly minted visitor id to an
+          // experiment bucket that also answers 400 FAILED_PRECONDITION on
+          // VISIONOS. Try up to 3 distinct fresh visitor ids before concluding
+          // the client itself is broken and pausing renewals.
+          bool freshRejectedEveryTime = false;
+          for (int mintTry = 0; mintTry < 3; mintTry++) {
+            if (abandoned() || !DateTime.now().isBefore(deadline)) break;
+            _forgetVisitor();
+            await _mintFreshVisitorId();
+            Map<String, dynamic>? freshRaw;
+            try {
+              freshRaw = _captureVisitor(await _postPlayer(client, videoId));
+              freshRejectedEveryTime = false;
+            } catch (e2) {
+              if (rejectsVisitor(e2)) {
+                freshRejectedEveryTime = true;
+                if (mintTry < 2) {
+                  print('${client.clientName}: fresh visitor id #${mintTry + 1} '
+                      'was also refused (400) — minting another');
+                  continue;
+                }
               }
             }
+            // If the renewal reply already returned a playable stream, validate
+            // and reuse it directly instead of spending a duplicate round-trip.
+            if (freshRaw != null && CatalogApiParser.playabilityStatus(freshRaw) == 'OK') {
+              final details = freshRaw['videoDetails'];
+              final answeredFor = details is Map ? '${details['videoId'] ?? ''}' : '';
+              if (answeredFor.isEmpty || answeredFor == videoId) {
+                final fmt = _bestAudioFormat(freshRaw,
+                    lowQuality: lowQuality, maxBitrate: maxBitrate, preferMp4: preferMp4);
+                final url = (fmt?['url'] ?? '').toString();
+                if (url.isNotEmpty &&
+                    isPublicHttpUrl(url, httpsOnly: true) &&
+                    await _validateStreamUrl(url, client.userAgent,
+                        contentLength: _audioContentLength(fmt!, url))) {
+                  print('${client.clientName}: stream OK (${fmt['bitrate']} bps)');
+                  return _resolved(client, freshRaw, fmt, url, videoId);
+                }
+              }
+            }
+            break;
           }
-          if (_visitorData?.isNotEmpty ?? false) {
+          if ((_visitorData?.isNotEmpty ?? false) && !freshRejectedEveryTime) {
             print('fresh visitor id from YouTube — asking ${client.clientName} again');
+            ci--;
+          } else if (freshRejectedEveryTime && (_visitorData?.isNotEmpty ?? false)) {
+            // Re-run once so the outer `renewedFor == client` check pauses
+            // renewals only after 3 distinct fresh ids were refused.
             ci--;
           }
           continue;
@@ -1319,8 +1396,23 @@ class CatalogApiClient {
       'context': client.context(visitorData: _visitorData),
       ...body,
     });
-    var resp = await _limiter.run(() =>
+    Future<http.Response> sendPost() => _limiter.run(() =>
         _http.post(uri, headers: headers, body: payload).timeout(_catalogTimeout));
+    http.Response resp;
+    try {
+      resp = await sendPost();
+    } catch (e) {
+      final lower = e.toString().toLowerCase();
+      final isOfflineDns = lower.contains('failed host lookup') ||
+          lower.contains('no address associated') ||
+          lower.contains('network is unreachable');
+      if (isOfflineDns) rethrow;
+      // A stale keep-alive socket after desktop/mobile sleep often fails on the
+      // very first request ("Connection closed before full header was received").
+      // Recycle the pool and retry once before surfacing the error.
+      HttpPool().resetConnections();
+      resp = await sendPost();
+    }
 
     // Tell the rate limiter about throttling (429/503) and retry once after backing
     // off, honouring Retry-After when sent. Otherwise the app kept hitting the
@@ -1406,6 +1498,7 @@ class CatalogApiClient {
             (isStillWanted != null && !isStillWanted())) {
           rethrow;
         }
+        HttpPool().resetConnections();
         await Future.delayed(Duration(milliseconds: 250 * (attempt + 1)));
       }
     }
@@ -1468,22 +1561,28 @@ class CatalogApiClient {
   static const String _kVisitorPref = 'auvy_visitor_data';
   static const String _kVisitorAtPref = 'auvy_visitor_data_at';
 
-  /// How long a harvested visitor id is trusted across launches.
+  /// How long a harvested visitor id is trusted before refreshing.
   ///
   /// It identifies an anonymous session, and YouTube stops honouring one
-  /// eventually. Twelve hours keeps the cold-start benefit the persistence
-  /// exists for — the first resolve of the day is as good as the hundredth —
-  /// while guaranteeing an id cannot outlive its usefulness by days.
-  static const Duration _visitorMaxAge = Duration(hours: 12);
+  /// eventually (especially across long desktop idle spans). Four hours keeps
+  /// normal listening fast while preventing stale visitor ids from causing
+  /// bot-check refusals in long-lived desktop processes.
+  static const Duration _visitorMaxAge = Duration(hours: 4);
+  static int _visitorObtainedAtMs = 0;
   static bool _visitorRestoreTried = false;
   static Future<void>? _visitorRestoreFuture;
+  static Future<String?>? _visitorMintFuture;
+  static DateTime? _visitorMintFailedUntil;
   static Future<void>? _visitorClearFuture;
   static int _visitorEpoch = 0;
 
   void _rememberVisitor(String vd) {
     final replacing = _visitorStale && _visitorData != null && _visitorData != vd;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
     _visitorData = vd;
+    _visitorObtainedAtMs = nowMs;
     _visitorStale = false;
+    _visitorMintFailedUntil = null;
     if (replacing) {
       print('visitor id replaced after a whole-chain refusal — the old one '
           'had gone stale');
@@ -1493,7 +1592,7 @@ class CatalogApiClient {
     SharedPreferences.getInstance().then((p) {
       p.setString(_kVisitorPref, vd);
       // Timestamped, so the restore can tell a fresh id from an old, likely stale one.
-      p.setInt(_kVisitorAtPref, DateTime.now().millisecondsSinceEpoch);
+      p.setInt(_kVisitorAtPref, nowMs);
       return true;
     }).catchError((_) => false);
   }
@@ -1503,6 +1602,7 @@ class CatalogApiClient {
   /// next guest reply carries a fresh one ([_captureVisitor]).
   void _forgetVisitor() {
     _visitorData = null;
+    _visitorObtainedAtMs = 0;
     _visitorStale = false;
     // The persisted copy is the refused id: never restore it.
     _visitorRestoreTried = true;
@@ -1511,6 +1611,116 @@ class CatalogApiClient {
       p.remove(_kVisitorAtPref);
       return true;
     }).catchError((_) => false);
+  }
+
+  /// Clears the visitor-mint failure cooldown so a freshly restored network
+  /// can immediately mint a clean visitor id instead of waiting out the
+  /// backoff window.
+  static void clearVisitorMintCooldown() {
+    _visitorMintFailedUntil = null;
+    _visitorRenewalPausedUntil = null;
+  }
+
+  /// Mints a clean, cookieless guest visitor id directly from YouTube
+  /// (`youtubei/v1/visitor_id`, falling back to `music.youtube.com/sw.js_data`).
+  /// Concurrent callers share one in-flight request.
+  Future<String?> _mintFreshVisitorId() {
+    if (ListeningPolicy.offlineMode) return Future.value(null);
+    final failedUntil = _visitorMintFailedUntil;
+    if (failedUntil != null && DateTime.now().isBefore(failedUntil)) {
+      return Future.value(null);
+    }
+    final existing = _visitorMintFuture;
+    if (existing != null) return existing;
+    final epoch = _visitorEpoch;
+    late final Future<String?> fut;
+    fut = _mintFreshVisitorIdInner(epoch).whenComplete(() {
+      if (identical(_visitorMintFuture, fut)) _visitorMintFuture = null;
+    });
+    _visitorMintFuture = fut;
+    return fut;
+  }
+
+  Future<String?> _mintFreshVisitorIdInner(int epoch) async {
+    try {
+      final resp = await _http
+          .post(
+            Uri.parse('https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false'),
+            headers: {
+              'Content-Type': 'application/json',
+              'User-Agent': CatalogApiClients.webRemix.userAgent,
+              'X-YouTube-Client-Name': '1',
+              'X-YouTube-Client-Version': '2.20250401.01.00',
+              'Origin': 'https://www.youtube.com',
+              'Referer': 'https://www.youtube.com/',
+            },
+            body: jsonEncode({
+              'context': {
+                'client': {
+                  'clientName': 'WEB',
+                  'clientVersion': '2.20250401.01.00',
+                  'hl': CatalogApiClients.contentLanguage,
+                  'gl': CatalogApiClients.contentCountry,
+                },
+              },
+            }),
+          )
+          .timeout(const Duration(seconds: 4));
+      if (_visitorEpoch != epoch) return null;
+      if (resp.statusCode == 200) {
+        final decoded = jsonDecode(resp.body);
+        if (decoded is Map) {
+          final ctx = decoded['responseContext'];
+          final vd = ctx is Map ? ctx['visitorData'] : null;
+          if (vd is String && vd.isNotEmpty) {
+            _rememberVisitor(vd);
+            return vd;
+          }
+        }
+      }
+    } catch (e) {
+      final lower = e.toString().toLowerCase();
+      if (lower.contains('failed host lookup') ||
+          lower.contains('no address associated') ||
+          lower.contains('network is unreachable')) {
+        _visitorMintFailedUntil = DateTime.now().add(const Duration(seconds: 15));
+        return null;
+      }
+      // Recycle half-open sockets before falling through to sw.js_data.
+      HttpPool().resetConnections();
+    }
+
+    // Fallback: music.youtube.com/sw.js_data carries a fresh visitor id in
+    // its outer array payload.
+    try {
+      final resp = await _http
+          .get(
+            Uri.parse('https://music.youtube.com/sw.js_data'),
+            headers: {'User-Agent': CatalogApiClients.webRemix.userAgent},
+          )
+          .timeout(const Duration(seconds: 4));
+      if (_visitorEpoch != epoch) return null;
+      if (resp.statusCode == 200) {
+        final text = resp.body.replaceFirst(RegExp(r"^\)\]\}'\s*"), '');
+        final decoded = jsonDecode(text);
+        if (decoded is List &&
+            decoded.isNotEmpty &&
+            decoded[0] is List &&
+            (decoded[0] as List).length > 2) {
+          final l2 = (decoded[0] as List)[2];
+          if (l2 is List && l2.isNotEmpty && l2[0] is List && (l2[0] as List).isNotEmpty) {
+            final l0 = (l2[0] as List)[0];
+            if (l0 is List && l0.length > 13 && l0[13] is String && (l0[13] as String).isNotEmpty) {
+              final vd = l0[13] as String;
+              _rememberVisitor(vd);
+              return vd;
+            }
+          }
+        }
+      }
+    } catch (_) {}
+    _visitorMintFailedUntil = DateTime.now().add(const Duration(seconds: 30));
+    return null;
   }
 
   /// YouTube refusing the visitor id itself, not the video or the client: HTTP
@@ -1532,13 +1742,33 @@ class CatalogApiClient {
   /// sent without one. The id identifies an anonymous session, not the user, so
   /// persisting it is safe.
   Future<void> _ensureVisitor() async {
-    if (_visitorData != null && _visitorData!.isNotEmpty) return;
+    if (_visitorData != null && _visitorData!.isNotEmpty) {
+      // Refresh an in-memory visitor id that has aged past [_visitorMaxAge] in
+      // a long-running desktop/mobile process, or was marked stale after a
+      // session refusal.
+      final agedOut = _visitorObtainedAtMs > 0 &&
+          DateTime.now().millisecondsSinceEpoch - _visitorObtainedAtMs >
+              _visitorMaxAge.inMilliseconds;
+      if (_visitorStale || agedOut) {
+        if (agedOut) {
+          print('visitor id aged out in memory — minting a fresh one');
+        }
+        await _mintFreshVisitorId();
+      }
+      return;
+    }
     final inFlight = _visitorRestoreFuture;
     if (inFlight != null) {
       await inFlight;
+      if (_visitorData == null || _visitorData!.isEmpty || _visitorStale) {
+        await _mintFreshVisitorId();
+      }
       return;
     }
-    if (_visitorRestoreTried) return;
+    if (_visitorRestoreTried) {
+      await _mintFreshVisitorId();
+      return;
+    }
     final epoch = _visitorEpoch;
     final restore = () async {
       try {
@@ -1552,6 +1782,7 @@ class CatalogApiClient {
         final at = p.getInt(_kVisitorAtPref) ?? 0;
         final age = DateTime.now().millisecondsSinceEpoch - at;
         _visitorData = v;
+        _visitorObtainedAtMs = at;
         // An old or undated id is kept and marked stale, never deleted.
         if (at == 0 || age > _visitorMaxAge.inMilliseconds) {
           _visitorStale = true;
@@ -1572,6 +1803,9 @@ class CatalogApiClient {
       await restore;
     } finally {
       if (identical(_visitorRestoreFuture, restore)) _visitorRestoreFuture = null;
+    }
+    if (_visitorData == null || _visitorData!.isEmpty || _visitorStale) {
+      await _mintFreshVisitorId();
     }
   }
 

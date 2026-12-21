@@ -150,12 +150,14 @@ String artistPageSignature(ArtistData d) => [
 void _revalidateArtist(Ref ref, String id, String artistName, ArtistData cached) {
   final last = _artistRecheckedAt[id];
   if (last != null && DateTime.now().difference(last) < _artistRecheckAfter) return;
+  if (_artistRecheckedAt.length > 256) _artistRecheckedAt.clear();
   _artistRecheckedAt[id] = DateTime.now();
+  final search = ref.read(searchServiceProvider);
   var disposed = false;
   ref.onDispose(() => disposed = true);
   Future<void>(() async {
     try {
-      final fresh = await ref.read(searchServiceProvider).getArtistData(id,
+      final fresh = await search.getArtistData(id,
           fallbackName: artistName, fallbackImage: '');
       // An empty answer is a failed fetch, not an artist with no music.
       if (fresh.albums.isEmpty && fresh.singles.isEmpty && fresh.topTracks.isEmpty) {

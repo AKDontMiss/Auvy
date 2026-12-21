@@ -10,6 +10,7 @@ import 'package:auvy/logic/music_link.dart';
 import 'package:auvy/providers/library_provider.dart';
 import 'package:auvy/providers/player_provider.dart';
 import 'package:auvy/services/http_pool.dart';
+import 'package:auvy/services/listening_policy.dart';
 import 'package:auvy/services/search_service.dart';
 
 /// Why a link couldn't be opened, in words for the listener.
@@ -63,6 +64,9 @@ class MusicLinkResolver {
   static const _timeout = Duration(seconds: 12);
 
   Future<ResolvedMusicLink> resolve(MusicLink input) async {
+    if (ListeningPolicy.offlineMode) {
+      throw const MusicLinkException("Offline mode is on. Turn it off to open links.");
+    }
     final link = input.kind == MusicLinkKind.short ? await _expand(input) : input;
     print('open link: ${link.source.name} ${link.kind.name}');
     switch (link.source) {
@@ -77,6 +81,7 @@ class MusicLinkResolver {
 
   /// The best YouTube Music match for "Title Artist", or null.
   Future<Song?> match(String query) async {
+    if (ListeningPolicy.offlineMode) return null;
     try {
       final results = await _search.search(query, 'track').timeout(const Duration(seconds: 10));
       if (results.isEmpty) return null;

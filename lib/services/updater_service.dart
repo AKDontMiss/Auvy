@@ -405,8 +405,9 @@ class UpdaterService {
     var url = assetUrl;
     var hops = 0;
     while (true) {
-      final req = http.Request('GET', Uri.parse(url))..followRedirects = false;
-      if (Uri.parse(url).host == updateHost) {
+      final parsed = Uri.parse(url);
+      final req = http.Request('GET', parsed)..followRedirects = false;
+      if (parsed.scheme == 'https' && parsed.host == updateHost.toLowerCase()) {
         req.headers.addAll(await UpdaterService.updateServerHeaders());
       }
       final resp = await client.send(req).timeout(const Duration(seconds: 20));
@@ -513,9 +514,9 @@ class UpdaterService {
       var url = downloadUrl;
       var hops = 0;
       while (true) {
-        final request = http.Request('GET', Uri.parse(url))
-          ..followRedirects = false;
-        if (Uri.parse(url).host == updateHost) {
+        final parsed = Uri.parse(url);
+        final request = http.Request('GET', parsed)..followRedirects = false;
+        if (parsed.scheme == 'https' && parsed.host == updateHost.toLowerCase()) {
           request.headers.addAll(await UpdaterService.updateServerHeaders());
         }
         response = await client.send(request).timeout(
@@ -633,6 +634,7 @@ class UpdaterService {
           ? await installMacDmg(path)
           : await installWindowsExe(path, sigUrl: sigUrl);
       if (err != null) {
+        try { if (await file.exists()) await file.delete(); } catch (_) {}
         await UpdateState.markJustUpdated('');
         logEvent('update: silent desktop install failed ($err)');
         if (manualCheck && context != null && context.mounted) {
@@ -1402,6 +1404,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
     // Each step's timing goes to the activity log, so a slow update shows where
     // the time went. Hosts only: the signed GitHub link carries a token.
     final watch = Stopwatch()..start();
+    String? path;
     try {
       // The app's private cache. External app storage (/sdcard/Android/data) was
       // writable by other apps before Android 10, so one could swap the file
@@ -1411,7 +1414,7 @@ class _UpdateDialogState extends State<_UpdateDialog> {
           : Platform.isWindows
               ? 'exe'
               : 'apk';
-      final path = await UpdaterService._prepareUpdateFilePath(ext);
+      path = await UpdaterService._prepareUpdateFilePath(ext);
 
       // Close the previous client before creating another, so pressing Retry after a
       // failed download doesn't leak its connection.
@@ -1427,13 +1430,13 @@ class _UpdateDialogState extends State<_UpdateDialog> {
       var url = widget.downloadUrl;
       var hops = 0;
       while (true) {
-        final request = http.Request('GET', Uri.parse(url))
-          ..followRedirects = false;
+        final parsed = Uri.parse(url);
+        final request = http.Request('GET', parsed)..followRedirects = false;
         // Identify the app only to Auvy's own Worker: the asset route requires an
         // approved account. The cookie goes in a header, only on the first hop; the next
         // hop is a signed GitHub URL on a different host, and sending a YouTube
         // credential there would be a leak.
-        if (Uri.parse(url).host == UpdaterService.updateHost) {
+        if (parsed.scheme == 'https' && parsed.host == UpdaterService.updateHost.toLowerCase()) {
           request.headers.addAll(await UpdaterService.updateServerHeaders());
         }
         response = await client.send(request).timeout(
@@ -1576,6 +1579,12 @@ class _UpdateDialogState extends State<_UpdateDialog> {
         await _installDesktopNow(path);
       }
     } catch (e) {
+      if (path != null) {
+        try {
+          final f = File(path);
+          if (await f.exists()) await f.delete();
+        } catch (_) {}
+      }
       if (_cancelled) return;
       final cleanMsg = e.toString().replaceAll('Exception: ', '');
       print('WARN: update download failed after ${watch.elapsedMilliseconds} ms (${e.runtimeType}: $cleanMsg)');
@@ -1614,6 +1623,10 @@ class _UpdateDialogState extends State<_UpdateDialog> {
         ? await UpdaterService.installMacDmg(path)
         : await UpdaterService.installWindowsExe(path, sigUrl: widget.sigUrl);
     if (err != null) {
+      try {
+        final f = File(path);
+        if (await f.exists()) await f.delete();
+      } catch (_) {}
       await UpdateState.markJustUpdated('');
       if (mounted) {
         setState(() {

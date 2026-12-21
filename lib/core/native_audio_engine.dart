@@ -390,6 +390,15 @@ class NativeAudioEngine {
   /// The song the player was last told to play, or moved on to by itself.
   static String? _expectedVideoId;
 
+  /// Marks [videoId] as the song Dart expects ticks for as soon as UI state
+  /// switches tracks, before async debounce / stream resolution calls
+  /// [playTrack]. Prevents late position ticks from the outgoing song from
+  /// clearing `isLoading`, moving the progress bar, or crediting a play to the
+  /// new song.
+  static void expectTrack(String? videoId) {
+    _expectedVideoId = (videoId == null || videoId.isEmpty) ? null : videoId;
+  }
+
   /// Whether a position tick is about a song other than [expected].
   ///
   /// After a skip the previous song stays in the player until the new one is

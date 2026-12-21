@@ -211,12 +211,16 @@ class ArtistInfoService {
         }
       } else {
         await streamed.stream.drain<void>().catchError((_) {});
+        // Transient non-200 (e.g. 429 rate-limit or 503 outage): do not cache an
+        // empty miss for 30 days.
+        return '';
       }
     } catch (_) {
       // Network failure: do not cache, try again next visit.
       return '';
     }
 
+    if (ListeningPolicy.offlineMode) return found;
     if (!ListeningPolicy.privateSession) {
       await prefs.setString(key, found);
       await prefs.setInt('${key}_ts', DateTime.now().millisecondsSinceEpoch);

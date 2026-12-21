@@ -237,6 +237,7 @@ class _SearchPageState extends ConsumerState<SearchPage> with SingleTickerProvid
   void _handleRecentSearchTap(String query) {
     _completionsOpen = false;
     _searchController.text = query;
+    _lastSearchText = query;
     setState(() {});
     
     // Trigger actual search
@@ -741,6 +742,7 @@ Widget _buildSwipeableAlbumTile(Song album, Color themeColor) {
     album: album,
     onTap: () {
       FocusScope.of(context).unfocus();
+      if (_completionsOpen) setState(() => _completionsOpen = false);
       HapticService.selection();
       _safeNavigate(() {
         final a = Album(
@@ -838,6 +840,7 @@ return TweenAnimationBuilder<double>(
     return InkWell(
       onTap: () {
       FocusScope.of(context).unfocus();
+      if (_completionsOpen) setState(() => _completionsOpen = false);
       HapticService.selection(); //
       _safeNavigate(() {
         AppNavigation.push(context, ArtistPage(artist: artist),
@@ -1023,6 +1026,8 @@ return TweenAnimationBuilder<double>(
                     icon: const Icon(Icons.close_rounded, color: Colors.white38),
                     onPressed: () {
                       _searchController.clear();
+                      _lastSearchText = '';
+                      _completionsOpen = false;
                       ref.read(searchProvider.notifier).performSearch("");
                       setState(() {});
                     },

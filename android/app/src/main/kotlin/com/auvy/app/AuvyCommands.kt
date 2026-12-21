@@ -160,7 +160,10 @@ object AuvyCommands {
             if (ch != null && dartReady) {
                 ch.invokeMethod("run", entry)
             } else {
-                synchronized(pending) { pending.add(entry) }
+                synchronized(pending) {
+                    if (pending.size >= 32) pending.removeAt(0)
+                    pending.add(entry)
+                }
             }
         }
     }
@@ -225,7 +228,8 @@ object AuvyCommands {
                     handled = false
                 } else if (data.scheme.equals("auvy", ignoreCase = true)) {
                     handled = handleAuvyUri(data)
-                } else if (data.scheme == "https" || data.scheme == "http") {
+                } else if (data.scheme.equals("https", ignoreCase = true) ||
+                    data.scheme.equals("http", ignoreCase = true)) {
                     run("openLink", mapOf("url" to raw, "from" to "link"), trusted = false)
                 } else {
                     handled = false

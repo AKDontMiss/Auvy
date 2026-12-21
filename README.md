@@ -6,10 +6,10 @@
 
 ### Music, podcasts, radio and audiobooks on your phone and your computer: Android, iPhone, Mac and Windows
 
-**~156k lines of Dart** across 280 files &middot; **27 Kotlin** files on media3/ExoPlayer
+**~157k lines of Dart** across 280 files &middot; **27 Kotlin** files on media3/ExoPlayer
 &middot; **13 Swift** files on AVFoundation, **5** more for the Mac &middot; **19 C++** files in the Windows runner
 &middot; a **4.9k-line Cloudflare Worker** in front of the third-party APIs
-&middot; **2,148 tests** in 241 files
+&middot; **2,236 tests** in 249 files
 
 <br/>
 

@@ -135,7 +135,8 @@ enum AuvyMP4Repair {
         // else is a sample table with no business being parsed.
         let containers: Set<String> = ["moov", "trak", "mdia"]
 
-        func walk(_ start: Int, _ end: Int) {
+        func walk(_ start: Int, _ end: Int, depth: Int) {
+            guard depth < 8 else { return }
             forEachChild(of: moov, from: start, to: end) { name, body, boxEnd in
                 if durationBoxes.contains(name), body < moov.count {
                     let version = moov[body]
@@ -153,10 +154,10 @@ enum AuvyMP4Repair {
                     let width = (version == 1) ? 8 : 4
                     if field + width <= boxEnd { visit(field, width) }
                 }
-                if containers.contains(name) { walk(body, boxEnd) }
+                if containers.contains(name) { walk(body, boxEnd, depth: depth + 1) }
             }
         }
-        walk(start, moov.count)
+        walk(start, moov.count, depth: 0)
     }
 
     /// One level of children, with 64-bit sizes and truncation handled once.

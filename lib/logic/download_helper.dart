@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:auvy/services/audio_service.dart';
+import 'package:auvy/services/listening_policy.dart';
 import 'package:auvy/services/search_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:auvy/logic/audio_cache_manager.dart';
@@ -77,6 +78,14 @@ class DownloadHelper {
     /// Optional cancellation predicate (e.g. collection deleted mid-download).
     bool Function()? isCancelled,
   }) async {
+    if (ListeningPolicy.offlineMode) {
+      return DownloadResult(
+        requested: songs.length,
+        downloaded: 0,
+        skipped: 0,
+        failures: songs.isEmpty ? const [] : const ['Offline Mode is enabled'],
+      );
+    }
     final name = collectionName;
     if (isCancelled == null && name != null && downloadType != 'Single') {
       collectionStarted?.call(downloadType, name);
@@ -105,7 +114,7 @@ class DownloadHelper {
         collectionName != null && songs.length > 1 && downloadType != 'Single';
 
     for (var i = 0; i < songs.length; i++) {
-      if (isCancelled?.call() == true) break;
+      if (isCancelled?.call() == true || ListeningPolicy.offlineMode) break;
       final rawSong = songs[i];
       // When Audio-Only mode is active and a track looks like a music video,
       // prefer its conformed audio twin so playback offline finds the cached
@@ -239,7 +248,8 @@ class DownloadHelper {
     }
 
     // Done, failures included: a failure is reported, not retried at every launch.
-    if (isExplicit) await forgetJob(jobKey);
+    // Preserve the job when interrupted by Offline Mode so it resumes once back online.
+    if (isExplicit && !ListeningPolicy.offlineMode) await forgetJob(jobKey);
     return DownloadResult(
       requested: songs.length,
       downloaded: downloaded,
@@ -308,10 +318,12 @@ class DownloadHelper {
   /// which owns their banner and retries); the rest are re-run here.
   static Future<void> resumePending(
       {required Future<void> Function(Map<String, dynamic> job) onCollection}) async {
+    if (ListeningPolicy.offlineMode) return;
     await _store;
     final prefs = await SharedPreferences.getInstance();
     final pending = await _readPending(prefs);
     for (final e in pending.entries) {
+      if (ListeningPolicy.offlineMode) break;
       final job = e.value;
       if (job is! Map) {
         await forgetJob(e.key);

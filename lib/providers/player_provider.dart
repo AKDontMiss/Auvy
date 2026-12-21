@@ -462,6 +462,9 @@ class PlayerNotifier extends StateNotifier<PlayerState> {
   // Monotonic counter bumped at the start of every playSong() call so an
   // in-flight audio-only conform await cannot hijack a newer manual play.
   int _playSeq = 0;
+  // Monotonic counter bumped whenever native surfaces onPlayerError, so an
+  // in-flight playSong / _loadAndPlay never marks a failed load as loaded.
+  int _errorSeq = 0;
 
   // Settle window for pre-warming. Warming the next track costs a stream lookup
   // (the native player fetches its audio only in the current track's last 25

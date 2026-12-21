@@ -132,6 +132,8 @@ class WhatsNewJobService : JobService() {
         )
 
         fun check(context: Context) {
+            val flutterPrefs = context.getSharedPreferences("FlutterSharedPreferences", Context.MODE_PRIVATE)
+            if (flutterPrefs.getBoolean("flutter.auvy_offline_mode", false)) return
             val d = dir(context)
             val watch = read(File(d, "watch.json")) ?: return
             if (!watch.optBoolean("enabled")) return

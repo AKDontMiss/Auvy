@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'package:auvy/core/utils/safe_network.dart';
+import 'package:auvy/services/listening_policy.dart';
 
 /// Holds metadata extracted from an Icecast/Shoutcast internet radio stream.
 class IcyMetadata {
@@ -165,7 +166,7 @@ class IcyMetadataService {
     // stream: single-connection Shoutcast/Icecast servers drop the player's socket
     // when a second connection from the same IP arrives, causing an audible
     // glitch.
-    if (isCurrentlyPlaying) {
+    if (isCurrentlyPlaying || ListeningPolicy.offlineMode) {
       return cached?.$2;
     }
 

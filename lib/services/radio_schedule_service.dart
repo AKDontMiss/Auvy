@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
+import 'package:auvy/core/utils/safe_network.dart';
 import 'package:auvy/data/dummy_data.dart';
 import 'package:auvy/logic/media_kind.dart';
 import 'package:auvy/services/http_pool.dart';
@@ -109,6 +110,7 @@ class RadioScheduleService {
     _scheduleCache[cacheKey] = schedule;
   }
 
+  static const int _maxOfficialCacheEntries = 64;
   static final Map<String, List<RadioProgram>> _officialScheduleCache = {};
   static final Map<String, DateTime> _officialScheduleFetchedAt = {};
   static final ValueNotifier<int> liveIcyUpdateNotifier = ValueNotifier<int>(0);
@@ -182,6 +184,7 @@ class RadioScheduleService {
 
   /// Fetches authentic broadcast schedule from Sveriges Radio's official Open API.
   static Future<List<RadioProgram>?> _fetchSrSchedule(Song song, int channelId) async {
+    if (ListeningPolicy.offlineMode) return null;
     try {
       final now = DateTime.now();
       final dateStr =
@@ -195,7 +198,8 @@ class RadioScheduleService {
           .timeout(const Duration(seconds: 8));
       if (res.statusCode != 200) return null;
 
-      final data = jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
+      final data = jsonDecode(utf8.decode(res.bodyBytes, allowMalformed: true))
+          as Map<String, dynamic>;
       final scheduleRaw = data['schedule'] as List<dynamic>?;
       if (scheduleRaw == null || scheduleRaw.isEmpty) return null;
 
@@ -224,7 +228,8 @@ class RadioScheduleService {
         if (title.isEmpty) continue;
         final desc = (item['description'] as String? ?? '').trim();
         final progName = (item['program']?['name'] as String? ?? '').trim();
-        final img = item['socialimage'] as String?;
+        final rawImg = item['socialimage'] as String?;
+        final img = (rawImg != null && isPublicHttpUrl(rawImg)) ? rawImg : null;
 
         final isLive = now.isAfter(start) && now.isBefore(end);
         final duration = end.difference(start).inMinutes;
@@ -283,6 +288,7 @@ class RadioScheduleService {
     VoidCallback onUpdated, {
     bool force = false,
   }) async {
+    if (ListeningPolicy.offlineMode) return;
     final channelId = detectSrChannelId(song);
     if (channelId == null) return;
 
@@ -297,6 +303,11 @@ class RadioScheduleService {
 
     final official = await _fetchSrSchedule(song, channelId);
     if (official != null && official.isNotEmpty) {
+      while (_officialScheduleCache.length >= _maxOfficialCacheEntries) {
+        final oldest = _officialScheduleCache.keys.first;
+        _officialScheduleCache.remove(oldest);
+        _officialScheduleFetchedAt.remove(oldest);
+      }
       _officialScheduleCache[song.id] = official;
       _officialScheduleFetchedAt[song.id] = DateTime.now();
       _scheduleCache.clear();

@@ -109,15 +109,30 @@ class LibraryExportService {
     // folders exist and accept writes, and the only reliable probe is the write
     // itself. See the note on _publicDirs. Still reached on pre-API-29 devices
     // and if the channel is ever missing.
-    for (final path in _publicDirs) {
+    if (Platform.isAndroid) {
+      for (final path in _publicDirs) {
+        try {
+          final pub = Directory(path);
+          if (!await pub.exists()) await pub.create(recursive: true);
+          final file = File('${pub.path}/$safeName');
+          await file.writeAsBytes(bytes, flush: true);
+          return file.path;
+        } catch (e) {
+          print('WARN: export: $path not writable ($e)');
+        }
+      }
+    } else if (Platform.isMacOS || Platform.isWindows) {
       try {
-        final pub = Directory(path);
-        if (!await pub.exists()) await pub.create(recursive: true);
-        final file = File('${pub.path}/$safeName');
-        await file.writeAsBytes(bytes, flush: true);
-        return file.path;
+        final dl = await getDownloadsDirectory();
+        if (dl != null) {
+          final pub = Directory('${dl.path}${Platform.pathSeparator}Auvy');
+          if (!await pub.exists()) await pub.create(recursive: true);
+          final file = File('${pub.path}${Platform.pathSeparator}$safeName');
+          await file.writeAsBytes(bytes, flush: true);
+          return file.path;
+        }
       } catch (e) {
-        print('WARN: export: $path not writable ($e)');
+        print('WARN: export: Downloads/Auvy not writable ($e)');
       }
     }
     print('WARN: export: no public folder accepted the file — using private storage');
@@ -336,8 +351,10 @@ class LibraryExportService {
       }
     }
 
-    for (final r in roots) {
-      await scan(Directory(r), recurse: true);
+    if (Platform.isAndroid) {
+      for (final r in roots) {
+        await scan(Directory(r), recurse: true);
+      }
     }
     if (Platform.isMacOS || Platform.isWindows) {
       try {

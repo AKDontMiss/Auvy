@@ -1,3 +1,4 @@
+import 'dart:async' show unawaited;
 import 'dart:io' show Platform;
 
 import 'package:flutter/material.dart';
@@ -35,7 +36,12 @@ class PermissionGuide {
       // Windows doesn't prompt a desktop app for the microphone; macOS shows
       // its own prompt the first time.
       if (!Platform.isMacOS) return true;
-      if (await AudioRecorder().hasPermission()) return true;
+      final recorder = AudioRecorder();
+      try {
+        if (await recorder.hasPermission()) return true;
+      } finally {
+        unawaited(recorder.dispose());
+      }
       _sayWhereToTurnOn(permission);
       return false;
     }

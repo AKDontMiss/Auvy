@@ -69,6 +69,7 @@ extension PlayerPlaybackController on PlayerNotifier {
     if (!currentState.isPlaying && currentState.isLoading) {
       if (haptic) {
         _playSeq++;
+        _playDebounceTimer?.cancel();
         _isProcessingTransition = false;
         _deliberatePauseAt = now;
         NativeAudioEngine.pause();
@@ -86,12 +87,29 @@ extension PlayerPlaybackController on PlayerNotifier {
         cold != null &&
         _nativeLoadedSongId != cold.id) {
       _inactivityTimer?.cancel();
+      // A cold resume (launch restore or after the 3h inactivity release) is
+      // a fresh user play intent: clear stale stall/outage/refusal state so
+      // it gets a clean resolve attempt on the first press.
+      _allowOneResolve();
+      CatalogApiClient.forgetRefusal(cold.id);
+      _consecutiveErrors = 0;
+      _autoAdvanceFailStreak = 0;
+      _gateFailStreak = 0;
+      PlayerSmartController._healCount = 0;
+      PlayerSmartController._healNetHoldCount = 0;
+      _pendingNetworkRetry = null;
+      _pendingRetryIsStall = false;
+      _recoveryTimer?.cancel();
+      _stallTimer?.cancel();
       _startCacheTimer(cold);
       final livePos = currentPositionProvider.value;
       final startFrom = livePos > Duration.zero ? livePos : currentState.position;
       unawaited(_loadAndPlay(cold, startFrom: startFrom));
       // _loadAndPlay manages isLoading/isPlaying from here.
-      currentState = currentState.copyWith(miniPlayerVisible: true);
+      currentState = currentState.copyWith(
+        miniPlayerVisible: true,
+        isStalled: false,
+      );
       return;
     }
 
@@ -129,8 +147,10 @@ extension PlayerPlaybackController on PlayerNotifier {
       radioPausedAtProvider.value = null;
       NativeAudioEngine.resume();
     }
+    final livePos = currentPositionProvider.value;
     currentState = currentState.copyWith(
       isPlaying: !isHardwarePlaying,
+      position: livePos > Duration.zero ? livePos : currentState.position,
       // Starting playback always brings the mini-player back, including after it was
       // swiped away and the same song is resumed.
       miniPlayerVisible:
@@ -241,6 +261,7 @@ extension PlayerPlaybackController on PlayerNotifier {
   
   void setVolume(double v) {
     if (!mounted) return;
+    _fadeGeneration++;
     NativeAudioEngine.setVolume(v);
     currentState = currentState.copyWith(volume: v);
     if ((currentState.pauseOnZeroVolume || ListeningPolicy.pauseOnMute) &&
@@ -598,6 +619,18 @@ extension PlayerPlaybackController on PlayerNotifier {
     if (isManual && !viaQueueAdvance && !isNextOrPrev && !alreadyPlayingNatively) {
       _allowOneResolve();
       CatalogApiClient.forgetRefusal(song.id);
+      _consecutiveErrors = 0;
+      _autoAdvanceFailStreak = 0;
+      _gateFailStreak = 0;
+      PlayerSmartController._healCount = 0;
+      PlayerSmartController._healNetHoldCount = 0;
+      _pendingNetworkRetry = null;
+      _pendingRetryIsStall = false;
+      _recoveryTimer?.cancel();
+      _stallTimer?.cancel();
+      if (currentState.isStalled) {
+        currentState = currentState.copyWith(isStalled: false);
+      }
     }
 
     if (effectiveBlacklist.contains(song.id)) {
@@ -865,6 +898,10 @@ extension PlayerPlaybackController on PlayerNotifier {
       if (curDevice.isNotEmpty) _historyPlayedDevice[song.id] = curDevice;
     }
 
+    // Reject late position ticks from the outgoing track immediately while
+    // debounce / stream resolution runs.
+    NativeAudioEngine.expectTrack(song.id);
+    PrecisePlayhead.instance.reset();
     currentState = currentState.copyWith(
       currentSong: song,
       // Native gapless advance is already playing this track, so it isn't loading.
@@ -1015,6 +1052,7 @@ extension PlayerPlaybackController on PlayerNotifier {
               currentState = currentState.copyWith(isLoading: false);
             }
           } else {
+          final errorSeqBeforePlay = _errorSeq;
           // Cache first: if the track is already on disk, play the local file for an
           // instant start and no network use. Not for live radio streams (podcasts and
           // audiobooks have http URLs as ids too, so check _isLiveRadio, not startsWith('http')).
@@ -1028,45 +1066,60 @@ extension PlayerPlaybackController on PlayerNotifier {
               localPath: cachedPath,
               autoPlay: playImmediately,
             );
-          } else if (ref.read(connectivityProvider).isOffline) {
-            // Respect both Manual Offline Mode and real disconnection: never
-            // hit the network for an uncached track while offline.
-            print('Offline: refused uncached playback for "${song.title}"');
-            _nativeLoadedSongId = null;
-            if (mounted && mySeq == _playSeq) {
-              currentState = currentState.copyWith(isLoading: false, isPlaying: false);
-            }
-            AnimatedToast.message('Offline mode — only downloaded or cached tracks can play');
-            return;
-          } else if (song.id.startsWith('http')) {
-            // Radio / podcast: a direct URL; resolve it.
-            print('Resolving direct stream for: ${song.title}');
-            final stream = await _audioService
-                .getStreamWithFallback(song.id, song.title, song.artist, knownLength: song.duration)
-                .timeout(const Duration(seconds: 15));
-            final directAudioUrl = stream?['url'];
-            if (directAudioUrl == null || directAudioUrl.isEmpty) {
-              throw Exception("No playable stream found for ${song.title}");
-            }
-            if (!mounted || mySeq != _playSeq || _lastProcessedSongId != song.id) return;
-            await NativeAudioEngine.playTrack(
-              song.id, directAudioUrl,
-              userAgent: stream?['user_agent'],
-              contentLength: int.tryParse(stream?['contentLength'] ?? '0'),
-              autoPlay: playImmediately,
-            );
           } else {
-            // YouTube track: hand the video id to the native player and let it resolve
-            // and fetch the track itself, with its own retries. This keeps the Dart
-            // lookup out of the way of the track change; the native resolveStream callback
-            // (player_system) resolves on demand, usually from the warm cache.
-            print('Native-resolving stream: ${song.title}');
-            await NativeAudioEngine.playTrack(
-              song.id, '',
-              autoPlay: playImmediately,
-            );
+            var offlineNow = ref.read(connectivityProvider).isOffline;
+            if (offlineNow && !ref.read(connectivityProvider).isInOfflineMode) {
+              // The OS connectivity plugin can lag or stay stuck at `none`
+              // after hours of desktop sleep / VPN routing changes. Verify
+              // live reachability before refusing an explicit uncached play.
+              final backOnline =
+                  await ref.read(connectivityProvider.notifier).recheckNow();
+              if (!mounted || mySeq != _playSeq || _lastProcessedSongId != song.id) return;
+              offlineNow = !backOnline;
+            }
+            if (offlineNow) {
+              // Respect both Manual Offline Mode and real disconnection: never
+              // hit the network for an uncached track while offline.
+              print('Offline: refused uncached playback for "${song.title}"');
+              _nativeLoadedSongId = null;
+              if (mounted && mySeq == _playSeq) {
+                currentState = currentState.copyWith(isLoading: false, isPlaying: false);
+              }
+              AnimatedToast.message('Offline mode — only downloaded or cached tracks can play');
+              return;
+            } else if (song.id.startsWith('http')) {
+              // Radio / podcast: a direct URL; resolve it.
+              print('Resolving direct stream for: ${song.title}');
+              final stream = await _audioService
+                  .getStreamWithFallback(song.id, song.title, song.artist, knownLength: song.duration)
+                  .timeout(const Duration(seconds: 15));
+              final directAudioUrl = stream?['url'];
+              if (directAudioUrl == null || directAudioUrl.isEmpty) {
+                throw Exception("No playable stream found for ${song.title}");
+              }
+              if (!mounted || mySeq != _playSeq || _lastProcessedSongId != song.id) return;
+              await NativeAudioEngine.playTrack(
+                song.id, directAudioUrl,
+                userAgent: stream?['user_agent'],
+                contentLength: int.tryParse(stream?['contentLength'] ?? '0'),
+                autoPlay: playImmediately,
+              );
+            } else {
+              // YouTube track: hand the video id to the native player and let it resolve
+              // and fetch the track itself, with its own retries. This keeps the Dart
+              // lookup out of the way of the track change; the native resolveStream callback
+              // (player_system) resolves on demand, usually from the warm cache.
+              print('Native-resolving stream: ${song.title}');
+              await NativeAudioEngine.playTrack(
+                song.id, '',
+                autoPlay: playImmediately,
+              );
+            }
           }
           if (!mounted || mySeq != _playSeq) return;
+          // If native already surfaced onPlayerError during playTrack, let the
+          // error/heal handler own recovery instead of marking the track loaded.
+          if (_errorSeq != errorSeqBeforePlay) return;
 
           // The player now holds this track, so a later play tap can resume instead of
           // reloading (see togglePlay's cold-start check).
@@ -1158,7 +1211,19 @@ extension PlayerPlaybackController on PlayerNotifier {
 
   void toggleGaplessPlayback() {
     if (!mounted) return;
-    currentState = currentState.copyWith(gaplessPlayback: !currentState.gaplessPlayback);
+    final next = !currentState.gaplessPlayback;
+    currentState = currentState.copyWith(gaplessPlayback: next);
+    // Drop any already-armed native upcoming item immediately so disabling
+    // gapless mid-song cannot trigger an orphaned gapless advance, and reset
+    // the preload guard so enabling gapless mid-song arms the next track.
+    try {
+      NativeAudioEngine.clearUpcoming();
+    } catch (_) {}
+    _preloadedSongId = null;
+    _preloadGen++;
+    if (next && currentState.isPlaying) {
+      Future.microtask(() => _preloadNextTrack());
+    }
     _saveSettings();
   }
 
@@ -1222,9 +1287,12 @@ extension PlayerPlaybackController on PlayerNotifier {
     // stall recovery and error retries are never stranded.
     _isProcessingTransition = false;
     final mySeq = ++_playSeq;
+    final errorSeqBeforePlay = _errorSeq;
     try {
       if (!mounted) return;
       print('_loadAndPlay: "${song.title}" (${song.id}) from $startFrom, playImmediately=$playImmediately');
+      NativeAudioEngine.expectTrack(song.id);
+      PrecisePlayhead.instance.reset();
       currentState = currentState.copyWith(
         isLoading: true, 
         currentSong: song,
@@ -1246,36 +1314,48 @@ extension PlayerPlaybackController on PlayerNotifier {
           localPath: cachedPath,
           autoPlay: playImmediately,
         );
-      } else if (ref.read(connectivityProvider).isOffline) {
-        print('Offline: refused uncached _loadAndPlay for "${song.title}"');
-        _nativeLoadedSongId = null;
-        if (mounted && mySeq == _playSeq) {
-          currentState = currentState.copyWith(isLoading: false, isPlaying: false);
-        }
-        AnimatedToast.message('Offline mode — only downloaded or cached tracks can play');
-        return;
-      } else if (song.id.startsWith('http')) {
-        // Radio / podcast direct stream: resolve the playable URL.
-        final stream = await _audioService
-            .getStreamWithFallback(song.id, song.title, song.artist, knownLength: song.duration)
-            .timeout(const Duration(seconds: 15));
-        if (!mounted || mySeq != _playSeq) return;
-        final url = stream?['url'];
-        if (url == null || url.isEmpty) {
-          throw Exception("No valid stream URLs found");
-        }
-        await NativeAudioEngine.playTrack(
-          song.id, url,
-          userAgent: stream?['user_agent'],
-          contentLength: int.tryParse(stream?['contentLength'] ?? '0'),
-          autoPlay: playImmediately,
-        );
       } else {
-        // YouTube: hand the video id to the native player, which resolves the stream
-        // itself (with retries), keeping the Dart lookup off the critical path.
-        await NativeAudioEngine.playTrack(song.id, '', autoPlay: playImmediately);
+        var offlineNow = ref.read(connectivityProvider).isOffline;
+        if (offlineNow && !ref.read(connectivityProvider).isInOfflineMode) {
+          final backOnline =
+              await ref.read(connectivityProvider.notifier).recheckNow();
+          if (!mounted || mySeq != _playSeq) return;
+          offlineNow = !backOnline;
+        }
+        if (offlineNow) {
+          print('Offline: refused uncached _loadAndPlay for "${song.title}"');
+          _nativeLoadedSongId = null;
+          if (mounted && mySeq == _playSeq) {
+            currentState = currentState.copyWith(isLoading: false, isPlaying: false);
+          }
+          AnimatedToast.message('Offline mode — only downloaded or cached tracks can play');
+          return;
+        } else if (song.id.startsWith('http')) {
+          // Radio / podcast direct stream: resolve the playable URL.
+          final stream = await _audioService
+              .getStreamWithFallback(song.id, song.title, song.artist, knownLength: song.duration)
+              .timeout(const Duration(seconds: 15));
+          if (!mounted || mySeq != _playSeq) return;
+          final url = stream?['url'];
+          if (url == null || url.isEmpty) {
+            throw Exception("No valid stream URLs found");
+          }
+          await NativeAudioEngine.playTrack(
+            song.id, url,
+            userAgent: stream?['user_agent'],
+            contentLength: int.tryParse(stream?['contentLength'] ?? '0'),
+            autoPlay: playImmediately,
+          );
+        } else {
+          // YouTube: hand the video id to the native player, which resolves the stream
+          // itself (with retries), keeping the Dart lookup off the critical path.
+          await NativeAudioEngine.playTrack(song.id, '', autoPlay: playImmediately);
+        }
       }
       if (!mounted || mySeq != _playSeq) return;
+      // If native already surfaced onPlayerError during playTrack, let the
+      // error/heal handler own recovery instead of marking the track loaded.
+      if (_errorSeq != errorSeqBeforePlay) return;
 
       // The player now holds this track, so a later togglePlay can resume instead of
       // reloading.
@@ -1285,19 +1365,17 @@ extension PlayerPlaybackController on PlayerNotifier {
         await NativeAudioEngine.seek(startFrom);
         if (!mounted || mySeq != _playSeq) return;
       }
-      
+
       if (playImmediately && mounted && mySeq == _playSeq) {
         if (startFrom == null || startFrom == Duration.zero) {
-          NativeAudioEngine.setVolume(0.0);
-          await NativeAudioEngine.resume();
-          if (!mounted || mySeq != _playSeq) return;
-          _fadeInAudio(); 
+          _fadeIn(currentState.volume);
         } else {
-          await NativeAudioEngine.resume();
+          _fadeGeneration++;
+          NativeAudioEngine.setVolume(currentState.volume);
         }
       }
-      
-      if (mounted && mySeq == _playSeq) {
+
+      if (mounted && mySeq == _playSeq && _errorSeq == errorSeqBeforePlay) {
         currentState = currentState.copyWith(isLoading: false, isPlaying: playImmediately);
       }
 
@@ -1310,10 +1388,6 @@ extension PlayerPlaybackController on PlayerNotifier {
       _handlePlaybackError(e, intendedPlaying: playImmediately);
     }
   }
-
-  /// Fade in after a resume, using the same ramp as every other fade.
-  Future<void> _fadeInAudio() =>
-      _rampVolume(from: 0.0, to: currentState.volume, over: _kStartFade);
 
   void _startCacheTimer(Song song) {
     if (song.id.startsWith('http')) return; // live radio — never cached
@@ -1355,18 +1429,27 @@ extension PlayerPlaybackController on PlayerNotifier {
 
   void stopAndDismiss() async {
     if (!mounted) return;
+    _playDebounceTimer?.cancel();
+    _recoveryTimer?.cancel();
+    _pendingNetworkRetry = null;
+    _pendingRetryIsStall = false;
     final mySeq = ++_playSeq;
     _navIndex = 0;
     if (currentState.crossfadeEnabled) {
       await _startCrossfade();
       if (!mounted || mySeq != _playSeq) return;
     }
+    _fadeGeneration++;
     NativeAudioEngine.stop();
+    NativeAudioEngine.expectTrack(null);
+    PrecisePlayhead.instance.reset();
     _nativeLoadedSongId = null;
+    currentPositionProvider.value = Duration.zero;
 
     currentState = currentState.copyWith(
       historyCursor: 0,
       isPlaying: false,
+      isLoading: false,
       clearCurrentSong: true,
       position: Duration.zero,
       miniPlayerVisible: false,

@@ -44,6 +44,8 @@ final class AuvySystemChannels: NSObject {
     private var resignObserver: NSObjectProtocol?
     /// What's New: the channel and its notifications (see AuvyWhatsNew).
     private var whatsNew: AuvyWhatsNew?
+    /// Currently visible toast overlay, replaced immediately when a newer toast arrives.
+    private weak var activeToast: UIView?
 
     deinit {
         if let observer = routeObserver { NotificationCenter.default.removeObserver(observer) }
@@ -121,6 +123,7 @@ final class AuvySystemChannels: NSObject {
             result(nil); return
         }
 
+        activeToast?.removeFromSuperview()
         let label = PaddedLabel()
         label.text = message
         label.numberOfLines = 0
@@ -133,6 +136,7 @@ final class AuvySystemChannels: NSObject {
         label.alpha = 0
         label.translatesAutoresizingMaskIntoConstraints = false
         host.addSubview(label)
+        activeToast = label
         NSLayoutConstraint.activate([
             label.centerXAnchor.constraint(equalTo: host.centerXAnchor),
             label.bottomAnchor.constraint(equalTo: host.safeAreaLayoutGuide.bottomAnchor, constant: -64),
@@ -141,9 +145,11 @@ final class AuvySystemChannels: NSObject {
 
         UIView.animate(withDuration: 0.18) { label.alpha = 1 }
         let visible: TimeInterval = long ? 3.5 : 2.0
-        DispatchQueue.main.asyncAfter(deadline: .now() + visible) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + visible) { [weak self, weak label] in
+            guard let label = label, label.superview != nil else { return }
             UIView.animate(withDuration: 0.25, animations: { label.alpha = 0 }) { _ in
                 label.removeFromSuperview()
+                if self?.activeToast === label { self?.activeToast = nil }
             }
         }
         result(nil)
@@ -483,9 +489,19 @@ final class AuvySystemChannels: NSObject {
         guard bytes.count == 16 else { return false }
         // Unspecified (::) and loopback (::1)
         if bytes[0..<15].allSatisfy({ $0 == 0 }) && (bytes[15] == 0 || bytes[15] == 1) { return false }
-        // IPv4-mapped (::ffff:0:0/96)
-        if bytes[0..<10].allSatisfy({ $0 == 0 }) && bytes[10] == 0xff && bytes[11] == 0xff {
+        // IPv4-mapped (::ffff:0:0/96) and IPv4-compatible (::a.b.c.d)
+        if bytes[0..<10].allSatisfy({ $0 == 0 }) &&
+            ((bytes[10] == 0xff && bytes[11] == 0xff) || (bytes[10] == 0 && bytes[11] == 0)) {
             return isPublicIPv4(Array(bytes[12..<16]))
+        }
+        // NAT64 well-known prefix (64:ff9b::/96)
+        if bytes[0] == 0x00 && bytes[1] == 0x64 && bytes[2] == 0xff && bytes[3] == 0x9b &&
+            bytes[4..<12].allSatisfy({ $0 == 0 }) {
+            return isPublicIPv4(Array(bytes[12..<16]))
+        }
+        // 6to4 (2002::/16)
+        if bytes[0] == 0x20 && bytes[1] == 0x02 {
+            return isPublicIPv4(Array(bytes[2..<6]))
         }
         // ULA fc00::/7, link-local fe80::/10, site-local fec0::/10, multicast ff00::/8
         if (bytes[0] & 0xfe) == 0xfc { return false }
@@ -1401,6 +1417,7 @@ enum AuvyWhatsNewBackground {
     }
 
     static func check() async -> Bool {
+        if UserDefaults.standard.bool(forKey: "flutter.auvy_offline_mode") { return true }
         guard let watch = readJSON("watch.json"), watch["enabled"] as? Bool == true else { return true }
         let previous = readJSON("bg.json") ?? [:]
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)

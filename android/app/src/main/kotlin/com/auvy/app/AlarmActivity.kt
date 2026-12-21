@@ -35,6 +35,7 @@ class AlarmActivity : FlutterActivity() {
     private var screenWakeLock: PowerManager.WakeLock? = null
     private var interactiveSinceMs: Long = 0L
     private var screenOffReceiver: BroadcastReceiver? = null
+    private var stoppedListener: (() -> Unit)? = null
     private var closing = false
 
     override fun getDartEntrypointFunctionName(): String = "auvyAlarmMain"
@@ -75,9 +76,9 @@ class AlarmActivity : FlutterActivity() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         showOverLockscreen(true)
         registerPowerButtonSnooze()
-        AlarmAudioService.onStoppedListener = {
-            runOnUiThread { closeCleanly() }
-        }
+        val listener = { runOnUiThread { closeCleanly() } }
+        stoppedListener = listener
+        AlarmAudioService.onStoppedListener = listener
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -227,7 +228,10 @@ class AlarmActivity : FlutterActivity() {
             if (screenWakeLock?.isHeld == true) screenWakeLock?.release()
         } catch (_: Exception) {}
         screenWakeLock = null
-        AlarmAudioService.onStoppedListener = null
+        if (AlarmAudioService.onStoppedListener === stoppedListener) {
+            AlarmAudioService.onStoppedListener = null
+        }
+        stoppedListener = null
         super.onDestroy()
     }
 

@@ -15,6 +15,7 @@ import 'package:auvy/services/cloud_sync_service.dart';
 import 'package:auvy/logic/session_cookie_manager.dart';
 import 'package:auvy/presentation/pages/login_gate_page.dart';
 import 'package:auvy/services/http_pool.dart';
+import 'package:auvy/providers/connectivity_provider.dart';
 import 'package:auvy/providers/data_usage_provider.dart';
 import 'package:auvy/presentation/widgets/dynamic_background.dart';
 import 'package:auvy/presentation/widgets/flow_motion.dart';
@@ -445,6 +446,8 @@ class _MainLayoutState extends ConsumerState<MainLayout>
     return parts.join(' · ');
   }
 
+  DateTime? _backgroundedAt;
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _keepKeyboardAcrossSwitch(state);
@@ -452,6 +455,23 @@ class _MainLayoutState extends ConsumerState<MainLayout>
     // when an alarm arrives while Auvy is already running in the background.
     // `consumePendingAlarm` is read-and-clear natively, so it can't fire twice.
     if (state == AppLifecycleState.resumed) {
+      final bgAt = _backgroundedAt;
+      _backgroundedAt = null;
+      final idleDuration =
+          bgAt == null ? Duration.zero : DateTime.now().difference(bgAt);
+      // Settle OS connectivity immediately on wake/resume instead of waiting
+      // up to 20s for a periodic recheck (and verify real DNS if the OS plugin
+      // is stuck reporting `none` after sleep or VPN route changes).
+      unawaited(ref.read(connectivityProvider.notifier).recheckNow());
+      // After a multi-minute idle/sleep span, recycle stale keep-alive HTTP
+      // sockets and (when paused) drop expired native stream caches so the
+      // very first uncached play succeeds without needing an app relaunch.
+      if (idleDuration >= const Duration(minutes: 2)) {
+        HttpPool().resetConnections();
+        if (!ref.read(playerProvider).isPlaying) {
+          NativeAudioEngine.clearUrlCache();
+        }
+      }
       // Keep tomorrow's alarm audio on disk. Every resume, because there is no
       // background job to rely on and the alarm has to work on a morning the
       // user never opened the app the night before.
@@ -470,12 +490,17 @@ class _MainLayoutState extends ConsumerState<MainLayout>
       if (DesktopPlatform.isComputer) {
         unawaited(_maybeAutoUpdateDesktop());
       }
-    } else if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
-      // The position is saved every 15-30 s while playing; leaving the app saves
-      // it exactly, in case the system ends the process.
-      ref.read(playerProvider.notifier).persistPositionNow();
-      // Cache index writes are coalesced; put the latest on disk now.
-      AudioCacheManager().flushIndex();
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
+        (DesktopPlatform.isComputer && state == AppLifecycleState.inactive)) {
+      _backgroundedAt ??= DateTime.now();
+      if (state != AppLifecycleState.inactive) {
+        // The position is saved every 15-30 s while playing; leaving the app saves
+        // it exactly, in case the system ends the process.
+        ref.read(playerProvider.notifier).persistPositionNow();
+        // Cache index writes are coalesced; put the latest on disk now.
+        AudioCacheManager().flushIndex();
+      }
     }
   }
 
@@ -1574,11 +1599,12 @@ class _MainLayoutState extends ConsumerState<MainLayout>
                         valueListenable: desktopPane,
                         builder: (context, pane, _) {
                           // PlayerPage already fuses Queue directly into its
-                          // own desktop stage, so the standalone browsing
-                          // Queue pane yields while PlayerPage is open and
-                          // pushes browsing pages cleanly everywhere else.
+                          // own desktop stage, and full-page Lyrics owns the
+                          // whole center canvas, so the standalone browsing
+                          // Queue pane only renders alongside browsing pages.
                           final showStandaloneQueue = pane != null &&
                               centerOverlay != DesktopCenterOverlay.player &&
+                              centerOverlay != DesktopCenterOverlay.lyrics &&
                               MediaQuery.sizeOf(context).width >= roomyWidth;
                           return ClipRect(
                             child: AnimatedSize(
@@ -1828,6 +1854,7 @@ class _DesktopCenterStageState extends State<_DesktopCenterStage>
                         builder: (context, pane, _) {
                           final rightPaneShown = pane != null &&
                               _shown != DesktopCenterOverlay.player &&
+                              _shown != DesktopCenterOverlay.lyrics &&
                               (View.of(context).physicalSize.width /
                                       View.of(context).devicePixelRatio) >=
                                   roomyWidth;

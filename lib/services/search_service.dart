@@ -2276,6 +2276,12 @@ class SearchService {
       }
     }
 
+    // Raw Videos shelf items kept only for uploader channels that have no
+    // Songs/Albums/Singles (deferred expansion avoids wasted browse requests
+    // on official artist pages in audio-only mode).
+    String uploadsMoreBrowseId = '';
+    String uploadsMoreParams = '';
+
     for (final section in sections) {
       final title = (section['title'] ?? '').toString().toLowerCase();
       if (title.contains('video') && uploads.isEmpty) {
@@ -2283,18 +2289,8 @@ class SearchService {
             .map((e) => Map<String, dynamic>.from(e as Map))
             .where((m) => m['type'] == 'track' && (m['id'] ?? '').toString().isNotEmpty)
             .toList();
-        final more = (section['moreBrowseId'] ?? '').toString();
-        if (more.isNotEmpty && uploads.isNotEmpty) {
-          try {
-            final resp = await _innerTubeClient.getBrowse(more,
-                params: (section['moreParams'] ?? '').toString(), maxPages: 3);
-            final all = (resp['items'] as List? ?? [])
-                .map((e) => Map<String, dynamic>.from(e as Map))
-                .where((m) => m['type'] == 'track' && (m['id'] ?? '').toString().isNotEmpty)
-                .toList();
-            if (all.length > uploads.length) uploads = all;
-          } catch (_) {}
-        }
+        uploadsMoreBrowseId = (section['moreBrowseId'] ?? '').toString();
+        uploadsMoreParams = (section['moreParams'] ?? '').toString();
       }
       // applyAudioOnly: in audio-only mode the artist "Videos" shelf (and any
       // stray OMV/UGC card) is dropped before shelves are classified below.
@@ -2369,6 +2365,17 @@ class SearchService {
     // as its tracks even in audio-only mode (each plays as audio, as any
     // upload found in search does); an artist's music videos stay dropped.
     if (topTracks.isEmpty && albums.isEmpty && singles.isEmpty && uploads.isNotEmpty) {
+      if (uploadsMoreBrowseId.isNotEmpty) {
+        try {
+          final resp = await _innerTubeClient.getBrowse(uploadsMoreBrowseId,
+              params: uploadsMoreParams, maxPages: 3);
+          final all = (resp['items'] as List? ?? [])
+              .map((e) => Map<String, dynamic>.from(e as Map))
+              .where((m) => m['type'] == 'track' && (m['id'] ?? '').toString().isNotEmpty)
+              .toList();
+          if (all.length > uploads.length) uploads = all;
+        } catch (_) {}
+      }
       topTracks.addAll(uploads.map(_mapJsonToSong));
     }
 

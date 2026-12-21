@@ -285,6 +285,14 @@
                 android:name="io.flutter.embedding.android.NormalTheme"
                 android:resource="@style/NormalTheme"
                 />
+            <!-- Deep links (https:// and auvy://) are handled natively via
+                 AuvyCommands in MainActivity.onCreate/onNewIntent. Disabling
+                 Flutter's default deep-link route pushing stops
+                 Navigator.pushNamed from throwing _onUnknownRoute on every
+                 external link opened into Auvy. -->
+            <meta-data
+                android:name="flutter_deeplinking_enabled"
+                android:value="false" />
             <!-- No launcher intent-filter here, deliberately. MainActivity is the
                  targetActivity of every icon alias below, so it must always stay enabled;
                  the default icon is the `.MainActivityDefault` alias instead. -->

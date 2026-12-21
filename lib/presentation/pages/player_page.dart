@@ -5687,7 +5687,7 @@ class _LibraryCapsules extends ConsumerWidget {
                       ],
                     ),
                   );
-                  if (ok == true) removeSongDownload(ref, song);
+                  if (ok == true && context.mounted) removeSongDownload(ref, song);
                   return;
                 }
                 HapticService.light();

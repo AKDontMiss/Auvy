@@ -35,6 +35,7 @@ import 'package:auvy/providers/intelligence_provider.dart';
 import 'package:auvy/providers/library_provider.dart';
 import 'package:auvy/providers/search_provider.dart';
 import 'package:auvy/services/http_pool.dart';
+import 'package:auvy/services/listening_policy.dart';
 import 'package:auvy/services/update_state.dart';
 import 'package:auvy/services/updater_service.dart';
 
@@ -559,13 +560,16 @@ class WhatsNewNotifier extends StateNotifier<WhatsNewState> {
     }
 
     for (final e in candidates.entries) {
+      if (!mounted || _signedOut || epoch != _sessionEpoch) return const [];
       final (name, appId, note, lead) = e.value;
       var id = await idFor(name, e.key);
+      if (!mounted || _signedOut || epoch != _sessionEpoch) return const [];
       var shown = name;
       if (id == 0 && lead.isNotEmpty) {
         final leadNorm = normalizeArtistName(lead);
         if (followed.contains(leadNorm)) continue;
         id = await idFor(lead, leadNorm);
+        if (!mounted || _signedOut || epoch != _sessionEpoch) return const [];
         shown = lead;
       }
       if (id > 0) byId[id] = FollowedArtist(id, shown, appId, note: note);
@@ -573,8 +577,10 @@ class WhatsNewNotifier extends StateNotifier<WhatsNewState> {
     final out = <WhatsNewItem>[];
     final ids = byId.keys.toList();
     for (var i = 0; i < ids.length; i += 15) {
+      if (!mounted || _signedOut || epoch != _sessionEpoch) return const [];
       final chunk = ids.sublist(i, i + 15 > ids.length ? ids.length : i + 15);
       final json = await _get('lookup?id=${chunk.join(',')}&entity=album&sort=recent&limit=10');
+      if (!mounted || _signedOut || epoch != _sessionEpoch) return const [];
       if (json != null) out.addAll(parseReleaseLookup(json, byId, now, suggested: true));
     }
     return out;
@@ -608,6 +614,7 @@ class WhatsNewNotifier extends StateNotifier<WhatsNewState> {
       now.millisecondsSinceEpoch - atMs > _retryUnmatched.inMilliseconds;
 
   Future<Map<String, dynamic>?> _get(String path) async {
+    if (ListeningPolicy.offlineMode) return null;
     try {
       final res = await HttpPool()
           .getClient()

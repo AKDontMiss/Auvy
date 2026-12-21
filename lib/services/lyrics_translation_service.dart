@@ -25,6 +25,10 @@ class LyricsTranslationService {
   /// Circuit breaker cooldown when encountering HTTP 429 rate limits.
   DateTime? _circuitOpenUntil;
 
+  /// Incremented on [clearCache] so an in-flight batch started before a song
+  /// change or sign-out never writes stale results back into [_translationCache].
+  int _cacheGen = 0;
+
   /// The pooled client, so translation traffic is counted in the data tracker. A
   /// getter because the pool's client must be resolved per call, not captured (see
   /// CatalogApiClient._http).
@@ -95,6 +99,7 @@ class LyricsTranslationService {
 
   Future<List<String>?> _translateBatchInternal(
       List<String> lyrics, String targetLang, String cacheKey) async {
+    final gen = _cacheGen;
     try {
       final result = List<String>.from(lyrics); // default to original per-line
 
@@ -127,7 +132,7 @@ class LyricsTranslationService {
       // A song cut short by a rate limit isn't kept half translated: picking
       // the language again later tries the whole song.
       if (_circuitOpenUntil != null) cutShort = true;
-      if (anyTranslated && !cutShort) {
+      if (anyTranslated && !cutShort && gen == _cacheGen) {
         _translationCache[cacheKey] = result;
         while (_translationCache.length > _maxCachedSongs) {
           _translationCache.remove(_translationCache.keys.first);
@@ -151,7 +156,7 @@ class LyricsTranslationService {
     try {
       final uri = Uri.parse(
         'https://translate.googleapis.com/translate_a/single'
-        '?client=gtx&sl=auto&tl=$targetLang&dt=t&q=${Uri.encodeComponent(text)}',
+        '?client=gtx&sl=auto&tl=${Uri.encodeQueryComponent(targetLang)}&dt=t&q=${Uri.encodeComponent(text)}',
       );
       final resp = await _client
           .get(uri, headers: {'User-Agent': 'Mozilla/5.0'})
@@ -180,6 +185,7 @@ class LyricsTranslationService {
   }
 
   void clearCache() {
+    _cacheGen++;
     _translationCache.clear();
     _inFlight.clear();
     _circuitOpenUntil = null;

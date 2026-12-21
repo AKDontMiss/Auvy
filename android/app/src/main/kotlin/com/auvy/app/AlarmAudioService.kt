@@ -179,7 +179,8 @@ class AlarmAudioService : Service() {
             mp.setDataSource(applicationContext, source)
             // One song is ~3 minutes; a sleeping user needs more than that.
             mp.isLooping = true
-            mp.setOnErrorListener { _, what, extra ->
+            mp.setOnErrorListener { failed, what, extra ->
+                if (player !== failed || !isRinging) return@setOnErrorListener true
                 Log.w(TAG, "MediaPlayer error what=$what extra=$extra")
                 // A corrupt cached file must still wake the user.
                 if (!usingFallback) {
@@ -191,6 +192,7 @@ class AlarmAudioService : Service() {
                 true
             }
             mp.setOnPreparedListener {
+                if (player !== it || !isRinging) return@setOnPreparedListener
                 if (fadeIn && fadeMs > 0L) {
                     // Below the target, never above it: with the alarm volume set
                     // low, a fixed 0.06 start could be LOUDER than the target and

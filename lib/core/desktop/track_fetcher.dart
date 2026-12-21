@@ -167,9 +167,24 @@ class TrackFetcher {
   /// listener waiting for all of it.
   static const int longBytes = 24 * 1024 * 1024;
 
-  final HttpClient _http = HttpClient()
+  static HttpClient _buildHttpClient() => HttpClient()
     ..connectionTimeout = const Duration(seconds: 15)
     ..idleTimeout = const Duration(seconds: 30);
+
+  HttpClient _http = _buildHttpClient();
+  DateTime _lastHttpAt = DateTime.now();
+  static const Duration _idleRecycleGap = Duration(minutes: 2);
+
+  /// Replaces the underlying [HttpClient] so dead keep-alive sockets left over
+  /// from system sleep/wake or a network switch are discarded cleanly.
+  void resetHttpClient() {
+    _lastHttpAt = DateTime.now();
+    final old = _http;
+    _http = _buildHttpClient();
+    try {
+      old.close();
+    } catch (_) {}
+  }
 
   final Map<String, List<_Waiter>> _inFlight = {};
 
@@ -415,12 +430,20 @@ class TrackFetcher {
         return _Outcome(whole);
       } on SocketException catch (e) {
         log?.call('fetch: $videoId interrupted at $written bytes (try $attempt): ${e.message}');
+        resetHttpClient();
+        if (src != null && _isUrlExpired(src.url)) src = null;
         await Future<void>.delayed(Duration(seconds: attempt));
       } on HttpException catch (e) {
         log?.call('fetch: $videoId interrupted at $written bytes (try $attempt): ${e.message}');
+        resetHttpClient();
+        // Refresh the URL on HTTP errors (dead CDN edge / ignored Range) so
+        // retries don't hammer the same broken host 4 times in a row.
+        src = null;
         await Future<void>.delayed(Duration(seconds: attempt));
       } on TimeoutException {
         log?.call('fetch: $videoId timed out at $written bytes (try $attempt)');
+        resetHttpClient();
+        if (attempt >= 2 || (src != null && _isUrlExpired(src.url))) src = null;
       } catch (e) {
         log?.call('fetch: $videoId failed at $written bytes (try $attempt): $e');
         break;
@@ -463,6 +486,12 @@ class TrackFetcher {
       if (!allowLoopbackForTest && !await hostResolvesPublic(current.host)) {
         throw const HttpException('Blocked non-public stream host');
       }
+      final now = DateTime.now();
+      if (now.difference(_lastHttpAt) >= _idleRecycleGap) {
+        resetHttpClient();
+      } else {
+        _lastHttpAt = now;
+      }
       final req = await _http.getUrl(current).timeout(_requestTimeout);
       req.followRedirects = false;
       req.headers.set(HttpHeaders.rangeHeader, range);
@@ -489,6 +518,23 @@ class TrackFetcher {
     throw const HttpException('Too many redirects');
   }
 
+  static final RegExp _expireRe = RegExp(r'[?&]expire=(\d+)');
+
+  static bool _isUrlExpired(String url) {
+    final m = _expireRe.firstMatch(url);
+    if (m == null) return false;
+    final expSec = int.tryParse(m.group(1)!);
+    if (expSec == null || expSec <= 0) return false;
+    return expSec * 1000 <= DateTime.now().millisecondsSinceEpoch + 10000;
+  }
+
+  static Future<void> _abortBody(HttpClientResponse res) async {
+    try {
+      final sub = res.listen((_) {});
+      await sub.cancel();
+    } catch (_) {}
+  }
+
   /// One bounded range. A 403/410/400/416 is a refusal: the URL has run out or
   /// the range is too large; anything else that isn't 2xx is an error.
   Future<_RangeResult> _range(StreamSource src, int from, int to) async {
@@ -500,18 +546,18 @@ class TrackFetcher {
     );
     final status = res.statusCode;
     if (status == 403 || status == 410 || status == 400 || status == 416) {
-      await res.drain<void>();
+      await _abortBody(res);
       return const _RangeResult.refused();
     }
     // If the server ignored Range and returned 200 OK when we asked for a
     // non-zero offset, writing bytes 0..want at offset `from` would silently
-    // corrupt the file — treat as an error/refusal instead.
+    // corrupt the file — abort the body stream immediately and treat as error.
     if (status == 200 && from > 0) {
-      await res.drain<void>();
+      await _abortBody(res);
       throw const HttpException('Server ignored Range header (HTTP 200 for non-zero offset)');
     }
     if (status < 200 || status >= 300) {
-      await res.drain<void>();
+      await _abortBody(res);
       throw HttpException('HTTP $status');
     }
     final want = to - from + 1;
@@ -542,13 +588,19 @@ class TrackFetcher {
         range: 'bytes=0-1',
         userAgent: src.userAgent,
       );
+      final status = res.statusCode;
       final range = res.headers.value(HttpHeaders.contentRangeHeader) ?? '';
+      final contentLen = res.headers.contentLength;
       // Abort the body stream instead of draining unboundedly in case a server
       // ignores Range: bytes=0-1 and sends an HTTP 200 full body.
-      final sub = res.listen((_) {});
-      await sub.cancel();
+      await _abortBody(res);
       final slash = range.lastIndexOf('/');
-      return slash < 0 ? 0 : int.tryParse(range.substring(slash + 1).trim()) ?? 0;
+      if (slash >= 0) {
+        final parsed = int.tryParse(range.substring(slash + 1).trim()) ?? 0;
+        if (parsed > 0) return parsed;
+      }
+      if (status == 200 && contentLen > 0) return contentLen;
+      return 0;
     } catch (_) {
       return 0;
     }

@@ -10,6 +10,7 @@ import 'package:auvy/presentation/widgets/auvy_image.dart';
 import 'package:auvy/presentation/widgets/interactive_pressable.dart';
 import 'package:auvy/presentation/widgets/skeleton_loader.dart';
 import 'package:auvy/services/haptic_service.dart';
+import 'package:auvy/services/listening_policy.dart';
 
 /// The pieces the browse hubs (Podcasts, Audiobooks, Live Radio) are built
 /// from, so the three read as one design: section titles, horizontal rails of
@@ -445,6 +446,7 @@ class HubCategoryTile extends StatefulWidget {
   final HubTile tile;
   const HubCategoryTile({super.key, required this.tile});
 
+  static const int _maxPreviewEntries = 64;
   static final Map<String, Future<List<String>>> _previews = {};
 
   @override
@@ -459,8 +461,29 @@ class _HubCategoryTileState extends State<HubCategoryTile> {
     super.initState();
     final t = widget.tile;
     if (t.preview != null && !t.more) {
-      _preview = HubCategoryTile._previews.putIfAbsent(
-          t.previewKey ?? t.label, () => t.preview!().catchError((_) => const <String>[]));
+      final key = t.previewKey ?? t.label;
+      final existing = HubCategoryTile._previews[key];
+      if (existing != null) {
+        _preview = existing;
+      } else if (!ListeningPolicy.offlineMode) {
+        if (HubCategoryTile._previews.length >= HubCategoryTile._maxPreviewEntries) {
+          HubCategoryTile._previews.remove(HubCategoryTile._previews.keys.first);
+        }
+        late final Future<List<String>> future;
+        future = t.preview!().then((list) {
+          if (list.isEmpty && identical(HubCategoryTile._previews[key], future)) {
+            HubCategoryTile._previews.remove(key);
+          }
+          return list;
+        }).catchError((_) {
+          if (identical(HubCategoryTile._previews[key], future)) {
+            HubCategoryTile._previews.remove(key);
+          }
+          return const <String>[];
+        });
+        HubCategoryTile._previews[key] = future;
+        _preview = future;
+      }
     }
   }
 

@@ -28,6 +28,7 @@ class PrecisePlayhead {
   Timer? _poll;
   int _holders = 0;
   bool _reading = false;
+  int _resetGen = 0;
   String? _songId;
 
   void acquire() {
@@ -56,6 +57,7 @@ class PrecisePlayhead {
 
   /// A seek or a song change made here: the estimate starts over, read at once.
   void reset() {
+    _resetGen++;
     _estimator.clear();
     _idleSkip = 0;
   }
@@ -78,10 +80,12 @@ class PrecisePlayhead {
       return;
     }
     _reading = true;
+    final gen = _resetGen;
     try {
       final before = DateTime.now().millisecondsSinceEpoch;
       final r = await NativeAudioEngine.positionNow();
       if (_holders == 0) return;
+      if (gen != _resetGen) return;
       final after = DateTime.now().millisecondsSinceEpoch;
       // Projected across a pause or a load, older readings would overshoot.
       if (r == null || r['isPlaying'] != true) {

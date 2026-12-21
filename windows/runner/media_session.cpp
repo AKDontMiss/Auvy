@@ -38,6 +38,7 @@ constexpr wchar_t kRelayClass[] = L"AUVY_MEDIA_SESSION_RELAY";
 winrt::hstring Wide(const std::string& s) {
   if (s.empty()) return {};
   const int n = ::MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+  if (n <= 0) return {};
   std::wstring w(static_cast<size_t>(n), L'\0');
   ::MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
   return winrt::hstring(w);
@@ -216,7 +217,11 @@ MediaSession::~MediaSession() {
     }
     state_->smtc = nullptr;
   }
-  if (relay_) ::DestroyWindow(relay_);
+  if (relay_) {
+    ::SetWindowLongPtrW(relay_, GWLP_USERDATA, 0);
+    ::DestroyWindow(relay_);
+    relay_ = nullptr;
+  }
 }
 
 void MediaSession::Handle(

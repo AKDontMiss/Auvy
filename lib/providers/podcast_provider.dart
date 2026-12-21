@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../data/podcast_model.dart';
+import 'package:auvy/core/utils/safe_network.dart';
 import 'package:auvy/data/dummy_data.dart';
 import 'package:auvy/providers/connectivity_provider.dart';
 import 'package:auvy/providers/library_provider.dart';
@@ -15,7 +16,7 @@ final podcastServiceProvider = Provider((ref) => PodcastService());
 /// match from a small search.
 Future<PodcastShow?> showForEpisodeSong(Song song, {PodcastService? service}) async {
   final feed = song.albumId;
-  if (feed.startsWith('http')) {
+  if (isPublicHttpUrl(feed)) {
     return PodcastShow(
         collectionName: song.artist, artistName: '', artworkUrl: song.image, feedUrl: feed);
   }
@@ -95,6 +96,7 @@ class PinnedPodcastsNotifier extends StateNotifier<List<PodcastShow>> {
   /// any left from an older version into followed shows and clears them.
   Future<List<PodcastShow>> loaded() async {
     await _ready;
+    if (!mounted) return const [];
     return state;
   }
 
@@ -148,9 +150,10 @@ class PinnedPodcastsNotifier extends StateNotifier<List<PodcastShow>> {
   }
 
   Future<void> _persist() async {
+    final snapshot = List<PodcastShow>.of(state);
     try {
       final prefs = await SharedPreferences.getInstance();
-      final encoded = jsonEncode(state.map((s) => s.toJson()).toList());
+      final encoded = jsonEncode(snapshot.map((s) => s.toJson()).toList());
       await prefs.setString(_prefKey, encoded);
     } catch (_) {}
   }
