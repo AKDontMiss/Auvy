@@ -108,11 +108,10 @@ class WaveformSlider extends StatelessWidget {
   }();
 
   @override Widget build(BuildContext context) {
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onHorizontalDragUpdate: (details) => onChanged((details.localPosition.dx / (context.findRenderObject() as RenderBox).size.width).clamp(0.0, 1.0)),
-      onTapDown: (details) => onChanged((details.localPosition.dx / (context.findRenderObject() as RenderBox).size.width).clamp(0.0, 1.0)),
-      child: SizedBox(height: 44, width: double.infinity, child: CustomPaint(painter: _WaveformPainter(progress: progress, themeColor: themeColor, levels: levels))),
+    return _SeekArea(
+      height: 44,
+      onChanged: onChanged,
+      painter: _WaveformPainter(progress: progress, themeColor: themeColor, levels: levels),
     );
   }
 }
@@ -171,11 +170,10 @@ class MaterialThumbSlider extends StatelessWidget {
   final double progress; final Color themeColor; final ValueChanged<double> onChanged;
   const MaterialThumbSlider({super.key, required this.progress, required this.themeColor, required this.onChanged});
   @override Widget build(BuildContext context) {
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onHorizontalDragUpdate: (details) => onChanged((details.localPosition.dx / (context.findRenderObject() as RenderBox).size.width).clamp(0.0, 1.0)),
-      onTapDown: (details) => onChanged((details.localPosition.dx / (context.findRenderObject() as RenderBox).size.width).clamp(0.0, 1.0)),
-      child: SizedBox(height: 44, width: double.infinity, child: CustomPaint(painter: _MaterialThumbPainter(progress: progress, themeColor: themeColor))),
+    return _SeekArea(
+      height: 44,
+      onChanged: onChanged,
+      painter: _MaterialThumbPainter(progress: progress, themeColor: themeColor),
     );
   }
 }
@@ -209,11 +207,10 @@ class TimelineSlider extends StatelessWidget {
   final double progress; final Color themeColor; final ValueChanged<double> onChanged;
   const TimelineSlider({super.key, required this.progress, required this.themeColor, required this.onChanged});
   @override Widget build(BuildContext context) {
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onHorizontalDragUpdate: (details) => onChanged((details.localPosition.dx / (context.findRenderObject() as RenderBox).size.width).clamp(0.0, 1.0)),
-      onTapDown: (details) => onChanged((details.localPosition.dx / (context.findRenderObject() as RenderBox).size.width).clamp(0.0, 1.0)),
-      child: SizedBox(height: 44, width: double.infinity, child: CustomPaint(painter: _TimelinePainter(progress: progress, themeColor: themeColor))),
+    return _SeekArea(
+      height: 44,
+      onChanged: onChanged,
+      painter: _TimelinePainter(progress: progress, themeColor: themeColor),
     );
   }
 }
@@ -296,11 +293,10 @@ class SegmentedSlider extends StatelessWidget {
   final double progress; final Color themeColor; final ValueChanged<double> onChanged;
   const SegmentedSlider({super.key, required this.progress, required this.themeColor, required this.onChanged});
   @override Widget build(BuildContext context) {
-    return GestureDetector(
-      behavior: HitTestBehavior.opaque,
-      onHorizontalDragUpdate: (details) => onChanged((details.localPosition.dx / (context.findRenderObject() as RenderBox).size.width).clamp(0.0, 1.0)),
-      onTapDown: (details) => onChanged((details.localPosition.dx / (context.findRenderObject() as RenderBox).size.width).clamp(0.0, 1.0)),
-      child: SizedBox(height: 44, width: double.infinity, child: CustomPaint(painter: _SegmentedPainter(progress: progress, themeColor: themeColor))),
+    return _SeekArea(
+      height: 44,
+      onChanged: onChanged,
+      painter: _SegmentedPainter(progress: progress, themeColor: themeColor),
     );
   }
 }

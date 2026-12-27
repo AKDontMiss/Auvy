@@ -100,8 +100,10 @@ class QueuePull {
   // down follows the finger and puts the queue away, up opens it further,
   // the reverse of the pull that opened it.
   double _scrimDrag = 0;
+  bool _scrimDragging = false;
 
   void scrimDragStart() {
+    _scrimDragging = true;
     _scrimDrag = 0;
     claim();
   }
@@ -113,8 +115,14 @@ class QueuePull {
 
   void scrimDragEnd(double velocity) {
     final d = _scrimDrag;
+    _scrimDragging = false;
     _scrimDrag = 0;
     settle(velocity, d);
+  }
+
+  void scrimDragCancel() {
+    if (!_scrimDragging) return;
+    scrimDragEnd(0);
   }
 
   void dispose() {
@@ -170,7 +178,7 @@ class QueuePullSheet extends StatelessWidget {
                       onVerticalDragStart: (_) => pull.scrimDragStart(),
                       onVerticalDragUpdate: (d) => pull.scrimDragUpdate(d.primaryDelta ?? 0),
                       onVerticalDragEnd: (d) => pull.scrimDragEnd(d.primaryVelocity ?? 0),
-                      onVerticalDragCancel: () => pull.scrimDragEnd(0),
+                      onVerticalDragCancel: pull.scrimDragCancel,
                       child: ColoredBox(
                         color: showScrim
                             ? Colors.black.withValues(alpha: (0.28 * f).clamp(0.0, 0.28))

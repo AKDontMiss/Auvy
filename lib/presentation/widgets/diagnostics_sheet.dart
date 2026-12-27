@@ -19,6 +19,7 @@ import 'package:auvy/presentation/desktop/desktop_popup.dart';
 Future<void> showDiagnosticsSheet(BuildContext context) {
   return showAdaptiveSheet<void>(
     context: context,
+    useRootNavigator: true,
     backgroundColor: AppColors.modalPanel,
     isScrollControlled: true,
     shape: const RoundedRectangleBorder(
@@ -60,8 +61,11 @@ class _DiagnosticsSheetState extends ConsumerState<_DiagnosticsSheet> {
   Widget build(BuildContext context) {
     final themeColor = ref.watch(themeProvider);
     final report = _report;
+    final popup = DesktopPopupScope.of(context);
 
     return SafeArea(
+      top: !popup,
+      bottom: !popup,
       child: ConstrainedBox(
         constraints:
             BoxConstraints(maxHeight: MediaQuery.of(context).size.height * 0.82),
@@ -69,13 +73,27 @@ class _DiagnosticsSheetState extends ConsumerState<_DiagnosticsSheet> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Padding(
-              padding: EdgeInsets.fromLTRB(20, 18, 20, 4),
-              child: Text('Diagnostics',
-                  style: TextStyle(
-                      color: Colors.white,
-                      fontSize: 17,
-                      fontWeight: FontWeight.w600)),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(20, 18, 12, 4),
+              child: Row(
+                children: [
+                  const Expanded(
+                    child: Text('Diagnostics',
+                        style: TextStyle(
+                            color: Colors.white,
+                            fontSize: 17,
+                            fontWeight: FontWeight.w600)),
+                  ),
+                  if (popup)
+                    IconButton(
+                      tooltip: 'Close',
+                      visualDensity: VisualDensity.compact,
+                      icon: const Icon(Icons.close_rounded,
+                          color: Colors.white60, size: 20),
+                      onPressed: () => Navigator.of(context).pop(),
+                    ),
+                ],
+              ),
             ),
             const Padding(
               padding: EdgeInsets.fromLTRB(20, 0, 20, 14),

@@ -129,8 +129,14 @@ class _OpenLinkSheetState extends ConsumerState<OpenLinkSheet> {
     if (song == null) return;
     HapticService.selection();
     final library = ref.read(libraryProvider.notifier);
-    final already = ref.read(libraryProvider).likedSongIds.contains(song.id);
-    if (!already) library.toggleSongLike(song);
+    final already = ref.read(libraryProvider).isSongLiked(song.id);
+    if (!already) {
+      if (SearchService.isSameOrTwin(ref.read(playerProvider).currentSong?.id, song.id)) {
+        ref.read(playerProvider.notifier).toggleLike();
+      } else {
+        library.toggleSongLike(song);
+      }
+    }
     AnimatedToast.message(already ? 'Already in Liked Songs' : 'Added to Liked Songs');
     Navigator.of(context).maybePop();
   }
@@ -229,47 +235,55 @@ class _OpenLinkSheetState extends ConsumerState<OpenLinkSheet> {
   @override
   Widget build(BuildContext context) {
     final accent = ref.watch(themeProvider);
+    final inPopup = DesktopPopupScope.of(context);
+    final content = Container(
+      width: double.infinity,
+      decoration: inPopup
+          ? const BoxDecoration(color: AppColors.modalPanel)
+          : BoxDecoration(
+              color: AppColors.modalPanel,
+              borderRadius: BorderRadius.circular(24),
+              border: Border.all(color: Colors.white.withValues(alpha: 0.10)),
+            ),
+      padding: EdgeInsets.fromLTRB(20, inPopup ? 18 : 12, 20, 20),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          // A dialog on a computer: nothing to drag.
+          if (!inPopup) ...[
+            Center(
+              child: Container(
+                width: 38,
+                height: 4,
+                decoration: BoxDecoration(
+                    color: Colors.white.withValues(alpha: 0.18),
+                    borderRadius: BorderRadius.circular(2)),
+              ),
+            ),
+            const SizedBox(height: 18),
+          ],
+          _header(accent),
+          const SizedBox(height: 18),
+          if (_error != null)
+            _message(_error!, accent)
+          else if (_resolved == null)
+            _loading(accent, 'Reading the link from ${widget.link.sourceName}…')
+          else if (_working)
+            _loading(
+                accent,
+                _total > 0 ? 'Finding songs · $_done of $_total' : 'Finding songs…',
+                fraction: _total > 0 ? _done / _total : null)
+          else
+            ..._actions(accent, _resolved!),
+        ],
+      ),
+    );
+    if (inPopup) return content;
     return SafeArea(
       child: Padding(
         padding: const EdgeInsets.fromLTRB(16, 24, 16, 24),
-        child: Container(
-          width: double.infinity,
-          decoration: BoxDecoration(
-            color: AppColors.modalPanel,
-            borderRadius: BorderRadius.circular(24),
-            border: Border.all(color: Colors.white.withValues(alpha: 0.10)),
-          ),
-          padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              // A dialog on a computer: nothing to drag.
-              Center(
-                child: Container(
-                  width: 38,
-                  height: 4,
-                  decoration: BoxDecoration(
-                      color: Colors.white.withValues(alpha: 0.18), borderRadius: BorderRadius.circular(2)),
-                ),
-              ),
-              const SizedBox(height: 18),
-              _header(accent),
-              const SizedBox(height: 18),
-              if (_error != null)
-                _message(_error!, accent)
-              else if (_resolved == null)
-                _loading(accent, 'Reading the link from ${widget.link.sourceName}…')
-              else if (_working)
-                _loading(
-                    accent,
-                    _total > 0 ? 'Finding songs · $_done of $_total' : 'Finding songs…',
-                    fraction: _total > 0 ? _done / _total : null)
-              else
-                ..._actions(accent, _resolved!),
-            ],
-          ),
-        ),
+        child: content,
       ),
     );
   }

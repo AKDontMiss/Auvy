@@ -505,6 +505,7 @@ class _LoginGatePageState extends ConsumerState<LoginGatePage>
                     // The last field on this screen: the action key submits
                     // rather than hunting for a button.
                     textInputAction: TextInputAction.done,
+                    onSubmitted: (_) => _startLogin(),
                     style: AuvyTokens.field(const TextStyle(
                         color: AuvyTokens.textPrimary,
                         fontSize: 15,

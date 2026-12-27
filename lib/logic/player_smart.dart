@@ -1804,6 +1804,53 @@ extension PlayerSmartController on PlayerNotifier {
           }
         }
 
+        // Uncensored-forever preload upgrade: swap clean/censored upcoming
+        // tracks (especially from autoplay/radio) to their explicit studio
+        // twin BEFORE gapless native setUpcoming or stream warm-up, so the
+        // track starts uncensored with zero tap-to-sound delay.
+        if (canUseNetwork &&
+            !viaHistory &&
+            currentState.explicitContentPreferred &&
+            upcoming.isExplicit != true &&
+            upcoming.mediaKind == MediaKind.music &&
+            !_cacheManager.isExplicitlyDownloaded(upcoming.id) &&
+            !ListeningPolicy.offlineMode) {
+          final rawExplicit =
+              await _searchService.upgradeToExplicitCached(upcoming);
+          if (!mounted || gen != _preloadGen) return;
+          final explicit = rawExplicit == null
+              ? null
+              : SearchService.mergeExplicitEdition(upcoming, rawExplicit);
+          if (explicit != null && explicit.id == currentState.currentSong?.id) {
+            final dupId = upcoming.id;
+            final newUser =
+                currentState.userQueue.where((s) => s.id != dupId).toList();
+            final newCtx =
+                currentState.contextQueue.where((s) => s.id != dupId).toList();
+            final newAuto =
+                currentState.autoplayQueue.where((s) => s.id != dupId).toList();
+            currentState = currentState.copyWith(
+              userQueue: newUser,
+              contextQueue: newCtx,
+              autoplayQueue: newAuto,
+              queue: [
+                if (currentState.currentSong != null) currentState.currentSong!,
+                ...newUser,
+                ...newCtx,
+                ...newAuto,
+              ],
+              userQueueEndIndex: newUser.length,
+            );
+            _preloadedSongId = null;
+            return;
+          }
+          if (explicit != null && explicit.id != upcoming.id) {
+            _swapInQueues(upcoming, explicit);
+            upcoming = explicit;
+            _preloadedSongId = upcoming.id;
+          }
+        }
+
         // The next track is already on disk: hand the file to the native player as
         // the upcoming item so downloaded albums play gaplessly too.
         final cachedNextPath = _cacheManager.getCachedPath(upcoming.id);

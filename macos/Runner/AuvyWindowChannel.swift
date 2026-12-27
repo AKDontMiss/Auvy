@@ -214,6 +214,9 @@ final class AuvyMacUpdater: NSObject {
         if let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first {
             allowedBases.append(caches.resolvingSymlinksInPath().standardizedFileURL.path)
         }
+        if let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            allowedBases.append(appSupport.resolvingSymlinksInPath().standardizedFileURL.path)
+        }
         let inUpdatesDir = canonDmg.hasPrefix("/") && allowedBases.contains { base in
             canonDmg.hasPrefix(base.hasSuffix("/") ? base : base + "/")
         } && canonDmg.contains("/updates/") && canonDmg.lowercased().hasSuffix(".dmg")
@@ -249,7 +252,9 @@ final class AuvyMacUpdater: NSObject {
         var mounted = false
         defer {
             if mounted {
-                _ = runTool("/usr/bin/hdiutil", ["detach", "-force", mountDir.path])
+                if runTool("/usr/bin/hdiutil", ["detach", mountDir.path]) != 0 {
+                    _ = runTool("/usr/bin/hdiutil", ["detach", "-force", mountDir.path])
+                }
             }
             try? fm.removeItem(at: mountDir)
             try? fm.removeItem(atPath: canonDmg)
@@ -302,9 +307,9 @@ final class AuvyMacUpdater: NSObject {
             try? fm.removeItem(at: stagedApp)
             return "could not copy the update into Applications"
         }
-        // Clear any quarantine flag on the freshly staged copy, then re-verify
-        // the staged bundle's signature & certificate before spawning the swapper.
-        _ = runTool("/usr/bin/xattr", ["-dr", "com.apple.quarantine", stagedApp.path])
+        // Re-verify the staged bundle's signature & certificate before spawning
+        // the swapper. Dart's HttpClient does not stamp browser quarantine
+        // metadata, so no attribute stripping is needed.
         guard verifyDeepSignature(forApp: stagedApp),
               let stagedCert = leafCertSha256(forApp: stagedApp),
               constantTimeEqual(currentCert, stagedCert) else {

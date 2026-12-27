@@ -256,6 +256,8 @@ class _SongMenuSheet extends ConsumerWidget {
       // Flow's song menu, the structure every menu shares (flow_menu.dart).
       final hasOverride =
           ref.watch(artworkOverrideProvider.select((m) => m.containsKey(song.id)));
+      final inQueue = ref.watch(playerProvider.select(
+          (s) => s.userQueue.any((q) => q.id == song.id)));
       return FlowMenuSheet(
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -287,9 +289,13 @@ class _SongMenuSheet extends ConsumerWidget {
                 onTap: () => _SongActions.playNext(context, parentContext, ref, song, themeColor),
               ),
               FlowMenuRow(
-                icon: Icons.playlist_play_rounded,
-                title: 'Add to queue',
-                supporting: 'At the end of the queue',
+                icon: inQueue
+                    ? Icons.remove_from_queue_rounded
+                    : Icons.playlist_play_rounded,
+                title: inQueue ? 'Remove from queue' : 'Add to queue',
+                supporting: inQueue
+                    ? 'Take it out of your upcoming queue'
+                    : 'At the end of the queue',
                 onTap: () => _SongActions.addToQueue(context, parentContext, ref, song, themeColor),
               ),
             ]),
@@ -357,21 +363,20 @@ class _SongActions {
   static void addToQueue(
       BuildContext menu, BuildContext parent, WidgetRef ref, Song song, Color themeColor) {
     HapticService.selection();
-    // Read before the add, so the message says whether it was already queued.
+    final rootCtx = Navigator.of(menu, rootNavigator: true).context;
     final lt = ref.read(listenTogetherProvider.notifier);
     final player = ref.read(playerProvider.notifier);
     final already = player.isPendingInQueue(song);
+    final targetCtx = parent.mounted ? parent : rootCtx;
     Navigator.pop(menu);
-    if (!lt.requestQueueAdd(song)) {
+    if (already) {
+      player.toggleQueue(song);
+    } else if (!lt.requestQueueAdd(song)) {
       player.addToQueue(song);
     }
-    // Same fly-to-mini-player ghost as swipe-to-queue; toast only when there's
-    // no mini-player to fly to. A no-op always gets the toast — the ghost would
-    // read as "done".
-    if (already) {
-      AnimatedToast.message('Already in queue');
-    } else if (!parent.mounted || !QueueFlyOverlay.flyFrom(parent, imageUrl: song.image)) {
-      AnimatedToast.message('Added to queue');
+    if (!targetCtx.mounted ||
+        !QueueFlyOverlay.flyFrom(targetCtx, imageUrl: song.image, reverse: already)) {
+      AnimatedToast.message(already ? 'Removed from queue' : 'Added to queue');
     }
   }
 
@@ -396,29 +401,37 @@ class _SongActions {
 
   static void share(BuildContext menu, BuildContext parent, Song song, Color themeColor) {
     HapticService.selection();
+    final rootCtx = Navigator.of(menu, rootNavigator: true).context;
     Navigator.pop(menu);
-    if (parent.mounted) showSharePostcardDialog(parent, song, themeColor);
+    final ctx = parent.mounted ? parent : rootCtx;
+    if (ctx.mounted) showSharePostcardDialog(ctx, song, themeColor);
   }
 
   static void addToPlaylist(
       BuildContext menu, BuildContext parent, WidgetRef ref, Song song, Color themeColor) {
+    final rootCtx = Navigator.of(menu, rootNavigator: true).context;
     Navigator.pop(menu);
-    if (parent.mounted) _SongMenuSheet._showAddToPlaylistSheet(parent, ref, song, themeColor);
+    final ctx = parent.mounted ? parent : rootCtx;
+    if (ctx.mounted) _SongMenuSheet._showAddToPlaylistSheet(ctx, ref, song, themeColor);
   }
 
   static void viewAlbum(BuildContext menu, BuildContext parent, WidgetRef ref, Song song) {
+    final rootCtx = Navigator.of(menu, rootNavigator: true).context;
     Navigator.pop(menu);
-    _SongMenuSheet._navigateToAlbum(menu, parent, ref, song);
+    _SongMenuSheet._navigateToAlbum(rootCtx, parent.mounted ? parent : rootCtx, ref, song);
   }
 
   static void viewArtist(BuildContext menu, BuildContext parent, WidgetRef ref, Song song) {
+    final rootCtx = Navigator.of(menu, rootNavigator: true).context;
     Navigator.pop(menu);
-    _SongMenuSheet._navigateToArtist(menu, parent, ref, song);
+    _SongMenuSheet._navigateToArtist(rootCtx, parent.mounted ? parent : rootCtx, ref, song);
   }
 
   static void details(BuildContext menu, BuildContext parent, WidgetRef ref, Song song) {
+    final rootCtx = Navigator.of(menu, rootNavigator: true).context;
     Navigator.pop(menu);
-    if (parent.mounted) showSongDetailsSheet(parent, ref, song);
+    final ctx = parent.mounted ? parent : rootCtx;
+    if (ctx.mounted) showSongDetailsSheet(ctx, ref, song);
   }
 
   static Future<void> artwork(
@@ -467,7 +480,7 @@ class _PrimaryActions extends ConsumerWidget {
     return ValueListenableBuilder<int>(
       valueListenable: AudioCacheManager.cacheEpoch,
       builder: (context, _, __) {
-        final downloaded = AudioCacheManager().isExplicitlyDownloaded(song.id);
+        final downloaded = AudioCacheManager().isExplicitlyDownloadedOrTwin(song.id);
         return FlowPrimaryActions(actions: [
           FlowPrimaryAction(
             icon: Icons.playlist_add_rounded,
@@ -501,14 +514,18 @@ class _HeaderLikeButton extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final isLiked = ref.watch(libraryProvider.select((l) => l.likedSongIds.contains(song.id)));
+    final isLiked = ref.watch(libraryProvider.select((l) => l.isSongLiked(song.id)));
     return Semantics(
       label: isLiked ? 'Unlike' : 'Like',
       button: true,
       child: GestureDetector(
         onTap: () {
           HapticService.selection();
-          ref.read(libraryProvider.notifier).toggleSongLike(song);
+          if (SearchService.isSameOrTwin(ref.read(playerProvider).currentSong?.id, song.id)) {
+            ref.read(playerProvider.notifier).toggleLike();
+          } else {
+            ref.read(libraryProvider.notifier).toggleSongLike(song);
+          }
         },
         child: Padding(
           padding: const EdgeInsets.all(10),
@@ -569,7 +586,19 @@ class _ArtistPickerSheet extends StatelessWidget {
 /// unlinks it) and refreshes Downloads. Shared by every Download button that
 /// shows a song as downloaded, so none of them is a dead "Downloaded".
 void removeSongDownload(WidgetRef ref, Song song) {
-  AudioCacheManager().removeFromCache(song.id);
+  final cache = AudioCacheManager();
+  final targets = <String>{
+    if (cache.isExplicitlyDownloaded(song.id)) song.id,
+    for (final twinId in SearchService.knownTwinIds(song.id))
+      if (cache.isExplicitlyDownloaded(twinId)) twinId,
+  };
+  if (targets.isEmpty) {
+    cache.removeFromCache(song.id);
+  } else {
+    for (final id in targets) {
+      cache.removeFromCache(id);
+    }
+  }
   ref.read(libraryProvider.notifier).refreshDownloadsFolder();
   AnimatedToast.message('Download removed');
 }

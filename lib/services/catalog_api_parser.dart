@@ -142,7 +142,8 @@ class CatalogApiParser {
       'albumId': meta.albumId,
       'thumbnail': _thumbnail(card),
       'durationMs': _durationFromRuns(subRuns) ?? 0,
-      'isExplicit': false,
+      'isExplicit': _hasExplicitBadge(card['subtitleBadges']) ||
+          _hasExplicitBadge(card['badges']),
       'musicVideoType': type is String ? type : '',
       'viewCount': _viewCountFromRuns(subRuns),
       'source': 'youtube',

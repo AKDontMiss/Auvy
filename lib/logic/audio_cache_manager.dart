@@ -19,6 +19,7 @@ import 'package:auvy/services/http_pool.dart';
 import 'package:auvy/core/native_audio_engine.dart';
 import 'package:auvy/services/lyrics_service.dart';
 import 'package:auvy/services/audio_service.dart';
+import 'package:auvy/services/search_service.dart';
 import 'package:auvy/data/dummy_data.dart';
 import 'package:auvy/logic/media_kind.dart';
 import 'package:auvy/logic/podcast_ids.dart';
@@ -681,6 +682,38 @@ class AudioCacheManager {
   DateTime? _downloadedMemoAt;
   static const Duration _downloadedMemoTtl = Duration(seconds: 5);
 
+  /// Returns the downloaded ID matching [songId] (checking [songId] first, then
+  /// any learned audio/explicit twin IDs via [SearchService.knownTwinIds]), or
+  /// null if neither [songId] nor any twin is explicitly downloaded.
+  String? downloadedIdFor(String songId, {bool verifyFile = false}) {
+    if (songId.isEmpty) return null;
+    bool hit(String id) =>
+        isExplicitlyDownloaded(id) && (!verifyFile || downloadedFileExists(id));
+    if (hit(songId)) return songId;
+    for (final twinId in SearchService.knownTwinIds(songId)) {
+      if (hit(twinId)) return twinId;
+    }
+    return null;
+  }
+
+  /// True if [songId] or any learned audio/explicit twin is explicitly downloaded.
+  bool isExplicitlyDownloadedOrTwin(String songId, {bool verifyFile = false}) =>
+      downloadedIdFor(songId, verifyFile: verifyFile) != null;
+
+  /// Returns the cached ID matching [songId] (checking [songId] first, then any
+  /// learned audio/explicit twin IDs), or null if not cached.
+  String? cachedIdFor(String songId) {
+    if (songId.isEmpty) return null;
+    if (isCached(songId)) return songId;
+    for (final twinId in SearchService.knownTwinIds(songId)) {
+      if (isCached(twinId)) return twinId;
+    }
+    return null;
+  }
+
+  /// True if [songId] or any learned audio/explicit twin is cached on disk.
+  bool isCachedOrTwin(String songId) => cachedIdFor(songId) != null;
+
   /// Songs the user explicitly downloaded whose files are still on disk.
   List<Song> getDownloadedTracks() {
     final memo = _downloadedMemo;
@@ -718,6 +751,7 @@ class AudioCacheManager {
               episodeGuid: info.episodeGuid,
               // Song's own default when the record has no length.
               duration: info.duration.isNotEmpty ? info.duration : '0:00',
+              isExplicit: info.isExplicit,
             )).toList();
   }
 
@@ -1076,6 +1110,8 @@ class AudioCacheManager {
             albumId: info.albumId,
             releaseDate: info.releaseDate,
             episodeGuid: info.episodeGuid,
+            duration: info.duration.isNotEmpty ? info.duration : '0:00',
+            isExplicit: info.isExplicit,
           ))
       .toList()
     ..sort((a, b) => _cacheIndex[b.id]!.lastAccessedAt.compareTo(_cacheIndex[a.id]!.lastAccessedAt));
@@ -2061,6 +2097,7 @@ class AudioCacheManager {
         lastAccessedAt: DateTime.now(),
         isExplicitDownload: isExplicitDownload || (existing?.isExplicitDownload ?? false),
         duration: hasKnownLength(song.duration) ? song.duration : (existing?.duration ?? ''),
+        isExplicit: song.isExplicit ?? existing?.isExplicit,
       );
       if (song.mediaKind == MediaKind.podcast) {
         PodcastIds.learn([song], downloaded: isExplicitDownload || (existing?.isExplicitDownload ?? false));
@@ -3006,6 +3043,7 @@ class AudioCacheManager {
       }
 
       print("Cache cleared. Downloads preserved.");
+      cacheEpoch.value++;
       await _saveCacheIndex();
       onCacheUpdated?.call();
     } catch (e) {
@@ -3155,6 +3193,7 @@ class AudioCacheManager {
       lastAccessedAt: info.lastAccessedAt,
       isExplicitDownload: info.isExplicitDownload,
       duration: hasKnownLength(fresh.duration) ? fresh.duration : info.duration,
+      isExplicit: fresh.isExplicit ?? info.isExplicit,
     );
     _invalidateUrlIndex();
     await _saveCacheIndex(silent: silent);
@@ -3471,6 +3510,8 @@ class CachedTrackInfo {
   /// The song's length as shown ("3:20"), '' when unknown. Kept so Downloads
   /// can show lengths and a total without a network lookup.
   final String duration;
+  /// Whether this track is an explicit studio edition (null when unknown).
+  final bool? isExplicit;
 
   CachedTrackInfo({
     required this.songId,
@@ -3488,6 +3529,7 @@ class CachedTrackInfo {
     required this.lastAccessedAt,
     this.isExplicitDownload = false,
     this.duration = '',
+    this.isExplicit,
   });
 
   // Copy with changes; JSON (de)serialisation below.
@@ -3505,6 +3547,7 @@ class CachedTrackInfo {
     String? episodeGuid,
     String? filePath,
     String? duration,
+    bool? isExplicit,
   }) {
     return CachedTrackInfo(
       songId: songId, title: title, artist: artist,
@@ -3518,6 +3561,7 @@ class CachedTrackInfo {
       lastAccessedAt: lastAccessedAt ?? this.lastAccessedAt,
       isExplicitDownload: isExplicitDownload ?? this.isExplicitDownload,
       duration: duration ?? this.duration,
+      isExplicit: isExplicit ?? this.isExplicit,
     );
   }
 
@@ -3547,6 +3591,7 @@ class CachedTrackInfo {
       'lastAccessedAt': lastAccessedAt.toIso8601String(),
       'isExplicitDownload': isExplicitDownload,
       if (duration.isNotEmpty) 'duration': duration,
+      if (isExplicit != null) 'isExplicit': isExplicit,
     };
   }
 
@@ -3598,6 +3643,7 @@ class CachedTrackInfo {
       lastAccessedAt: DateTime.parse(json['lastAccessedAt']),
       isExplicitDownload: isExplicit,
       duration: (json['duration'] ?? '').toString(),
+      isExplicit: json['isExplicit'] is bool ? json['isExplicit'] as bool : null,
     );
   }
 }

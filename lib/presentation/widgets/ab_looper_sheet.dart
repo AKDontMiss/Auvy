@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../core/utils/duration_ext.dart';
 import '../../providers/player_provider.dart';
 import '../../services/haptic_service.dart';
 import 'animated_toast.dart';
@@ -31,8 +30,12 @@ class _ABLooperSheetContent extends ConsumerWidget {
 
   String _formatDuration(Duration? d) {
     if (d == null) return '--:--';
-    final minutes = d.inMinutes;
+    final hours = d.inHours;
+    final minutes = d.inMinutes % 60;
     final seconds = d.inSeconds % 60;
+    if (hours > 0) {
+      return '$hours:${minutes.toString().padLeft(2, '0')}:${seconds.toString().padLeft(2, '0')}';
+    }
     return '${minutes.toString().padLeft(2, '0')}:${seconds.toString().padLeft(2, '0')}';
   }
 
@@ -118,7 +121,7 @@ class _ABLooperSheetContent extends ConsumerWidget {
                     ValueListenableBuilder<Duration>(
                       valueListenable: currentPositionProvider,
                       builder: (context, pos, _) => Text(
-                        '${pos.toMmSs()} / ${songDuration.toMmSs()}',
+                        '${_formatDuration(pos)} / ${_formatDuration(songDuration)}',
                         style: TextStyle(
                           color: tones.primary,
                           fontSize: 13,
@@ -147,12 +150,14 @@ class _ABLooperSheetContent extends ConsumerWidget {
                             notifier.setLoopStart(t < Duration.zero ? Duration.zero : t);
                           }
                         : null,
-                    onPlus: loopStart != null
+                    onPlus: loopStart != null &&
+                            (loopEnd == null ||
+                                loopStart + const Duration(seconds: 1) < loopEnd) &&
+                            (songDuration == Duration.zero ||
+                                loopStart + const Duration(seconds: 1) < songDuration)
                         ? () {
-                            final t = loopStart + const Duration(seconds: 1);
-                            if (loopEnd != null && t >= loopEnd) return;
-                            if (songDuration > Duration.zero && t >= songDuration) return;
-                            notifier.setLoopStart(t);
+                            notifier.setLoopStart(
+                                loopStart + const Duration(seconds: 1));
                           }
                         : null,
                   ),
@@ -165,11 +170,13 @@ class _ABLooperSheetContent extends ConsumerWidget {
                     isSet: loopEnd != null,
                     tones: tones,
                     onSet: setB,
-                    onMinus: loopEnd != null
+                    onMinus: loopEnd != null &&
+                            loopEnd > Duration.zero &&
+                            (loopStart == null ||
+                                loopEnd - const Duration(seconds: 1) > loopStart)
                         ? () {
                             final t = loopEnd - const Duration(seconds: 1);
-                            if (loopStart != null && t <= loopStart) return;
-                            notifier.setLoopEnd(t);
+                            notifier.setLoopEnd(t < Duration.zero ? Duration.zero : t);
                           }
                         : null,
                     onPlus: loopEnd != null &&

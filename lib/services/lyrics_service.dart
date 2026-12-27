@@ -165,18 +165,21 @@ class KuGouProvider implements LyricsProvider {
         if (titled != asGiven) candidates = candidatesOf(await search(titled));
       }
 
-      {
-        if (candidates != null && candidates.isNotEmpty) {
-          final id = candidates.first['id'];
+      if (candidates != null && candidates.isNotEmpty) {
+        final targetMs = int.tryParse(durationMs ?? '');
+        LyricsData? fallback;
+        final limit = candidates.length < 3 ? candidates.length : 3;
+        for (var i = 0; i < limit; i++) {
+          final cand = candidates[i];
+          final id = cand['id'];
           // `accesskey` in lowercase, in both places: /search returns the field under
           // that name, and /download only accepts that spelling (camelCase gets an HTTP
           // 200 with a "Bad Request" body).
-          final accessKey =
-              candidates.first['accesskey'] ?? candidates.first['accessKey'];
-          if (accessKey == null) return null;
+          final accessKey = cand['accesskey'] ?? cand['accessKey'];
+          if (accessKey == null) continue;
           // KuGou reports the matched song's duration (ms) — keep it so the
           // scorer can duration-match this candidate too.
-          final durMs = candidates.first['duration'];
+          final durMs = cand['duration'];
 
           final contentBody = await _LyricsEdge.get(
             source: 'kugou-download',
@@ -191,30 +194,34 @@ class KuGouProvider implements LyricsProvider {
             }),
             directTimeout: const Duration(seconds: 5),
           );
-          if (contentBody != null) {
-            final contentData = jsonDecode(contentBody);
-            final base64Content = contentData['content'] as String?;
-            if (base64Content != null) {
-              final rawLrc = utf8.decode(base64.decode(base64Content));
-              return LyricsData.fromJson({
-                // KuGou's candidate id is a string; LyricsData.fromJson wants an int, so coerce
-                // it.
-                'id': id is int ? id : (int.tryParse('$id') ?? '$id'.hashCode.abs()),
-                'trackName': title,
-                'artistName': artist,
-                'albumName': 'KuGou Matrix',
-                'duration': (durMs is num ? durMs / 1000.0 : 0),
-                'instrumental': false,
-                'plainLyrics': rawLrc
-                    .replaceAll(RegExp(r'\[\d+:\d+(?:[.:]\d+)?\]'), '')
-                    .replaceAll(RegExp(r'^\[[a-zA-Z]+:[^\]]*\]\s*$', multiLine: true), '')
-                    .replaceAll(RegExp(r'\n{3,}'), '\n\n')
-                    .trim(),
-                'syncedLyrics': rawLrc
-              });
-            }
-          }
+          if (contentBody == null) continue;
+          final contentData = jsonDecode(contentBody);
+          final base64Content = contentData['content'] as String?;
+          if (base64Content == null) continue;
+          final rawLrc = utf8.decode(base64.decode(base64Content));
+          final parsed = LyricsData.fromJson({
+            // KuGou's candidate id is a string; LyricsData.fromJson wants an int, so coerce
+            // it.
+            'id': id is int ? id : (int.tryParse('$id') ?? '$id'.hashCode.abs()),
+            'trackName': title,
+            'artistName': artist,
+            'albumName': 'KuGou Matrix',
+            'duration': (durMs is num ? durMs / 1000.0 : 0),
+            'instrumental': false,
+            'plainLyrics': rawLrc
+                .replaceAll(RegExp(r'\[\d+:\d+(?:[.:]\d+)?\]'), '')
+                .replaceAll(RegExp(r'^\[[a-zA-Z]+:[^\]]*\]\s*$', multiLine: true), '')
+                .replaceAll(RegExp(r'\n{3,}'), '\n\n')
+                .trim(),
+            'syncedLyrics': rawLrc,
+          });
+          final clean = LyricsService.censoredWords(parsed) == 0;
+          final fullTiming = targetMs == null ||
+              !LyricsService.isSyncedTimelineTruncated(parsed, targetMs);
+          if (clean && fullTiming) return parsed;
+          fallback ??= parsed;
         }
+        return fallback;
       }
     } catch (e) {
       // Logged, not swallowed, so a broken provider can be told apart from one that
@@ -275,49 +282,73 @@ class NetEaseProvider implements LyricsProvider {
       final songs = result is Map ? result['songs'] as List? : null;
       if (songs == null || songs.isEmpty) return null;
 
-      final song = songs.first;
-      final id = song['id'];
-      if (id == null) return null;
-      final name = (song['name'] ?? title).toString();
-      final artists = (song['artists'] as List?)
-              ?.map((a) => (a['name'] ?? '').toString())
-              .where((s) => s.isNotEmpty)
-              .join(', ') ??
-          artist;
-      final durMs = song['duration'];
-
-      final lyricBody = await _LyricsEdge.get(
-        source: 'netease-lyric',
-        params: {'id': '$id'},
-        direct: Uri.https('music.163.com', '/api/song/lyric', {
-          'id': '$id',
-          'lv': '1',
-          'kv': '1',
-          'tv': '-1',
-        }),
-        directHeaders: _headers,
-        directTimeout: const Duration(seconds: 5),
+      // Check up to the top 3 matching NetEase entries if #0 is censored or has
+      // a truncated timeline (NetEase frequently lists a censored/cut upload at
+      // #0 right above a full uncensored synced upload at #1/#2). Zero extra
+      // calls when #0 is already clean and full-length.
+      final targetMs = int.tryParse(durationMs ?? '');
+      LyricsData? fallback;
+      final limit = songs.length < 3 ? songs.length : 3;
+      final creditLineRx = RegExp(
+        r'^\[\d+:\d+(?:[.:]\d+)?\]\s*(?:作词|作曲|编曲|制作人|混音|母带|监制|录音|和声)\s*[:：].*$',
+        multiLine: true,
       );
-      if (lyricBody == null) return null;
+      for (var i = 0; i < limit; i++) {
+        final song = songs[i];
+        if (song is! Map) continue;
+        final id = song['id'];
+        if (id == null) continue;
+        final name = (song['name'] ?? title).toString();
+        final artists = (song['artists'] as List?)
+                ?.map((a) => (a['name'] ?? '').toString())
+                .where((s) => s.isNotEmpty)
+                .join(', ') ??
+            artist;
+        final durMs = song['duration'];
 
-      final ld = jsonDecode(lyricBody);
-      final synced = (ld['lrc']?['lyric'] as String?) ?? '';
-      final plainFallback = (ld['klyric']?['lyric'] as String?) ?? '';
-      final hasSynced = synced.trim().isNotEmpty;
-      if (!hasSynced && plainFallback.trim().isEmpty) return null;
+        final lyricBody = await _LyricsEdge.get(
+          source: 'netease-lyric',
+          params: {'id': '$id'},
+          direct: Uri.https('music.163.com', '/api/song/lyric', {
+            'id': '$id',
+            'lv': '1',
+            'kv': '1',
+            'tv': '-1',
+          }),
+          directHeaders: _headers,
+          directTimeout: const Duration(seconds: 5),
+        );
+        if (lyricBody == null) continue;
 
-      return LyricsData.fromJson({
-        'id': id is int ? id : (id.hashCode),
-        'trackName': name,
-        'artistName': artists,
-        'albumName': 'NetEase',
-        'duration': (durMs is num ? durMs / 1000.0 : 0),
-        'instrumental': false,
-        'plainLyrics': hasSynced
-            ? synced.replaceAll(RegExp(r'\[\d+:\d+(?:[.:]\d+)?\]'), '').trim()
-            : plainFallback.trim(),
-        'syncedLyrics': hasSynced ? synced : '',
-      });
+        final ld = jsonDecode(lyricBody);
+        final rawSynced = (ld['lrc']?['lyric'] as String?) ?? '';
+        final synced = rawSynced
+            .replaceAll(creditLineRx, '')
+            .replaceAll(RegExp(r'\n{2,}'), '\n')
+            .trim();
+        final plainFallback = (ld['klyric']?['lyric'] as String?) ?? '';
+        final hasSynced = synced.isNotEmpty;
+        if (!hasSynced && plainFallback.trim().isEmpty) continue;
+
+        final parsed = LyricsData.fromJson({
+          'id': id is int ? id : (id.hashCode),
+          'trackName': name,
+          'artistName': artists,
+          'albumName': 'NetEase',
+          'duration': (durMs is num ? durMs / 1000.0 : 0),
+          'instrumental': false,
+          'plainLyrics': hasSynced
+              ? synced.replaceAll(RegExp(r'\[\d+:\d+(?:[.:]\d+)?\]'), '').trim()
+              : plainFallback.trim(),
+          'syncedLyrics': hasSynced ? synced : '',
+        });
+        final clean = LyricsService.censoredWords(parsed) == 0;
+        final fullTiming = targetMs == null ||
+            !LyricsService.isSyncedTimelineTruncated(parsed, targetMs);
+        if (clean && fullTiming) return parsed;
+        fallback ??= parsed;
+      }
+      return fallback;
     } catch (_) {}
     return null;
   }
@@ -557,7 +588,9 @@ class LyricsService {
   String _cleanArtist(String artist) {
     return artist
       .toLowerCase()
-      .split(RegExp(r'\s+(feat\.?|ft\.?|featuring|with|&|,|x)\s+', caseSensitive: false))
+      .split(RegExp(
+          r'\s*(?:,|;|&|\+|/|×)\s*|\s+(?:feat\.?|ft\.?|featuring|with|x)\s+',
+          caseSensitive: false))
       .first
       .replaceAll(RegExp(r'\s*-\s*topic\s*$', caseSensitive: false), '')
       .trim();
@@ -711,10 +744,15 @@ class LyricsService {
 
       final List<dynamic> results = jsonDecode(body);
       _ScoredLyrics? best;
-      for (final r in results.take(8)) {
+      for (final r in results.take(15)) {
         final rawName = (r['trackName'] ?? '').toString().toLowerCase();
+        final rawAlbum = (r['albumName'] ?? '').toString().toLowerCase();
         // Skip obviously-wrong censored variants.
-        if (rawName.contains('clean') || rawName.contains('censored') || rawName.contains('radio edit')) {
+        if (rawName.contains('clean') ||
+            rawName.contains('censored') ||
+            rawName.contains('radio edit') ||
+            rawAlbum.contains('(clean)') ||
+            rawAlbum.contains('clean version')) {
           continue;
         }
         final data = LyricsData.fromJson(r as Map<String, dynamic>);
@@ -773,11 +811,54 @@ class LyricsService {
   /// synced timing, matching duration, matching title/artist, completeness, and
   /// a small per-source trust weight break ties. Returns <=0 to reject.
   /// [relaxed] (manual-refetch last resort) lowers the title-match rejection bar.
-  /// Words masked by a lyrics site ("f*ck", "sh*t", "n***a", "****",
-  /// "[censored]"). The owner wants the words as sung, never censored.
+  /// Words masked by a lyrics site:
+  ///  • star/bullet/underscore masks ("f*ck", "sh*t", "n***a", "motherf***er", "f__k", "****")
+  ///  • double/multi-hyphen redactions ("Met the --in the club", "Keep the --Jump", "f--k")
+  ///  • single-hyphen word redactions ("Rich -,", "My bougie - be actin'", "my - gon' bleed")
+  ///  • truncated-swear hyphens ("Walk that ni- down", "Talk yo' sh-")
+  ///  • single-hyphen profanity masks ("f-ck", "sh-t", "b-tch", "n-gga")
+  ///  • explicit censor tags ("[censored]", "(bleep)", "[expletive]")
+  /// The owner wants the words as sung, never censored.
   static final RegExp _censored = RegExp(
-      r"\b[a-z]{1,4}\*{1,6}(?:[a-z]{1,5}\b|(?![a-z*]))|(?<![a-z*])\*{3,}(?![a-z*])|\[(?:censored|explicit|bleep)\]",
+      r"\b[a-z]{1,8}[*•_]{1,6}[a-z']{1,6}\b"
+      r"|(?<![*•_])\b[a-z]{1,8}[*•_]{2,6}(?![a-z*•_])"
+      r"|(?<![a-z*•_])(?:[*•]{2,}|_{3,})(?![a-z*•_])"
+      r"|(?:(?<=\s)|^)--+(?=[a-z]|\s+[a-z])"
+      r"|(?<=[a-z])--+(?=[a-z]|\s|$)"
+      r"|(?<=\s)-(?=\s|[.,!?;:\)\]]|$)"
+      r"|^-(?=\s+[a-z]|[.,!?;:])"
+      r"|\b(?:ni|nig|fu|fuc|sh|shi|bi|bit|pu|pus|mf|muthaf|motherf)-(?=\s|[.,!?;:\)\]]|$)"
+      r"|\b(?:f-ck\w*|sh-t\w*|b-tch\w*|n-gg\w*|p-ssy|c-nt\w*|d-ck\w*|a-shole\w*|m-therf\w*)\b"
+      r"|[\[(](?:censored|explicit|bleep|expletive)[\])]",
       caseSensitive: false);
+
+  /// Bumped whenever [_censored] or provider uncensored fallback expands so
+  /// previously cached censored lyrics on disk auto-heal once.
+  static const int _kCensorCheckVersion = 3;
+
+  /// Bumped when synced-timeline coverage checks are added so cached truncated
+  /// LRCs (e.g. a 2:49 cut saved under a 5:10 duration) auto-heal once.
+  static const int _kTimingCheckVersion = 1;
+
+  /// Start timestamp (ms) of the last non-empty synced line, or 0 if unsynced.
+  static int lastSyncedLineMs(LyricsData d) {
+    for (var i = d.lines.length - 1; i >= 0; i--) {
+      if (d.lines[i].words.trim().isNotEmpty) {
+        return d.lines[i].startTime.inMilliseconds;
+      }
+    }
+    return d.lines.isNotEmpty ? d.lines.last.startTime.inMilliseconds : 0;
+  }
+
+  /// True when synced lyrics stop far short of [targetMs] (< 65% of a track
+  /// longer than 60s) or run > 15s past it — a strong sign the LRC was timed to
+  /// a shortened/video/extended cut despite carrying matching duration metadata.
+  static bool isSyncedTimelineTruncated(LyricsData d, int targetMs) {
+    if (d.lines.isEmpty || targetMs <= 60000) return false;
+    final lastMs = lastSyncedLineMs(d);
+    if (lastMs <= 0) return false;
+    return lastMs < (targetMs * 0.65).round() || lastMs > targetMs + 15000;
+  }
 
   /// How many masked words [d] has (in its synced lines, or its plain text).
   static int censoredWords(LyricsData d) {
@@ -833,13 +914,26 @@ class LyricsService {
     s += (lineCount > 40 ? 40 : lineCount) / 40.0 * 10.0;
 
     s += _sourceTrust(source);
-    // Censored text (masked words) loses to any uncensored candidate, and
-    // stays under the 95 that stops the scan early, so every source is heard
-    // before a censored one is settled for.
+    // Synced timeline coverage: catch LRCs that lie about `duration` metadata
+    // while their timestamps stop halfway through the song (e.g. 2:49 on a 5:11
+    // track, or +7s video-intro cuts). Truncated/overlong timelines stay below
+    // the 95.0 early-exit threshold so full-length synced lyrics always win.
+    if (hasSynced && targetMs != null && targetMs > 60000) {
+      final lastMs = lastSyncedLineMs(d);
+      if (isSyncedTimelineTruncated(d, targetMs)) {
+        s -= 45.0;
+        if (s > 85) s = 85;
+      } else if (lastMs >= (targetMs * 0.80).round() && lastMs <= targetMs + 5000) {
+        s += 8.0;
+      }
+    }
+    // Censored text (masked words) ALWAYS loses to ANY uncensored candidate
+    // (even plain vs synced) and never triggers the 95.0 early-exit threshold,
+    // so every source is heard before settling for censored lyrics. Still stays
+    // > 0 so lyrics still appear if genuinely every source is censored.
     final masked = censoredWords(d);
     if (masked > 0) {
-      s -= 60.0;
-      if (s > 90) s = 90;
+      s = (s * 0.1).clamp(1.0, 15.0);
     }
     return s;
   }
@@ -1119,20 +1213,33 @@ class LyricsService {
             final verifiedAgainst =
                 (diskLyricsJson['auvyVerifiedAgainstMs'] as num?)?.toInt() ?? 0;
             final canVerifyNow = trackDurationMs != null && trackDurationMs > 0;
-            // Lyrics saved before censored text lost to uncensored, with masked
-            // words in them: looked for again, once (the new choice is marked).
-            final censoredSaved = diskLyricsJson['auvyCensorChecked'] != true &&
-                censoredWords(LyricsData.fromJson(diskLyricsJson)) > 0;
+            // Lyrics saved before censored-detection upgrades, with masked
+            // words in them: looked for again, once (the new choice is stamped
+            // with _kCensorCheckVersion).
+            final censorVer =
+                (diskLyricsJson['auvyCensorCheckVersion'] as num?)?.toInt() ?? 0;
+            final timingVer =
+                (diskLyricsJson['auvyTimingCheckVersion'] as num?)?.toInt() ?? 0;
+            final lyricsData = LyricsData.fromJson(diskLyricsJson);
+            final censoredSaved = censorVer < _kCensorCheckVersion &&
+                censoredWords(lyricsData) > 0;
+            final truncatedSaved = canVerifyNow &&
+                timingVer < _kTimingCheckVersion &&
+                isSyncedTimelineTruncated(lyricsData, trackDurationMs);
             if (censoredSaved) {
               logEvent('cached lyrics for $songId are censored — looking for the '
                   'uncensored words');
+            } else if (truncatedSaved) {
+              logEvent('cached lyrics for $songId end far early '
+                  '(${(lastSyncedLineMs(lyricsData) / 1000).toStringAsFixed(0)}s '
+                  'vs ${(trackDurationMs / 1000).toStringAsFixed(0)}s) — '
+                  'looking for full-length synced lyrics');
             } else if (verifiedAgainst <= 0 && canVerifyNow) {
               // logEvent so this repair shows up in an exported log.
               logEvent('cached lyrics for $songId were chosen with no target '
                   'length — re-scoring now that the track measures '
                   '${(trackDurationMs / 1000).toStringAsFixed(0)}s');
             } else {
-              final lyricsData = LyricsData.fromJson(diskLyricsJson);
               _cacheResult(cacheKey, lyricsData, verifiedMs: verifiedAgainst);
               return lyricsData;
             }
@@ -1257,8 +1364,10 @@ class LyricsService {
                   ? trackDurationMs
                   : 0;
           // Chosen with censored text losing to uncensored: not re-checked again
-          // even if every source had only a censored version.
+          // until _kCensorCheckVersion bumps, even if every source was censored.
           json['auvyCensorChecked'] = true;
+          json['auvyCensorCheckVersion'] = _kCensorCheckVersion;
+          json['auvyTimingCheckVersion'] = _kTimingCheckVersion;
           final masked = censoredWords(best.data);
           if (masked > 0) {
             logEvent('lyrics for "$track" are censored at every source '

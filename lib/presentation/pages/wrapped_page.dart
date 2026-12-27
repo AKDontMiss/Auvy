@@ -1,5 +1,6 @@
 import 'package:auvy/services/listening_policy.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:auvy/data/dummy_data.dart';
 import 'package:auvy/presentation/widgets/auvy_image.dart';
@@ -45,6 +46,14 @@ class _WrappedPageState extends ConsumerState<WrappedPage> {
   void dispose() {
     _pages.dispose();
     super.dispose();
+  }
+
+  void _prev() {
+    if (_index <= 0) return;
+    HapticService.selection();
+    _pages.previousPage(
+        duration: const Duration(milliseconds: 360),
+        curve: Curves.easeOutCubic);
   }
 
   void _next() {
@@ -103,64 +112,91 @@ class _WrappedPageState extends ConsumerState<WrappedPage> {
     ];
 
     return DynamicBackground(
-      child: Scaffold(
-        backgroundColor: Colors.transparent,
-        body: SafeArea(
-          child: Column(
-            children: [
-              // Story progress segments, like a Stories UI.
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 10, 8, 4),
-                child: Row(children: [
-                  Expanded(
-                    child: Row(
-                      children: List.generate(cards.length, (i) {
-                        return Expanded(
-                          child: AnimatedContainer(
-                            duration: const Duration(milliseconds: 300),
-                            height: 3,
-                            margin: const EdgeInsets.symmetric(horizontal: 2),
-                            decoration: BoxDecoration(
-                              color: i <= _index
-                                  ? theme
-                                  : Colors.white.withOpacity(0.14),
-                              borderRadius: BorderRadius.circular(2),
+      child: CallbackShortcuts(
+        bindings: {
+          const SingleActivator(LogicalKeyboardKey.arrowRight): _next,
+          const SingleActivator(LogicalKeyboardKey.space): _next,
+          const SingleActivator(LogicalKeyboardKey.arrowLeft): _prev,
+          const SingleActivator(LogicalKeyboardKey.escape): () =>
+              Navigator.of(context).maybePop(),
+        },
+        child: Focus(
+          autofocus: true,
+          child: Scaffold(
+            backgroundColor: Colors.transparent,
+            body: SafeArea(
+              child: Center(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 480),
+                  child: Column(
+                    children: [
+                      // Story progress segments, like a Stories UI.
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 10, 8, 4),
+                        child: Row(children: [
+                          Expanded(
+                            child: Row(
+                              children: List.generate(cards.length, (i) {
+                                return Expanded(
+                                  child: AnimatedContainer(
+                                    duration: const Duration(milliseconds: 300),
+                                    height: 3,
+                                    margin: const EdgeInsets.symmetric(horizontal: 2),
+                                    decoration: BoxDecoration(
+                                      color: i <= _index
+                                          ? theme
+                                          : Colors.white.withOpacity(0.14),
+                                      borderRadius: BorderRadius.circular(2),
+                                    ),
+                                  ),
+                                );
+                              }),
                             ),
                           ),
-                        );
-                      }),
-                    ),
-                  ),
-                  IconButton(
-                    tooltip: 'Close',
-                    icon: Icon(Icons.close_rounded,
-                        color: Colors.white.withOpacity(0.6), size: 22),
-                    onPressed: () => Navigator.of(context).maybePop(),
-                  ),
-                ]),
-              ),
-              Expanded(
-                child: GestureDetector(
-                  // Tap anywhere advances, like a story.
-                  onTap: _next,
-                  child: PageView(
-                    controller: _pages,
-                    onPageChanged: (i) => setState(() => _index = i),
-                    children: cards,
+                          IconButton(
+                            tooltip: 'Close',
+                            icon: Icon(Icons.close_rounded,
+                                color: Colors.white.withOpacity(0.6), size: 22),
+                            onPressed: () => Navigator.of(context).maybePop(),
+                          ),
+                        ]),
+                      ),
+                      Expanded(
+                        child: LayoutBuilder(
+                          builder: (ctx, box) => GestureDetector(
+                            behavior: HitTestBehavior.translucent,
+                            // Left 30% goes back; right 70% advances, like Stories.
+                            onTapUp: (d) {
+                              if (d.localPosition.dx < box.maxWidth * 0.30 &&
+                                  _index > 0) {
+                                _prev();
+                              } else {
+                                _next();
+                              }
+                            },
+                            child: PageView(
+                              controller: _pages,
+                              onPageChanged: (i) => setState(() => _index = i),
+                              children: cards,
+                            ),
+                          ),
+                        ),
+                      ),
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(24, 0, 24, 18),
+                        child: Text(
+                          _index == cards.length - 1 ? '' : 'Tap to continue',
+                          style: TextStyle(
+                              color: Colors.white.withOpacity(0.55),
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(24, 0, 24, 18),
-                child: Text(
-                  _index == cards.length - 1 ? '' : 'Tap to continue',
-                  style: TextStyle(
-                      color: Colors.white.withOpacity(0.55),
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w600),
-                ),
-              ),
-            ],
+            ),
           ),
         ),
       ),

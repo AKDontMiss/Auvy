@@ -9,6 +9,7 @@ import '../../providers/theme_provider.dart';
 import '../../services/haptic_service.dart';
 import 'animated_toast.dart';
 import 'package:auvy/presentation/desktop/desktop_popup.dart';
+import 'package:auvy/presentation/widgets/apple_glass_slider.dart';
 import 'package:auvy/presentation/theme/accent_tones.dart';
 import 'package:auvy/presentation/widgets/flow_sheet.dart';
 import 'package:auvy/presentation/theme/auvy_tokens.dart';
@@ -213,20 +214,26 @@ class _SleepTimerSheetState extends ConsumerState<_SleepTimerSheet> {
                     inactiveTickMarkColor: Colors.transparent,
                     trackHeight: 16,
                   ),
-                  child: Slider(
-                    value: minutes,
-                    min: 5,
-                    max: 120,
-                    divisions: 23,
-                    label: '${minutes.round()} min',
-                    onChanged: (v) {
-                      if (v.round() != minutes.round()) HapticService.selection();
-                      setState(() {
-                        _minutes = v;
-                        _customController.text = '${v.round()}';
-                        _inputError = false;
-                      });
-                    },
+                  child: DesktopGlassSlider(
+                    activeTrackColor: tones.primary,
+                    inactiveTrackColor: tones.scheme.secondaryContainer,
+                    accentColor: tones.primary,
+                    baseTrackHeight: 5.0,
+                    child: Slider(
+                      value: minutes,
+                      min: 5,
+                      max: 120,
+                      divisions: 23,
+                      label: '${minutes.round()} min',
+                      onChanged: (v) {
+                        if (v.round() != minutes.round()) HapticService.selection();
+                        setState(() {
+                          _minutes = v;
+                          _customController.text = '${v.round()}';
+                          _inputError = false;
+                        });
+                      },
+                    ),
                   ),
                 ),
                 Row(
@@ -260,12 +267,14 @@ class _SleepTimerSheetState extends ConsumerState<_SleepTimerSheet> {
             // Whole minutes only: the number pad also offers a comma, a dot and a dash.
             inputFormatters: [FilteringTextInputFormatter.digitsOnly, LengthLimitingTextInputFormatter(4)],
             textInputAction: TextInputAction.done,
-            onSubmitted: (_) => FocusScope.of(context).unfocus(),
+            onSubmitted: (_) => start(),
             onChanged: (t) {
-              final n = int.tryParse(t);
+              final trimmed = t.trim();
+              final n = int.tryParse(trimmed);
+              final invalid = trimmed.isNotEmpty && (n == null || n < 1 || n > 1440);
               setState(() {
-                _inputError = false;
-                if (n != null && n >= 1 && n <= 1440) _minutes = n.clamp(5, 120).toDouble();
+                _inputError = invalid;
+                if (!invalid && n != null) _minutes = n.clamp(5, 120).toDouble();
               });
             },
             style: AuvyTokens.field(const TextStyle(color: Colors.white, fontSize: 16)),

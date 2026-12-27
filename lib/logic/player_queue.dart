@@ -49,9 +49,10 @@ extension PlayerQueueController on PlayerNotifier {
     String sig(Song s) =>
         '${s.title.toLowerCase().trim()}_${s.artist.toLowerCase().trim()}';
     final target = sig(song);
+    final twins = SearchService.knownTwinIds(song.id);
     for (var i = 1; i < currentState.queue.length; i++) {
       final s = currentState.queue[i];
-      if (s.id == song.id || sig(s) == target) return i;
+      if (s.id == song.id || twins.contains(s.id) || sig(s) == target) return i;
     }
     return -1;
   }
@@ -1196,7 +1197,11 @@ extension PlayerQueueController on PlayerNotifier {
         final existingSigs = currentState.queue.map(sig).toSet();
         final seenSigs = <String>{};
         final toAdd = songs.where((s) {
-          if (existingIds.contains(s.id) || existingSigs.contains(sig(s))) return false;
+          if (existingIds.contains(s.id) ||
+              SearchService.knownTwinIds(s.id).any(existingIds.contains) ||
+              existingSigs.contains(sig(s))) {
+            return false;
+          }
           return seenSigs.add(sig(s)); // also drop dups WITHIN the added list
         }).toList();
 

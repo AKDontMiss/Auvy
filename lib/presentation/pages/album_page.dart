@@ -112,10 +112,13 @@ bool _albumTrackDownloadedOnDisk(Song song, AudioCacheManager cache) {
       cache.downloadedFileExists(song.id)) {
     return true;
   }
-  final twin = SearchService.peekConformedAudio(song.id);
-  return twin != null &&
-      cache.isExplicitlyDownloaded(twin.id) &&
-      cache.downloadedFileExists(twin.id);
+  for (final twinId in SearchService.knownTwinIds(song.id)) {
+    if (cache.isExplicitlyDownloaded(twinId) &&
+        cache.downloadedFileExists(twinId)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 List<Song>? _savedLibraryAlbumTracks(Ref ref, String title) {
@@ -1161,8 +1164,10 @@ class _AlbumPageState extends ConsumerState<AlbumPage> {
                       _circleAction(
                         icon: Icons.queue_music_rounded,
                         onTap: () {
-                          // Adds the whole album to the queue.
-                          final tracks = _effective(tracksAsync.value ?? []);
+                          // Adds the whole album to the queue with normalized
+                          // cover art, album title, and album id.
+                          final tracks = _toFullTracks(
+                              _effective(tracksAsync.value ?? []), resolvedTitle);
                           if (tracks.isNotEmpty) {
                             HapticService.medium();
                             ref.read(playerProvider.notifier).addListToQueue(tracks);
@@ -1247,6 +1252,13 @@ class _AlbumPageState extends ConsumerState<AlbumPage> {
 
                           // Uses the State's own `context` (checked by `mounted`) rather than a context
                           // captured before the download, which may be gone by the time it finishes.
+                          if (ListeningPolicy.offlineMode) {
+                            AnimatedToast.show(context,
+                                text: "Offline Mode is enabled",
+                                icon: Icons.cloud_off_rounded,
+                                color: themeColor);
+                            return;
+                          }
                           AnimatedToast.show(context,
                               text: "Downloading album…", icon: Icons.downloading_rounded, color: themeColor);
 

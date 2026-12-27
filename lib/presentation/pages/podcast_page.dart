@@ -408,10 +408,12 @@ class _SearchResults extends ConsumerWidget {
       // skeleton.
       skipLoadingOnReload: true,
       loading: () => const HubRowsSkeleton(),
-      error: (err, stack) => const BrowseHubStatus(
+      error: (err, stack) => BrowseHubStatus(
         icon: Icons.cloud_off_rounded,
         title: "Couldn't load podcasts",
         subtitle: 'Check your connection and try again.',
+        actionLabel: 'Retry',
+        onAction: () => ref.invalidate(podcastShowsProvider),
       ),
       data: (shows) {
         if (shows.isEmpty) {

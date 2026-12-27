@@ -13,6 +13,7 @@ import 'package:auvy/services/cloud_sync_service.dart';
 import 'package:auvy/services/play_tally.dart';
 import 'package:auvy/services/play_devices.dart';
 import 'package:auvy/services/set_log.dart';
+import 'package:auvy/services/search_service.dart';
 // Genre tags for the scorer. See [IntelligenceState.artistGenres].
 import 'package:auvy/services/artist_metadata_service.dart';
 
@@ -1205,8 +1206,10 @@ class IntelligenceNotifier extends StateNotifier<IntelligenceState> {
 
 
   void markAsNotInterested(Song song) {
-    // Add to blacklist
-    final newBlacklist = Set<String>.from(state.blacklistedIds)..add(song.id);
+    final ids = <String>{song.id, ...SearchService.knownTwinIds(song.id)};
+    // Add to blacklist (song + any learned audio/explicit twins so the twin
+    // doesn't sneak back into mixes or get purged by the startup consistency pass).
+    final newBlacklist = Set<String>.from(state.blacklistedIds)..addAll(ids);
     
     // Strong negative affinity for artist
     final newArtists = Map<String, double>.from(state.artistAffinities);
@@ -1214,7 +1217,9 @@ class IntelligenceNotifier extends StateNotifier<IntelligenceState> {
     
     // Negative track affinity
     final newTracks = Map<String, double>.from(state.trackAffinities);
-    newTracks[song.id] = -20.0; // Strong negative signal
+    for (final id in ids) {
+      newTracks[id] = -20.0; // Strong negative signal
+    }
     
     // Negative session affinity
     final newSession = Map<String, double>.from(state.sessionAffinities);
@@ -1226,7 +1231,9 @@ class IntelligenceNotifier extends StateNotifier<IntelligenceState> {
     
     // Hidden, with the moment — so un-hiding on one device is not undone
     // by an older hide on another. See SetLog.
-    SetLog.instance.record(SetLog.blacklist, song.id, member: true);
+    for (final id in ids) {
+      SetLog.instance.record(SetLog.blacklist, id, member: true);
+    }
     state = state.copyWith(
       blacklistedIds: newBlacklist,
       artistAffinities: newArtists,
@@ -1242,7 +1249,9 @@ class IntelligenceNotifier extends StateNotifier<IntelligenceState> {
   /// Un-hides many tracks with one state write and one save (the single version
   /// copies the blacklist and affinity map and does a full save per call).
   void removeManyFromNotInterested(Iterable<Song> songs) {
-    final ids = songs.map((s) => s.id).toSet();
+    final ids = <String>{
+      for (final s in songs) ...{s.id, ...SearchService.knownTwinIds(s.id)},
+    };
     if (ids.isEmpty) return;
     final newBlacklist = Set<String>.from(state.blacklistedIds)
       ..removeAll(ids);
@@ -1253,7 +1262,10 @@ class IntelligenceNotifier extends StateNotifier<IntelligenceState> {
     final newArtists = Map<String, double>.from(state.artistAffinities);
     final newSession = Map<String, double>.from(state.sessionAffinities);
     for (final song in songs) {
-      if (!state.blacklistedIds.contains(song.id)) continue;
+      if (!state.blacklistedIds.contains(song.id) &&
+          !SearchService.knownTwinIds(song.id).any(state.blacklistedIds.contains)) {
+        continue;
+      }
       _undoArtistPenalty(song, newArtists, newSession);
     }
     state = state.copyWith(
@@ -1296,14 +1308,18 @@ class IntelligenceNotifier extends StateNotifier<IntelligenceState> {
     }
   }
 
-  /// Removes [song] from the blacklist and resets its penalties.
+  /// Removes [song] (and any learned audio/explicit twins) from the blacklist
+  /// and resets its penalties.
   void removeFromNotInterested(Song song) {
-    final wasHidden = state.blacklistedIds.contains(song.id);
-    final newBlacklist = Set<String>.from(state.blacklistedIds)..remove(song.id);
-    SetLog.instance.record(SetLog.blacklist, song.id, member: false);
+    final ids = <String>{song.id, ...SearchService.knownTwinIds(song.id)};
+    final wasHidden = ids.any(state.blacklistedIds.contains);
+    final newBlacklist = Set<String>.from(state.blacklistedIds)..removeAll(ids);
+    for (final id in ids) {
+      SetLog.instance.record(SetLog.blacklist, id, member: false);
+    }
     
-    final newTracks = Map<String, double>.from(state.trackAffinities);
-    newTracks.remove(song.id);
+    final newTracks = Map<String, double>.from(state.trackAffinities)
+      ..removeWhere((k, _) => ids.contains(k));
     final newArtists = Map<String, double>.from(state.artistAffinities);
     final newSession = Map<String, double>.from(state.sessionAffinities);
     if (wasHidden) _undoArtistPenalty(song, newArtists, newSession);

@@ -2,7 +2,7 @@ import 'dart:math' as math;
 
 import 'package:auvy/data/dummy_data.dart';
 
-/// A single item chosen as the Search "Top result" card.
+/// A single item chosen for the Search "Top results" section.
 class RankedTopResult {
   final String type; // 'artist' | 'song' | 'album' | 'playlist'
   final Song data;
@@ -18,6 +18,7 @@ class RankedTopResult {
 /// Complete ranked & deduplicated result set for a search query.
 class RankedSearchResults {
   final RankedTopResult? topResult;
+  final List<RankedTopResult> topResults;
   final List<Song> songs;
   final List<Song> artists;
   final List<Song> albums;
@@ -25,6 +26,7 @@ class RankedSearchResults {
 
   const RankedSearchResults({
     required this.topResult,
+    this.topResults = const [],
     required this.songs,
     required this.artists,
     required this.albums,
@@ -399,34 +401,63 @@ class SearchRanker {
     return normalize(first);
   }
 
-  static List<Song> _dedupeSongs(List<Song> items) {
+  static List<Song> _dedupeSongs(List<Song> items, {bool preferExplicit = true}) {
     final seenIds = <String>{};
-    final seenKeys = <String>{};
+    final seenKeyIndex = <String, int>{};
     final out = <Song>[];
     for (final s in items) {
       if (s.id.isNotEmpty && !seenIds.add(s.id)) continue;
       final coreTitle = normalize(s.title.replaceAll(_featParen, ' '));
       final artistKey = _primaryArtist(s.artist);
       final variants = (_variantTokens(s.title).toList()..sort()).join(',');
-      final explicitKey = s.isExplicit == true ? 'E' : 'C';
-      final sig = '$coreTitle|$artistKey|$variants|$explicitKey';
-      if (coreTitle.isNotEmpty && artistKey.isNotEmpty && !seenKeys.add(sig)) {
-        continue;
+      // Unless the user explicitly searched for a clean/censored edit, collapse
+      // clean/explicit twins onto the explicit master in place (preserving the
+      // twin's highest rank slot so a clean upload at #0 never shadows the
+      // explicit master at #1..#N).
+      final sig = preferExplicit
+          ? '$coreTitle|$artistKey|$variants'
+          : '$coreTitle|$artistKey|$variants|${s.isExplicit == true ? 'E' : 'C'}';
+      if (coreTitle.isNotEmpty && artistKey.isNotEmpty) {
+        final existingIdx = seenKeyIndex[sig];
+        if (existingIdx != null) {
+          if (preferExplicit &&
+              s.isExplicit == true &&
+              out[existingIdx].isExplicit != true) {
+            out[existingIdx] = s;
+          }
+          continue;
+        }
+        seenKeyIndex[sig] = out.length;
       }
       out.add(s);
     }
     return out;
   }
 
-  static List<Song> _dedupeByIdAndName(List<Song> items, {bool includeArtist = false}) {
+  static List<Song> _dedupeByIdAndName(
+    List<Song> items, {
+    bool includeArtist = false,
+    bool preferExplicit = false,
+  }) {
     final seenIds = <String>{};
-    final seenNames = <String>{};
+    final seenKeyIndex = <String, int>{};
     final out = <Song>[];
     for (final item in items) {
       if (item.id.isNotEmpty && !seenIds.add(item.id)) continue;
       final nameKey = normalize(item.title);
       final key = includeArtist ? '$nameKey|${_primaryArtist(item.artist)}' : nameKey;
-      if (nameKey.isNotEmpty && !seenNames.add(key)) continue;
+      if (nameKey.isNotEmpty) {
+        final existingIdx = seenKeyIndex[key];
+        if (existingIdx != null) {
+          if (preferExplicit &&
+              item.isExplicit == true &&
+              out[existingIdx].isExplicit != true) {
+            out[existingIdx] = item;
+          }
+          continue;
+        }
+        seenKeyIndex[key] = out.length;
+      }
       out.add(item);
     }
     return out;
@@ -454,6 +485,10 @@ class SearchRanker {
     final wantsAlbum = _albumIntent.hasMatch(trimmedQuery);
     final wantsPlaylist = _playlistIntent.hasMatch(trimmedQuery);
     final wantsSong = _songIntent.hasMatch(trimmedQuery);
+    final wantsClean = RegExp(
+      r'\b(clean|censored|radio\s+edit|edited)\b',
+      caseSensitive: false,
+    ).hasMatch(trimmedQuery);
 
     // Strip intent filler words ("album", "song", "playlist") for text scoring
     // so "after hours album" matches album "After Hours" cleanly.
@@ -480,10 +515,19 @@ class SearchRanker {
           : 0.0;
       final intentBonus = wantsSong ? 14.0 : 0.0;
       final audioBonus = s.isMusicVideo ? -8.0 : 3.0;
+      final explicitBonus = (!wantsClean && s.isExplicit == true) ? 10.0 : 0.0;
       final topBonus = isTop(s, 'track') ? 18.0 : 0.0;
       scoredSongs.add((
         item: s,
-        score: match + prior + pop + affinityBonus + intentBonus + audioBonus + variantAdj + topBonus,
+        score: match +
+            prior +
+            pop +
+            affinityBonus +
+            intentBonus +
+            audioBonus +
+            explicitBonus +
+            variantAdj +
+            topBonus,
         index: i,
       ));
     }
@@ -491,7 +535,10 @@ class SearchRanker {
       final cmp = b.score.compareTo(a.score);
       return cmp != 0 ? cmp : a.index.compareTo(b.index);
     });
-    final rankedSongs = _dedupeSongs(scoredSongs.map((e) => e.item).toList());
+    final rankedSongs = _dedupeSongs(
+      scoredSongs.map((e) => e.item).toList(),
+      preferExplicit: !wantsClean,
+    );
 
     // 2. Score & sort artists.
     final scoredArtists = <({Song item, double score, double match, int index})>[];
@@ -521,9 +568,10 @@ class SearchRanker {
       final prior = _rankPrior(i);
       final variantAdj = _variantAdjustment(trimmedQuery, alb.title, alb.artist);
       final intentBonus = wantsAlbum ? 22.0 : 0.0;
+      final explicitBonus = (!wantsClean && alb.isExplicit == true) ? 10.0 : 0.0;
       scoredAlbums.add((
         item: alb,
-        score: match + prior + intentBonus + variantAdj + (isTop(alb, 'album') ? 18.0 : 0.0),
+        score: match + prior + intentBonus + explicitBonus + variantAdj + (isTop(alb, 'album') ? 18.0 : 0.0),
         match: match,
         index: i,
       ));
@@ -535,6 +583,7 @@ class SearchRanker {
     final rankedAlbums = _dedupeByIdAndName(
       scoredAlbums.map((e) => e.item).toList(),
       includeArtist: true,
+      preferExplicit: !wantsClean,
     );
 
     // 4. Score & sort playlists.
@@ -589,29 +638,31 @@ class SearchRanker {
       candidates.add(RankedTopResult(type: 'artist', data: best.item, score: topScore));
     }
 
-    if (scoredSongs.isNotEmpty) {
+    if (scoredSongs.isNotEmpty && rankedSongs.isNotEmpty) {
       final best = scoredSongs.first;
+      final bestItem = rankedSongs.first;
       var topScore = best.score;
       // Exact or combined title+artist song match ("Blinding Lights",
       // "Blinding Lights The Weeknd").
       final songTitleMatch = _fieldMatchScore(
         matchQuery,
-        normalize(best.item.title.replaceAll(_featParen, ' ')),
+        normalize(bestItem.title.replaceAll(_featParen, ' ')),
       );
       if (songTitleMatch >= 95 && best.index <= 2) {
         topScore += 12;
       }
       // If an iconic song has >= 10M plays AND exact-matches the query, boost
       // it so obscure same-named artists don't hijack it.
-      if (songTitleMatch >= 95 && parsePopularityCount(best.item.viewCount) >= 10000000) {
+      if (songTitleMatch >= 95 && parsePopularityCount(bestItem.viewCount) >= 10000000) {
         topScore += 14;
       }
-      if (isTop(best.item, 'track')) topScore += 22;
-      candidates.add(RankedTopResult(type: 'song', data: best.item, score: topScore));
+      if (isTop(bestItem, 'track') || isTop(best.item, 'track')) topScore += 22;
+      candidates.add(RankedTopResult(type: 'song', data: bestItem, score: topScore));
     }
 
-    if (scoredAlbums.isNotEmpty) {
+    if (scoredAlbums.isNotEmpty && rankedAlbums.isNotEmpty) {
       final best = scoredAlbums.first;
+      final bestItem = rankedAlbums.first;
       var topScore = best.score;
       // Exact album title match (e.g. "Random Access Memories", "Dark Side of
       // the Moon") — boost when no song has an exact title match (or when the
@@ -625,8 +676,8 @@ class SearchRanker {
       if (best.match >= 92 && best.index <= 1 && (!topSongExact || wantsAlbum)) {
         topScore += 16;
       }
-      if (isTop(best.item, 'album')) topScore += 22;
-      candidates.add(RankedTopResult(type: 'album', data: best.item, score: topScore));
+      if (isTop(bestItem, 'album') || isTop(best.item, 'album')) topScore += 22;
+      candidates.add(RankedTopResult(type: 'album', data: bestItem, score: topScore));
     }
 
     if (scoredPlaylists.isNotEmpty) {
@@ -640,8 +691,60 @@ class SearchRanker {
 
     candidates.sort((a, b) => b.score.compareTo(a.score));
 
+    // 6. Build the multi-item Top Results list (mixed types: songs, artists,
+    // albums, playlists) anchored by `candidates.first` so the #1 pick is
+    // strictly preserved, followed by other high-confidence hits across scopes.
+    final topResults = <RankedTopResult>[];
+    if (candidates.isNotEmpty) {
+      final best = candidates.first;
+      topResults.add(best);
+      final seenTop = <String>{'${best.type}:${best.data.id}'};
+
+      // Gather the remaining scope leaders plus the runner-up song & album
+      // (deduplicated against the ranked lists so we never surface dupes).
+      final pool = <RankedTopResult>[
+        ...candidates.skip(1),
+      ];
+      final rankedSongIds = rankedSongs.map((s) => s.id).toSet();
+      final rankedAlbumIds = rankedAlbums.map((a) => a.id).toSet();
+      final secondSong = scoredSongs
+          .skip(1)
+          .where((e) => rankedSongIds.contains(e.item.id))
+          .firstOrNull;
+      if (secondSong != null) {
+        pool.add(RankedTopResult(
+          type: 'song',
+          data: secondSong.item,
+          score: secondSong.score,
+        ));
+      }
+      final secondAlbum = scoredAlbums
+          .skip(1)
+          .where((e) => rankedAlbumIds.contains(e.item.id))
+          .firstOrNull;
+      if (secondAlbum != null) {
+        pool.add(RankedTopResult(
+          type: 'album',
+          data: secondAlbum.item,
+          score: secondAlbum.score,
+        ));
+      }
+
+      pool.sort((a, b) => b.score.compareTo(a.score));
+      final minScore = math.max(52.0, best.score * 0.54);
+      for (final c in pool) {
+        if (topResults.length >= 4) break;
+        if (c.score < minScore) continue;
+        final key = '${c.type}:${c.data.id}';
+        if (seenTop.add(key)) {
+          topResults.add(c);
+        }
+      }
+    }
+
     return RankedSearchResults(
       topResult: candidates.isEmpty ? null : candidates.first,
+      topResults: topResults,
       songs: rankedSongs,
       artists: rankedArtists,
       albums: rankedAlbums,

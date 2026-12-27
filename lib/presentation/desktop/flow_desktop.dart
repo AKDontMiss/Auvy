@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart' hide RepeatMode;
 import 'package:flutter/gestures.dart' show PointerScrollEvent;
 import 'package:flutter/physics.dart' show SpringDescription, SpringSimulation;
@@ -5,6 +6,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:auvy/presentation/desktop/desktop_hover.dart';
 import 'package:auvy/presentation/desktop/desktop_popup.dart';
+import 'package:auvy/presentation/widgets/apple_glass_slider.dart';
+export 'package:auvy/presentation/widgets/apple_glass_slider.dart';
 import 'package:auvy/presentation/widgets/content_menus.dart';
 import 'package:auvy/providers/intelligence_provider.dart';
 import 'package:auvy/presentation/pages/library_page.dart';
@@ -13,6 +16,7 @@ import 'package:auvy/core/app_navigation.dart';
 import 'package:auvy/logic/media_kind.dart';
 import 'package:auvy/data/dummy_data.dart';
 import 'package:auvy/presentation/desktop/desktop_shell.dart';
+import 'package:auvy/presentation/pages/history_page.dart';
 import 'package:auvy/presentation/pages/player_page.dart';
 import 'package:auvy/presentation/pages/playlist_page.dart';
 import 'package:auvy/presentation/pages/settings_page.dart';
@@ -162,6 +166,10 @@ class FlowDesktopSidebar extends ConsumerWidget {
         final canExpand = MediaQuery.sizeOf(context).width >= roomyWidth;
         final expanded = wanted && canExpand;
         final playlists = _playlists(ref);
+        final likedCount = ref.watch(libraryProvider.select((s) => s.likedSongIds.length));
+        final downloadsCount = ref.watch(
+          libraryProvider.select((s) => (s.playlistSongs['Downloads'] ?? const <Song>[]).length),
+        );
         return AnimatedContainer(
           duration: const Duration(milliseconds: 240),
           curve: StreamexMotion.standard,
@@ -244,38 +252,104 @@ class FlowDesktopSidebar extends ConsumerWidget {
                           onTab: onTab,
                         ),
                       ),
-                      // Pinned & most-played playlists.
-                      if (playlists.isNotEmpty) ...[
-                        if (showLabels)
-                          Padding(
-                            padding: const EdgeInsets.fromLTRB(20, 20, 14, 6),
-                            child: Text(
-                              'PLAYLISTS',
-                              style: TextStyle(
-                                color: Colors.white.withValues(alpha: 0.60),
-                                fontSize: 11,
-                                fontWeight: FontWeight.w600,
-                                letterSpacing: 1.1,
+                      // Scrollable library shortcuts (Liked Songs, Recently,
+                      // Downloads) + pinned & most-played playlists. Keeping
+                      // both in one Expanded ListView prevents any overflow on
+                      // shorter desktop windows.
+                      Expanded(
+                        child: ListView(
+                          padding: EdgeInsets.fromLTRB(
+                              showLabels ? 10 : 8, 10, showLabels ? 10 : 8, 8),
+                          children: [
+                            Padding(
+                              padding: EdgeInsets.fromLTRB(
+                                  showLabels ? 8 : 6, 2, showLabels ? 8 : 6, 8),
+                              child: Divider(height: 1, color: Colors.white.withValues(alpha: 0.08)),
+                            ),
+                            _SidebarShortcutItem(
+                              label: 'Liked Songs',
+                              count: likedCount > 0 ? likedCount : null,
+                              expanded: showLabels,
+                              scheme: scheme,
+                              badge: _ShortcutBadge(
+                                size: showLabels ? 32 : 38,
+                                radius: showLabels ? 7 : 8,
+                                icon: Icons.favorite_rounded,
+                                iconSize: showLabels ? 16 : 19,
+                                iconColor: scheme.onPrimary,
+                                gradient: LinearGradient(
+                                  begin: Alignment.topLeft,
+                                  end: Alignment.bottomRight,
+                                  colors: [
+                                    scheme.primary,
+                                    Color.lerp(scheme.primary, scheme.tertiary, 0.45) ??
+                                        scheme.primaryContainer,
+                                  ],
+                                ),
+                                borderColor: Colors.white.withValues(alpha: 0.16),
+                              ),
+                              onTap: () => _openSystemFolder(ref, 'Liked Songs', likedCount),
+                            ),
+                            _SidebarShortcutItem(
+                              label: 'Recently',
+                              expanded: showLabels,
+                              scheme: scheme,
+                              badge: _ShortcutBadge(
+                                size: showLabels ? 32 : 38,
+                                radius: showLabels ? 7 : 8,
+                                icon: Icons.history_rounded,
+                                iconSize: showLabels ? 17 : 20,
+                                iconColor: scheme.onSecondaryContainer,
+                                color: scheme.secondaryContainer.withValues(alpha: 0.65),
+                                borderColor: Colors.white.withValues(alpha: 0.09),
+                              ),
+                              onTap: () => AppNavigation.pushOnActiveTab(
+                                const HistoryPage(),
+                                name: 'history',
                               ),
                             ),
-                          )
-                        else
-                          Padding(
-                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-                            child: Divider(height: 1, color: Colors.white.withValues(alpha: 0.08)),
-                          ),
-                        Expanded(
-                          child: ListView(
-                            padding: EdgeInsets.fromLTRB(
-                                showLabels ? 10 : 8, 4, showLabels ? 10 : 8, 8),
-                            children: [
+                            if (downloadsCount > 0)
+                              _SidebarShortcutItem(
+                                label: 'Downloads',
+                                count: downloadsCount,
+                                expanded: showLabels,
+                                scheme: scheme,
+                                badge: _ShortcutBadge(
+                                  size: showLabels ? 32 : 38,
+                                  radius: showLabels ? 7 : 8,
+                                  icon: Icons.download_done_rounded,
+                                  iconSize: showLabels ? 17 : 20,
+                                  iconColor: scheme.primary,
+                                  color: scheme.secondaryContainer.withValues(alpha: 0.65),
+                                  borderColor: Colors.white.withValues(alpha: 0.09),
+                                ),
+                                onTap: () => _openSystemFolder(ref, 'Downloads', downloadsCount),
+                              ),
+                            if (playlists.isNotEmpty) ...[
+                              if (showLabels)
+                                Padding(
+                                  padding: const EdgeInsets.fromLTRB(10, 18, 4, 6),
+                                  child: Text(
+                                    'PLAYLISTS',
+                                    style: TextStyle(
+                                      color: Colors.white.withValues(alpha: 0.55),
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w600,
+                                      letterSpacing: 1.1,
+                                    ),
+                                  ),
+                                )
+                              else
+                                Padding(
+                                  padding: const EdgeInsets.fromLTRB(6, 8, 6, 8),
+                                  child: Divider(height: 1, color: Colors.white.withValues(alpha: 0.08)),
+                                ),
                               for (final p in playlists)
                                 showLabels ? _PlaylistItem(item: p) : _PlaylistCover(item: p),
                             ],
-                          ),
+                          ],
                         ),
-                      ] else
-                        const Spacer(),
+                      ),
                       Padding(
                         padding: const EdgeInsets.symmetric(horizontal: 14),
                         child: Divider(height: 1, color: Colors.white.withValues(alpha: 0.08)),
@@ -307,6 +381,37 @@ class FlowDesktopSidebar extends ConsumerWidget {
           ),
         );
       },
+    );
+  }
+
+  /// Opens one of Auvy's built-in library folders (`Liked Songs`, `Downloads`)
+  /// on the active tab, matching LibraryPage's destination and route name so
+  /// tapping it when already open de-duplicates instead of stacking.
+  static void _openSystemFolder(WidgetRef ref, String title, int count) {
+    final all = ref.read(libraryProvider).allItems;
+    LibraryItem? existing;
+    for (final i in all) {
+      if (i.title == title) {
+        existing = i;
+        break;
+      }
+    }
+    final item = existing ??
+        LibraryItem(
+          title: title,
+          subtitle: 'Playlist • $count ${count == 1 ? 'song' : 'songs'}',
+          image: title == 'Downloads'
+              ? 'assets/images/download_cyan.webp'
+              : 'assets/images/liked_songs_cyan.webp',
+          isPinned: title == 'Liked Songs',
+          category: LibraryCategory.folder,
+          dateAdded: DateTime(2024),
+          songCount: count,
+          isSystemFolder: true,
+        );
+    AppNavigation.pushOnActiveTab(
+      PlaylistPage(libraryPlaylist: item),
+      name: AppNavigation.playlistTag(title),
     );
   }
 
@@ -577,6 +682,169 @@ class _NavItemState extends State<_NavItem> {
   }
 }
 
+class _ShortcutBadge extends StatelessWidget {
+  const _ShortcutBadge({
+    required this.size,
+    required this.radius,
+    required this.icon,
+    required this.iconSize,
+    required this.iconColor,
+    this.color,
+    this.gradient,
+    required this.borderColor,
+  });
+
+  final double size;
+  final double radius;
+  final IconData icon;
+  final double iconSize;
+  final Color iconColor;
+  final Color? color;
+  final Gradient? gradient;
+  final Color borderColor;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: size,
+      height: size,
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: gradient == null ? color : null,
+        gradient: gradient,
+        borderRadius: BorderRadius.circular(radius),
+        border: Border.all(color: borderColor, width: 0.9),
+      ),
+      child: Icon(icon, size: iconSize, color: iconColor),
+    );
+  }
+}
+
+class _SidebarShortcutItem extends StatefulWidget {
+  const _SidebarShortcutItem({
+    required this.label,
+    required this.expanded,
+    required this.scheme,
+    required this.badge,
+    required this.onTap,
+    this.count,
+  });
+
+  final String label;
+  final int? count;
+  final bool expanded;
+  final ColorScheme scheme;
+  final Widget badge;
+  final VoidCallback onTap;
+
+  @override
+  State<_SidebarShortcutItem> createState() => _SidebarShortcutItemState();
+}
+
+class _SidebarShortcutItemState extends State<_SidebarShortcutItem> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = widget.scheme;
+    if (!widget.expanded) {
+      return Tooltip(
+        message: widget.count != null ? '${widget.label} (${widget.count})' : widget.label,
+        child: Semantics(
+          button: true,
+          label: widget.label,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 3),
+            child: StreamexSidebarTile(
+              borderRadius: BorderRadius.circular(10),
+              onHoverChanged: (h) {
+                if (_hovered != h) setState(() => _hovered = h);
+              },
+              child: GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTap: () {
+                  HapticService.selection();
+                  widget.onTap();
+                },
+                child: Padding(
+                  padding: const EdgeInsets.all(4),
+                  child: Center(
+                    child: AnimatedScale(
+                      scale: _hovered ? 1.05 : 1.0,
+                      duration: StreamexMotion.navDuration,
+                      curve: StreamexMotion.standard,
+                      child: widget.badge,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 1.5),
+      child: StreamexSidebarTile(
+        borderRadius: BorderRadius.circular(10),
+        onHoverChanged: (h) {
+          if (_hovered != h) setState(() => _hovered = h);
+        },
+        child: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () {
+            HapticService.selection();
+            widget.onTap();
+          },
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            child: Row(
+              children: [
+                AnimatedScale(
+                  scale: _hovered ? 1.05 : 1.0,
+                  duration: StreamexMotion.navDuration,
+                  curve: StreamexMotion.standard,
+                  child: widget.badge,
+                ),
+                const SizedBox(width: 11),
+                Expanded(
+                  child: AnimatedDefaultTextStyle(
+                    duration: StreamexMotion.navDuration,
+                    curve: StreamexMotion.standard,
+                    style: TextStyle(
+                      color: _hovered ? scheme.onSurface : scheme.onSurfaceVariant,
+                      fontSize: 14,
+                      fontWeight: FontWeight.w500,
+                    ),
+                    child: Text(
+                      widget.label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                ),
+                if (widget.count != null) ...[
+                  const SizedBox(width: 6),
+                  Text(
+                    '${widget.count}',
+                    style: TextStyle(
+                      color: scheme.onSurfaceVariant.withValues(alpha: _hovered ? 0.82 : 0.52),
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w500,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _PlaylistItem extends ConsumerStatefulWidget {
   const _PlaylistItem({required this.item});
   final LibraryItem item;
@@ -765,44 +1033,14 @@ class _AccountItemState extends ConsumerState<_AccountItem> {
 class FlowDesktopPlayerBar extends ConsumerStatefulWidget {
   const FlowDesktopPlayerBar({super.key});
 
-  static const double height = 84;
+  static const double height = 92;
 
   @override
   ConsumerState<FlowDesktopPlayerBar> createState() => _FlowDesktopPlayerBarState();
 }
 
-/// A part of the player bar that holds controls: it takes every click in its
-/// area (a click between two buttons does nothing, instead of falling through
-/// to the bar and opening the player), and tells the bar while the pointer is
-/// over it. A button inside still gets its own click: the deepest tap wins.
-class _ControlZone extends StatelessWidget {
-  const _ControlZone({required this.onHover, required this.child});
-  final ValueChanged<bool> onHover;
-  final Widget child;
-
-  @override
-  Widget build(BuildContext context) => MouseRegion(
-        // The plain arrow between controls; the hand is for what clicks.
-        cursor: SystemMouseCursors.basic,
-        onEnter: (_) => onHover(true),
-        onExit: (_) => onHover(false),
-        child: GestureDetector(
-          behavior: HitTestBehavior.opaque,
-          onTap: () {},
-          child: child,
-        ),
-      );
-}
-
 class _FlowDesktopPlayerBarState extends ConsumerState<FlowDesktopPlayerBar> {
-  bool _hovered = false;
-
-  /// How many control zones (see [_ControlZone]) the pointer is in: over
-  /// none, a click opens the player, and the bar says so.
-  int _overControls = 0;
-
-  void _onControlHover(bool over) =>
-      setState(() => _overControls = (_overControls + (over ? 1 : -1)).clamp(0, 8));
+  bool _coverHovered = false;
 
   @override
   Widget build(BuildContext context) {
@@ -826,9 +1064,6 @@ class _FlowDesktopPlayerBarState extends ConsumerState<FlowDesktopPlayerBar> {
       scheme.surfaceContainerLow,
     );
     final coverPath = overriddenArtwork(ref, song);
-    // The pointer is where a click opens the player (not over a control).
-    final openHover = _hovered && _overControls == 0;
-    Widget zone(Widget child) => _ControlZone(onHover: _onControlHover, child: child);
     return ValueListenableBuilder<DesktopCenterOverlay>(
       valueListenable: desktopCenterOverlay,
       builder: (context, centerOverlay, _) {
@@ -840,44 +1075,23 @@ class _FlowDesktopPlayerBarState extends ConsumerState<FlowDesktopPlayerBar> {
             alignment: Alignment.topCenter,
             child: hideForOverlay
                 ? const SizedBox(width: double.infinity, height: 0)
-                : MouseRegion(
-      onEnter: (_) => setState(() => _hovered = true),
-      onExit: (_) => setState(() {
-        _hovered = false;
-        _overControls = 0;
-      }),
-      child: AnimatedContainer(
-        duration: StreamexMotion.navDuration,
-        curve: StreamexMotion.standard,
-        decoration: BoxDecoration(
-          // Lit only where a click opens the player, so it is plain which
-          // clicks do that and which press a control.
-          color: openHover
-              ? Color.alphaBlend(Colors.white.withValues(alpha: 0.04), barBg)
-              : barBg,
-          border: Border(
-            top: BorderSide(
-              color: Colors.white.withValues(alpha: openHover ? 0.20 : 0.08),
-              width: 1,
-            ),
-          ),
-        ),
-        child: Material(
-          type: MaterialType.transparency,
-          // A click on the cover or open space opens the full player. The
-          // controls sit in _ControlZones, which take every click in their
-          // area, so a click just beside a button never opens the player.
-          child: InkWell(
-            onTap: openPlayer,
-            mouseCursor: SystemMouseCursors.click,
-            hoverColor: Colors.transparent,
-            highlightColor: Colors.transparent,
-            splashColor: Colors.white.withValues(alpha: 0.03),
-            child: SizedBox(
-              height: FlowDesktopPlayerBar.height,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 16),
-                child: Row(
+                : DecoratedBox(
+                    decoration: BoxDecoration(
+                      color: barBg,
+                      border: Border(
+                        top: BorderSide(
+                          color: Colors.white.withValues(alpha: 0.08),
+                          width: 1,
+                        ),
+                      ),
+                    ),
+                    child: Material(
+                      type: MaterialType.transparency,
+                      child: SizedBox(
+                        height: FlowDesktopPlayerBar.height,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 16),
+                          child: Row(
         children: [
           // Left: rounded artwork matching Appearance → Cover corners, title &
           // artist, and the Like button tucked immediately beside the text.
@@ -889,69 +1103,71 @@ class _FlowDesktopPlayerBarState extends ConsumerState<FlowDesktopPlayerBar> {
                   valueListenable: ListeningPolicy.artworkRoundnessNotifier,
                   builder: (context, _, _) {
                     final artRadius = ListeningPolicy.roundArtwork(8);
-                    return Tooltip(
-                      message: 'Open player',
-                      child: StreamexTiltCard(
-                        borderRadius: BorderRadius.circular(artRadius),
-                        maxTiltDeg: 7,
-                        hoverScale: 1.06,
-                        restBorderAlpha: 0.08,
-                        hoverBorderAlpha: 0.28,
-                        showRestShadow: false,
-                        child: InkWell(
+                    return MouseRegion(
+                      onEnter: (_) => setState(() => _coverHovered = true),
+                      onExit: (_) => setState(() => _coverHovered = false),
+                      child: Tooltip(
+                        message: 'Open player',
+                        child: StreamexTiltCard(
                           borderRadius: BorderRadius.circular(artRadius),
-                          hoverColor: Colors.transparent,
-                          highlightColor: Colors.transparent,
-                          onTap: openPlayer,
-                          child: SizedBox(
-                            width: 56,
-                            height: 56,
-                            child: Stack(
-                              fit: StackFit.expand,
-                              children: [
-                                AuvyImage(
-                                  path: coverPath,
-                                  width: 56,
-                                  height: 56,
-                                  borderRadius: artRadius,
-                                  fit: BoxFit.cover,
-                                ),
-                                // Over the open-the-player area: says what a
-                                // click does.
-                                if (!loading)
-                                  AnimatedOpacity(
-                                    opacity: openHover ? 1 : 0,
-                                    duration: const Duration(milliseconds: 140),
-                                    child: DecoratedBox(
-                                      decoration: BoxDecoration(
-                                        color: Colors.black.withValues(alpha: 0.40),
-                                        borderRadius: BorderRadius.circular(artRadius),
-                                      ),
-                                      child: const Center(
-                                        child: Icon(Icons.keyboard_arrow_up_rounded,
-                                            semanticLabel: 'Open player',
-                                            color: Colors.white, size: 28),
-                                      ),
-                                    ),
+                          maxTiltDeg: 7,
+                          hoverScale: 1.06,
+                          restBorderAlpha: 0.08,
+                          hoverBorderAlpha: 0.28,
+                          showRestShadow: false,
+                          child: InkWell(
+                            borderRadius: BorderRadius.circular(artRadius),
+                            hoverColor: Colors.transparent,
+                            highlightColor: Colors.transparent,
+                            onTap: openPlayer,
+                            child: SizedBox(
+                              width: 56,
+                              height: 56,
+                              child: Stack(
+                                fit: StackFit.expand,
+                                children: [
+                                  AuvyImage(
+                                    path: coverPath,
+                                    width: 56,
+                                    height: 56,
+                                    borderRadius: artRadius,
+                                    fit: BoxFit.cover,
                                   ),
-                                if (loading)
-                                  DecoratedBox(
-                                    decoration: BoxDecoration(
-                                      color: Colors.black.withValues(alpha: 0.45),
-                                      borderRadius: BorderRadius.circular(artRadius),
-                                    ),
-                                    child: Center(
-                                      child: SizedBox(
-                                        width: 18,
-                                        height: 18,
-                                        child: CircularProgressIndicator(
-                                          strokeWidth: 2,
-                                          color: accent,
+                                  if (!loading)
+                                    AnimatedOpacity(
+                                      opacity: _coverHovered ? 1 : 0,
+                                      duration: const Duration(milliseconds: 140),
+                                      child: DecoratedBox(
+                                        decoration: BoxDecoration(
+                                          color: Colors.black.withValues(alpha: 0.40),
+                                          borderRadius: BorderRadius.circular(artRadius),
+                                        ),
+                                        child: const Center(
+                                          child: Icon(Icons.keyboard_arrow_up_rounded,
+                                              semanticLabel: 'Open player',
+                                              color: Colors.white, size: 28),
                                         ),
                                       ),
                                     ),
-                                  ),
-                              ],
+                                  if (loading)
+                                    DecoratedBox(
+                                      decoration: BoxDecoration(
+                                        color: Colors.black.withValues(alpha: 0.45),
+                                        borderRadius: BorderRadius.circular(artRadius),
+                                      ),
+                                      child: Center(
+                                        child: SizedBox(
+                                          width: 18,
+                                          height: 18,
+                                          child: CircularProgressIndicator(
+                                            strokeWidth: 2,
+                                            color: accent,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                ],
+                              ),
                             ),
                           ),
                         ),
@@ -961,7 +1177,7 @@ class _FlowDesktopPlayerBarState extends ConsumerState<FlowDesktopPlayerBar> {
                 ),
                 const SizedBox(width: 14),
                 Flexible(
-                  child: zone(Column(
+                  child: Column(
                     mainAxisSize: MainAxisSize.min,
                     mainAxisAlignment: MainAxisAlignment.center,
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -978,62 +1194,75 @@ class _FlowDesktopPlayerBarState extends ConsumerState<FlowDesktopPlayerBar> {
                         onTap: () => ContentMenus.openArtist(context, ref, song),
                       ),
                     ],
-                  )),
+                  ),
                 ),
                 const SizedBox(width: 10),
                 // Like button placed snugly next to the title & artist, like Spotify.
-                zone(Padding(
-                  // A wider target than the 34 px button: a near miss does
-                  // nothing rather than open the player.
+                Padding(
                   padding: const EdgeInsets.all(5),
                   child: Consumer(builder: (context, ref, _) {
-                  final liked = ref.watch(libraryProvider.select((s) => s.likedSongIds.contains(song.id)));
-                  return StreamexTiltCard(
-                    borderRadius: BorderRadius.circular(18),
-                    maxTiltDeg: 5,
-                    hoverScale: 1.12,
-                    restBorderAlpha: 0.0,
-                    hoverBorderAlpha: 0.0,
-                    showRestShadow: false,
-                    child: IconButton(
-                      tooltip: liked
+                    final liked = ref.watch(libraryProvider.select((s) => s.isSongLiked(song.id)));
+                    return Tooltip(
+                      message: liked
                           ? 'Remove from Liked Songs (${DesktopShell.cmdName}+L)'
                           : 'Like (${DesktopShell.cmdName}+L)',
-                      padding: EdgeInsets.zero,
-                      constraints: const BoxConstraints.tightFor(width: 34, height: 34),
-                      icon: Icon(
-                        liked ? Icons.favorite_rounded : Icons.favorite_border_rounded,
-                        color: liked ? scheme.primary : scheme.onSurfaceVariant,
-                        size: 20,
+                      child: StreamexTiltCard(
+                        borderRadius: BorderRadius.circular(18),
+                        maxTiltDeg: 5,
+                        hoverScale: 1.12,
+                        restBorderAlpha: 0.0,
+                        hoverBorderAlpha: 0.0,
+                        showRestShadow: false,
+                        child: Semantics(
+                          button: true,
+                          toggled: liked,
+                          label: liked
+                              ? 'Remove from Liked Songs'
+                              : 'Like',
+                          child: Material(
+                            type: MaterialType.transparency,
+                            shape: const CircleBorder(),
+                            child: InkWell(
+                              customBorder: const CircleBorder(),
+                              hoverColor: Colors.white.withValues(alpha: 0.08),
+                              highlightColor: Colors.transparent,
+                              onTap: () => ref.read(playerProvider.notifier).toggleLike(),
+                              child: SizedBox(
+                                width: 34,
+                                height: 34,
+                                child: Icon(
+                                  liked ? Icons.favorite_rounded : Icons.favorite_border_rounded,
+                                  semanticLabel: liked ? 'Remove from Liked Songs' : 'Like',
+                                  color: liked ? scheme.primary : scheme.onSurfaceVariant,
+                                  size: 20,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
                       ),
-                      onPressed: () => ref.read(playerProvider.notifier).toggleLike(),
-                    ),
-                  );
-                }),
-                )),
+                    );
+                  }),
+                ),
               ],
             ),
           ),
-          // The transport and the seek bar — shrink-wrapped to max 620 px so
-          // open space flanking the controls on wide windows still opens the
-          // full player.
+          // The transport and the seek bar.
           Expanded(
             flex: 4,
             child: Center(
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 620),
-                child: zone(const _Transport()),
+                child: const _Transport(),
               ),
             ),
           ),
-          // Volume, panes, expand, menu — right-aligned inside their own tight
-          // zone so empty space to the left of the volume control stays part
-          // of the open-player click area.
+          // Volume, panes, expand, menu.
           Expanded(
             flex: 3,
             child: Align(
               alignment: Alignment.centerRight,
-              child: zone(Row(
+              child: Row(
                 mainAxisSize: MainAxisSize.min,
                 mainAxisAlignment: MainAxisAlignment.end,
                 children: [
@@ -1096,17 +1325,15 @@ class _FlowDesktopPlayerBarState extends ConsumerState<FlowDesktopPlayerBar> {
                     ),
                   ),
                 ],
-              )),
+              ),
             ),
           ),
         ],
-            ),
-          ),
-        ),
-        ),
-      ),
-      ),
-    ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
           ),
         );
       },
@@ -1186,8 +1413,15 @@ class _Transport extends ConsumerStatefulWidget {
 }
 
 class _TransportState extends ConsumerState<_Transport> {
-  bool _seekHovered = false;
   double? _dragValue;
+  Timer? _dragClearTimer;
+  String? _dragSongId;
+
+  @override
+  void dispose() {
+    _dragClearTimer?.cancel();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -1197,6 +1431,14 @@ class _TransportState extends ConsumerState<_Transport> {
     final smartShuffle = ref.watch(smartShuffleModeProvider);
     final repeat = ref.watch(playerProvider.select((p) => p.repeatMode));
     final duration = ref.watch(playerProvider.select((p) => p.duration));
+    final songId = ref.watch(playerProvider.select((p) => p.currentSong?.id));
+    if (_dragSongId != songId) {
+      _dragSongId = songId;
+      if (_dragValue != null) {
+        _dragClearTimer?.cancel();
+        _dragValue = null;
+      }
+    }
     // A live station has no length to seek in (its "duration" is what is
     // buffered), so the bar says LIVE instead, as the phones' mini player
     // hides its progress.
@@ -1204,8 +1446,9 @@ class _TransportState extends ConsumerState<_Transport> {
         playerProvider.select((p) => !(p.currentSong?.hasSeekablePosition ?? true)));
     final n = ref.read(playerProvider.notifier);
     Color tone(bool on) => on ? scheme.primary : scheme.onSurfaceVariant;
+    const btnConstraints = BoxConstraints.tightFor(width: 34, height: 34);
     return Padding(
-      padding: const EdgeInsets.only(bottom: 4),
+      padding: const EdgeInsets.only(top: 4),
       child: Column(
       mainAxisAlignment: MainAxisAlignment.center,
       mainAxisSize: MainAxisSize.min,
@@ -1214,23 +1457,26 @@ class _TransportState extends ConsumerState<_Transport> {
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
             IconButton(
-              visualDensity: VisualDensity.compact,
+              constraints: btnConstraints,
+              padding: EdgeInsets.zero,
               tooltip: smartShuffle
                   ? 'Smart shuffle on'
                   : (shuffle ? 'Shuffle on' : 'Shuffle'),
               icon: Icon(
                   smartShuffle ? Icons.auto_awesome_rounded : Icons.shuffle_rounded,
                   color: tone(shuffle || smartShuffle),
-                  size: 20),
+                  size: 19),
               onPressed: n.cycleShuffleMode,
             ),
+            const SizedBox(width: 8),
             IconButton(
-              visualDensity: VisualDensity.compact,
+              constraints: btnConstraints,
+              padding: EdgeInsets.zero,
               tooltip: 'Previous (${DesktopShell.cmdName}+←)',
-              icon: Icon(Icons.skip_previous_rounded, color: scheme.onSurface),
+              icon: Icon(Icons.skip_previous_rounded, color: scheme.onSurface, size: 24),
               onPressed: () => DesktopControls.previous(ref),
             ),
-            const SizedBox(width: 4),
+            const SizedBox(width: 10),
             // Circular Spotify-style play/pause button with tactile StreameX hover + click press.
             Tooltip(
               message: playing ? 'Pause (Space)' : 'Play (Space)',
@@ -1266,27 +1512,33 @@ class _TransportState extends ConsumerState<_Transport> {
                 ),
               ),
             ),
-            const SizedBox(width: 4),
+            const SizedBox(width: 10),
             IconButton(
-              visualDensity: VisualDensity.compact,
+              constraints: btnConstraints,
+              padding: EdgeInsets.zero,
               tooltip: 'Next (${DesktopShell.cmdName}+→)',
-              icon: Icon(Icons.skip_next_rounded, color: scheme.onSurface),
+              icon: Icon(Icons.skip_next_rounded, color: scheme.onSurface, size: 24),
               onPressed: () => DesktopControls.next(ref),
             ),
+            const SizedBox(width: 8),
             IconButton(
-              visualDensity: VisualDensity.compact,
-              tooltip: 'Repeat',
+              constraints: btnConstraints,
+              padding: EdgeInsets.zero,
+              tooltip: switch (repeat) {
+                RepeatMode.off => 'Repeat off',
+                RepeatMode.all => 'Repeat all',
+                RepeatMode.one => 'Repeat one',
+              },
               icon: Icon(
                 repeat == RepeatMode.one ? Icons.repeat_one_rounded : Icons.repeat_rounded,
                 color: tone(repeat != RepeatMode.off),
-                size: 20,
+                size: 19,
               ),
               onPressed: n.cycleRepeatMode,
             ),
           ],
         ),
-        // A little air between the buttons and the seek bar; the bottom
-        // padding below lifts the buttons rather than lowering the bar.
+        // Balanced gap between transport buttons and the seek bar.
         const SizedBox(height: 6),
         if (live)
           SizedBox(
@@ -1312,55 +1564,68 @@ class _TransportState extends ConsumerState<_Transport> {
             final pos = _dragValue != null && total > 0
                 ? Duration(milliseconds: (_dragValue! * total).round())
                 : livePos;
-            String t(Duration d) => '${d.inMinutes}:${(d.inSeconds % 60).toString().padLeft(2, '0')}';
+            final hasHours = duration.inHours > 0;
             final style = TextStyle(color: scheme.onSurfaceVariant, fontSize: 12);
             return Row(
               children: [
                 SizedBox(
-                  width: 40,
-                  child: Text(t(pos), textAlign: TextAlign.right, style: style),
+                  width: hasHours ? 52 : 40,
+                  child: Text(
+                    SeekHover.label(pos),
+                    textAlign: TextAlign.right,
+                    maxLines: 1,
+                    softWrap: false,
+                    style: style,
+                  ),
                 ),
                 const SizedBox(width: 10),
                 Expanded(
                   // Taller than the track so a click a little off it seeks
-                  // instead of opening the player; hovered, it says so.
+                  // cleanly; hovered, it shows the timestamp preview.
                   child: SeekHover(
                     total: duration,
                     color: scheme.primary,
-                    inset: _seekHovered ? 7 : 6,
-                    onHoverChanged: (h) => setState(() => _seekHovered = h),
+                    inset: 9,
                     child: SizedBox(
-                    height: 24,
-                    child: SliderTheme(
-                    data: SliderThemeData(
-                      trackHeight: _seekHovered ? 5 : 4,
-                      activeTrackColor: scheme.primary,
-                      inactiveTrackColor: scheme.surfaceContainerHighest,
-                      thumbColor: scheme.primary,
-                      overlayShape: SliderComponentShape.noOverlay,
-                      thumbShape: RoundSliderThumbShape(enabledThumbRadius: _seekHovered ? 7 : 6),
+                      height: 24,
+                      child: DesktopGlassSlider(
+                        activeTrackColor: scheme.primary,
+                        inactiveTrackColor: scheme.surfaceContainerHighest,
+                        accentColor: scheme.primary,
+                        baseTrackHeight: 4.0,
+                        enabled: total > 0,
+                        child: Slider(
+                          value: at.clamp(0.0, 1.0),
+                          onChanged: total <= 0
+                              ? null
+                              : (v) {
+                                  _dragClearTimer?.cancel();
+                                  setState(() => _dragValue = v);
+                                },
+                          onChangeEnd: total <= 0
+                              ? null
+                              : (v) {
+                                  _dragClearTimer?.cancel();
+                                  setState(() => _dragValue = v);
+                                  n.seek(Duration(
+                                      milliseconds: (v * total).round()));
+                                  _dragClearTimer = Timer(
+                                      const Duration(milliseconds: 350), () {
+                                    if (mounted) {
+                                      setState(() => _dragValue = null);
+                                    }
+                                  });
+                                },
+                        ),
+                      ),
                     ),
-                    child: Slider(
-                      value: at.clamp(0.0, 1.0),
-                      onChanged: total <= 0
-                          ? null
-                          : (v) => setState(() => _dragValue = v),
-                      onChangeEnd: total <= 0
-                          ? null
-                          : (v) {
-                              setState(() => _dragValue = null);
-                              n.seek(Duration(milliseconds: (v * total).round()));
-                            },
-                    ),
-                  ),
-                  ),
                   ),
                 ),
                 const SizedBox(width: 10),
                 // The length, or a click away the time left (kept for the
                 // session).
                 SizedBox(
-                  width: 46,
+                  width: hasHours ? 58 : 46,
                   child: ValueListenableBuilder<bool>(
                     valueListenable: _showRemaining,
                     builder: (context, remaining, _) => Tooltip(
@@ -1369,8 +1634,10 @@ class _TransportState extends ConsumerState<_Transport> {
                         onTap: () => _showRemaining.value = !remaining,
                         child: Text(
                           remaining
-                              ? '-${t(duration - pos < Duration.zero ? Duration.zero : duration - pos)}'
-                              : t(duration),
+                              ? '-${SeekHover.label(duration - pos < Duration.zero ? Duration.zero : duration - pos)}'
+                              : SeekHover.label(duration),
+                          maxLines: 1,
+                          softWrap: false,
                           style: style,
                         ),
                       ),
@@ -1409,7 +1676,9 @@ class _Volume extends ConsumerWidget {
     final sliderWidth = (constraints.maxWidth - 56).clamp(0.0, 110.0);
     return Listener(
       onPointerSignal: (event) {
-        if (event is PointerScrollEvent) set(volume + (event.scrollDelta.dy < 0 ? 0.05 : -0.05));
+        if (event is PointerScrollEvent && event.scrollDelta.dy != 0) {
+          set(volume + (event.scrollDelta.dy < 0 ? 0.05 : -0.05));
+        }
       },
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -1442,25 +1711,22 @@ class _Volume extends ConsumerWidget {
             // follows a drag, so the slider's own drag bubble is off.
             child: SeekHover.level(
               color: scheme.onSurfaceVariant,
-              inset: 6,
+              inset: 8,
               level: (f) => '${(f * 100).round()}%',
-              child: SliderTheme(
-              data: SliderThemeData(
-                trackHeight: 4,
+              child: DesktopGlassSlider(
                 activeTrackColor: scheme.onSurfaceVariant,
                 inactiveTrackColor: scheme.surfaceContainerHighest,
-                thumbColor: scheme.onSurface,
-                overlayShape: SliderComponentShape.noOverlay,
-                thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
+                accentColor: scheme.primary,
+                baseTrackHeight: 4.0,
+                thumbScale: 0.90,
                 showValueIndicator: ShowValueIndicator.never,
+                child: Slider(
+                  value: volume,
+                  label: percent,
+                  semanticFormatterCallback: (v) => 'Volume ${(v * 100).round()}%',
+                  onChanged: set,
+                ),
               ),
-              child: Slider(
-                value: volume,
-                label: percent,
-                semanticFormatterCallback: (v) => 'Volume ${(v * 100).round()}%',
-                onChanged: set,
-              ),
-            ),
             ),
           ),
           const SizedBox(width: 8),
@@ -1647,8 +1913,20 @@ void showKeyboardShortcuts(BuildContext context) {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              Text('Keyboard shortcuts',
-                  style: TextStyle(color: scheme.onSurface, fontSize: 22, fontWeight: FontWeight.w400)),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text('Keyboard shortcuts',
+                        style: TextStyle(color: scheme.onSurface, fontSize: 22, fontWeight: FontWeight.w400)),
+                  ),
+                  IconButton(
+                    tooltip: 'Close',
+                    visualDensity: VisualDensity.compact,
+                    icon: Icon(Icons.close_rounded, color: scheme.onSurfaceVariant, size: 20),
+                    onPressed: () => Navigator.of(ctx).pop(),
+                  ),
+                ],
+              ),
               const SizedBox(height: 16),
               for (final (key, what) in keys)
                 Padding(

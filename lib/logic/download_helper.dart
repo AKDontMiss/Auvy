@@ -5,6 +5,7 @@ import 'package:auvy/services/listening_policy.dart';
 import 'package:auvy/services/search_service.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:auvy/logic/audio_cache_manager.dart';
+import 'package:auvy/logic/media_kind.dart';
 import 'package:auvy/data/dummy_data.dart'; // Song model
 
 /// Outcome of a download batch, so the UI can report what actually happened
@@ -131,7 +132,16 @@ class DownloadHelper {
           albumId: rawSong.albumId.isNotEmpty ? rawSong.albumId : knownTwin.albumId,
           duration: knownTwin.duration.isNotEmpty ? knownTwin.duration : rawSong.duration,
           releaseDate: rawSong.releaseDate.isNotEmpty ? rawSong.releaseDate : knownTwin.releaseDate,
+          isExplicit: knownTwin.isExplicit ?? rawSong.isExplicit,
         );
+      }
+      final knownExplicit = song.isExplicit != true &&
+              song.mediaKind == MediaKind.music &&
+              !song.id.startsWith('http')
+          ? SearchService.peekExplicitEdition(song.id)
+          : null;
+      if (knownExplicit != null && knownExplicit.id != song.id) {
+        song = SearchService.mergeExplicitEdition(song, knownExplicit);
       }
       // A music video downloaded before the audio-only swap existed: download
       // its audio version and drop the video's file, instead of skipping it as
@@ -175,9 +185,32 @@ class DownloadHelper {
               albumId: rawSong.albumId.isNotEmpty ? rawSong.albumId : conformed.albumId,
               duration: conformed.duration.isNotEmpty ? conformed.duration : rawSong.duration,
               releaseDate: rawSong.releaseDate.isNotEmpty ? rawSong.releaseDate : conformed.releaseDate,
+              isExplicit: conformed.isExplicit ?? rawSong.isExplicit,
             );
             if (cache.isExplicitlyDownloaded(song.id) &&
                 cache.downloadedFileExists(song.id)) {
+              skipped++;
+              continue;
+            }
+          }
+        }
+        // Always upgrade unbadged/clean studio tracks to their explicit studio
+        // twin before saving to disk so downloads never cache censored edits.
+        if (song.isExplicit != true &&
+            song.mediaKind == MediaKind.music &&
+            !song.id.startsWith('http') &&
+            !song.looksLikeVideo &&
+            !SearchService.isKnownMusicVideo(song.id)) {
+          final explicit = SearchService.peekExplicitEdition(song.id) ??
+              await SearchService()
+                  .upgradeToExplicitCached(song)
+                  .timeout(const Duration(seconds: 4), onTimeout: () => null);
+          if (explicit != null && explicit.id != song.id) {
+            song = SearchService.mergeExplicitEdition(song, explicit);
+            if ((isExplicit &&
+                    cache.isExplicitlyDownloaded(song.id) &&
+                    cache.downloadedFileExists(song.id)) ||
+                (!isExplicit && cache.isCached(song.id))) {
               skipped++;
               continue;
             }

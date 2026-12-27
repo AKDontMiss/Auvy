@@ -29,7 +29,7 @@ class FlowKaraokeLine extends ConsumerStatefulWidget {
     required this.sung,
     required this.unsung,
     required this.align,
-    this.leadMs = 200,
+    this.leadMs = 120,
   });
 
   /// How far ahead of the audio the displayed lines (and their word times)
@@ -76,17 +76,21 @@ class _FlowKaraokeLineState extends ConsumerState<FlowKaraokeLine>
     final elapsed = (frameMs - _lastFrameMs).clamp(0, 1 << 30) * speed;
     final predicted = _shownMs + elapsed;
     final error = playerMs - predicted;
-    if (_shownMs.isNaN || error.abs() >= 500) {
+    if (_shownMs.isNaN || error.abs() >= 800) {
       _shownMs = playerMs.toDouble();
+    } else if (error.abs() > 25) {
+      // Gentle convergence suppresses discrete position-tick jitter while
+      // staying locked to the real audio clock.
+      _shownMs = predicted + error.clamp(-elapsed * 0.25, elapsed * 0.25);
     } else {
-      _shownMs = predicted + error.clamp(-elapsed * 0.5, elapsed * 0.5);
+      _shownMs = predicted;
     }
     _lastFrameMs = frameMs;
     return _shownMs.round();
   }
 
   static const int _heldNoteMs = 1100;
-  static const double _liftDp = 3;
+  static const double _liftDp = 1.2;
   static const double _featherEm = 0.9;
 
   @override
@@ -96,7 +100,7 @@ class _FlowKaraokeLineState extends ConsumerState<FlowKaraokeLine>
     PrecisePlayhead.instance.acquire();
     _sampleMs = currentPositionProvider.value.inMilliseconds;
     _sampleAt = DateTime.now().millisecondsSinceEpoch;
-    _nowMs = _sampleMs;
+    _nowMs = PrecisePlayhead.instance.nowMs() ?? _sampleMs;
     currentPositionProvider.addListener(_onPosition);
     _ticker = createTicker((elapsed) {
       if (!mounted) return;
@@ -141,7 +145,13 @@ class _FlowKaraokeLineState extends ConsumerState<FlowKaraokeLine>
   void _sample(Duration pos) {
     _sampleMs = pos.inMilliseconds;
     _sampleAt = DateTime.now().millisecondsSinceEpoch;
-    if (!_ticker.isActive) _nowMs = _sampleMs;
+    if (!_ticker.isActive && _nowMs != _sampleMs) {
+      if (mounted) {
+        setState(() => _nowMs = _sampleMs);
+      } else {
+        _nowMs = _sampleMs;
+      }
+    }
   }
 
   /// Where the song is now: the last report, moved on by the time since, at
@@ -176,19 +186,18 @@ class _FlowKaraokeLineState extends ConsumerState<FlowKaraokeLine>
       }
       return out;
     }
-    // No word timing: Flow's estimate. The words are weighted by syllables and
-    // spread over the time to the next line, leaving a breath before it; a
-    // syllable is never drawn out past 650 ms (the rest of a long gap is a
-    // pause) or rushed under 110 ms.
+    // No word timing: estimate word cadence by syllable weight, keeping max
+    // syllable duration realistic (~340 ms) so lines followed by a long
+    // instrumental pause don't crawl across the silence.
     final tokens = _tokens(widget.text);
     if (tokens.isEmpty) return [];
     final weights = [for (final t in tokens) _syllables(t.trim())];
     final total = weights.fold<int>(0, (a, b) => a + b).clamp(1, 1 << 30);
     final next = widget.lineEnd?.inMilliseconds;
-    final available = (next != null && next - start > 0) ? next - start : total * 320 + 450;
-    final breath = math.min(450, (available * 0.12).round());
+    final available = (next != null && next - start > 0) ? next - start : total * 280 + 350;
+    final breath = math.min(550, (available * 0.16).round());
     final sung = (available - breath)
-        .clamp(math.min(available, total * 110), total * 650)
+        .clamp(math.min(available, total * 110), total * 340)
         .toDouble();
     var cursor = start.toDouble();
     return [
@@ -234,16 +243,19 @@ class _FlowKaraokeLineState extends ConsumerState<FlowKaraokeLine>
     return groups < 1 ? 1 : groups;
   }
 
-  /// Flow's word lift: a damped spring from 0 up to 1 (with a little overshoot).
+  /// Smooth, near-critically-damped word lift (zero jittery overshoot bounce).
   static double _lift(int elapsedMs) {
     if (elapsedMs <= 0) return 0;
     final t = elapsedMs / 1000.0;
-    const zeta = 0.55;
-    const omega = 2 * math.pi / 0.42;
+    const zeta = 0.95;
+    const omega = 2 * math.pi / 0.36;
     final damped = omega * math.sqrt(1 - zeta * zeta);
     final decay = math.exp(-zeta * omega * t);
-    return 1 -
-        decay * (math.cos(damped * t) + zeta / math.sqrt(1 - zeta * zeta) * math.sin(damped * t));
+    return (1 -
+            decay *
+                (math.cos(damped * t) +
+                    zeta / math.sqrt(1 - zeta * zeta) * math.sin(damped * t)))
+        .clamp(0.0, 1.0);
   }
 
   @override

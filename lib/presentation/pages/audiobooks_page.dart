@@ -79,6 +79,19 @@ class _AudiobooksPageState extends ConsumerState<AudiobooksPage> {
           height: 48,
           textInputAction: TextInputAction.search,
           onChanged: (v) => setState(() => _query = v),
+          trailing: _search.text.isEmpty
+              ? null
+              : IconButton(
+                  tooltip: 'Clear search',
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(minWidth: 34, minHeight: 34),
+                  icon: const Icon(Icons.close_rounded, color: Colors.white38, size: 18),
+                  onPressed: () {
+                    HapticService.selection();
+                    _search.clear();
+                    setState(() => _query = '');
+                  },
+                ),
         ),
       ),
       chips: ListView(
@@ -280,31 +293,51 @@ Future<void> pickAudiobookLanguage(BuildContext context, WidgetRef ref, Color ac
   final current = ref.read(audiobookLanguageProvider) ?? '';
   final picked = await showAdaptiveSheet<String>(
     context: context,
-    backgroundColor: const Color(0xFF161616),
+    useRootNavigator: true,
+    backgroundColor: AppColors.modalPanel,
     isScrollControlled: true,
     shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
-    builder: (ctx) => SafeArea(
-      child: ConstrainedBox(
-        constraints: BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height * 0.7),
-        child: ListView(
-          shrinkWrap: true,
-          padding: const EdgeInsets.symmetric(vertical: 12),
-          children: [
-            const Padding(
-              padding: EdgeInsets.fromLTRB(20, 4, 20, 8),
-              child: Text('Language',
-                  style: TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w600)),
-            ),
-            for (final l in ['', ...AudiobookService.languages.keys])
-              ListTile(
-                title: Text(l.isEmpty ? 'All languages' : l, style: const TextStyle(color: Colors.white)),
-                trailing: l == current ? Icon(Icons.check_rounded, color: accent) : null,
-                onTap: () => Navigator.pop(ctx, l),
+    builder: (ctx) {
+      final inPopup = DesktopPopupScope.of(ctx);
+      return SafeArea(
+        top: false,
+        bottom: !inPopup,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: MediaQuery.of(ctx).size.height * 0.7),
+          child: ListView(
+            shrinkWrap: true,
+            padding: const EdgeInsets.symmetric(vertical: 12),
+            children: [
+              Padding(
+                padding: EdgeInsets.fromLTRB(20, 4, inPopup ? 12 : 20, 8),
+                child: Row(
+                  children: [
+                    const Expanded(
+                      child: Text('Language',
+                          style: TextStyle(color: Colors.white, fontSize: 17, fontWeight: FontWeight.w600)),
+                    ),
+                    if (inPopup)
+                      IconButton(
+                        tooltip: 'Close',
+                        visualDensity: VisualDensity.compact,
+                        icon: Icon(Icons.close_rounded,
+                            color: Colors.white.withValues(alpha: 0.65), size: 20),
+                        onPressed: () => Navigator.pop(ctx),
+                      ),
+                  ],
+                ),
               ),
-          ],
+              for (final l in ['', ...AudiobookService.languages.keys])
+                ListTile(
+                  title: Text(l.isEmpty ? 'All languages' : l, style: const TextStyle(color: Colors.white)),
+                  trailing: l == current ? Icon(Icons.check_rounded, color: accent) : null,
+                  onTap: () => Navigator.pop(ctx, l),
+                ),
+            ],
+          ),
         ),
-      ),
-    ),
+      );
+    },
   );
   if (picked != null && context.mounted) {
     ref.read(audiobookLanguageProvider.notifier).state = picked.isEmpty ? null : picked;

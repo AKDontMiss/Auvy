@@ -181,14 +181,15 @@ class WindowsPlayerHost implements ChannelHost {
       }
       // media_kit keeps a stream's cache on disk. Since mpv 0.38 that cache goes
       // under ~~cache, which a library without a config folder can't resolve
-      // ("Failed to create file cache"); the system temp folder is where older
-      // builds put it, and mpv leaves no file there once a stream is closed.
+      // ("Failed to create file cache"); set the fallback dir anyway, then keep
+      // the cache in RAM on both macOS and Windows: a song is only a few MB and
+      // avoiding %TEMP% writes prevents AV real-time scan stalls during playback.
       await native.setProperty('demuxer-cache-dir', Directory.systemTemp.path);
-      // The Mac's libmpv (libmpv-darwin-build) still fails to create the file
-      // there, and without a cache a song played while it is fetched is read
-      // straight over HTTP: seeks past the fetched part draw 416s and resyncs.
-      // A song is a few MB, which mpv's memory cache holds whole.
-      if (Platform.isMacOS) await native.setProperty('cache-on-disk', 'no');
+      await native.setProperty('cache-on-disk', 'no');
+      // Audio-only playback does not need mpv's tight 0.2s video-sync buffer;
+      // 0.5s prevents WASAPI/CoreAudio underrun dropouts under CPU spikes or
+      // Bluetooth jitter while keeping pause, seek, and volume responsive.
+      await native.setProperty('audio-buffer', '0.5');
       // Room above 100 for the loudness trim's boost (see _applyVolume).
       await native.setProperty('volume-max', '200');
     }

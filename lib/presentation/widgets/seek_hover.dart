@@ -67,9 +67,11 @@ class SeekHover extends StatefulWidget {
 
 class _SeekHoverState extends State<SeekHover> {
   double? _x;
+  bool _mouseInside = false;
 
   void _set(double? x) {
     final was = _x != null;
+    if (was == (x != null) && _x == x) return;
     setState(() => _x = x);
     if (was != (x != null)) widget.onHoverChanged?.call(x != null);
   }
@@ -84,8 +86,18 @@ class _SeekHoverState extends State<SeekHover> {
       final on = x != null && seekable && w.isFinite;
       return MouseRegion(
         cursor: seekable ? SystemMouseCursors.resizeLeftRight : MouseCursor.defer,
-        onHover: (e) => _set(e.localPosition.dx),
-        onExit: (_) => _set(null),
+        onEnter: (e) {
+          _mouseInside = true;
+          _set(e.localPosition.dx);
+        },
+        onHover: (e) {
+          _mouseInside = true;
+          _set(e.localPosition.dx);
+        },
+        onExit: (_) {
+          _mouseInside = false;
+          _set(null);
+        },
         // A held button sends no hover events: without this the time stayed
         // where a drag began. Mouse only; a touch never shows it.
         child: Listener(
@@ -95,6 +107,12 @@ class _SeekHoverState extends State<SeekHover> {
           },
           onPointerMove: (e) {
             if (e.kind == PointerDeviceKind.mouse) _set(e.localPosition.dx);
+          },
+          onPointerUp: (e) {
+            if (e.kind == PointerDeviceKind.mouse && !_mouseInside) _set(null);
+          },
+          onPointerCancel: (e) {
+            if (e.kind == PointerDeviceKind.mouse && !_mouseInside) _set(null);
           },
           child: Stack(
           clipBehavior: Clip.none,
@@ -119,30 +137,12 @@ class _SeekHoverState extends State<SeekHover> {
               ),
             ),
             widget.child,
-            if (on) ...[
-              // Where a click lands.
+            if (on)
+              // The time or level it jumps to, floating cleanly above the bar.
               Positioned(
-                left: x.clamp(widget.inset, w - widget.inset) - 1,
-                top: 0,
-                bottom: 0,
-                child: IgnorePointer(
-                  child: Center(
-                    child: Container(
-                      width: 2,
-                      height: 10,
-                      decoration: BoxDecoration(
-                        color: widget.color.withValues(alpha: 0.75),
-                        borderRadius: BorderRadius.circular(1),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-              // The time it jumps to, above the bar.
-              Positioned(
-                left: (x - 24).clamp(0.0, (w - 48).clamp(0.0, double.infinity)),
+                left: (x - 32).clamp(0.0, (w - 64).clamp(0.0, double.infinity)),
                 top: -24,
-                width: 48,
+                width: 64,
                 child: IgnorePointer(
                   child: Center(
                     child: Container(
@@ -165,7 +165,6 @@ class _SeekHoverState extends State<SeekHover> {
                   ),
                 ),
               ),
-            ],
           ],
         ),
         ),

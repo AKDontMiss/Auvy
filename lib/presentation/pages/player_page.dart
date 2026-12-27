@@ -971,6 +971,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
                             _horizontalDragDelta = 0;
                           },
                           onHorizontalDragCancel: () {
+                            _horizontalDragDelta = 0;
                             if (_swiping) _onArtworkDragEnd();
                           },
                           child: AnimatedBuilder(
@@ -1940,11 +1941,11 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
               Consumer(
                 builder: (context, ref, _) {
                   final isLiked = ref.watch(libraryProvider
-                      .select((s) => s.likedSongIds.contains(song.id)));
+                      .select((s) => s.isSongLiked(song.id)));
                   return AuvyBounce(
                     onTap: () {
                       HapticService.light();
-                      ref.read(libraryProvider.notifier).toggleSongLike(song);
+                      ref.read(playerProvider.notifier).toggleLike();
                     },
                     child: Padding(
                       padding: const EdgeInsets.all(8.0),
@@ -1981,7 +1982,6 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
                 ? (currentPos.inMilliseconds / duration.inMilliseconds)
                     .clamp(0.0, 1.0)
                 : 0.0;
-            final currentSliderStyle = ref.watch(sliderStyleProvider);
             return ValueListenableBuilder<double?>(
               valueListenable: _seekPreview,
               builder: (context, preview, ___) {
@@ -1991,80 +1991,47 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
                         milliseconds:
                             (duration.inMilliseconds * preview).round())
                     : currentPos;
-                Widget activeSlider;
-                switch (currentSliderStyle) {
-                  case SliderStyle.liquid:
-                    activeSlider = AuvyFluidSlider(
-                      value: progress,
-                      isPlaying: isPlaying,
-                      activeColor: themeColor,
-                      inactiveColor: Colors.white24,
-                      onChanged: _onSeekScrub,
-                    );
-                    break;
-                  case SliderStyle.waveform:
-                    activeSlider = TrackWaveformSlider(
-                      songId: song.id,
-                      progress: progress,
-                      playhead: liveProgress,
-                      isPlaying: isPlaying,
-                      themeColor: themeColor,
-                      onChanged: _onSeekScrub,
-                    );
-                    break;
-                  case SliderStyle.material:
-                    activeSlider = MaterialThumbSlider(
-                        progress: progress,
-                        themeColor: themeColor,
-                        onChanged: _onSeekScrub);
-                    break;
-                  case SliderStyle.minimal:
-                    activeSlider = MinimalSlider(
-                        progress: progress,
-                        themeColor: themeColor,
-                        onChanged: _onSeekScrub);
-                    break;
-                  case SliderStyle.comet:
-                    activeSlider = CometSlider(
-                        progress: progress,
-                        themeColor: themeColor,
-                        isPlaying: isPlaying,
-                        onChanged: _onSeekScrub);
-                    break;
-                  case SliderStyle.elastic:
-                    activeSlider = ElasticSlider(
-                        progress: progress,
-                        themeColor: themeColor,
-                        onChanged: _onSeekScrub);
-                    break;
-                  case SliderStyle.pulse:
-                    activeSlider = PulseSlider(
-                        progress: progress,
-                        themeColor: themeColor,
-                        isPlaying: isPlaying,
-                        onChanged: _onSeekScrub);
-                    break;
-                  case SliderStyle.flow:
-                    activeSlider = FlowSlider(
-                        progress: progress,
-                        themeColor: themeColor,
-                        onChanged: _onSeekScrub);
-                    break;
-                  case SliderStyle.segmented:
-                    activeSlider = SegmentedSlider(
-                        progress: progress,
-                        themeColor: themeColor,
-                        onChanged: _onSeekScrub);
-                    break;
-                  case SliderStyle.timeline:
-                    activeSlider = TimelineSlider(
-                        progress: progress,
-                        themeColor: themeColor,
-                        onChanged: _onSeekScrub);
-                    break;
-                }
+                // Desktop PlayerPage uses the global Apple Liquid Glass oval
+                // slider for visual consistency with the desktop mini-player,
+                // lyrics page, and settings sliders.
+                Widget activeSlider = SizedBox(
+                  height: 28,
+                  child: DesktopGlassSlider(
+                    activeTrackColor: themeColor,
+                    inactiveTrackColor: Colors.white24,
+                    accentColor: themeColor,
+                    baseTrackHeight: 4.5,
+                    enabled: duration.inMilliseconds > 0,
+                    child: Slider(
+                      value: progress.clamp(0.0, 1.0),
+                      onChanged: duration.inMilliseconds <= 0
+                          ? null
+                          : (v) {
+                              _seekCommitTimer?.cancel();
+                              _seekClearTimer?.cancel();
+                              _seekPreview.value = v;
+                            },
+                      onChangeEnd: duration.inMilliseconds <= 0
+                          ? null
+                          : (v) {
+                              _seekCommitTimer?.cancel();
+                              _seekClearTimer?.cancel();
+                              _seekPreview.value = v;
+                              notifier.seek(v);
+                              _seekClearTimer = Timer(
+                                const Duration(milliseconds: 350),
+                                () => _seekPreview.value = null,
+                              );
+                            },
+                    ),
+                  ),
+                );
                 // On a computer: the pointer is over the seek bar (see SeekHover).
-                activeSlider = SeekHover(total: duration, color: themeColor, child: activeSlider);
+                activeSlider = SeekHover(
+                    total: duration,
+                    color: themeColor,
+                    inset: 9,
+                    child: activeSlider);
 
                 final adRanges = <List<double>>[];
                 final tickFracs = <double>[];
@@ -2302,11 +2269,11 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
               Consumer(
                 builder: (context, ref, _) {
                   final isLiked = ref.watch(libraryProvider
-                      .select((s) => s.likedSongIds.contains(song.id)));
+                      .select((s) => s.isSongLiked(song.id)));
                   return AuvyBounce(
                     onTap: () {
                       HapticService.light();
-                      ref.read(libraryProvider.notifier).toggleSongLike(song);
+                      ref.read(playerProvider.notifier).toggleLike();
                     },
                     child: Padding(
                       padding: const EdgeInsets.all(8.0),
@@ -3265,7 +3232,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
         song.mediaKind == MediaKind.liveStream;
     final glowMode = ref.watch(artworkGlowModeProvider);
     final isLiked = ref.watch(
-        libraryProvider.select((s) => s.likedSongIds.contains(song.id)));
+        libraryProvider.select((s) => s.isSongLiked(song.id)));
     
     final isComputer = DesktopShell.computer(context);
     return Padding(
@@ -3281,7 +3248,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage> with TickerProviderStat
             behavior: HitTestBehavior.opaque,
             onDoubleTap: () {
               HapticService.medium();
-              ref.read(libraryProvider.notifier).toggleSongLike(song);
+              ref.read(playerProvider.notifier).toggleLike();
               _triggerHeartBurst();
             },
             child: ValueListenableBuilder<double>(
@@ -4123,53 +4090,71 @@ void _showRadioTechnicalSheet(
 ) {
   showAdaptiveSheet(
     context: context,
+    useRootNavigator: true,
     backgroundColor: Colors.transparent,
     isScrollControlled: true,
     builder: (ctx) {
+      final popup = DesktopPopupScope.of(ctx);
       return Container(
-        padding: const EdgeInsets.fromLTRB(20, 12, 20, 28),
+        padding: EdgeInsets.fromLTRB(20, popup ? 18 : 12, 20, popup ? 20 : 28),
         decoration: BoxDecoration(
           color: const Color(0xFF141416),
-          borderRadius: const BorderRadius.vertical(top: Radius.circular(24)),
-          border: Border.all(
-            color: Colors.white.withValues(alpha: 0.1),
-            width: 1,
-          ),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: 0.7),
-              blurRadius: 32,
-              offset: const Offset(0, -8),
-            ),
-          ],
+          borderRadius: popup ? null : const BorderRadius.vertical(top: Radius.circular(24)),
+          border: popup
+              ? null
+              : Border.all(
+                  color: Colors.white.withValues(alpha: 0.1),
+                  width: 1,
+                ),
+          boxShadow: popup
+              ? null
+              : [
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: 0.7),
+                    blurRadius: 32,
+                    offset: const Offset(0, -8),
+                  ),
+                ],
         ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Center(
-              child: Container(
-                width: 38,
-                height: 4,
-                decoration: BoxDecoration(
-                  color: Colors.white.withValues(alpha: 0.25),
-                  borderRadius: BorderRadius.circular(2),
+            if (!popup) ...[
+              Center(
+                child: Container(
+                  width: 38,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: Colors.white.withValues(alpha: 0.25),
+                    borderRadius: BorderRadius.circular(2),
+                  ),
                 ),
               ),
-            ),
-            const SizedBox(height: 16),
+              const SizedBox(height: 16),
+            ],
             Row(
               children: [
                 Icon(Icons.cell_tower_rounded, color: themeColor, size: 22),
                 const SizedBox(width: 10),
-                const Text(
-                  'Broadcast Stream Details',
-                  style: TextStyle(
-                    color: Colors.white,
-                    fontSize: AuvyTokens.fontLg,
-                    fontWeight: FontWeight.w600,
+                const Expanded(
+                  child: Text(
+                    'Broadcast Stream Details',
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: AuvyTokens.fontLg,
+                      fontWeight: FontWeight.w600,
+                    ),
                   ),
                 ),
+                if (popup)
+                  IconButton(
+                    tooltip: 'Close',
+                    visualDensity: VisualDensity.compact,
+                    icon: const Icon(Icons.close_rounded,
+                        color: Colors.white60, size: 20),
+                    onPressed: () => Navigator.of(ctx).pop(),
+                  ),
               ],
             ),
             const SizedBox(height: 16),
@@ -4397,6 +4382,8 @@ class _FlowLyricsPageState extends ConsumerState<FlowLyricsPage> {
   bool _showSync = false;
   bool _autoPopping = false;
   double? _lyricsSeekDrag;
+  Timer? _lyricsSeekClearTimer;
+  String? _lyricsSeekSongId;
 
   /// Pinged to start choosing lines to share ("Share lyrics" in the menu).
   final ValueNotifier<int> _share = ValueNotifier(0);
@@ -4409,6 +4396,7 @@ class _FlowLyricsPageState extends ConsumerState<FlowLyricsPage> {
 
   @override
   void dispose() {
+    _lyricsSeekClearTimer?.cancel();
     _share.dispose();
     super.dispose();
   }
@@ -4416,6 +4404,13 @@ class _FlowLyricsPageState extends ConsumerState<FlowLyricsPage> {
   @override
   Widget build(BuildContext context) {
     final song = ref.watch(playerProvider.select((s) => s.currentSong));
+    if (song != null && _lyricsSeekSongId != song.id) {
+      _lyricsSeekSongId = song.id;
+      if (_lyricsSeekDrag != null) {
+        _lyricsSeekClearTimer?.cancel();
+        _lyricsSeekDrag = null;
+      }
+    }
     if (song == null) {
       if (!_autoPopping) {
         _autoPopping = true;
@@ -4905,15 +4900,13 @@ class _FlowLyricsPageState extends ConsumerState<FlowLyricsPage> {
                           const SizedBox(width: 8),
                           Consumer(builder: (context, ref, _) {
                             final isLiked = ref.watch(libraryProvider.select(
-                                (s) => s.likedSongIds.contains(song.id)));
+                                (s) => s.isSongLiked(song.id)));
                             return Tooltip(
                               message: isLiked ? 'Remove like' : 'Like',
                               child: AuvyBounce(
                                 onTap: () {
                                   HapticService.light();
-                                  ref
-                                      .read(libraryProvider.notifier)
-                                      .toggleSongLike(song);
+                                  ref.read(playerProvider.notifier).toggleLike();
                                 },
                                 child: DesktopHover(
                                   builder: (context, hovered) =>
@@ -4968,33 +4961,51 @@ class _FlowLyricsPageState extends ConsumerState<FlowLyricsPage> {
                             return Column(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                SliderTheme(
-                                  data: SliderThemeData(
-                                    trackHeight: 3.5,
-                                    activeTrackColor: accent,
-                                    inactiveTrackColor:
-                                        Colors.white.withValues(alpha: 0.18),
-                                    thumbColor: Colors.white,
-                                    overlayShape:
-                                        SliderComponentShape.noOverlay,
-                                    thumbShape: const RoundSliderThumbShape(
-                                        enabledThumbRadius: 5.5),
-                                  ),
-                                  child: Slider(
-                                    value: progress.clamp(0.0, 1.0),
-                                    onChanged: totalMs <= 0
-                                        ? null
-                                        : (v) => setState(
-                                            () => _lyricsSeekDrag = v),
-                                    onChangeEnd: totalMs <= 0
-                                        ? null
-                                        : (v) {
-                                            setState(
-                                                () => _lyricsSeekDrag = null);
-                                            notifier.seek(Duration(
-                                                milliseconds:
-                                                    (v * totalMs).round()));
-                                          },
+                                SeekHover(
+                                  total: duration,
+                                  color: accent,
+                                  inset: 9,
+                                  child: SizedBox(
+                                    height: 26,
+                                    child: DesktopGlassSlider(
+                                      activeTrackColor: accent,
+                                      inactiveTrackColor:
+                                          Colors.white.withValues(alpha: 0.18),
+                                      accentColor: accent,
+                                      baseTrackHeight: 4.0,
+                                      enabled: totalMs > 0,
+                                      child: Slider(
+                                        value: progress.clamp(0.0, 1.0),
+                                        onChanged: totalMs <= 0
+                                            ? null
+                                            : (v) {
+                                                _lyricsSeekClearTimer?.cancel();
+                                                setState(
+                                                    () => _lyricsSeekDrag = v);
+                                              },
+                                        onChangeEnd: totalMs <= 0
+                                            ? null
+                                            : (v) {
+                                                _lyricsSeekClearTimer?.cancel();
+                                                setState(
+                                                    () => _lyricsSeekDrag = v);
+                                                notifier.seek(Duration(
+                                                    milliseconds:
+                                                        (v * totalMs).round()));
+                                                _lyricsSeekClearTimer = Timer(
+                                                  const Duration(
+                                                      milliseconds: 350),
+                                                  () {
+                                                    if (mounted) {
+                                                      setState(() =>
+                                                          _lyricsSeekDrag =
+                                                              null);
+                                                    }
+                                                  },
+                                                );
+                                              },
+                                      ),
+                                    ),
                                   ),
                                 ),
                                 const SizedBox(height: 4),
@@ -5617,7 +5628,7 @@ class _LibraryCapsules extends ConsumerWidget {
         ? Colors.black
         : Colors.white;
     final isLiked =
-        ref.watch(libraryProvider.select((s) => s.likedSongIds.contains(song.id)));
+        ref.watch(libraryProvider.select((s) => s.isSongLiked(song.id)));
     final double w = isComputer ? 48 : 58;
     final double h = isComputer ? 42 : 48;
     final double outerR = h / 2;
@@ -5664,7 +5675,7 @@ class _LibraryCapsules extends ConsumerWidget {
         ValueListenableBuilder<int>(
           valueListenable: AudioCacheManager.cacheEpoch,
           builder: (context, _, __) {
-            final downloaded = AudioCacheManager().isExplicitlyDownloaded(song.id);
+            final downloaded = AudioCacheManager().isExplicitlyDownloadedOrTwin(song.id);
             return capsule(
               active: downloaded,
               icon: downloaded ? Icons.offline_pin_rounded : Icons.download_rounded,
@@ -5709,7 +5720,7 @@ class _LibraryCapsules extends ConsumerWidget {
               left: const Radius.circular(6), right: Radius.circular(outerR)),
           onTap: () {
             HapticService.light();
-            ref.read(libraryProvider.notifier).toggleSongLike(song);
+            ref.read(playerProvider.notifier).toggleLike();
           },
           onLongPress: () {
             HapticService.medium();
@@ -6881,23 +6892,22 @@ class _DesktopPlayerVolume extends ConsumerWidget {
               // Hovered: the level a click sets (see SeekHover).
               child: SeekHover.level(
                 color: accent,
-                inset: 5.5,
+                inset: 8,
                 level: (f) => '${(f * 100).round()}%',
-                child: SliderTheme(
-                data: SliderThemeData(
-                  trackHeight: 3.5,
+                child: DesktopGlassSlider(
                   activeTrackColor: accent.withValues(alpha: 0.90),
                   inactiveTrackColor: Colors.white.withValues(alpha: 0.16),
-                  thumbColor: Colors.white,
-                  overlayShape: SliderComponentShape.noOverlay,
-                  thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 5.5),
+                  accentColor: accent,
+                  baseTrackHeight: 4.0,
+                  thumbScale: 0.90,
+                  showValueIndicator: ShowValueIndicator.never,
+                  child: Slider(
+                    value: volume,
+                    semanticFormatterCallback: (v) =>
+                        'Volume ${(v * 100).round()}%',
+                    onChanged: setVol,
+                  ),
                 ),
-                child: Slider(
-                  value: volume,
-                  semanticFormatterCallback: (v) => 'Volume ${(v * 100).round()}%',
-                  onChanged: setVol,
-                ),
-              ),
               ),
             ),
             const SizedBox(width: 8),

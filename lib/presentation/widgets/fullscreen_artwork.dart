@@ -150,6 +150,9 @@ class _FullScreenArtworkState extends State<_FullScreenArtwork>
                     },
               child: InteractiveViewer(
                 transformationController: _zoom,
+                onInteractionStart: (_) {
+                  if (_zoomAnim.isAnimating) _zoomAnim.stop();
+                },
                 minScale: 1,
                 // Up to 6x: the image is fetched at maxres and decoded at 1080, so there's real
                 // detail beyond 4x.

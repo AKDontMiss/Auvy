@@ -46,7 +46,10 @@ import 'package:auvy/core/app_colors.dart';
 import 'package:auvy/services/device_info_service.dart';
 import 'package:auvy/core/utils/container_path_resolver.dart';
 import 'package:auvy/core/desktop/desktop_platform.dart';
+import 'package:auvy/presentation/widgets/apple_glass_slider.dart';
 import 'package:auvy/core/desktop/mac_file_secure_storage.dart';
+import 'package:auvy/core/desktop/windows_firebase_preflight.dart';
+import 'package:auvy/providers/account_provider.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:auvy/core/desktop/windows_system_channels.dart' show DesktopToast;
 import 'package:auvy/presentation/desktop/desktop_shell.dart' show DesktopScrollBehavior;
@@ -324,11 +327,7 @@ void main(List<String> args) {
   );
 }
 
-/// Starts Firebase and App Check, or stays local-only.
-///
-/// Runs alongside the other startup work. Everything is inside a try, so a
-/// missing Firebase config leaves the app working without cloud sync.
-Future<void> _initFirebase() async {
+Future<bool> _initFirebaseCore() async {
   final t = DateTime.now();
   try {
     // Null on the phones, which read their config files; a computer has none.
@@ -370,11 +369,33 @@ Future<void> _initFirebase() async {
     }
     CloudSyncService.markAvailable();
     print("Firebase ready — cloud sync enabled");
+    print('boot: firebase ${DateTime.now().difference(t).inMilliseconds}ms');
+    return true;
   } catch (e) {
     print("Firebase not configured — running local-only: $e");
+    print('boot: firebase ${DateTime.now().difference(t).inMilliseconds}ms');
+    return false;
   }
+}
 
-  print('boot: firebase ${DateTime.now().difference(t).inMilliseconds}ms');
+/// Starts Firebase and App Check, or stays local-only.
+///
+/// Runs alongside the other startup work. Everything is inside a try, so a
+/// missing Firebase config leaves the app working without cloud sync.
+Future<void> _initFirebase() async {
+  if (DesktopPlatform.isWindows) {
+    if (DesktopPlatform.firebaseOptions == null) {
+      print('Firebase not configured — running local-only (no desktop options)');
+      return;
+    }
+    // Windows: FirebaseAuthPlugin::GetPluginConstantsForFirebaseApp runs
+    // synchronously on the Win32 UI thread during InitializeApp and can block
+    // for 300s (libcurl's default connect timeout) if securetoken.googleapis.com
+    // is blocked or blackholed. Probe reachability asynchronously first.
+    await WindowsFirebasePreflight.runGuarded(_initFirebaseCore);
+    return;
+  }
+  await _initFirebaseCore();
 }
 
 Future<void> _initBackgroundServices() async {
@@ -506,11 +527,24 @@ class MyApp extends ConsumerWidget {
         ref.read(themeProvider.notifier).restoreManual();
       }
     });
+    if (DesktopPlatform.isWindows) {
+      WindowsFirebasePreflight.setOnDeferredReady(() {
+        if (ref.read(accountProvider).isLoggedIn &&
+            CloudSyncService.instance.currentUserId == null) {
+          unawaited(ref
+              .read(accountProvider.notifier)
+              .enableCloudBackup(interactive: false));
+        }
+      });
+    }
     ref.listen(connectivityProvider, (previous, next) {
       if (previous?.isOffline == false && next.isOffline) {
         print("App went offline");
       } else if (previous?.isOffline == true && next.isConnected) {
         print("OK: App back online");
+        if (DesktopPlatform.isWindows && WindowsFirebasePreflight.isDeferred) {
+          WindowsFirebasePreflight.retryNow();
+        }
       }
     });
 
@@ -585,10 +619,16 @@ class MyApp extends ConsumerWidget {
         ),
         progressIndicatorTheme: ProgressIndicatorThemeData(color: primaryColor),
         sliderTheme: SliderThemeData(
-          activeTrackColor: Colors.white,
+          activeTrackColor: DesktopPlatform.isComputer ? primaryColor : Colors.white,
           inactiveTrackColor: Colors.white24,
           thumbColor: Colors.white,
           overlayColor: primaryColor.withOpacity(0.2),
+          trackHeight: DesktopPlatform.isComputer ? 4.5 : null,
+          overlayShape:
+              DesktopPlatform.isComputer ? SliderComponentShape.noOverlay : null,
+          thumbShape: DesktopPlatform.isComputer
+              ? AppleGlassOvalThumbShape(accentColor: primaryColor)
+              : null,
           // A slider with a label shows its value in a bubble while it is
           // dragged or pressed (volume, speed, the timer, the equaliser).
           showValueIndicator: ShowValueIndicator.onDrag,

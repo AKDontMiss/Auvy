@@ -32,9 +32,13 @@ AppVerName=Auvy {#AppVersion}
 AppPublisher=Auvy
 AppPublisherURL=https://github.com/AKDontMiss/Auvy
 AppSupportURL=https://github.com/AKDontMiss/Auvy
-; Auvy doesn't update itself on Windows: a newer setup comes from Releases.
+; In-app updates pull signed installers from Releases.
 AppUpdatesURL=https://github.com/AKDontMiss/Auvy/releases
 VersionInfoVersion={#AppVersion}
+VersionInfoProductName=Auvy
+VersionInfoProductVersion={#AppVersion}
+VersionInfoCompany=Auvy
+VersionInfoCopyright=Copyright (C) Auvy
 VersionInfoDescription=Auvy installer
 DefaultDirName={localappdata}\Programs\Auvy
 DisableDirPage=yes
@@ -52,8 +56,10 @@ UninstallDisplayName=Auvy
 WizardStyle=modern dynamic
 WizardImageFile=..\windows\installer\wizard-164.png,..\windows\installer\wizard-205.png,..\windows\installer\wizard-246.png,..\windows\installer\wizard-328.png,..\windows\installer\wizard-410.png
 WizardSmallImageFile=..\windows\installer\wizard-small-58.png,..\windows\installer\wizard-small-73.png,..\windows\installer\wizard-small-87.png,..\windows\installer\wizard-small-116.png,..\windows\installer\wizard-small-145.png
-Compression=lzma2/ultra64
-SolidCompression=yes
+; Standard lzma2 without ultra64/solid packing avoids aggressive static AV
+; heuristics on unsigned Inno Setup stubs while keeping download size small.
+Compression=lzma2
+SolidCompression=no
 ; A running Auvy is asked to quit before anything is replaced or removed (see
 ; AuvyIsClosed below), so it quits the normal way rather than being stopped
 ; mid-write. This is the backstop for an older Auvy that holds its files
@@ -64,6 +70,11 @@ RestartApplications=no
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
+
+[InstallDelete]
+; Clean up the retired dev PowerShell installer if a prior dev install left it
+; in the app folder (prevents duplicate Settings entries and AV script flags).
+Type: files; Name: "{app}\install_windows.ps1"
 
 [Files]
 ; The release folder as built, without the linker's leftovers (they record the
@@ -102,7 +113,7 @@ Root: HKCU; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueN
 
 [Run]
 Filename: "{app}\auvy.exe"; Description: "{cm:LaunchProgram,Auvy}"; Flags: nowait postinstall skipifsilent
-; Used by Auvy's silent in-place updater (/VERYSILENT /RESTARTAUVY) to relaunch
+; Used by Auvy's automatic in-place updater (/SILENT /RESTARTAUVY) to relaunch
 ; automatically with zero wizard prompts once files are replaced. Omit
 ; `postinstall` so silent runs always execute it unconditionally.
 Filename: "{app}\auvy.exe"; Flags: nowait; Check: WantsSilentRestart
@@ -189,6 +200,10 @@ procedure CurStepChanged(CurStep: TSetupStep);
 var
   Code: Integer;
 begin
+  // Remove any legacy dev-script Uninstall\Auvy registry key so Windows
+  // Settings never shows a duplicate Auvy entry beside Inno Setup's own key.
+  if CurStep = ssInstall then
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\Auvy');
   // Windows 11 includes WebView2, as do most up-to-date Windows 10 PCs. Without
   // it Auvy plays nothing, because signing in cannot open.
   if (CurStep = ssPostInstall) and (not WebView2Installed()) and (not WizardSilent()) then

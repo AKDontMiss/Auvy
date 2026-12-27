@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:auvy/providers/player_provider.dart';
 import 'package:auvy/services/haptic_service.dart';
 import 'package:auvy/presentation/widgets/auvy_image.dart';
+import 'package:auvy/core/app_navigation.dart';
 import 'package:auvy/presentation/desktop/desktop_shell.dart';
 
 /// Bumped once per landed ghost. MiniPlayer listens and plays a dock-style
@@ -50,9 +51,10 @@ class QueueFlyOverlay {
     if (!context.mounted) return false;
     final container = ProviderScope.containerOf(context, listen: false);
     final player = container.read(playerProvider);
-    // No mini-player on screen (no song, dismissed, or covered by the keyboard):
-    // nothing to fly to.
+    // No mini-player on screen (no song, dismissed, covered by PlayerPage, or
+    // covered by the keyboard): nothing to fly to.
     if (player.currentSong == null || !player.miniPlayerVisible) return false;
+    if (!DesktopShell.computer(context) && AppNavigation.isPlayerOpen) return false;
     if (MediaQuery.of(context).viewInsets.bottom > 0) return false;
 
     final overlay = Overlay.maybeOf(context, rootOverlay: true);

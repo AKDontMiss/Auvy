@@ -127,7 +127,13 @@ class _SyncedLyricsListState extends ConsumerState<SyncedLyricsList> {
   void dispose() {
     _holdAutoScroll();
     widget.shareRequest?.removeListener(_onShareRequest);
+    ListeningPolicy.changeEpoch.removeListener(_onPolicyChanged);
     super.dispose();
+  }
+
+  void _onPolicyChanged() {
+    if (!mounted) return;
+    setState(() {});
   }
 
   static const bool _kDebugLog =
@@ -221,6 +227,17 @@ class _SyncedLyricsListState extends ConsumerState<SyncedLyricsList> {
     // leading pad) until the active line changed.
     final bool linesArrived =
         widget.linesToDisplay.length != old.linesToDisplay.length;
+    final bool lyricIdentityChanged = linesArrived ||
+        (widget.linesToDisplay.isNotEmpty &&
+            old.linesToDisplay.isNotEmpty &&
+            (widget.linesToDisplay.first.words != old.linesToDisplay.first.words ||
+                widget.linesToDisplay.last.words != old.linesToDisplay.last.words));
+    if (lyricIdentityChanged && (_selecting || _selected.isNotEmpty)) {
+      _selecting = false;
+      _selected.clear();
+      _isUserScrolling = false;
+      _holdAutoScroll();
+    }
     if (next == old.activeIndex && !linesArrived) return;
     if (_isUserScrolling) return;
     if (widget.linesToDisplay.isEmpty) return;
@@ -271,6 +288,7 @@ class _SyncedLyricsListState extends ConsumerState<SyncedLyricsList> {
 
   void _onShareRequest() {
     if (!mounted) return;
+    _holdAutoScroll();
     setState(() {
       _selecting = true;
       _selected.clear();
@@ -281,6 +299,7 @@ class _SyncedLyricsListState extends ConsumerState<SyncedLyricsList> {
   void initState() {
     super.initState();
     widget.shareRequest?.addListener(_onShareRequest);
+    ListeningPolicy.changeEpoch.addListener(_onPolicyChanged);
   }
 
   /// One line in Flow's style (see [SyncedLyricsList.flowStyle]).
@@ -360,9 +379,9 @@ class _SyncedLyricsListState extends ConsumerState<SyncedLyricsList> {
             ],
           );
           body = AnimatedScale(
-            scale: isActive ? 1.05 : 0.92,
+            scale: isActive ? 1.03 : 0.94,
             alignment: FlowLyricsPrefs.alignment,
-            duration: const Duration(milliseconds: 350),
+            duration: const Duration(milliseconds: 280),
             curve: Curves.easeOutCubic,
             child: body,
           );
@@ -594,6 +613,7 @@ class _SyncedLyricsListState extends ConsumerState<SyncedLyricsList> {
                     onLongPress: () {
                       if (_selecting) return;
                       HapticService.medium();
+                      _holdAutoScroll();
                       setState(() {
                         _selecting = true;
                         _selected
@@ -778,6 +798,7 @@ class _SyncedLyricsListState extends ConsumerState<SyncedLyricsList> {
               tooltip: 'Share lyrics',
               onTap: () {
                 HapticService.light();
+                _holdAutoScroll();
                 setState(() {
                   _selecting = true;
                   _selected.clear();

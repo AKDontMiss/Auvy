@@ -29,9 +29,10 @@ class PlayerMenuSheet extends ConsumerWidget {
   const PlayerMenuSheet({super.key, required this.song});
 
   Future<void> shareSong(BuildContext context, WidgetRef ref) async {
-    Navigator.pop(context);
+    final rootCtx = Navigator.of(context, rootNavigator: true).context;
     final themeColor = ref.read(themeProvider);
-    showSharePostcardDialog(context, song, themeColor);
+    Navigator.pop(context);
+    showSharePostcardDialog(rootCtx, song, themeColor);
   }
 
   /// Replaces what's coming up with a radio of this track's artist: the
@@ -95,17 +96,20 @@ class PlayerMenuSheet extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final activeDuration = ref.watch(playerProvider.select((s) => s.duration));
-    final isDownloaded = AudioCacheManager().isExplicitlyDownloaded(song.id);
     final themeColor = ref.watch(themeProvider);
     final isLoopActive = ref.watch(playerProvider.select((s) => s.isLoopActive));
     final isLiveRadio = song.mediaKind == MediaKind.liveStream;
     final radioOn = ContentMenus.watchRadioOn(ref, song);
 
-    {
-      return _flowMenu(context, ref, themeColor, activeDuration, isDownloaded, isLoopActive,
-          isLiveRadio, radioOn);
-    }
-
+    return ValueListenableBuilder<int>(
+      valueListenable: AudioCacheManager.cacheEpoch,
+      builder: (context, _, __) {
+        final isDownloaded =
+            AudioCacheManager().isExplicitlyDownloadedOrTwin(song.id);
+        return _flowMenu(context, ref, themeColor, activeDuration, isDownloaded,
+            isLoopActive, isLiveRadio, radioOn);
+      },
+    );
   }
 
   /// A phone: Flow's song menu (MusicQuickActionsSheet), the structure every
@@ -118,6 +122,9 @@ class PlayerMenuSheet extends ConsumerWidget {
   Widget _flowMenu(BuildContext context, WidgetRef ref, Color themeColor, Duration activeDuration,
       bool isDownloaded, bool isLoopActive, bool isLiveRadio, bool radioOn) {
     void close() => Navigator.pop(context);
+    // Capture a live ancestor context before closing the sheet so follow-up
+    // dialogs, sheets, and artist pickers never operate on a popped context.
+    final rootCtx = Navigator.of(context, rootNavigator: true).context;
     final sleep = ref.watch(playerProvider.select((s) => (s.sleepTimerMinutes, s.sleepAtEndOfTrack)));
     final sleepOn = sleep.$1 != null || sleep.$2;
     final ltLive = ref.watch(listenTogetherProvider.select((s) => s.active));
@@ -139,8 +146,9 @@ class PlayerMenuSheet extends ConsumerWidget {
           icon: Icons.tune_rounded,
           title: DesktopPlatform.pitchUnavailable == null ? 'Speed & pitch' : 'Speed',
           onTap: () {
+            final player = ref.read(playerProvider.notifier);
             close();
-            showPitchTempoSheet(context, ref.read(playerProvider.notifier), themeColor);
+            showPitchTempoSheet(rootCtx, player, themeColor);
           },
         ),
       FlowMenuRow(
@@ -150,7 +158,7 @@ class PlayerMenuSheet extends ConsumerWidget {
         selected: sleepOn,
         onTap: () {
           close();
-          showSleepTimerSheet(context, ref, themeColor);
+          showSleepTimerSheet(rootCtx, ref, themeColor);
         },
       ),
       if (!isLiveRadio)
@@ -161,7 +169,7 @@ class PlayerMenuSheet extends ConsumerWidget {
           selected: isLoopActive,
           onTap: () {
             close();
-            showABLooperSheet(context, ref, themeColor);
+            showABLooperSheet(rootCtx, ref, themeColor);
           },
         ),
       FlowMenuRow(
@@ -171,7 +179,7 @@ class PlayerMenuSheet extends ConsumerWidget {
         selected: ltLive,
         onTap: () {
           close();
-          showListenTogetherSheet(context);
+          showListenTogetherSheet(rootCtx);
         },
       ),
       // No Audio output row: the player has its own button for it.
@@ -225,7 +233,7 @@ class PlayerMenuSheet extends ConsumerWidget {
                 onTap: () {
                   close();
                   // Its show or its book (see openSpokenWordSource).
-                  ContentMenus.openAlbum(context, ref, song);
+                  ContentMenus.openAlbum(rootCtx, ref, song);
                 },
               ),
             ]),
@@ -236,7 +244,7 @@ class PlayerMenuSheet extends ConsumerWidget {
                 title: song.displayArtist,
                 onTap: () {
                   close();
-                  ContentMenus.openArtist(context, ref, song);
+                  ContentMenus.openArtist(rootCtx, ref, song);
                 },
               ),
               if (song.albumTitle.isNotEmpty && song.albumTitle != 'null')
@@ -245,7 +253,7 @@ class PlayerMenuSheet extends ConsumerWidget {
                   title: song.albumTitle,
                   onTap: () {
                     close();
-                    ContentMenus.openAlbum(context, ref, song);
+                    ContentMenus.openAlbum(rootCtx, ref, song);
                   },
                 ),
             ]),
@@ -266,7 +274,7 @@ class PlayerMenuSheet extends ConsumerWidget {
               supporting: 'Quality, source and more',
               onTap: () {
                 close();
-                showSongDetailsSheet(context, ref, song, activeDuration: activeDuration);
+                showSongDetailsSheet(rootCtx, ref, song, activeDuration: activeDuration);
               },
             ),
             FlowMenuRow(
@@ -313,8 +321,9 @@ class PlayerMenuSheet extends ConsumerWidget {
 
   /// Delegates to the shared sheet (see [showAddToPlaylistSheet]).
   void showPlaylistSelector(BuildContext context, WidgetRef ref, Color themeColor) {
+    final rootCtx = Navigator.of(context, rootNavigator: true).context;
     Navigator.pop(context); // close the player menu first
-    showAddToPlaylistSheet(context, ref, song, themeColor);
+    showAddToPlaylistSheet(rootCtx, ref, song, themeColor);
   }
 }
 

@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:auvy/data/dummy_data.dart';
 import 'package:auvy/logic/media_kind.dart';
 import 'package:auvy/presentation/theme/auvy_tokens.dart';
+import 'package:auvy/providers/connectivity_provider.dart';
 import 'package:auvy/providers/lyrics_provider.dart';
 import 'package:auvy/services/lyrics_service.dart';
 import 'package:auvy/services/lyrics_translation_service.dart';
@@ -53,6 +54,7 @@ class _NoLyricsViewState extends ConsumerState<NoLyricsView> {
   @override
   Widget build(BuildContext context) {
     final failed = widget.fetchFailed;
+    final offline = ref.watch(connectivityProvider.select((c) => c.isOffline));
     return Center(
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -69,7 +71,9 @@ class _NoLyricsViewState extends ConsumerState<NoLyricsView> {
                 ? 'This track is instrumental'
                 : widget.song.mediaKind == MediaKind.podcast
                     ? 'No transcript for this episode'
-                    : "Couldn't retrieve lyrics",
+                    : offline
+                        ? 'Lyrics unavailable offline'
+                        : 'No lyrics found',
             style: AuvyTokens.message,
           ),
           if (failed) ...[

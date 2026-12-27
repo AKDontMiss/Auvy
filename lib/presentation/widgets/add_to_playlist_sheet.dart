@@ -5,8 +5,11 @@ import 'package:auvy/data/dummy_data.dart';
 import 'package:auvy/presentation/widgets/animated_toast.dart';
 import 'package:auvy/presentation/widgets/auvy_image.dart';
 import 'package:auvy/presentation/widgets/auvy_search_field.dart';
+import 'package:auvy/logic/playlist_ranker.dart';
+import 'package:auvy/providers/intelligence_provider.dart';
 import 'package:auvy/providers/library_provider.dart';
 import 'package:auvy/services/haptic_service.dart';
+import 'package:auvy/services/search_service.dart';
 import 'package:auvy/core/app_colors.dart';
 import 'package:auvy/presentation/desktop/desktop_popup.dart';
 import 'package:auvy/presentation/theme/accent_tones.dart';
@@ -77,6 +80,14 @@ class _AddToPlaylistSheetState extends ConsumerState<_AddToPlaylistSheet> {
   static const int _filterThreshold = 7;
 
   @override
+  void initState() {
+    super.initState();
+    PlaylistActivityStore.instance.ensureLoaded().then((_) {
+      if (mounted) setState(() {});
+    });
+  }
+
+  @override
   void dispose() {
     _filter.dispose();
     super.dispose();
@@ -84,13 +95,15 @@ class _AddToPlaylistSheetState extends ConsumerState<_AddToPlaylistSheet> {
 
   void _setQuery(String v) => setState(() => _query = v);
 
-  /// Same signature `addSongToPlaylist` dedupes on (id OR title+artist), so the
-  /// tick shown here matches exactly what a tap would do.
+  /// Same signature `addSongToPlaylist` dedupes on (id, learned twin id, OR
+  /// title+artist), so the tick shown here matches exactly what a tap would do.
   bool _contains(List<Song> songs, Song song) {
+    final twins = SearchService.knownTwinIds(song.id);
     final sig =
         '${song.title.toLowerCase().trim()}|${song.artist.toLowerCase().trim()}';
     return songs.any((s) =>
         s.id == song.id ||
+        twins.contains(s.id) ||
         '${s.title.toLowerCase().trim()}|${s.artist.toLowerCase().trim()}' ==
             sig);
   }
@@ -108,17 +121,20 @@ class _AddToPlaylistSheetState extends ConsumerState<_AddToPlaylistSheet> {
     return any;
   }
 
-  /// Removes [_adding] from [playlistTitle] (matching by id OR title+artist,
-  /// the same signature [_contains] checks); true when at least one was removed.
+  /// Removes [_adding] from [playlistTitle] (matching by id, learned twin id,
+  /// OR title+artist — the same signature [_contains] checks); true when at
+  /// least one was removed.
   bool _removeAll(String playlistTitle) {
     final notifier = ref.read(libraryProvider.notifier);
     final current = ref.read(libraryProvider).playlistSongs[playlistTitle] ?? const <Song>[];
     final targetIds = <String>{};
     for (final target in _adding) {
+      final twins = SearchService.knownTwinIds(target.id);
       final sig =
           '${target.title.toLowerCase().trim()}|${target.artist.toLowerCase().trim()}';
       for (final existing in current) {
         if (existing.id == target.id ||
+            twins.contains(existing.id) ||
             '${existing.title.toLowerCase().trim()}|${existing.artist.toLowerCase().trim()}' ==
                 sig) {
           targetIds.add(existing.id);
@@ -165,7 +181,10 @@ class _AddToPlaylistSheetState extends ConsumerState<_AddToPlaylistSheet> {
     final name = await _askForName();
     if (name == null || name.trim().isEmpty) return;
     final title = name.trim();
-    notifier.addPlaylist(title);
+    if (!notifier.addPlaylist(title)) {
+      AnimatedToast.message('A playlist named "$title" already exists');
+      return;
+    }
     for (final s in adding) {
       notifier.addSongToPlaylist(title, s);
     }
@@ -229,14 +248,33 @@ class _AddToPlaylistSheetState extends ConsumerState<_AddToPlaylistSheet> {
     // watch, not read: creating a playlist from inside this sheet must make it
     // appear in the list underneath.
     final library = ref.watch(libraryProvider);
+    final artistGenres =
+        ref.watch(intelligenceProvider.select((i) => i.artistGenres));
+    final recentTopics =
+        ref.watch(intelligenceProvider.select((i) => i.recentTopics));
+    final currentContext = recentTopics.isNotEmpty ? recentTopics.first : '';
     final all = library.allItems
         .where((i) =>
             !i.isSystemFolder && i.category == LibraryCategory.playlist)
         .toList();
+    final ranked = PlaylistRanker.rank(
+      playlists: all,
+      playlistSongs: library.playlistSongs,
+      addingSongs: _adding,
+      activity: PlaylistActivityStore.instance.snapshot(),
+      artistGenres: artistGenres,
+      currentContext: currentContext,
+      containsCheck: _contains,
+    );
     final q = _query.trim().toLowerCase();
     final playlists = q.isEmpty
-        ? all
-        : all.where((p) => p.title.toLowerCase().contains(q)).toList();
+        ? ranked
+        : ([
+            ...ranked.where((r) => r.item.title.toLowerCase().startsWith(q)),
+            ...ranked.where((r) =>
+                !r.item.title.toLowerCase().startsWith(q) &&
+                r.item.title.toLowerCase().contains(q)),
+          ]);
     final showFilter = all.length >= _filterThreshold;
 
     // Keep the sheet steady while typing in the filter:
@@ -266,16 +304,25 @@ extension on _AddToPlaylistSheetState {
   /// a swipe shows which row it was), a divider, the playlists as list rows
   /// ending in a bookmark (filled in the accent where the track already is),
   /// and "Create new playlist" as a tonal button after them.
-  Widget _flowSheet(LibraryState library, List<LibraryItem> playlists, bool showFilter,
+  Widget _flowSheet(LibraryState library, List<RankedPlaylistOption> playlists, bool showFilter,
       String q, double keyboard, double pinned) {
     final tones = AccentTones.of(widget.themeColor);
+    final inPopup = DesktopPopupScope.of(context);
     final media = MediaQuery.of(context);
-    final ceiling = media.size.height * 0.65;
+    final ceiling = media.size.height * (inPopup ? 0.72 : 0.65);
     final usable = media.size.height - keyboard - 24;
     final capped = (ceiling < usable ? ceiling : usable).clamp(0.0, ceiling);
+    final subtitleText = (widget.songs != null && widget.songs!.length > 1)
+        ? '${widget.song.title} · ${widget.songs!.length} songs'
+        : widget.song.title;
 
     final create = Padding(
-      padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+      padding: EdgeInsets.fromLTRB(
+        16,
+        10,
+        16,
+        (inPopup ? 14 : media.padding.bottom + 12),
+      ),
       child: Material(
         color: tones.scheme.secondaryContainer,
         shape: const StadiumBorder(),
@@ -283,16 +330,16 @@ extension on _AddToPlaylistSheetState {
         child: InkWell(
           onTap: _createAndAdd,
           child: SizedBox(
-            height: 56,
+            height: inPopup ? 46 : 54,
             child: Row(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                Icon(Icons.add_rounded, color: tones.scheme.onSecondaryContainer, size: 24),
+                Icon(Icons.add_rounded, color: tones.scheme.onSecondaryContainer, size: 22),
                 const SizedBox(width: 8),
                 Text('Create new playlist',
                     style: TextStyle(
                         color: tones.scheme.onSecondaryContainer,
-                        fontSize: 16,
+                        fontSize: inPopup ? 14.5 : 16,
                         fontWeight: FontWeight.w500)),
               ],
             ),
@@ -305,39 +352,56 @@ extension on _AddToPlaylistSheetState {
       margin: EdgeInsets.only(bottom: keyboard),
       height: showFilter ? capped : null,
       constraints: BoxConstraints(maxHeight: capped),
-      decoration: const BoxDecoration(
+      decoration: BoxDecoration(
         color: AppColors.modalPanel,
-        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+        borderRadius: inPopup
+            ? BorderRadius.zero
+            : const BorderRadius.vertical(top: Radius.circular(28)),
       ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Padding(
-            padding: const EdgeInsets.only(top: 22, bottom: 6),
-            child: Center(
-              child: Container(
-                width: 32,
-                height: 4,
-                decoration: BoxDecoration(
-                  color: Colors.white.withValues(alpha: 0.4),
-                  borderRadius: BorderRadius.circular(2),
+          if (!inPopup)
+            Padding(
+              padding: const EdgeInsets.only(top: 22, bottom: 6),
+              child: Center(
+                child: Container(
+                  width: 32,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: Colors.white.withValues(alpha: 0.4),
+                    borderRadius: BorderRadius.circular(2),
+                  ),
                 ),
               ),
             ),
-          ),
           Padding(
-            padding: const EdgeInsets.fromLTRB(24, 16, 24, 16),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+            padding: EdgeInsets.fromLTRB(24, inPopup ? 18 : 16, inPopup ? 16 : 24, 14),
+            child: Row(
               children: [
-                const Text('Add to playlist',
-                    style: TextStyle(color: Colors.white, fontSize: 22, fontWeight: FontWeight.w400)),
-                const SizedBox(height: 2),
-                Text(widget.song.title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(color: Colors.white.withValues(alpha: 0.6), fontSize: 14)),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text('Add to playlist',
+                          style: TextStyle(color: Colors.white, fontSize: 22, fontWeight: FontWeight.w400)),
+                      const SizedBox(height: 2),
+                      Text(subtitleText,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(color: Colors.white.withValues(alpha: 0.6), fontSize: 14)),
+                    ],
+                  ),
+                ),
+                if (inPopup)
+                  IconButton(
+                    tooltip: 'Close',
+                    visualDensity: VisualDensity.compact,
+                    icon: Icon(Icons.close_rounded,
+                        color: Colors.white.withValues(alpha: 0.65), size: 20),
+                    onPressed: () => Navigator.pop(context),
+                  ),
               ],
             ),
           ),
@@ -355,7 +419,7 @@ extension on _AddToPlaylistSheetState {
             child: ListView(
               shrinkWrap: !showFilter,
               physics: const ClampingScrollPhysics(),
-              padding: EdgeInsets.only(top: 8, bottom: media.padding.bottom),
+              padding: const EdgeInsets.symmetric(vertical: 8),
               children: [
                 if (playlists.isEmpty)
                   Padding(
@@ -365,18 +429,21 @@ extension on _AddToPlaylistSheetState {
                       style: TextStyle(color: Colors.white.withValues(alpha: 0.7), fontSize: 14),
                     ),
                   ),
-                for (final p in playlists)
+                for (final entry in playlists)
                   Builder(builder: (_) {
+                    final p = entry.item;
                     final songs = library.playlistSongs[p.title] ?? const <Song>[];
                     final already = _adding.every((s) => _contains(songs, s));
+                    final countLabel =
+                        songs.length == 1 ? '1 song' : '${songs.length} songs';
                     return InkWell(
                       onTap: () => already ? _remove(p.title) : _add(p.title),
                       child: Padding(
                         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
                         child: Row(
                           children: [
-                            AuvyImage(path: p.image, width: 56, height: 56, borderRadius: 8),
-                            const SizedBox(width: 16),
+                            AuvyImage(path: p.image, width: 52, height: 52, borderRadius: 8),
+                            const SizedBox(width: 14),
                             Expanded(
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -386,19 +453,48 @@ extension on _AddToPlaylistSheetState {
                                       overflow: TextOverflow.ellipsis,
                                       style: const TextStyle(
                                           color: Colors.white,
-                                          fontSize: 16,
+                                          fontSize: 15.5,
                                           fontWeight: FontWeight.w500)),
-                                  const SizedBox(height: 4),
-                                  Text(songs.length == 1 ? '1 song' : '${songs.length} songs',
-                                      style: TextStyle(
-                                          color: Colors.white.withValues(alpha: 0.6), fontSize: 12)),
+                                  const SizedBox(height: 3),
+                                  Text.rich(
+                                    TextSpan(
+                                      children: [
+                                        TextSpan(
+                                          text: countLabel,
+                                          style: TextStyle(
+                                            color: Colors.white.withValues(alpha: 0.6),
+                                            fontSize: 12,
+                                          ),
+                                        ),
+                                        if (entry.cue != null) ...[
+                                          TextSpan(
+                                            text: ' · ',
+                                            style: TextStyle(
+                                              color: Colors.white.withValues(alpha: 0.60),
+                                              fontSize: 12,
+                                            ),
+                                          ),
+                                          TextSpan(
+                                            text: entry.cue!,
+                                            style: TextStyle(
+                                              color: tones.primary.withValues(alpha: 0.9),
+                                              fontSize: 12,
+                                              fontWeight: FontWeight.w500,
+                                            ),
+                                          ),
+                                        ],
+                                      ],
+                                    ),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
                                 ],
                               ),
                             ),
                             const SizedBox(width: 12),
                             Icon(
                               already ? Icons.bookmark_rounded : Icons.bookmark_border_rounded,
-                              size: 28,
+                              size: 26,
                               color: already ? tones.primary : Colors.white.withValues(alpha: 0.7),
                             ),
                           ],
@@ -406,10 +502,11 @@ extension on _AddToPlaylistSheetState {
                       ),
                     );
                   }),
-                create,
               ],
             ),
           ),
+          Divider(height: 1, thickness: 1, color: Colors.white.withValues(alpha: 0.08)),
+          create,
         ],
       ),
     );

@@ -303,7 +303,7 @@ extension on _AudioOutputSheetState {
             if (devices.isEmpty)
               Padding(
                 padding: const EdgeInsets.only(bottom: 12),
-                child: Text("Couldn't read the connected devices on this phone.",
+                child: Text("Couldn't read the connected devices on this device.",
                     style: TextStyle(color: Colors.white.withValues(alpha: 0.7), fontSize: 14)),
               ),
             ClipRRect(

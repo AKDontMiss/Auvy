@@ -62,29 +62,29 @@ class LyricsTranslationService {
   /// blank lines so translated[i] lines up with the original line's timestamp[i].
   /// Uses Google Translate's free, key-less `gtx` endpoint.
   ///
-  /// Returns the translated lines, or the originals if translation fails entirely
-  /// (never null on a real attempt, so the UI still updates).
+  /// Returns the translated lines, or `null` when offline (and uncached),
+  /// rate-limited, or when the translation endpoint couldn't be reached — so
+  /// callers never mistake untranslated originals for a successful translation.
   Future<List<String>?> translateLyricsBatch(List<String> lyrics, String targetLang) async {
     if (lyrics.isEmpty || targetLang == 'original') return lyrics;
-    // Offline mode: no request goes out (a cached translation still shows).
+    final cacheKey = '${lyrics.join('\n').hashCode}_$targetLang';
+    final cached = _translationCache[cacheKey];
+    if (cached != null) return cached;
+
+    // Offline mode: no request goes out (a cached translation was returned above).
     if (ListeningPolicy.offlineMode) {
-      return _translationCache['${lyrics.join('\n').hashCode}_$targetLang'] ??
-          lyrics;
+      return null;
     }
 
     final openUntil = _circuitOpenUntil;
     if (openUntil != null) {
       if (DateTime.now().isBefore(openUntil)) {
-        print('LyricsTranslation: circuit breaker open until $openUntil (429 cooldown) — returning originals');
-        return lyrics;
+        print('LyricsTranslation: circuit breaker open until $openUntil (429 cooldown)');
+        return null;
       } else {
         _circuitOpenUntil = null;
       }
     }
-
-    final cacheKey = '${lyrics.join('\n').hashCode}_$targetLang';
-    final cached = _translationCache[cacheKey];
-    if (cached != null) return cached;
 
     final active = _inFlight[cacheKey];
     if (active != null) {
@@ -107,6 +107,8 @@ class LyricsTranslationService {
       // without hammering the endpoint into a rate limit.
       const concurrency = 8;
       var cutShort = false;
+      var succeeded = 0;
+      var failed = 0;
       for (var start = 0; start < lyrics.length; start += concurrency) {
         // Rate-limited: the rest would only be refused too.
         if (_circuitOpenUntil != null) {
@@ -116,7 +118,16 @@ class LyricsTranslationService {
         final end = (start + concurrency) > lyrics.length ? lyrics.length : start + concurrency;
         await Future.wait([
           for (var i = start; i < end; i++)
-            _translateLine(lyrics[i], targetLang).then((t) => result[i] = t),
+            _translateLine(lyrics[i], targetLang).then((r) {
+              result[i] = r.text;
+              if (r.attempted) {
+                if (r.ok) {
+                  succeeded++;
+                } else {
+                  failed++;
+                }
+              }
+            }),
         ]);
       }
 
@@ -129,9 +140,13 @@ class LyricsTranslationService {
           break;
         }
       }
-      // A song cut short by a rate limit isn't kept half translated: picking
-      // the language again later tries the whole song.
+      // A song cut short by a rate limit or with every request failing returns
+      // null so the UI reverts cleanly instead of showing a fake checkmark.
       if (_circuitOpenUntil != null) cutShort = true;
+      if (cutShort || (succeeded == 0 && failed > 0)) {
+        print('LyricsTranslation: endpoint unreachable or rate-limited for $targetLang');
+        return null;
+      }
       if (anyTranslated && !cutShort && gen == _cacheGen) {
         _translationCache[cacheKey] = result;
         while (_translationCache.length > _maxCachedSongs) {
@@ -139,7 +154,7 @@ class LyricsTranslationService {
         }
         print('LyricsTranslation: successfully translated ${lyrics.length} lines into $targetLang');
       } else {
-        print('LyricsTranslation: endpoint unreachable or unchanged for $targetLang — using originals');
+        print('LyricsTranslation: text already in $targetLang or unchanged');
       }
 
       return result;
@@ -150,9 +165,10 @@ class LyricsTranslationService {
 
   /// Translate a single line via the free Google Translate endpoint. Blank lines
   /// (lyric gaps) are kept blank to preserve alignment. Falls back to the
-  /// original text on any error.
-  Future<String> _translateLine(String text, String targetLang) async {
-    if (text.trim().isEmpty) return text;
+  /// original text on any error while reporting whether the request succeeded.
+  Future<({String text, bool ok, bool attempted})> _translateLine(
+      String text, String targetLang) async {
+    if (text.trim().isEmpty) return (text: text, ok: true, attempted: false);
     try {
       final uri = Uri.parse(
         'https://translate.googleapis.com/translate_a/single'
@@ -164,23 +180,23 @@ class LyricsTranslationService {
       if (resp.statusCode == 429) {
         _circuitOpenUntil = DateTime.now().add(const Duration(seconds: 60));
         print('LyricsTranslation: HTTP 429 Too Many Requests — tripping circuit breaker for 60s');
-        return text;
+        return (text: text, ok: false, attempted: true);
       }
-      if (resp.statusCode != 200) return text;
+      if (resp.statusCode != 200) return (text: text, ok: false, attempted: true);
 
       // Response shape: [[["translated","original",...], ...], ..., "srcLang"]
       final decoded = jsonDecode(resp.body);
       final chunks = (decoded is List && decoded.isNotEmpty) ? decoded[0] : null;
-      if (chunks is! List) return text;
+      if (chunks is! List) return (text: text, ok: false, attempted: true);
 
       final sb = StringBuffer();
       for (final c in chunks) {
         if (c is List && c.isNotEmpty && c[0] is String) sb.write(c[0]);
       }
       final out = sb.toString().trim();
-      return out.isEmpty ? text : out;
+      return (text: out.isEmpty ? text : out, ok: true, attempted: true);
     } catch (_) {
-      return text;
+      return (text: text, ok: false, attempted: true);
     }
   }
 

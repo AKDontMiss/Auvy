@@ -50,7 +50,8 @@ class _AuvyFluidSliderState extends State<AuvyFluidSlider> with VisibleClockHold
     wantClock(widget.isPlaying);
   }
 
-  void _handleDragUpdate(Offset localPosition, double maxWidth) {
+  void _handleDragUpdate(Offset localPosition, double? maxWidth) {
+    if (maxWidth == null || maxWidth <= 0) return;
     double dragPercent = (localPosition.dx / maxWidth).clamp(0.0, 1.0);
     widget.onChanged(dragPercent);
   }
@@ -62,9 +63,10 @@ class _AuvyFluidSliderState extends State<AuvyFluidSlider> with VisibleClockHold
     final inactivePaintColor = widget.inactiveColor ?? theme.colorScheme.surfaceContainerHighest;
 
     return GestureDetector(
-      onHorizontalDragStart: (details) => _handleDragUpdate(details.localPosition, context.size!.width),
-      onHorizontalDragUpdate: (details) => _handleDragUpdate(details.localPosition, context.size!.width),
-      onTapDown: (details) => _handleDragUpdate(details.localPosition, context.size!.width),
+      behavior: HitTestBehavior.opaque,
+      onHorizontalDragStart: (details) => _handleDragUpdate(details.localPosition, context.size?.width),
+      onHorizontalDragUpdate: (details) => _handleDragUpdate(details.localPosition, context.size?.width),
+      onTapDown: (details) => _handleDragUpdate(details.localPosition, context.size?.width),
       // RepaintBoundary keeps the wave's repaint from dirtying the rest of the
       // page it sits on.
       child: RepaintBoundary(

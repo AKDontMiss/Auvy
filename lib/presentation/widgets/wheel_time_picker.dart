@@ -146,27 +146,33 @@ class _WheelTimePickerSheetState extends State<_WheelTimePickerSheet> {
   Widget build(BuildContext context) {
     final theme = widget.theme;
     final canConfirm = !widget.durationMode || _hour > 0 || _minute > 0;
+    final inPopup = DesktopPopupScope.of(context);
 
     return Container(
-      decoration: const BoxDecoration(
-        color: Color(0xFF17171C),
-        borderRadius: BorderRadius.vertical(top: Radius.circular(26)),
+      decoration: BoxDecoration(
+        color: const Color(0xFF17171C),
+        borderRadius: inPopup
+            ? BorderRadius.zero
+            : const BorderRadius.vertical(top: Radius.circular(26)),
       ),
-      padding: const EdgeInsets.fromLTRB(24, 10, 24, 20),
+      padding: EdgeInsets.fromLTRB(24, inPopup ? 20 : 10, 24, 20),
       child: SafeArea(
+        top: false,
+        bottom: !inPopup,
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
             // A dialog on a computer: nothing to drag.
-            Container(
-              width: 38,
-              height: 4,
-              margin: const EdgeInsets.only(bottom: 18),
-              decoration: BoxDecoration(
-                color: Colors.white.withOpacity(0.18),
-                borderRadius: BorderRadius.circular(2),
+            if (!inPopup)
+              Container(
+                width: 38,
+                height: 4,
+                margin: const EdgeInsets.only(bottom: 18),
+                decoration: BoxDecoration(
+                  color: Colors.white.withOpacity(0.18),
+                  borderRadius: BorderRadius.circular(2),
+                ),
               ),
-            ),
             Text(widget.title,
                 style: TextStyle(
                     color: Colors.white.withOpacity(0.72),

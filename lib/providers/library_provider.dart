@@ -24,6 +24,7 @@ import 'package:auvy/logic/song_details_completion.dart';
 import 'package:auvy/logic/download_enrichment.dart';
 import 'package:auvy/logic/track_refetch.dart' show refetchQuery, isPlausibleRefetch;
 import 'package:auvy/logic/media_kind.dart';
+import 'package:auvy/logic/playlist_ranker.dart';
 import 'package:auvy/providers/connectivity_provider.dart';
 import 'package:auvy/providers/player_provider.dart';
 import 'package:auvy/services/lyrics_service.dart';
@@ -214,6 +215,25 @@ class LibraryState {
     this.downloadProgressMap = const {},
     this.linkImport,
   });
+
+  /// True if [id] itself or any learned audio/explicit twin of [id] is liked.
+  bool isSongLiked(String id) {
+    if (id.isEmpty) return false;
+    if (likedSongIds.contains(id)) return true;
+    final twins = SearchService.knownTwinIds(id);
+    return twins.isNotEmpty && twins.any(likedSongIds.contains);
+  }
+
+  /// Returns the stored liked ID matching [id] (preferring [id] itself, else
+  /// a learned twin), or null if neither is liked.
+  String? likedIdFor(String id) {
+    if (id.isEmpty) return null;
+    if (likedSongIds.contains(id)) return id;
+    for (final twinId in SearchService.knownTwinIds(id)) {
+      if (likedSongIds.contains(twinId)) return twinId;
+    }
+    return null;
+  }
 
   // Returns a new state instance with updated fields.
   LibraryState copyWith({
@@ -971,11 +991,11 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
           cache.downloadedFileExists(s.id)) {
         return false;
       }
-      final twin = SearchService.peekConformedAudio(s.id);
-      if (twin != null &&
-          cache.isExplicitlyDownloaded(twin.id) &&
-          cache.downloadedFileExists(twin.id)) {
-        return false;
+      for (final twinId in SearchService.knownTwinIds(s.id)) {
+        if (cache.isExplicitlyDownloaded(twinId) &&
+            cache.downloadedFileExists(twinId)) {
+          return false;
+        }
       }
       return true;
     }).toList();
@@ -1004,6 +1024,7 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
               albumId: rawSong.albumId.isNotEmpty ? rawSong.albumId : knownTwin.albumId,
               duration: knownTwin.duration.isNotEmpty ? knownTwin.duration : rawSong.duration,
               releaseDate: rawSong.releaseDate.isNotEmpty ? rawSong.releaseDate : knownTwin.releaseDate,
+              isExplicit: knownTwin.isExplicit ?? rawSong.isExplicit,
             );
           } else if (!SearchService.processVideos && rawSong.looksLikeVideo) {
             final conformed = await SearchService()
@@ -1019,7 +1040,28 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
                 albumId: rawSong.albumId.isNotEmpty ? rawSong.albumId : conformed.albumId,
                 duration: conformed.duration.isNotEmpty ? conformed.duration : rawSong.duration,
                 releaseDate: rawSong.releaseDate.isNotEmpty ? rawSong.releaseDate : conformed.releaseDate,
+                isExplicit: conformed.isExplicit ?? rawSong.isExplicit,
               );
+              if (cache.isExplicitlyDownloaded(song.id) &&
+                  cache.downloadedFileExists(song.id)) {
+                return (song: song, streamUrl: '', userAgent: null);
+              }
+            }
+          }
+          // Always upgrade unbadged/clean studio tracks to their explicit
+          // studio master before downloading so albums/playlists never save
+          // censored versions to disk.
+          if (song.isExplicit != true &&
+              song.mediaKind == MediaKind.music &&
+              !song.id.startsWith('http') &&
+              !song.looksLikeVideo &&
+              !SearchService.isKnownMusicVideo(song.id)) {
+            final explicit = SearchService.peekExplicitEdition(song.id) ??
+                await SearchService()
+                    .upgradeToExplicitCached(song)
+                    .timeout(const Duration(seconds: 4), onTimeout: () => null);
+            if (explicit != null && explicit.id != song.id) {
+              song = SearchService.mergeExplicitEdition(song, explicit);
               if (cache.isExplicitlyDownloaded(song.id) &&
                   cache.downloadedFileExists(song.id)) {
                 return (song: song, streamUrl: '', userAgent: null);
@@ -1058,6 +1100,7 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
   }
   Future<void> downloadFullPlaylist(LibraryItem playlistItem, List<Song> tracks,
       {int attempt = 0, bool fromExternal = false}) async {
+    if (ListeningPolicy.offlineMode) return;
     // 1. Save to Library (ensures it shows up as a distinct playlist).
     // When downloading an external playlist from Search/Browse, disambiguate if
     // a user-created playlist already owns the same title so the saved tracks
@@ -1145,12 +1188,13 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
       final failedLookupSongs = resolved.failed;
       dl.beginTransfer(batch.length);
 
-      // Build track number lookup covering both original and conformed audio ids.
+      // Build track number lookup covering original, conformed audio, and explicit ids.
       final trackNumbers = <String, int>{};
       for (var i = 0; i < tracks.length; i++) {
         trackNumbers[tracks[i].id] = i + 1;
-        final twin = SearchService.peekConformedAudio(tracks[i].id);
-        if (twin != null) trackNumbers[twin.id] = i + 1;
+        for (final twinId in SearchService.knownTwinIds(tracks[i].id)) {
+          trackNumbers[twinId] = i + 1;
+        }
       }
 
       // 3. Trigger Batch Download with explicit flag
@@ -1861,6 +1905,7 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
   }
 
   Future<void> downloadAlbumAsPlaylist(Album album, String artistName, List<Song> tracks, {int attempt = 0}) async {
+    if (ListeningPolicy.offlineMode) return;
     print("Downloading album as playlist: ${album.title}");
     
     // Logic for initializing album container
@@ -1926,8 +1971,9 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
       final trackNumbers = <String, int>{};
       for (var i = 0; i < tracks.length; i++) {
         trackNumbers[tracks[i].id] = i + 1;
-        final twin = SearchService.peekConformedAudio(tracks[i].id);
-        if (twin != null) trackNumbers[twin.id] = i + 1;
+        for (final twinId in SearchService.knownTwinIds(tracks[i].id)) {
+          trackNumbers[twinId] = i + 1;
+        }
       }
 
       // 3. Execute batch download with explicit download flag
@@ -2854,8 +2900,7 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
       if (songs == null) continue;
       for (final s in songs) {
         keep.add(s.id);
-        final twin = SearchService.peekConformedAudio(s.id);
-        if (twin != null) keep.add(twin.id);
+        keep.addAll(SearchService.knownTwinIds(s.id));
       }
     }
     return keep;
@@ -3169,26 +3214,42 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
   /// unless it is already liked (re-liked from the player meanwhile). The
   /// toggle it used could unlike it instead.
   void relikeSong(Song song, {int restoreAt = -1}) {
-    if (state.likedSongIds.contains(song.id)) return;
+    if (state.isSongLiked(song.id)) return;
     toggleSongLike(song, restoreAt: restoreAt);
   }
 
   void toggleSongLike(Song song, {int restoreAt = -1}) {
     final newSongs = List<Song>.from(state.likedSongs);
     final newIds = Set<String>.from(state.likedSongIds);
-    final nowLiked = !newIds.contains(song.id);
-    if (newIds.contains(song.id)) {
-      newIds.remove(song.id);
-      newSongs.removeWhere((s) => s.id == song.id);
+    // Recognize both the song's own ID and any learned clean↔explicit /
+    // video↔audio twin so upgrading a previously liked clean track to its
+    // explicit twin never leaves the heart unlit or creates a duplicate.
+    final matchingIds = <String>{
+      if (newIds.contains(song.id)) song.id,
+      for (final twinId in SearchService.knownTwinIds(song.id))
+        if (newIds.contains(twinId)) twinId,
+    };
+    final nowLiked = matchingIds.isEmpty;
+    if (!nowLiked) {
+      for (final id in matchingIds) {
+        newIds.remove(id);
+        newSongs.removeWhere((s) => s.id == id);
+        // Record when, not just whether, so two devices can be reconciled: the
+        // newest decision per track wins (see SetLog).
+        SetLog.instance.record(SetLog.songs, id, member: false);
+      }
     } else {
+      final knownExplicit = song.isExplicit != true
+          ? SearchService.peekExplicitEdition(song.id)
+          : null;
+      if (knownExplicit != null && knownExplicit.id != song.id) {
+        song = SearchService.mergeExplicitEdition(song, knownExplicit);
+      }
       newIds.add(song.id);
       final at = (restoreAt < 0 || restoreAt > newSongs.length) ? 0 : restoreAt;
       newSongs.insert(at, song);
+      SetLog.instance.record(SetLog.songs, song.id, member: true);
     }
-    // Record when, not just whether, so two devices can be reconciled: the newest
-    // decision per track wins (see SetLog). An Undo is recorded too; it's the latest
-    // decision.
-    SetLog.instance.record(SetLog.songs, song.id, member: nowLiked);
     _updateSystemFolder("Liked Songs", "${_songCount(newSongs.length)}", null);
     state = state.copyWith(likedSongs: newSongs, likedSongIds: newIds);
     _saveToDisk();
@@ -3386,6 +3447,9 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
     SetLog.instance
         .record(SetLog.playlistItems(playlistTitle), songId, member: false);
   }
+  if (!isSystem) {
+    PlaylistActivityStore.instance.recordAdjust(playlistTitle);
+  }
 
   final newMap = Map<String, List<Song>>.from(state.playlistSongs);
   newMap[playlistTitle] = newSongs;
@@ -3469,11 +3533,19 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
       return false;
     }
     final currentSongs = state.playlistSongs[playlistTitle] ?? [];
+    final twins = SearchService.knownTwinIds(song.id);
     final sig = '${song.title.toLowerCase().trim()}|${song.artist.toLowerCase().trim()}';
     if (!restore && currentSongs.any((s) =>
         s.id == song.id ||
+        twins.contains(s.id) ||
         '${s.title.toLowerCase().trim()}|${s.artist.toLowerCase().trim()}' == sig)) {
       return false;
+    }
+    if (!restore && song.isExplicit != true) {
+      final knownExplicit = SearchService.peekExplicitEdition(song.id);
+      if (knownExplicit != null && knownExplicit.id != song.id) {
+        song = SearchService.mergeExplicitEdition(song, knownExplicit);
+      }
     }
     final newSongs = [...currentSongs];
     final at = (atIndex < 0 || atIndex > newSongs.length)
@@ -3485,6 +3557,9 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
     if (!kSystemLibraryTitles.contains(playlistTitle)) {
       SetLog.instance
           .record(SetLog.playlistItems(playlistTitle), song.id, member: true);
+      if (!restore) {
+        PlaylistActivityStore.instance.recordAdd(playlistTitle);
+      }
     }
     final newMap = Map<String, List<Song>>.from(state.playlistSongs);
     newMap[playlistTitle] = newSongs;
@@ -3641,6 +3716,9 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
     final newMap = Map<String, List<Song>>.from(state.playlistSongs);
     newMap[playlistTitle] = currentSongs;
     state = state.copyWith(playlistSongs: newMap);
+    if (!kSystemLibraryTitles.contains(playlistTitle)) {
+      PlaylistActivityStore.instance.recordAdjust(playlistTitle);
+    }
     _saveToDisk();
   }
 
@@ -3694,6 +3772,7 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
     state = state.copyWith(allItems: items, playlistSongs: songs);
     SetLog.instance.record(SetLog.ownPlaylists, oldName, member: false);
     SetLog.instance.record(SetLog.ownPlaylists, next, member: true);
+    PlaylistActivityStore.instance.rename(oldName, next);
 
     // 3. The custom cover. setOverride re-encodes from the stored file under the new
     // key, and the old key is then dropped. The library item's image path is updated
@@ -3743,14 +3822,21 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
   }
 
   // Creates a new empty playlist with the specified name.
-  void addPlaylist(String name) {
-    if (state.allItems.any((i) => i.title == name)) return;
-    final newItem = LibraryItem(title: name, subtitle: "Playlist • 0 songs", image: "assets/images/playlist_cyan.webp", category: LibraryCategory.playlist, dateAdded: DateTime.now());
+  bool addPlaylist(String name) {
+    final trimmed = name.trim();
+    if (trimmed.isEmpty) return false;
+    final lower = trimmed.toLowerCase();
+    if (state.allItems.any((i) => i.title.trim().toLowerCase() == lower)) {
+      return false;
+    }
+    final newItem = LibraryItem(title: trimmed, subtitle: "Playlist • 0 songs", image: "assets/images/playlist_cyan.webp", category: LibraryCategory.playlist, dateAdded: DateTime.now());
     final newMap = Map<String, List<Song>>.from(state.playlistSongs);
-    newMap[name] = [];
+    newMap[trimmed] = [];
     state = state.copyWith(allItems: [newItem, ...state.allItems], playlistSongs: newMap);
-    SetLog.instance.record(SetLog.ownPlaylists, name, member: true);
+    SetLog.instance.record(SetLog.ownPlaylists, trimmed, member: true);
+    PlaylistActivityStore.instance.recordAdjust(trimmed);
     _applyFilterAndSort(); _saveToDisk();
+    return true;
   }
 
   // Allows user to update the cover art for a custom playlist
@@ -4480,7 +4566,7 @@ class LibraryNotifier extends StateNotifier<LibraryState> {
   void setSearchQuery(String query) { state = state.copyWith(searchQuery: query); _applyFilterAndSort(); }
 
   // Check functions for UI state (likes and subscriptions).
-  bool isSongLiked(String id) => state.likedSongIds.contains(id);
+  bool isSongLiked(String id) => state.isSongLiked(id);
   bool isAlbumLiked(String albumTitle) => state.likedAlbums.any((a) => a.title == albumTitle);
 
   // Internal helper to update metadata for automatic system folders like "Liked Songs".

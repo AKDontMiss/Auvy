@@ -308,15 +308,16 @@ class _StreamexTiltCardState extends State<StreamexTiltCard> {
                 ),
             ],
           ),
-          foregroundDecoration: borderAlpha <= 0
-              ? null
-              : BoxDecoration(
-                  borderRadius: widget.borderRadius,
-                  border: Border.all(
-                    color: Colors.white.withValues(alpha: borderAlpha),
-                    width: 1,
-                  ),
-                ),
+          // Always keep foregroundDecoration non-null (transparent when alpha == 0)
+          // so AnimatedContainer never inserts or removes a DecoratedBox ancestor
+          // mid-click, which would unmount and cancel child InkWell/IconButton taps.
+          foregroundDecoration: BoxDecoration(
+            borderRadius: widget.borderRadius,
+            border: Border.all(
+              color: Colors.white.withValues(alpha: borderAlpha),
+              width: 1,
+            ),
+          ),
           child: widget.clip
               ? ClipRRect(borderRadius: widget.borderRadius, child: inner)
               : inner,

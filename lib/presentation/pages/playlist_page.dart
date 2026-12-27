@@ -100,10 +100,13 @@ bool _playlistTrackDownloadedOnDisk(Song song, AudioCacheManager cache) {
       cache.downloadedFileExists(song.id)) {
     return true;
   }
-  final twin = SearchService.peekConformedAudio(song.id);
-  return twin != null &&
-      cache.isExplicitlyDownloaded(twin.id) &&
-      cache.downloadedFileExists(twin.id);
+  for (final twinId in SearchService.knownTwinIds(song.id)) {
+    if (cache.isExplicitlyDownloaded(twinId) &&
+        cache.downloadedFileExists(twinId)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 final playlistTracksProvider = FutureProvider.autoDispose.family<List<Song>, String>((ref, id) async {
@@ -2126,6 +2129,13 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
                         return;
                       }
                       if (isExternal) {
+                        if (ListeningPolicy.offlineMode) {
+                          AnimatedToast.show(context,
+                              text: "Offline Mode is enabled",
+                              icon: Icons.cloud_off_rounded,
+                              color: themeColor);
+                          return;
+                        }
                         final widgetRef = ref;
                         AnimatedToast.show(context, text: "Saving & Downloading", icon: Icons.downloading, color: themeColor);
                         // downloadFullPlaylist drives the banner itself.
@@ -2594,7 +2604,7 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
     HapticService.selection();
     final lib = ref.read(libraryProvider.notifier);
     if (playlistTitle == "Liked Songs") {
-      if (ref.read(libraryProvider).likedSongIds.contains(song.id)) lib.toggleSongLike(song);
+      if (ref.read(libraryProvider).isSongLiked(song.id)) lib.toggleSongLike(song);
     } else {
       lib.removeSongFromPlaylist(playlistTitle, song.id);
     }
@@ -2612,7 +2622,7 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
     // up in the order shown.
     for (final song in playlistTitle == "Liked Songs" ? songs.reversed : songs) {
       if (playlistTitle == "Liked Songs") {
-        if (!ref.read(libraryProvider).likedSongIds.contains(song.id)) {
+        if (!ref.read(libraryProvider).isSongLiked(song.id)) {
           lib.toggleSongLike(song);
           added++;
         }
@@ -2994,8 +3004,13 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
               .read(libraryProvider)
               .likedSongs
               .indexWhere((s) => s.id == song.id);
-          // 1. Optimistically remove from UI
-          libraryNotifier.toggleSongLike(song);
+          // 1. Optimistically remove from UI (syncing OS media heart when this
+          // is the currently playing track).
+          if (SearchService.isSameOrTwin(ref.read(playerProvider).currentSong?.id, song.id)) {
+            ref.read(playerProvider.notifier).toggleLike();
+          } else {
+            libraryNotifier.toggleSongLike(song);
+          }
           // 2. Show Undo Toast
           UndoToast.show(
             context,
@@ -3050,24 +3065,29 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
         }
       },
       onQueue: () {
-        // Asked before the add, so the toast reports what actually happened
-        // rather than always claiming success.
-        final already = ref.read(playerProvider.notifier).isPendingInQueue(song);
-        if (!ref
-            .read(listenTogetherProvider.notifier)
-            .requestQueueAdd(song)) {
-          ref.read(playerProvider.notifier).addToQueue(song);
-        }
         HapticService.medium();
+        final player = ref.read(playerProvider.notifier);
+        final already = player.isPendingInQueue(song);
+        if (already) {
+          player.toggleQueue(song);
+          AnimatedToast.show(context,
+              text: "Removed from queue",
+              icon: Icons.remove_circle_outline,
+              color: themeColor);
+          return;
+        }
+        if (!ref.read(listenTogetherProvider.notifier).requestQueueAdd(song)) {
+          player.addToQueue(song);
+        }
         AnimatedToast.show(context,
-            text: already ? "Already in Queue" : "Added to Queue",
-            icon: already ? Icons.playlist_add_check : Icons.queue_music,
+            text: "Added to queue",
+            icon: Icons.queue_music,
             color: themeColor);
       },
       onInfo: () {
         final intel = ref.read(intelligenceProvider);
         final affinity = intel.trackAffinities[song.id] ?? 0.0;
-        final playCount = (affinity / 1.5).round().clamp(0, 9999);
+        final playCount = intel.playCounts[song.id] ?? 0;
         final history = intel.listeningHistory;
         final timesInHistory = history.where((s) => s.id == song.id).length;
         
@@ -3083,7 +3103,7 @@ class _PlaylistPageState extends ConsumerState<PlaylistPage> {
               children: [
                 Text('Artist: ${song.artist}', style: const TextStyle(color: Colors.white70)),
                 const SizedBox(height: 12),
-                Text('Estimated plays: $playCount', style: const TextStyle(color: Colors.white)),
+                Text('Plays: $playCount', style: const TextStyle(color: Colors.white)),
                 Text('In recent history: $timesInHistory times', style: const TextStyle(color: Colors.white70)),
                 Text('Affinity score: ${affinity.toStringAsFixed(1)}', style: const TextStyle(color: Colors.white54, fontSize: AuvyTokens.fontXs)),
               ],
@@ -3427,6 +3447,8 @@ class _SwipeablePlaylistTile extends ConsumerWidget {
                 label: "Queue",
                 color: const Color(0xFFFFD740),
                 flyToMiniPlayer: true,
+                flyRemoves: () =>
+                    ref.read(playerProvider.notifier).isPendingInQueue(song),
                 onTap: (pos) => onQueue(),
               ),
         rightAction: selectable

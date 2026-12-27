@@ -23,9 +23,10 @@ final RegExp _featClause = RegExp(
     caseSensitive: false);
 
 /// Apostrophes are removed rather than replaced by a space, so "Don't" and
-/// "Dont" match.
+/// "Dont" match. Unicode letters and digits are preserved so non-Latin titles
+/// (Japanese, Korean, Chinese, Cyrillic, Arabic, Swedish å/ä/ö, …) match too.
 final RegExp _apostrophe = RegExp(r"['‘’ʼ`´]");
-final RegExp _nonAlnum = RegExp(r'[^a-z0-9]+');
+final RegExp _nonAlnum = RegExp(r'[^\p{L}\p{N}]+', unicode: true);
 
 /// Where a credit list moves past the primary artist. Only the first artist is
 /// compared ("Metro Boomin, 21 Savage" vs "Metro Boomin" is the same recording).

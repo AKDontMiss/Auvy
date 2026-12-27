@@ -2,7 +2,9 @@ import 'package:flutter/material.dart';
 import 'package:auvy/presentation/theme/accent_tones.dart';
 import 'package:auvy/presentation/theme/auvy_tokens.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:auvy/services/listening_policy.dart';
 import 'package:auvy/services/lyrics_translation_service.dart';
+import 'package:auvy/presentation/widgets/animated_toast.dart';
 import 'package:auvy/providers/lyrics_provider.dart';
 import 'package:auvy/providers/player_provider.dart';
 import 'package:auvy/providers/theme_provider.dart';
@@ -20,6 +22,8 @@ class LyricsTranslationSelector extends ConsumerWidget {
 
   const LyricsTranslationSelector({super.key, this.trailing});
 
+  static int _translateSeq = 0;
+
   Future<void> _translateLanguage(
     ProviderContainer container,
     String langKey,
@@ -28,25 +32,40 @@ class LyricsTranslationSelector extends ConsumerWidget {
   ) async {
     final songId = container.read(playerProvider).currentSong?.id;
     if (isCached || langKey == 'original') {
+      _translateSeq++;
       container.read(lyricsStateSongIdProvider.notifier).state = songId;
       container.read(currentLyricsLanguageProvider.notifier).state = langKey;
+      container.read(lyricsTranslationLoadingProvider.notifier).state = false;
       return;
     }
+    if (ListeningPolicy.offlineMode) {
+      AnimatedToast.message('Offline — translation requires an internet connection');
+      return;
+    }
+    final seq = ++_translateSeq;
+    final prevLang = container.read(currentLyricsLanguageProvider);
     container.read(lyricsStateSongIdProvider.notifier).state = songId;
     container.read(currentLyricsLanguageProvider.notifier).state = langKey;
     container.read(lyricsTranslationLoadingProvider.notifier).state = true;
     try {
       final lines = lyricsData.lines.map((l) => l.words).toList();
       final translated = await LyricsTranslationService().translateLyricsBatch(lines, langKey);
-      // Only commit if the user is still on the same song (never overwrite
-      // Song B with Song A's translation).
-      if (translated != null &&
-          container.read(playerProvider).currentSong?.id == songId) {
+      // Only commit if this is still the latest request AND the user is still
+      // on the same song (never overwrite Song B or a newer language pick).
+      if (seq != _translateSeq ||
+          container.read(playerProvider).currentSong?.id != songId) {
+        return;
+      }
+      if (translated != null) {
         container.read(lyricsStateSongIdProvider.notifier).state = songId;
         container.read(translatedLyricsProvider.notifier).update((s) => {...s, langKey: translated});
+      } else {
+        container.read(currentLyricsLanguageProvider.notifier).state = prevLang;
+        AnimatedToast.message("Couldn't translate lyrics — try again in a moment");
       }
     } finally {
-      if (container.read(playerProvider).currentSong?.id == songId) {
+      if (seq == _translateSeq &&
+          container.read(playerProvider).currentSong?.id == songId) {
         container.read(lyricsTranslationLoadingProvider.notifier).state = false;
       }
     }
@@ -78,10 +97,12 @@ class LyricsTranslationSelector extends ConsumerWidget {
     final tones = AccentTones.of(themeColor);
     showAdaptiveSheet(
       context: context,
+      useRootNavigator: true,
       backgroundColor: AppColors.modalPanel,
       isScrollControlled: true,
       shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(28))),
       builder: (context) {
+        final inPopup = DesktopPopupScope.of(context);
         // Original is the first row, pinned above the divider: this sheet is the route
         // back to the untranslated lyrics, and it isn't one of the languages.
         final langs = <MapEntry<String, String>>[
@@ -94,22 +115,37 @@ class LyricsTranslationSelector extends ConsumerWidget {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              // Flow's sheet: a handle, a plain title, then the list.
-              Center(
-                child: Container(
-                  margin: const EdgeInsets.only(top: 12, bottom: 8),
-                  width: 36,
-                  height: 4,
-                  decoration: BoxDecoration(
-                    color: Colors.white.withValues(alpha: 0.2),
-                    borderRadius: BorderRadius.circular(2),
+              // Flow's sheet: a handle on phones, plain header + close button in a desktop popup.
+              if (!inPopup)
+                Center(
+                  child: Container(
+                    margin: const EdgeInsets.only(top: 12, bottom: 8),
+                    width: 36,
+                    height: 4,
+                    decoration: BoxDecoration(
+                      color: Colors.white.withValues(alpha: 0.2),
+                      borderRadius: BorderRadius.circular(2),
+                    ),
                   ),
                 ),
-              ),
-              const Padding(
-                padding: EdgeInsets.fromLTRB(24, 4, 24, 12),
-                child: Text('Translation',
-                    style: TextStyle(color: Colors.white, fontSize: 22, fontWeight: FontWeight.w400)),
+              Padding(
+                padding: EdgeInsets.fromLTRB(24, inPopup ? 16 : 4, inPopup ? 16 : 24, 12),
+                child: Row(
+                  children: [
+                    const Expanded(
+                      child: Text('Translation',
+                          style: TextStyle(color: Colors.white, fontSize: 22, fontWeight: FontWeight.w400)),
+                    ),
+                    if (inPopup)
+                      IconButton(
+                        tooltip: 'Close',
+                        visualDensity: VisualDensity.compact,
+                        icon: Icon(Icons.close_rounded,
+                            color: Colors.white.withValues(alpha: 0.65), size: 20),
+                        onPressed: () => Navigator.pop(context),
+                      ),
+                  ],
+                ),
               ),
               Expanded(
                 child: ListView.builder(

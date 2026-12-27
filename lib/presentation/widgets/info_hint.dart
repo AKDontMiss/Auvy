@@ -24,15 +24,22 @@ class InfoHint extends StatelessWidget {
     HapticService.selection();
     showAdaptiveSheet(
       context: context,
+      useRootNavigator: true,
       backgroundColor: Colors.transparent,
       isScrollControlled: true,
-      builder: (ctx) => Container(
-        decoration: const BoxDecoration(
-          color: Color(0xFF17171C),
-          borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+      builder: (ctx) {
+        final inPopup = DesktopPopupScope.of(ctx);
+        return Container(
+        decoration: BoxDecoration(
+          color: const Color(0xFF17171C),
+          borderRadius: inPopup
+              ? BorderRadius.zero
+              : const BorderRadius.vertical(top: Radius.circular(24)),
         ),
-        padding: const EdgeInsets.fromLTRB(22, 12, 22, 22),
+        padding: EdgeInsets.fromLTRB(22, inPopup ? 20 : 12, 22, 22),
         child: SafeArea(
+          top: false,
+          bottom: !inPopup,
           child: ConstrainedBox(
             constraints: BoxConstraints(
               maxHeight: MediaQuery.of(ctx).size.height * 0.6,
@@ -42,17 +49,18 @@ class InfoHint extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 // A dialog on a computer: nothing to drag.
-                Center(
-                  child: Container(
-                    width: 38,
-                    height: 4,
-                    margin: const EdgeInsets.only(bottom: 18),
-                    decoration: BoxDecoration(
-                      color: Colors.white.withOpacity(0.18),
-                      borderRadius: BorderRadius.circular(2),
+                if (!inPopup)
+                  Center(
+                    child: Container(
+                      width: 38,
+                      height: 4,
+                      margin: const EdgeInsets.only(bottom: 18),
+                      decoration: BoxDecoration(
+                        color: Colors.white.withOpacity(0.18),
+                        borderRadius: BorderRadius.circular(2),
+                      ),
                     ),
                   ),
-                ),
                 Row(children: [
                   Icon(Icons.info_outline_rounded,
                       size: 18, color: tint ?? Colors.white70),
@@ -98,7 +106,8 @@ class InfoHint extends StatelessWidget {
             ),
           ),
         ),
-      ),
+      );
+      },
     );
   }
 

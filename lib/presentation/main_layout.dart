@@ -393,6 +393,7 @@ class _MainLayoutState extends ConsumerState<MainLayout>
       final r = route;
       if (r == null || r.isFirst) return null;
       final page = r.settings.arguments;
+      if (page is _RoutePage) return page.page.runtimeType.toString();
       if (page is Widget) return page.runtimeType.toString();
       return r.settings.name ?? r.runtimeType.toString();
     }
@@ -1544,6 +1545,13 @@ class _MainLayoutState extends ConsumerState<MainLayout>
   /// Search on a computer: the Search tab, its field focused.
   void _desktopSearch() {
     _onItemTapped(1);
+    // Always pop back to the Search root so Cmd/Ctrl+F or clicking Search in
+    // the sidebar reveals the search bar instead of focusing a hidden field
+    // behind a previously opened Artist or Album page.
+    final searchNav = _navigatorKeys[1]?.currentState;
+    if (searchNav != null && searchNav.canPop()) {
+      searchNav.popUntil((route) => route.isFirst);
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) => SearchPage.requestFocus());
   }
 

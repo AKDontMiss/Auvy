@@ -14,6 +14,7 @@ import 'package:auvy/presentation/widgets/animated_toast.dart';
 import 'package:auvy/presentation/widgets/auvy_image.dart';
 import 'package:auvy/presentation/desktop/desktop_popup.dart';
 import 'package:auvy/presentation/theme/accent_tones.dart';
+import 'package:auvy/services/search_service.dart';
 
 /// Song Details sheet, shared by the player menu and the track 3-dot menu.
 ///
@@ -23,9 +24,11 @@ import 'package:auvy/presentation/theme/accent_tones.dart';
 void showSongDetailsSheet(BuildContext context, WidgetRef ref, Song song,
     {Duration activeDuration = Duration.zero}) {
   final cache = AudioCacheManager();
-  final isDownloaded = cache.isExplicitlyDownloaded(song.id);
-  final isCached = cache.isCached(song.id);
-  final trackInfo = cache.getTrackInfo(song.id);
+  final resolvedLocalId =
+      cache.downloadedIdFor(song.id) ?? cache.cachedIdFor(song.id) ?? song.id;
+  final isDownloaded = cache.isExplicitlyDownloadedOrTwin(song.id);
+  final isCached = cache.isCachedOrTwin(song.id);
+  final trackInfo = cache.getTrackInfo(resolvedLocalId);
   final themeColor = ref.read(themeProvider);
 
   // The playback facts. Every label is null unless the value is genuinely known,
@@ -98,7 +101,7 @@ void showSongDetailsSheet(BuildContext context, WidgetRef ref, Song song,
   final firstPlayedMs = intelState.firstPlayTimestamps[song.id];
 
   final library = ref.read(libraryProvider);
-  final isLiked = library.likedSongIds.contains(song.id);
+  final isLiked = library.isSongLiked(song.id);
   final playlistCount = library.allItems
       .where((i) => i.category == LibraryCategory.playlist && !i.isSystemFolder)
       .where((i) => (library.playlistSongs[i.title] ?? const []).any((s) => s.id == song.id))
@@ -114,7 +117,9 @@ void showSongDetailsSheet(BuildContext context, WidgetRef ref, Song song,
     useRootNavigator: true,
     backgroundColor: Colors.transparent,
     isScrollControlled: true,
-    builder: (context) => _SheetLook(
+    builder: (context) {
+      final inPopup = DesktopPopupScope.of(context);
+      return _SheetLook(
       tones: look,
       child: _DragToDismiss(
       builder: (scrollCtrl) => Container(
@@ -125,7 +130,9 @@ void showSongDetailsSheet(BuildContext context, WidgetRef ref, Song song,
       constraints: BoxConstraints(maxHeight: MediaQuery.of(context).size.height * 0.78),
       decoration: BoxDecoration(
               color: look.scheme.surfaceContainerLow,
-              borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
+              borderRadius: inPopup
+                  ? BorderRadius.zero
+                  : const BorderRadius.vertical(top: Radius.circular(28)),
             ),
       child: Column(
         mainAxisSize: MainAxisSize.min,
@@ -135,22 +142,25 @@ void showSongDetailsSheet(BuildContext context, WidgetRef ref, Song song,
           // overscroll bounce — that's why the sheet couldn't be dragged down and
           // needed the back button. Clamping physics keeps the content itself from
           // bouncing over the dismiss gesture too.
-          Padding(
-                  padding: const EdgeInsets.only(top: 22, bottom: 18),
-                  child: Center(
-                      child: Container(
-                          width: 32,
-                          height: 4,
-                          decoration: BoxDecoration(
-                              color: Colors.white.withValues(alpha: 0.4),
-                              borderRadius: BorderRadius.circular(2)))),
-                ),
+          if (!inPopup)
+            Padding(
+                    padding: const EdgeInsets.only(top: 22, bottom: 18),
+                    child: Center(
+                        child: Container(
+                            width: 32,
+                            height: 4,
+                            decoration: BoxDecoration(
+                                color: Colors.white.withValues(alpha: 0.4),
+                                borderRadius: BorderRadius.circular(2)))),
+                  )
+          else
+            const SizedBox(height: 14),
           Flexible(
             child: SingleChildScrollView(
               controller: scrollCtrl,
               physics: const ClampingScrollPhysics(),
               padding: EdgeInsets.fromLTRB(
-                  16, 0, 16, MediaQuery.of(context).padding.bottom + 20),
+                  16, 0, 16, (inPopup ? 20 : MediaQuery.of(context).padding.bottom + 20)),
               child: Column(
                 mainAxisSize: MainAxisSize.min,
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -263,7 +273,8 @@ void showSongDetailsSheet(BuildContext context, WidgetRef ref, Song song,
           ),
         ],
       ),
-    ))),
+    )));
+    },
   );
 }
 
@@ -342,7 +353,7 @@ const List<String> _months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', '
 /// playing — reading it unconditionally is what once printed the playing track's
 /// length against a different song opened from History.
 int _durationSeconds(Song song, WidgetRef ref, Duration activeDuration) {
-  final isCurrent = ref.read(playerProvider).currentSong?.id == song.id;
+  final isCurrent = SearchService.isSameOrTwin(ref.read(playerProvider).currentSong?.id, song.id);
   if (isCurrent && activeDuration.inSeconds > 0) return activeDuration.inSeconds;
   final raw = song.duration.trim();
   if (raw.contains(':')) {

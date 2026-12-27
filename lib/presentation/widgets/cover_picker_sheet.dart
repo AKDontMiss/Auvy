@@ -76,8 +76,15 @@ class _CoverPickerSheet extends ConsumerStatefulWidget {
 }
 
 class _CoverPickerSheetState extends ConsumerState<_CoverPickerSheet> {
+  final TextEditingController _searchCtrl = TextEditingController();
   String _query = '';
   String? _selected;
+
+  @override
+  void dispose() {
+    _searchCtrl.dispose();
+    super.dispose();
+  }
 
   /// Match on the FILENAME, which is the only label these images carry.
   ///
@@ -101,32 +108,30 @@ class _CoverPickerSheetState extends ConsumerState<_CoverPickerSheet> {
         .where((t) => t.isNotEmpty)
         .toList();
 
-    // It resizes itself: the route neither caps nor holds it.
-    FlowSheetRoute.sheetOwnsDrag(context);
-    return DraggableScrollableSheet(
-      initialChildSize: 0.85,
-      minChildSize: 0.5,
-      maxChildSize: 0.95,
-      expand: false,
-      builder: (context, scrollController) => Container(
-        decoration: const BoxDecoration(
+    final inPopup = DesktopPopupScope.of(context);
+    Widget buildBody(ScrollController? scrollController) => Container(
+        decoration: BoxDecoration(
           color: AppColors.modalPanel,
-          borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+          borderRadius: inPopup
+              ? BorderRadius.zero
+              : const BorderRadius.vertical(top: Radius.circular(24)),
         ),
         child: Column(
           children: [
-            const SizedBox(height: 10),
-            // A dialog on a computer: nothing to drag.
-            Container(
-              width: 38,
-              height: 4,
-              decoration: BoxDecoration(
-                color: Colors.white24,
-                borderRadius: BorderRadius.circular(2),
+            if (!inPopup) ...[
+              const SizedBox(height: 10),
+              // A dialog on a computer: nothing to drag.
+              Container(
+                width: 38,
+                height: 4,
+                decoration: BoxDecoration(
+                  color: Colors.white24,
+                  borderRadius: BorderRadius.circular(2),
+                ),
               ),
-            ),
+            ],
             Padding(
-              padding: const EdgeInsets.fromLTRB(20, 14, 20, 6),
+              padding: EdgeInsets.fromLTRB(20, inPopup ? 14 : 14, 14, 6),
               child: Row(
                 children: [
                   const Expanded(
@@ -151,11 +156,23 @@ class _CoverPickerSheetState extends ConsumerState<_CoverPickerSheet> {
             Padding(
               padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
               child: AuvySearchField(
+                controller: _searchCtrl,
                 hint: 'Search covers',
                 height: 46,
                 radius: 23,
                 fontSize: 14.5,
                 onChanged: (v) => setState(() => _query = v),
+                trailing: _query.isEmpty
+                    ? null
+                    : IconButton(
+                        tooltip: 'Clear search',
+                        icon: const Icon(Icons.close_rounded,
+                            color: Colors.white54, size: 18),
+                        onPressed: () {
+                          _searchCtrl.clear();
+                          setState(() => _query = '');
+                        },
+                      ),
               ),
             ),
             Expanded(
@@ -263,7 +280,23 @@ class _CoverPickerSheetState extends ConsumerState<_CoverPickerSheet> {
             ),
           ],
         ),
-      ),
+      );
+
+    if (inPopup) {
+      return SizedBox(
+        height: MediaQuery.sizeOf(context).height * 0.72,
+        child: buildBody(null),
+      );
+    }
+
+    // It resizes itself on phones: the route neither caps nor holds it.
+    FlowSheetRoute.sheetOwnsDrag(context);
+    return DraggableScrollableSheet(
+      initialChildSize: 0.85,
+      minChildSize: 0.5,
+      maxChildSize: 0.95,
+      expand: false,
+      builder: (context, scrollController) => buildBody(scrollController),
     );
   }
 

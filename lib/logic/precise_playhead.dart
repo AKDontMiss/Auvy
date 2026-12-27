@@ -55,6 +55,31 @@ class PrecisePlayhead {
     return _estimator.estimateAt(DateTime.now().millisecondsSinceEpoch)?.round();
   }
 
+  /// Feed a player position tick on non-Android platforms (macOS, Windows, iOS)
+  /// so lyrics widgets mounting mid-track inherit an accurate, continuous
+  /// playhead instead of anchoring a stale position at DateTime.now().
+  void notePosition(
+    Duration position, {
+    required bool isPlaying,
+    required double speed,
+    String? songId,
+  }) {
+    if (Platform.isAndroid) return;
+    if (!isPlaying) {
+      _estimator.clear();
+      return;
+    }
+    if (songId != null && songId != _songId) {
+      _estimator.clear();
+      _songId = songId;
+    }
+    _estimator.add(
+      DateTime.now().millisecondsSinceEpoch,
+      position.inMilliseconds,
+      speed <= 0 ? 1.0 : speed,
+    );
+  }
+
   /// A seek or a song change made here: the estimate starts over, read at once.
   void reset() {
     _resetGen++;

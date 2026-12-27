@@ -135,9 +135,26 @@ class _ActiveDevicesPageState extends ConsumerState<ActiveDevicesPage> {
                   physics: const AlwaysScrollableScrollPhysics(),
                   padding: const EdgeInsets.fromLTRB(14, 0, 14, 120),
                   children: [
-                    const Padding(
-                      padding: EdgeInsets.only(bottom: 6),
-                      child: AuvyPageHeader(title: 'Active devices'),
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 6),
+                      child: AuvyPageHeader(
+                        title: 'Active devices',
+                        actions: [
+                          IconButton(
+                            tooltip: 'Refresh',
+                            icon: Icon(Icons.refresh_rounded,
+                                color: scheme.onSurfaceVariant, size: 22),
+                            onPressed: loading
+                                ? null
+                                : () {
+                                    HapticService.selection();
+                                    setState(() => _future = ref
+                                        .read(accountProvider.notifier)
+                                        .fetchDevices());
+                                  },
+                          ),
+                        ],
+                      ),
                     ),
                     Padding(
                       padding: const EdgeInsets.fromLTRB(8, 0, 8, 16),
@@ -181,13 +198,22 @@ class _ActiveDevicesPageState extends ConsumerState<ActiveDevicesPage> {
     );
   }
 
+  static IconData _deviceIcon(AuvyDevice d) {
+    final os = '${d.os} ${d.model}'.toLowerCase();
+    if (os.contains('mac') || os.contains('darwin')) return Icons.laptop_mac_rounded;
+    if (os.contains('windows') || os.contains('win')) return Icons.desktop_windows_rounded;
+    if (os.contains('linux')) return Icons.computer_rounded;
+    if (os.contains('ipad') || os.contains('tablet')) return Icons.tablet_rounded;
+    return Icons.smartphone_rounded;
+  }
+
   Widget _flowDevice(AuvyDevice d, ColorScheme scheme) {
     final isNow = d.lastSeenLabel == 'Active now';
     final busy = _revoking == d.id;
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
       child: Row(children: [
-        Icon(Icons.smartphone_rounded,
+        Icon(_deviceIcon(d),
             size: 24, color: d.isThisDevice ? scheme.primary : scheme.onSurfaceVariant),
         const SizedBox(width: 16),
         Expanded(

@@ -26,6 +26,7 @@ bool _mediaControlsStarted = false;
 // Top-level because this file is an extension (see _fadeGeneration in
 // player_playback.dart).
 Timer? _stallTimer;
+Timer? _blacklistCleanupTimer;
 
 /// Set while a manual skip's own native transition is in flight, so the
 /// gapless handler knows the transition it is about to see was requested.
@@ -109,10 +110,13 @@ extension PlayerSystemController on PlayerNotifier {
   }
 
   /// Un-hides a disliked track everywhere: player layer, intelligence layer and
-  /// any active failure block.
+  /// any active failure block (including any learned audio/explicit twins).
   Future<void> unhideSong(Song song) async {
-    _failureBlocks.remove(song.id);
-    final bl = Set<String>.from(currentState.blacklistedIds)..remove(song.id);
+    final ids = <String>{song.id, ...SearchService.knownTwinIds(song.id)};
+    for (final id in ids) {
+      _failureBlocks.remove(id);
+    }
+    final bl = Set<String>.from(currentState.blacklistedIds)..removeAll(ids);
     currentState = currentState.copyWith(blacklistedIds: bl);
     ref.read(intelligenceProvider.notifier).removeFromNotInterested(song);
     await _saveSettings();
@@ -1149,6 +1153,12 @@ extension PlayerSystemController on PlayerNotifier {
         // High frequency: the progress bar and time label listen to this directly
         // without touching PlayerState.
         currentPositionProvider.value = position;
+        PrecisePlayhead.instance.notePosition(
+          position,
+          isPlaying: isPlaying,
+          speed: currentState.speed,
+          songId: currentState.currentSong?.id,
+        );
 
         // A-B loop: when playback reaches loopEnd, jump back to loopStart.
         if (currentState.isLoopActive && isPlaying) {
@@ -1754,7 +1764,8 @@ extension PlayerSystemController on PlayerNotifier {
     // always also in the intelligence blocklist, so any player-layer id missing
     // there is a stale failure and is dropped. Delayed until intelligence state
     // has loaded.
-    Timer(const Duration(seconds: 15), () {
+    _blacklistCleanupTimer?.cancel();
+    _blacklistCleanupTimer = Timer(const Duration(seconds: 15), () {
       if (!mounted) return;
       final intel = ref.read(intelligenceProvider);
       final intelLoaded = intel.blacklistedIds.isNotEmpty ||
@@ -2730,7 +2741,7 @@ extension PlayerSystemController on PlayerNotifier {
           song.albumTitle != 'Podcast' &&
           conn.isWifi &&
           !conn.isOffline &&
-          !_cacheManager.isExplicitlyDownloaded(song.id)) {
+          !_cacheManager.isExplicitlyDownloadedOrTwin(song.id)) {
         unawaited(Future(() async {
           try {
             String streamUrl = '';
@@ -2769,14 +2780,17 @@ extension PlayerSystemController on PlayerNotifier {
 
   void dontRecommend(Song song) async {
     final prevNext   = _upNextId();
-    final isCurrent  = currentState.currentSong?.id == song.id;
-    final newBl      = Set<String>.from(currentState.blacklistedIds)..add(song.id);
+    final twins      = SearchService.knownTwinIds(song.id);
+    final blockedIds = <String>{song.id, ...twins};
+    final curId      = currentState.currentSong?.id;
+    final isCurrent  = curId != null && blockedIds.contains(curId);
+    final newBl      = Set<String>.from(currentState.blacklistedIds)..addAll(blockedIds);
 
     ref.read(intelligenceProvider.notifier).markAsNotInterested(song);
     
     if (isCurrent) await NativeAudioEngine.pause();
 
-    final filter = (List<Song> l) => l.where((s) => s.id != song.id).toList();
+    final filter = (List<Song> l) => l.where((s) => !blockedIds.contains(s.id)).toList();
 
     final newUser = filter(currentState.userQueue);
     final newCtx  = filter(currentState.contextQueue);
@@ -3279,6 +3293,8 @@ extension PlayerSystemController on PlayerNotifier {
     _nativeLoadedSongId = null;
     _stallTimer?.cancel();
     _stallTimer = null;
+    _blacklistCleanupTimer?.cancel();
+    _blacklistCleanupTimer = null;
     _inactivityTimer?.cancel();
     _inactivityTimer = null;
     _playDebounceTimer?.cancel();

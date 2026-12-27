@@ -5,6 +5,7 @@ import 'package:auvy/logic/track_identity.dart';
 import 'package:auvy/presentation/widgets/playing_equalizer.dart';
 import 'package:auvy/providers/player_provider.dart';
 import 'package:auvy/providers/theme_provider.dart';
+import 'package:auvy/services/search_service.dart';
 
 /// Whether a track row is the one currently playing (shown as the equalizer
 /// over its artwork and an accent-coloured title), shared by every track list.
@@ -15,6 +16,10 @@ import 'package:auvy/providers/theme_provider.dart';
 bool _isCurrent(PlayerState ps, _RowRef row) {
   final playing = ps.currentSong;
   if (playing == null) return false;
+  if (SearchService.isSameOrTwin(playing.id, row.rowId) ||
+      SearchService.isSameOrTwin(playing.id, row.altId)) {
+    return true;
+  }
   return isSameTrack(
     playingId: playing.id,
     playingTitle: playing.title,

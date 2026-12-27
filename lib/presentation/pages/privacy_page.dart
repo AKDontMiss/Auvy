@@ -107,30 +107,31 @@ class _PrivacyPageState extends ConsumerState<PrivacyPage> {
 
   @override
   Widget build(BuildContext context) {
-    return SettingsSubPage(
-      title: 'Privacy',
-      children: [
-        // Private session first: it's the one reached for in the moment, and it
-        // suspends everything the rows below control. The subtitle says it ends when
-        // Auvy closes (see ListeningPolicy.privateSession), so nobody assumes it's still
-        // on.
-        Column(children: [
-          SettingsToggleRow(
-            icon: Icons.visibility_off_rounded,
-            tint: const Color(0xFFB39DDB),
-            title: 'Private session',
-            subtitle: ListeningPolicy.privateSession
-                ? 'On — nothing is being recorded. Ends when Auvy closes'
-                : 'Pause all history and scrobbling until Auvy closes',
-            value: ListeningPolicy.privateSession,
-            onChanged: (v) {
-              // No await: session-only, so there is nothing to persist.
-              ListeningPolicy.privateSession = v;
-              HapticService.medium();
-              if (mounted) setState(() {});
-            },
-          ),
-        ]),
+    return ValueListenableBuilder<int>(
+      valueListenable: ListeningPolicy.changeEpoch,
+      builder: (context, _, __) => SettingsSubPage(
+        title: 'Privacy',
+        children: [
+          // Private session first: it's the one reached for in the moment, and it
+          // suspends everything the rows below control. The subtitle says it ends when
+          // Auvy closes (see ListeningPolicy.privateSession), so nobody assumes it's still
+          // on.
+          Column(children: [
+            SettingsToggleRow(
+              icon: Icons.visibility_off_rounded,
+              tint: const Color(0xFFB39DDB),
+              title: 'Private session',
+              subtitle: ListeningPolicy.privateSession
+                  ? 'On — nothing is being recorded. Ends when Auvy closes'
+                  : 'Pause all history and scrobbling until Auvy closes',
+              value: ListeningPolicy.privateSession,
+              onChanged: (v) {
+                // No await: session-only, so there is nothing to persist.
+                ListeningPolicy.setPrivateSession(v);
+                HapticService.medium();
+              },
+            ),
+          ]),
         Column(children: [
           SettingsToggleRow(
             icon: Icons.history_toggle_off_rounded,
@@ -218,6 +219,7 @@ class _PrivacyPageState extends ConsumerState<PrivacyPage> {
           },
         ),
       ],
+    ),
     );
   }
 }

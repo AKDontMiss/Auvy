@@ -51,6 +51,13 @@ class ListeningPolicy {
   /// Read through [historyPaused] / [searchPaused], never directly.
   static bool privateSession = false;
 
+  /// Session-only toggle for [privateSession] that also notifies live listeners
+  /// (PrivacyPage, _PrivacySummaryRow) without persisting to disk.
+  static void setPrivateSession(bool v) {
+    privateSession = v;
+    changeEpoch.value++;
+  }
+
   /// True when listening must not be recorded — either the standing preference
   /// or a private session. Every play-crediting path checks THIS.
   static bool get historyPaused => pauseListeningHistory || privateSession;
@@ -153,6 +160,16 @@ class ListeningPolicy {
   static double artworkRoundness = 1.0;
   static const String kArtworkRoundness = 'auvy_artwork_roundness';
 
+  /// Live signal for mounted Settings and policy-dependent widgets so any
+  /// ListeningPolicy mutation (from a sub-page, toggle, or cloud restore)
+  /// repaints every mounted listener immediately.
+  static final ValueNotifier<int> changeEpoch = ValueNotifier<int>(0);
+
+  static void _notifyChange() {
+    changeEpoch.value++;
+    CloudSyncService.instance.scheduleBackup();
+  }
+
   /// Live signal for mounted artwork surfaces so sliding Cover corners updates
   /// covers on already-open tabs and the mini-player immediately.
   static final ValueNotifier<double> artworkRoundnessNotifier =
@@ -173,7 +190,7 @@ class ListeningPolicy {
     artworkRoundnessNotifier.value = artworkRoundness;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setDouble(kArtworkRoundness, artworkRoundness);
-    CloudSyncService.instance.scheduleBackup();
+    _notifyChange();
   }
 
   /// Shape of the player's artwork: 0 square, 1 rounded (default), 2 circle.
@@ -198,7 +215,7 @@ class ListeningPolicy {
     playerArtworkShape = v.clamp(0, 4);
     final prefs = await SharedPreferences.getInstance();
     await prefs.setInt(kPlayerArtworkShape, playerArtworkShape);
-    CloudSyncService.instance.scheduleBackup();
+    _notifyChange();
   }
 
   /// Centre the lyrics instead of left-aligning them.
@@ -381,6 +398,7 @@ class ListeningPolicy {
 
     CatalogApiClients.applyDisabledStreamSources(
         prefs.getStringList(kDisabledStreamSources) ?? const []);
+    changeEpoch.value++;
   }
 
   /// Change which stream clients the player is allowed to resolve from.
@@ -394,7 +412,7 @@ class ListeningPolicy {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setStringList(
         kDisabledStreamSources, CatalogApiClients.disabledStreamSources.toList());
-    CloudSyncService.instance.scheduleBackup();
+    _notifyChange();
     StreamResolver().clear();
     // Different sources can answer differently: old refusals and back-offs no
     // longer say anything.
@@ -405,14 +423,14 @@ class ListeningPolicy {
     pauseOnMute = v;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(kPauseOnMute, v);
-    CloudSyncService.instance.scheduleBackup();
+    _notifyChange();
   }
 
   static Future<void> setKeepScreenOn(bool v) async {
     keepScreenOn = v;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(kKeepScreenOn, v);
-    CloudSyncService.instance.scheduleBackup();
+    _notifyChange();
     await applyKeepScreenOn();
   }
 
@@ -420,21 +438,21 @@ class ListeningPolicy {
     lyricShareMaxLines = v.clamp(1, 10);
     final prefs = await SharedPreferences.getInstance();
     await prefs.setInt(kLyricShareMaxLines, lyricShareMaxLines);
-    CloudSyncService.instance.scheduleBackup();
+    _notifyChange();
   }
 
   static Future<void> setLyricTextScale(double v) async {
     lyricTextScale = v.clamp(0.8, 1.4);
     final prefs = await SharedPreferences.getInstance();
     await prefs.setDouble(kLyricTextScale, lyricTextScale);
-    CloudSyncService.instance.scheduleBackup();
+    _notifyChange();
   }
 
   static Future<void> setLyricsCentered(bool v) async {
     lyricsCentered = v;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(kLyricsCentered, v);
-    CloudSyncService.instance.scheduleBackup();
+    _notifyChange();
   }
 
   static Future<void> setRomanizeScripts(Set<RomanizableScript> v) async {
@@ -445,7 +463,7 @@ class ListeningPolicy {
     if (_kDebugLog) print('romanize set: $keys persisted=$ok');
     // Schedule a backup, like every other setter here, so the change reaches the
     // cloud.
-    CloudSyncService.instance.scheduleBackup();
+    _notifyChange();
   }
 
   static Future<void> setKanaSystem(KanaSystem v) async {
@@ -453,7 +471,7 @@ class ListeningPolicy {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(kKanaSystem, v.key);
     if (_kDebugLog) print('romanize kana system: ${v.key}');
-    CloudSyncService.instance.scheduleBackup();
+    _notifyChange();
   }
 
   static Future<void> setHangulSystem(HangulSystem v) async {
@@ -461,7 +479,7 @@ class ListeningPolicy {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(kHangulSystem, v.key);
     if (_kDebugLog) print('romanize hangul system: ${v.key}');
-    CloudSyncService.instance.scheduleBackup();
+    _notifyChange();
   }
 
   static Future<void> setCyrillicSystem(CyrillicSystem v) async {
@@ -469,42 +487,42 @@ class ListeningPolicy {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(kCyrillicSystem, v.key);
     if (_kDebugLog) print('romanize cyrillic system: ${v.key}');
-    CloudSyncService.instance.scheduleBackup();
+    _notifyChange();
   }
 
   static Future<void> setRomanizeAsMain(bool v) async {
     romanizeAsMain = v;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(kRomanizeAsMain, v);
-    CloudSyncService.instance.scheduleBackup();
+    _notifyChange();
   }
 
   static Future<void> setAllowExternalPlayStart(bool v) async {
     allowExternalPlayStart = v;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(kAllowExternalPlayStart, v);
-    CloudSyncService.instance.scheduleBackup();
+    _notifyChange();
   }
 
   static Future<void> setIgnoreEarbudBounce(bool v) async {
     ignoreEarbudBounce = v;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(kIgnoreEarbudBounce, v);
-    CloudSyncService.instance.scheduleBackup();
+    _notifyChange();
   }
 
   static Future<void> setAutoplay(bool v) async {
     autoplay = v;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(kAutoplay, v);
-    CloudSyncService.instance.scheduleBackup();
+    _notifyChange();
   }
 
   static Future<void> setDiscoveryBias(double v) async {
     discoveryBias = v.clamp(0.0, 1.0);
     final prefs = await SharedPreferences.getInstance();
     await prefs.setDouble(kDiscoveryBias, discoveryBias);
-    CloudSyncService.instance.scheduleBackup();
+    _notifyChange();
   }
 
   static Future<void> setReduceMotion(bool v) async {
@@ -512,7 +530,7 @@ class ListeningPolicy {
     HydrvMotion.reduceMotion = v; // takes effect on the very next navigation
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(kReduceMotion, v);
-    CloudSyncService.instance.scheduleBackup();
+    _notifyChange();
   }
 
   /// Screenshot blocking. The native side writes the pref itself as well, so the
@@ -521,7 +539,7 @@ class ListeningPolicy {
     blockScreenshots = v;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(kBlockScreenshots, v);
-    CloudSyncService.instance.scheduleBackup();
+    _notifyChange();
     try {
       await const MethodChannel('com.auvy.app/window')
           .invokeMethod('setSecure', {'enabled': v});
@@ -600,9 +618,9 @@ class ListeningPolicy {
     contentLanguage = language ?? contentLanguage;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(kContentCountry, contentCountry);
-    CloudSyncService.instance.scheduleBackup();
+    _notifyChange();
     await prefs.setString(kContentLanguage, contentLanguage);
-    CloudSyncService.instance.scheduleBackup();
+    _notifyChange();
     if (contentCountry.isEmpty) {
       // Switching BACK to Auto must re-detect, not fall to the locale's country.
       await resolveAutoRegion();
@@ -622,41 +640,41 @@ class ListeningPolicy {
     defaultOpenTab = v.clamp(0, 2);
     final prefs = await SharedPreferences.getInstance();
     await prefs.setInt(kDefaultOpenTab, defaultOpenTab);
-    CloudSyncService.instance.scheduleBackup();
+    _notifyChange();
   }
 
   static Future<void> setAutoDownloadOnLike(bool v) async {
     autoDownloadOnLike = v;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(kAutoDownloadOnLike, v);
-    CloudSyncService.instance.scheduleBackup();
+    _notifyChange();
   }
 
   static Future<void> setPauseListeningHistory(bool v) async {
     pauseListeningHistory = v;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(kPauseListening, v);
-    CloudSyncService.instance.scheduleBackup();
+    _notifyChange();
   }
 
   static Future<void> setPauseSearchHistory(bool v) async {
     pauseSearchHistory = v;
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(kPauseSearch, v);
-    CloudSyncService.instance.scheduleBackup();
+    _notifyChange();
   }
 
   static Future<void> setScrobbleSeconds(int v) async {
     scrobbleSeconds = v.clamp(5, 240);
     final prefs = await SharedPreferences.getInstance();
     await prefs.setInt(kScrobbleSeconds, scrobbleSeconds);
-    CloudSyncService.instance.scheduleBackup();
+    _notifyChange();
   }
 
   static Future<void> setScrobblePercent(double v) async {
     scrobblePercent = v.clamp(0.1, 1.0);
     final prefs = await SharedPreferences.getInstance();
     await prefs.setDouble(kScrobblePercent, scrobblePercent);
-    CloudSyncService.instance.scheduleBackup();
+    _notifyChange();
   }
 }

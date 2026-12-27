@@ -900,13 +900,18 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
             SliverToBoxAdapter(child: heading('Your content')),
             // Hold a row and drag it to reorder; the order is kept.
             Builder(builder: (context) {
+              // On desktop, Liked Songs and Recently (History) live permanently
+              // in the sidebar right beside the page, so omit them here to
+              // avoid duplicating the same entries. Mobile keeps the full list.
+              final desktop = DesktopShell.computer(context);
               final rows = <String, Widget Function()>{
-                'history': () => _MenuRow(
-                      icon: Icons.history_rounded,
-                      title: 'History',
-                      subtitle: 'What you played, day by day',
-                      onTap: () => Navigator.push(context, MainLayout.smoothRoute(const HistoryPage())),
-                    ),
+                if (!desktop)
+                  'history': () => _MenuRow(
+                        icon: Icons.history_rounded,
+                        title: 'History',
+                        subtitle: 'What you played, day by day',
+                        onTap: () => AppNavigation.push(context, const HistoryPage(), name: 'history'),
+                      ),
                 'playlists': () => _MenuRow(
                       icon: Icons.playlist_play_rounded,
                       title: 'Playlists',
@@ -923,12 +928,13 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                           MainLayout.smoothRoute(const _FolderPage(title: 'Albums', type: 'album'))),
                     ),
                 for (final item in folders)
-                  item.title: () => _MenuRow(
-                        icon: _folderIcon(item.title),
-                        title: item.title,
-                        subtitle: what(item),
-                        onTap: () => openLibraryItem(context, ref, item),
-                      ),
+                  if (!desktop || item.title != 'Liked Songs')
+                    item.title: () => _MenuRow(
+                          icon: _folderIcon(item.title),
+                          title: item.title,
+                          subtitle: what(item),
+                          onTap: () => openLibraryItem(context, ref, item),
+                        ),
               };
               final keys = [
                 for (final k in _menuOrder) if (rows.containsKey(k)) k,
@@ -1224,37 +1230,45 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
         void create() {
           final name = controller.text.trim();
           if (name.isEmpty) return;
+          if (!notifier.addPlaylist(name)) {
+            AnimatedToast.message('A playlist named "$name" already exists');
+            return;
+          }
           _dismissKeyboard();
-          notifier.addPlaylist(name);
           Navigator.pop(sheet);
         }
 
+        final inPopup = DesktopPopupScope.of(sheet);
         return Padding(
           padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(sheet).bottom),
           child: ClipRRect(
-            borderRadius: const BorderRadius.vertical(top: Radius.circular(28)),
+            borderRadius: inPopup
+                ? BorderRadius.zero
+                : const BorderRadius.vertical(top: Radius.circular(28)),
             child: ColoredBox(
               color: AppColors.modalPanel,
               child: SafeArea(
                 top: false,
+                bottom: !inPopup,
                 child: Padding(
-                  padding: const EdgeInsets.fromLTRB(24, 0, 24, 20),
+                  padding: EdgeInsets.fromLTRB(24, inPopup ? 20 : 0, 24, 20),
                   child: StatefulBuilder(
                     builder: (context, setLocal) => Column(
                       mainAxisSize: MainAxisSize.min,
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Center(
-                          child: Container(
-                            margin: const EdgeInsets.only(top: 12, bottom: 16),
-                            width: 36,
-                            height: 4,
-                            decoration: BoxDecoration(
-                              color: Colors.white.withValues(alpha: 0.2),
-                              borderRadius: BorderRadius.circular(2),
+                        if (!inPopup)
+                          Center(
+                            child: Container(
+                              margin: const EdgeInsets.only(top: 12, bottom: 16),
+                              width: 36,
+                              height: 4,
+                              decoration: BoxDecoration(
+                                color: Colors.white.withValues(alpha: 0.2),
+                                borderRadius: BorderRadius.circular(2),
+                              ),
                             ),
                           ),
-                        ),
                         const Text('New playlist',
                             style: TextStyle(
                                 color: Colors.white, fontSize: 22, fontWeight: FontWeight.w400)),
@@ -1553,19 +1567,16 @@ class _FolderPageState extends ConsumerState<_FolderPage> {
     super.dispose();
   }
 
-  /// A track counts by its own id or by its audio version's: a music video is
-  /// downloaded (and cached) as its audio twin, under the twin's id.
+  /// A track counts by its own id or by any learned audio/explicit twin's id.
   bool _trackDownloaded(Song t, AudioCacheManager cache) {
     bool on(String id) => cache.isExplicitlyDownloaded(id) && cache.downloadedFileExists(id);
     if (on(t.id)) return true;
-    final twin = SearchService.peekConformedAudio(t.id);
-    return twin != null && twin.id != t.id && on(twin.id);
+    return SearchService.knownTwinIds(t.id).any(on);
   }
 
   bool _trackOffline(Song t, AudioCacheManager cache) {
     if (_trackDownloaded(t, cache) || cache.isCached(t.id)) return true;
-    final twin = SearchService.peekConformedAudio(t.id);
-    return twin != null && twin.id != t.id && cache.isCached(twin.id);
+    return SearchService.knownTwinIds(t.id).any(cache.isCached);
   }
 
   bool _isAlbumDownloaded(
@@ -2105,8 +2116,10 @@ class _FolderPageState extends ConsumerState<_FolderPage> {
                         imageUrl = item.image;
                         titleText = item.title;
                         subtitleText = item.artist;
-                        isDownloaded = cacheManager.isExplicitlyDownloaded(item.id);
-                        isCached = !isDownloaded && cachedIds.contains(item.id);
+                        isDownloaded = cacheManager.isExplicitlyDownloadedOrTwin(item.id);
+                        isCached = !isDownloaded &&
+                            (cachedIds.contains(item.id) ||
+                                cacheManager.isCachedOrTwin(item.id));
                       } else if (item is Album) {
                         imageUrl = item.image;
                         titleText = item.title;

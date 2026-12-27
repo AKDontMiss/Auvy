@@ -6,15 +6,20 @@ import 'package:auvy/presentation/desktop/desktop_hover.dart';
 import 'package:auvy/presentation/desktop/desktop_shell.dart';
 import 'package:auvy/data/dummy_data.dart';
 import 'package:auvy/presentation/theme/auvy_tokens.dart';
+import 'package:auvy/presentation/widgets/add_to_playlist_sheet.dart';
+import 'package:auvy/presentation/widgets/animated_toast.dart';
 import 'package:auvy/presentation/widgets/auvy_image.dart';
 import 'package:auvy/presentation/widgets/content_menus.dart';
 import 'package:auvy/presentation/widgets/explicit_badge.dart';
 import 'package:auvy/presentation/widgets/hold_to_open.dart';
 import 'package:auvy/presentation/widgets/now_playing_row.dart';
+import 'package:auvy/presentation/widgets/queue_fly_overlay.dart';
 import 'package:auvy/providers/conform_provider.dart';
 import 'package:auvy/providers/density_provider.dart';
+import 'package:auvy/providers/listen_together_provider.dart';
 import 'package:auvy/providers/player_provider.dart';
 import 'package:auvy/providers/theme_provider.dart';
+import 'package:auvy/services/haptic_service.dart';
 import 'package:auvy/services/listening_policy.dart';
 
 /// Flow's track shelf (MusicTrackShelf): songs as pages of four compact rows
@@ -221,7 +226,14 @@ class FlowTrackRow extends ConsumerWidget {
   final Song song;
   final VoidCallback onTap;
   final Widget? trailing;
-  const FlowTrackRow({super.key, required this.song, required this.onTap, this.trailing});
+  final bool showDesktopMore;
+  const FlowTrackRow({
+    super.key,
+    required this.song,
+    required this.onTap,
+    this.trailing,
+    this.showDesktopMore = true,
+  });
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -255,7 +267,9 @@ class FlowTrackRow extends ConsumerWidget {
             child: InkWell(
               onTap: () {
                 if (isCurrent && isDesktop) {
-                  ref.read(playerProvider.notifier).togglePlay();
+                  if (!ref.read(listenTogetherProvider.notifier).scheduleToggle()) {
+                    ref.read(playerProvider.notifier).togglePlay();
+                  }
                   return;
                 }
                 onTap();
@@ -348,11 +362,105 @@ class FlowTrackRow extends ConsumerWidget {
                         ],
                       ),
                     ),
-                    if (trailing != null) ...[const SizedBox(width: 8), trailing!],
+                    if (isDesktop && hovered && trailing == null) ...[
+                      const SizedBox(width: 4),
+                      Builder(builder: (ctx) {
+                        final isQueued =
+                            ref.read(playerProvider.notifier).isPendingInQueue(song);
+                        return _DesktopLaneQuickAction(
+                          icon: isQueued
+                              ? Icons.remove_from_queue_rounded
+                              : Icons.queue_music_rounded,
+                          tooltip: isQueued ? 'Remove from queue' : 'Add to queue',
+                          color: const Color(0xFFFFD740),
+                          onTap: (pos) {
+                            HapticService.medium();
+                            final player = ref.read(playerProvider.notifier);
+                            final wasQueued = player.isPendingInQueue(song);
+                            final added = player.toggleQueue(song);
+                            if (!QueueFlyOverlay.fly(
+                              context,
+                              from: pos,
+                              imageUrl: display.image,
+                              reverse: wasQueued,
+                            )) {
+                              AnimatedToast.message(
+                                  added ? 'Added to queue' : 'Removed from queue');
+                            }
+                          },
+                        );
+                      }),
+                      _DesktopLaneQuickAction(
+                        icon: Icons.playlist_add_rounded,
+                        tooltip: 'Add to playlist',
+                        color: ref.read(themeProvider),
+                        onTap: (pos) {
+                          HapticService.selection();
+                          showAddToPlaylistSheet(
+                            context,
+                            ref,
+                            song,
+                            ref.read(themeProvider),
+                            toastOrigin: pos,
+                          );
+                        },
+                      ),
+                      if (showDesktopMore)
+                        _DesktopLaneQuickAction(
+                          icon: Icons.more_vert_rounded,
+                          tooltip: 'More options',
+                          color: Colors.white70,
+                          onTap: (_) => ContentMenus.showSongMenu(context, song, ref),
+                        ),
+                    ] else if (trailing != null) ...[
+                      const SizedBox(width: 8),
+                      trailing!,
+                    ],
                   ],
                 ),
               ),
             ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _DesktopLaneQuickAction extends StatelessWidget {
+  final IconData icon;
+  final String tooltip;
+  final Color color;
+  final ValueChanged<Offset> onTap;
+
+  const _DesktopLaneQuickAction({
+    required this.icon,
+    required this.tooltip,
+    required this.color,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Tooltip(
+      message: tooltip,
+      child: Material(
+        type: MaterialType.transparency,
+        shape: const CircleBorder(),
+        child: InkWell(
+          customBorder: const CircleBorder(),
+          hoverColor: color.withValues(alpha: 0.16),
+          onTap: () {
+            final box = context.findRenderObject() as RenderBox?;
+            final pos = box != null && box.hasSize
+                ? box.localToGlobal(box.size.center(Offset.zero))
+                : Offset.zero;
+            onTap(pos);
+          },
+          child: SizedBox(
+            width: 30,
+            height: 30,
+            child: Icon(icon, size: 17, color: color),
           ),
         ),
       ),

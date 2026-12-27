@@ -11,7 +11,6 @@ import 'package:auvy/presentation/widgets/flow_row_surface.dart';
 import 'package:auvy/presentation/desktop/desktop_shell.dart';
 import 'package:auvy/presentation/widgets/hub_kit.dart';
 import 'package:auvy/presentation/widgets/auvy_pill.dart';
-import 'package:auvy/presentation/theme/accent_tones.dart';
 import 'package:auvy/presentation/widgets/add_to_playlist_sheet.dart';
 import 'package:auvy/presentation/widgets/dynamic_background.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -20,6 +19,7 @@ import 'package:auvy/data/dummy_data.dart';
 import 'package:auvy/data/artist_model.dart'; 
 import 'package:auvy/presentation/pages/artist_page.dart';
 import 'package:auvy/core/app_navigation.dart';
+import 'package:auvy/providers/connectivity_provider.dart';
 import 'package:auvy/providers/intelligence_provider.dart';
 import 'package:auvy/presentation/widgets/now_playing_row.dart';
 import 'package:auvy/providers/player_provider.dart';
@@ -99,7 +99,9 @@ class _SearchPageState extends ConsumerState<SearchPage> with SingleTickerProvid
   @override
   void initState() {
     super.initState();
-    _searchController = TextEditingController(text: widget.initialQuery ?? '');
+    final initial = widget.initialQuery ?? ref.read(searchProvider).query;
+    _searchController = TextEditingController(text: initial);
+    _lastSearchText = initial;
     _wasEmpty = _searchController.text.isEmpty;
     _searchController.addListener(_onTextForMotion);
     // Arrived with words already: run them, so the page opens on results
@@ -129,7 +131,14 @@ class _SearchPageState extends ConsumerState<SearchPage> with SingleTickerProvid
   }
 
   void _focusField() {
-    if (mounted) _searchFocusNode.requestFocus();
+    if (!mounted) return;
+    _searchFocusNode.requestFocus();
+    if (_searchController.text.isNotEmpty) {
+      _searchController.selection = TextSelection(
+        baseOffset: 0,
+        extentOffset: _searchController.text.length,
+      );
+    }
   }
 
   @override
@@ -159,6 +168,14 @@ class _SearchPageState extends ConsumerState<SearchPage> with SingleTickerProvid
     _lastSearchText = query;
     _completionsOpen = query.trim().isNotEmpty;
     if (grew > 10 && _openIfMusicLink(query)) return;
+    // Offline: search locally downloaded & cached tracks live as the user types.
+    if (ListeningPolicy.offlineMode) {
+      if (query.trim().isEmpty) {
+        ref.read(searchProvider.notifier).clearSearch();
+      } else {
+        ref.read(searchProvider.notifier).executeGlobalSearch(query);
+      }
+    }
     // Rebuild only: flips the idle↔results branch and the clear button. It rebuilds
     // the whole page, which is why the ranking below is cached.
     setState(() {});
@@ -186,6 +203,17 @@ class _SearchPageState extends ConsumerState<SearchPage> with SingleTickerProvid
   Object? _splitFromAffinities;
   Object? _splitFromTop;
   RankedSearchResults? _ranked;
+
+  /// True once the user has actually submitted a search matching the current
+  /// text in the field (or while that submitted search is loading). When false,
+  /// only live suggestions are displayed — keep them visible even if the field
+  /// loses focus or the user clicks a suggested track/artist/album.
+  bool _hasSubmittedSearchForCurrentText(SearchState s) {
+    final q = _searchController.text.trim().toLowerCase();
+    if (q.isEmpty) return false;
+    return s.isLoading ||
+        (s.query.isNotEmpty && s.query.trim().toLowerCase() == q);
+  }
 
   /// A spelling correction belongs to the results of the text in the field.
   bool _correctionShown(SearchState s) =>
@@ -255,6 +283,20 @@ class _SearchPageState extends ConsumerState<SearchPage> with SingleTickerProvid
     final themeColor = ref.watch(themeProvider);
     final double keyboardHeight = MediaQuery.of(context).viewInsets.bottom;
 
+    // Automatically refresh search when connectivity transitions:
+    // - Offline → Online: replace local-only offline results with full online search.
+    // - Online → Offline: replace a connection-error screen with local download search.
+    ref.listen<bool>(connectivityProvider.select((c) => c.isOffline),
+        (prev, next) {
+      final s = ref.read(searchProvider);
+      if (s.query.isEmpty) return;
+      if (prev == true && next == false && s.isOfflineResults) {
+        ref.read(searchProvider.notifier).executeGlobalSearch(s.query);
+      } else if (prev == false && next == true && s.error != null) {
+        ref.read(searchProvider.notifier).executeGlobalSearch(s.query);
+      }
+    });
+
     return DynamicBackground(child: Scaffold(
       backgroundColor: Colors.transparent,
       resizeToAvoidBottomInset: false,
@@ -278,9 +320,7 @@ class _SearchPageState extends ConsumerState<SearchPage> with SingleTickerProvid
               ),
             ),
             if (_searchController.text.isNotEmpty)
-              SliverToBoxAdapter(child: _filterChips()),
-            // No scope filter chips: search always runs in "All" mode (`_selectedFilter`
-            // stays 'All'), and the results already separate Top Results from the rest.
+              SliverToBoxAdapter(child: _filterChips(searchState.isOfflineResults)),
             const SliverToBoxAdapter(child: SizedBox(height: 14)),
 
             // Nothing typed: the moods and genres to browse, or, once the field
@@ -305,7 +345,7 @@ class _SearchPageState extends ConsumerState<SearchPage> with SingleTickerProvid
               SliverFadeTransition(
                 opacity: _swapFade,
                 sliver: SliverMainAxisGroup(slivers: [
-                  _buildSuggestions(themeColor),
+                  _buildSuggestions(searchState, themeColor),
                   if (_correctionShown(searchState))
                     SliverToBoxAdapter(child: _correctionLine(searchState, themeColor)),
                   ..._buildSliverResults(searchState, themeColor),
@@ -350,20 +390,30 @@ class _SearchPageState extends ConsumerState<SearchPage> with SingleTickerProvid
               // A failed search and an empty one are different: state.error carries the reason
               // (offline, rate-limited, …) and the message follows it.
               Icon(
-                  state.error == null
-                      ? Icons.search_off_rounded
-                      : Icons.cloud_off_rounded,
+                  state.isOfflineResults
+                      ? Icons.offline_pin_outlined
+                      : state.error == null
+                          ? Icons.search_off_rounded
+                          : Icons.cloud_off_rounded,
                   size: 48,
                   color: Colors.white.withOpacity(0.25)),
               const SizedBox(height: 12),
-              Text(state.error == null ? "No results found" : "Search unavailable",
+              Text(
+                  state.isOfflineResults
+                      ? "No offline matches"
+                      : state.error == null
+                          ? "No results found"
+                          : "Search unavailable",
                   style: TextStyle(
                       color: Colors.white.withOpacity(0.7), fontSize: AuvyTokens.fontLg, fontWeight: FontWeight.w600)),
               const SizedBox(height: 6),
               Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 40),
                 child: Text(
-                    state.error ?? "Try a different keyword or filter",
+                    state.error ??
+                        (state.isOfflineResults
+                            ? "Only downloaded and cached tracks can be searched while offline"
+                            : "Try a different keyword or filter"),
                     textAlign: TextAlign.center,
                     style: TextStyle(
                         color: Colors.white.withOpacity(0.66), fontSize: AuvyTokens.fontSm)),
@@ -418,13 +468,99 @@ class _SearchPageState extends ConsumerState<SearchPage> with SingleTickerProvid
 
   // --- ALL FILTER: Sectioned & Ranked UI ---
   final ranked = _rankState(state);
-  if (_selectedFilter == 'All') {
-    return _flowAllResults(ranked, themeColor);
+  final offlineBanner = state.isOfflineResults
+      ? SliverToBoxAdapter(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 6, 20, 8),
+            child: Row(
+              children: [
+                Icon(
+                  Icons.offline_pin_rounded,
+                  size: 16,
+                  color: themeColor.withValues(alpha: 0.9),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Offline — searching your downloads & cache',
+                    style: TextStyle(
+                      color: Colors.white.withValues(alpha: 0.68),
+                      fontSize: AuvyTokens.fontSm,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        )
+      : null;
+
+  final effectiveFilter = (state.isOfflineResults &&
+          _selectedFilter != 'All' &&
+          _selectedFilter != 'Tracks')
+      ? 'All'
+      : _selectedFilter;
+
+  if (effectiveFilter == 'All') {
+    return [
+      if (offlineBanner != null) offlineBanner,
+      ..._flowAllResults(ranked, themeColor),
+    ];
+  }
+
+  Widget _emptyFilterSliver(String label, {required bool offline}) {
+    return SliverToBoxAdapter(
+      child: Container(
+        padding: const EdgeInsets.only(top: 72),
+        alignment: Alignment.center,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              offline ? Icons.offline_pin_outlined : Icons.search_off_rounded,
+              size: 40,
+              color: Colors.white.withValues(alpha: 0.25),
+            ),
+            const SizedBox(height: 10),
+            Text(
+              offline ? 'Unavailable offline' : 'No $label found',
+              style: TextStyle(
+                color: Colors.white.withValues(alpha: 0.72),
+                fontSize: AuvyTokens.fontLg,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 40),
+              child: Text(
+                offline
+                    ? 'Offline search only covers downloaded & cached tracks'
+                    : 'Try another filter or keyword',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  color: Colors.white.withValues(alpha: 0.62),
+                  fontSize: AuvyTokens.fontSm,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 
   // --- SPECIFIC FILTERS: Tracks ---
   if (_selectedFilter == 'Tracks') {
+    if (ranked.songs.isEmpty) {
+      return [
+        if (offlineBanner != null) offlineBanner,
+        _emptyFilterSliver('songs', offline: state.isOfflineResults),
+      ];
+    }
     return [
+      if (offlineBanner != null) offlineBanner,
       _rowsSliver(context, ranked.songs.length,
           (index) => _buildTrackTile(ranked.songs[index], ranked.songs, index, themeColor)),
     ];
@@ -432,16 +568,26 @@ class _SearchPageState extends ConsumerState<SearchPage> with SingleTickerProvid
 
   // --- SPECIFIC FILTERS: Artists ---
   if (_selectedFilter == 'Artists') {
+    if (ranked.artists.isEmpty) {
+      return [
+        if (offlineBanner != null) offlineBanner,
+        _emptyFilterSliver('artists', offline: state.isOfflineResults),
+      ];
+    }
     return [
-      _rowsSliver(context, ranked.artists.length, (index) => Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-            child: _buildArtistListItem(ranked.artists[index]),
-          )),
+      _rowsSliver(context, ranked.artists.length,
+          (index) => _buildArtistListItem(ranked.artists[index], themeColor)),
     ];
   }
 
   // --- SPECIFIC FILTERS: Albums ---
   if (_selectedFilter == 'Albums') {
+    if (ranked.albums.isEmpty) {
+      return [
+        if (offlineBanner != null) offlineBanner,
+        _emptyFilterSliver('albums', offline: state.isOfflineResults),
+      ];
+    }
     return [
       _rowsSliver(context, ranked.albums.length,
           (index) => _buildSwipeableAlbumTile(ranked.albums[index], themeColor)),
@@ -450,17 +596,34 @@ class _SearchPageState extends ConsumerState<SearchPage> with SingleTickerProvid
 
   // --- SPECIFIC FILTERS: Playlists ---
   if (_selectedFilter == 'Playlists') {
+    if (ranked.playlists.isEmpty) {
+      return [
+        if (offlineBanner != null) offlineBanner,
+        _emptyFilterSliver('playlists', offline: state.isOfflineResults),
+      ];
+    }
     return [
       _rowsSliver(context, ranked.playlists.length,
-          (index) => _buildPlaylistListTile(ranked.playlists[index])),
+          (index) => _buildPlaylistListTile(ranked.playlists[index], themeColor)),
     ];
   }
   return [];
 }
 
   /// Flow's filter chips: All, Songs, Artists, Albums, Playlists.
-  Widget _filterChips() {
-    const chips = [('All', 'All'), ('Tracks', 'Songs'), ('Artists', 'Artists'), ('Albums', 'Albums'), ('Playlists', 'Playlists')];
+  /// Offline search only scans local tracks, so hide empty remote-only tabs.
+  Widget _filterChips(bool offline) {
+    final chips = offline
+        ? const [('All', 'All'), ('Tracks', 'Songs')]
+        : const [
+            ('All', 'All'),
+            ('Tracks', 'Songs'),
+            ('Artists', 'Artists'),
+            ('Albums', 'Albums'),
+            ('Playlists', 'Playlists'),
+          ];
+    final effectiveSelected =
+        chips.any((c) => c.$1 == _selectedFilter) ? _selectedFilter : 'All';
     return SizedBox(
       height: 52,
       child: ListView(
@@ -472,7 +635,7 @@ class _SearchPageState extends ConsumerState<SearchPage> with SingleTickerProvid
               padding: const EdgeInsets.only(right: 8),
               child: AuvyPill(
                 label: label,
-                selected: _selectedFilter == value,
+                selected: effectiveSelected == value,
                 onTap: () {
                   FocusScope.of(context).unfocus();
                   setState(() => _selectedFilter = value);
@@ -484,26 +647,30 @@ class _SearchPageState extends ConsumerState<SearchPage> with SingleTickerProvid
     );
   }
 
-  /// A phone's All view, after Flow's music search: the top result as a card
-  /// of its own, then a section per kind (Songs, Artists, Albums, Playlists),
-  /// each a few rows; a section's title opens that kind alone.
+  /// All view: a dedicated "Top results" section holding multiple best hits of
+  /// any kind (songs, artists, albums, playlists) as ordinary full-featured
+  /// tiles (with hover/swipe actions like Queue, Add to Playlist, Shuffle,
+  /// Radio, Save), followed by categorized sections for the remaining results.
   List<Widget> _flowAllResults(RankedSearchResults ranked, Color themeColor) {
-    final top = ranked.topResult;
-    final topId = top?.data.id;
+    final topItems = ranked.topResults.isNotEmpty
+        ? ranked.topResults
+        : (ranked.topResult != null ? [ranked.topResult!] : const <RankedTopResult>[]);
+    final topKeys = {for (final t in topItems) '${t.type}:${t.data.id}'};
+
     final topSongs = ranked.songs
-        .where((s) => !(top?.type == 'song' && s.id == topId))
+        .where((s) => !topKeys.contains('song:${s.id}'))
         .take(5)
         .toList();
     final artists = ranked.artists
-        .where((a) => !(top?.type == 'artist' && a.id == topId))
+        .where((a) => !topKeys.contains('artist:${a.id}'))
         .take(3)
         .toList();
     final albums = ranked.albums
-        .where((a) => !(top?.type == 'album' && a.id == topId))
+        .where((a) => !topKeys.contains('album:${a.id}'))
         .take(3)
         .toList();
     final playlists = ranked.playlists
-        .where((p) => !(top?.type == 'playlist' && p.id == topId))
+        .where((p) => !topKeys.contains('playlist:${p.id}'))
         .take(3)
         .toList();
     Widget header(String title, String filter) => SliverToBoxAdapter(
@@ -512,10 +679,28 @@ class _SearchPageState extends ConsumerState<SearchPage> with SingleTickerProvid
             setState(() => _selectedFilter = filter);
           }),
         );
+    final hasLowerSections = topSongs.isNotEmpty ||
+        artists.isNotEmpty ||
+        albums.isNotEmpty ||
+        playlists.isNotEmpty;
     return [
-      if (top != null) ...[
-        const SliverToBoxAdapter(child: HubTitle('Top result')),
-        SliverToBoxAdapter(child: _topResultCard(top.type, top.data, themeColor)),
+      if (topItems.isNotEmpty) ...[
+        const SliverToBoxAdapter(child: HubTitle('Top results')),
+        _rowsSliver(
+          context,
+          topItems.length,
+          (i) => _buildTopResultTile(topItems[i], i, ranked.songs, themeColor),
+        ),
+        if (hasLowerSections)
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(20, 10, 20, 2),
+              child: Divider(
+                color: Colors.white.withValues(alpha: 0.08),
+                height: 1,
+              ),
+            ),
+          ),
       ],
       if (topSongs.isNotEmpty) ...[
         header('Songs', 'Tracks'),
@@ -523,10 +708,7 @@ class _SearchPageState extends ConsumerState<SearchPage> with SingleTickerProvid
       ],
       if (artists.isNotEmpty) ...[
         header('Artists', 'Artists'),
-        _rowsSliver(context, artists.length, (i) => Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-              child: _buildArtistListItem(artists[i]),
-            )),
+        _rowsSliver(context, artists.length, (i) => _buildArtistListItem(artists[i], themeColor)),
       ],
       if (albums.isNotEmpty) ...[
         header('Albums', 'Albums'),
@@ -534,177 +716,29 @@ class _SearchPageState extends ConsumerState<SearchPage> with SingleTickerProvid
       ],
       if (playlists.isNotEmpty) ...[
         header('Playlists', 'Playlists'),
-        _rowsSliver(context, playlists.length, (i) => _buildPlaylistListTile(playlists[i])),
+        _rowsSliver(context, playlists.length, (i) => _buildPlaylistListTile(playlists[i], themeColor)),
       ],
     ];
   }
 
-  void _openResult(String type, Song data) {
-    FocusScope.of(context).unfocus();
-    HapticService.selection();
-    _safeNavigate(() {
-      switch (type) {
-        case 'song':
-          ref.read(playerProvider.notifier).playSong(data, source: 'Search');
-        case 'artist':
-          AppNavigation.push(context, ArtistPage(artist: data), name: AppNavigation.artistTag(data));
-        case 'album':
-          AppNavigation.push(
-            context,
-            AlbumPage(
-              album: Album(
-                id: data.id.replaceFirst('album_', ''),
-                title: data.title,
-                image: data.image,
-                releaseDate: data.releaseDate,
-                recordType: 'album',
-              ),
-              artistName: data.artist,
-            ),
-          );
-        case 'playlist':
-          final id = data.id.replaceFirst('playlist_', '');
-          AppNavigation.push(
-            context,
-            PlaylistPage(
-              externalId: id,
-              externalTitle: data.title,
-              externalImage: data.image,
-              externalSubtitle: '${data.songCount ?? 0} tracks',
-              isAlbumView: false,
-            ),
-            name: AppNavigation.playlistTag(id),
-          );
-      }
-    });
-  }
-
-  /// Flow's TopResultCard: the first hit in a large tonal card, its artwork
-  /// (round for an artist) beside its title and what it is; an artist also
-  /// gets Shuffle and Radio.
-  Widget _topResultCard(String type, Song data, Color themeColor) {
-    final tones = AccentTones.of(themeColor);
-    final fg = tones.scheme.onPrimaryContainer;
-    final isArtist = type == 'artist';
-    final subtitle = switch (type) {
-      'artist' => 'Artist',
-      'song' => 'Song • ${data.displayArtist}',
-      'album' => 'Album • ${data.artist}',
-      _ => 'Playlist • ${data.artist}',
-    };
-    Widget button(IconData icon, String label, Color bg, Color fgc, VoidCallback onTap) => Expanded(
-          child: Material(
-            color: bg,
-            shape: const StadiumBorder(),
-            clipBehavior: Clip.antiAlias,
-            child: InkWell(
-              onTap: () {
-                HapticService.medium();
-                onTap();
-              },
-              child: SizedBox(
-                height: 40,
-                child: Row(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Icon(icon, size: 20, color: fgc),
-                    const SizedBox(width: 8),
-                    Text(label, style: TextStyle(color: fgc, fontSize: 14, fontWeight: FontWeight.w500)),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        );
-    // Compact: the answer at a glance, without pushing the songs below off
-    // the screen; on a computer no wider than a readable row.
-    return Align(
-      alignment: Alignment.centerLeft,
-      child: ConstrainedBox(
-      constraints: BoxConstraints(maxWidth: DesktopShell.computer(context) ? 560 : double.infinity),
-      child: Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-      child: Material(
-        color: tones.primaryContainer,
-        borderRadius: BorderRadius.circular(20),
-        clipBehavior: Clip.antiAlias,
-        child: InkWell(
-          onTap: () => _openResult(type, data),
-          onLongPress: type == 'song' ? () => ContentMenus.showSongMenu(context, data, ref) : null,
-          child: Padding(
-            padding: const EdgeInsets.all(12),
-            child: Column(
-              children: [
-                Row(
-                  children: [
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(isArtist ? 32 : 10),
-                      child: AuvyImage(path: data.image, width: 64, height: 64, fit: BoxFit.cover),
-                    ),
-                    const SizedBox(width: 14),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(data.title,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(color: fg, fontSize: 18, fontWeight: FontWeight.w600, height: 1.2)),
-                          const SizedBox(height: 2),
-                          Text(subtitle,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(color: fg.withValues(alpha: 0.8), fontSize: 13)),
-                        ],
-                      ),
-                    ),
-                    if (type == 'song')
-                      IconButton(
-                        tooltip: 'More options',
-                        icon: Icon(Icons.more_vert_rounded, color: fg),
-                        onPressed: () => ContentMenus.showSongMenu(context, data, ref),
-                      )
-                    else
-                      Icon(Icons.chevron_right_rounded, color: fg),
-                  ],
-                ),
-                if (isArtist) ...[
-                  const SizedBox(height: 12),
-                  Row(
-                    children: [
-                      button(Icons.shuffle_rounded, 'Shuffle', tones.primary, tones.onPrimary, () async {
-                        final player = ref.read(playerProvider.notifier);
-                        final pool = await ref
-                            .read(searchServiceProvider)
-                            .getArtistRadioPool(data.id, name: data.title);
-                        if (pool.isEmpty) {
-                          AnimatedToast.message('No songs found for ${data.title}');
-                          return;
-                        }
-                        final queue = [...pool]..shuffle();
-                        player.playSong(queue.first,
-                            newQueue: queue, index: 0, source: 'Search', locationName: data.title);
-                      }),
-                      const SizedBox(width: 8),
-                      button(Icons.radio_rounded, 'Radio', tones.scheme.secondaryContainer,
-                          tones.scheme.onSecondaryContainer, () async {
-                        final queued = await ref.read(playerProvider.notifier).startArtistRadio(
-                              artistId: data.id,
-                              artistName: data.title,
-                            );
-                        if (queued == 0) AnimatedToast.message('No radio available for ${data.title}');
-                      }),
-                    ],
-                  ),
-                ],
-              ],
-            ),
-          ),
+  Widget _buildTopResultTile(
+    RankedTopResult item,
+    int index,
+    List<Song> allSongs,
+    Color themeColor,
+  ) {
+    return switch (item.type) {
+      'song' => _buildTrackTile(
+          item.data,
+          allSongs,
+          index,
+          themeColor,
+          showTypePrefix: true,
         ),
-      ),
-      ),
-      ),
-    );
+      'artist' => _buildArtistListItem(item.data, themeColor),
+      'album' => _buildSwipeableAlbumTile(item.data, themeColor),
+      _ => _buildPlaylistListTile(item.data, themeColor),
+    };
   }
 
 // Auvy's section voice: quiet small-caps overlines (same recipe as
@@ -742,7 +776,9 @@ Widget _buildSwipeableAlbumTile(Song album, Color themeColor) {
     album: album,
     onTap: () {
       FocusScope.of(context).unfocus();
-      if (_completionsOpen) setState(() => _completionsOpen = false);
+      if (_completionsOpen && _hasSubmittedSearchForCurrentText(ref.read(searchProvider))) {
+        setState(() => _completionsOpen = false);
+      }
       HapticService.selection();
       _safeNavigate(() {
         final a = Album(
@@ -796,7 +832,13 @@ Widget _buildSwipeableAlbumTile(Song album, Color themeColor) {
 }
 
 
-Widget _buildTrackTile(Song song, List<Song> allSongs, int index, Color themeColor) {
+Widget _buildTrackTile(
+  Song song,
+  List<Song> allSongs,
+  int index,
+  Color themeColor, {
+  bool showTypePrefix = false,
+}) {
 return TweenAnimationBuilder<double>(
   key: ValueKey('search_anim_${song.id}'), // Crucial for performance and correctness
   duration: Duration(milliseconds: 300 + (index.clamp(0, 6) * 50)),
@@ -811,11 +853,15 @@ return TweenAnimationBuilder<double>(
   child: _SwipeableSearchTile(
     key: ValueKey('search_tile_${song.id}'),
     song: song,
+    showTypePrefix: showTypePrefix,
     onTap: () {
       FocusScope.of(context).unfocus();
-      // A computer's completions follow this, not focus: a song played from
-      // them (or below them) closes them.
-      if (_completionsOpen) setState(() => _completionsOpen = false);
+      // Keep live suggestion results on screen when the user hasn't submitted
+      // a full search yet; only dismiss the completion dropdown once full
+      // results for this query are already rendered below.
+      if (_completionsOpen && _hasSubmittedSearchForCurrentText(ref.read(searchProvider))) {
+        setState(() => _completionsOpen = false);
+      }
       HapticService.selection();
       _safeNavigate(() {
       ref.read(playerProvider.notifier).playSong(
@@ -835,105 +881,257 @@ return TweenAnimationBuilder<double>(
   );
 }
 
-  // Helper to build artist list item (horizontal)
-  Widget _buildArtistListItem(Song artist) {
-    return InkWell(
-      onTap: () {
-      FocusScope.of(context).unfocus();
-      if (_completionsOpen) setState(() => _completionsOpen = false);
-      HapticService.selection(); //
-      _safeNavigate(() {
-        AppNavigation.push(context, ArtistPage(artist: artist),
-            name: AppNavigation.artistTag(artist));
-        },
-      );
-      },
-      child: Row(
-        children: [
-          ClipOval(
-            child: AuvyImage(
-              path: artist.image,
-              width: 56,
-              height: 56,
-              fit: BoxFit.cover,
-            ),
+  // Artist row with full FlowRowSurface + desktop hover / mobile swipe quick
+  // actions (Shuffle and Radio) so artists in Top results and Artists sections
+  // match the convenience of song and album tiles.
+  Widget _buildArtistListItem(Song artist, Color themeColor) {
+    final artSize = densityNow.artwork(56);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 2, 12, 2),
+      child: FlowRowSurface(
+        enabled: DesktopShell.computer(context),
+        child: SwipeActionTile(
+          swipeId: 'artist_${artist.id}',
+          enableTapShrink: true,
+          onTap: () {
+            FocusScope.of(context).unfocus();
+            if (_completionsOpen &&
+                _hasSubmittedSearchForCurrentText(ref.read(searchProvider))) {
+              setState(() => _completionsOpen = false);
+            }
+            HapticService.selection();
+            _safeNavigate(() {
+              AppNavigation.push(context, ArtistPage(artist: artist),
+                  name: AppNavigation.artistTag(artist));
+            });
+          },
+          leftAction: SwipeAction(
+            icon: Icons.shuffle_rounded,
+            label: "Shuffle",
+            color: const Color(0xFFFFD740),
+            onTap: (_) async {
+              final search = ref.read(searchServiceProvider);
+              final player = ref.read(playerProvider.notifier);
+              final pool =
+                  await search.getArtistRadioPool(artist.id, name: artist.title);
+              if (pool.isEmpty) {
+                AnimatedToast.message('No songs found for ${artist.title}');
+                return;
+              }
+              final queue = [...pool]..shuffle();
+              player.playSong(
+                queue.first,
+                newQueue: queue,
+                index: 0,
+                source: 'Search',
+                locationName: artist.title,
+              );
+            },
           ),
-          const SizedBox(width: 16),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+          rightAction: SwipeAction(
+            icon: Icons.radio_rounded,
+            label: "Radio",
+            color: themeColor,
+            onTap: (_) async {
+              final player = ref.read(playerProvider.notifier);
+              final queued = await player.startArtistRadio(
+                artistId: artist.id,
+                artistName: artist.title,
+              );
+              if (queued == 0) {
+                AnimatedToast.message('No radio available for ${artist.title}');
+              }
+            },
+          ),
+          child: Container(
+            color: Colors.transparent,
+            padding: EdgeInsets.symmetric(
+              horizontal: 10,
+              vertical: densityNow.rowVerticalPadding,
+            ),
+            child: Row(
               children: [
-                Text(
-                  artist.title,
-                  style: const TextStyle(
-                    color: Colors.white,
-                    fontWeight: FontWeight.w500,
-                    fontSize: AuvyTokens.fontLg,
+                ClipOval(
+                  child: AuvyImage(
+                    path: artist.image,
+                    width: artSize,
+                    height: artSize,
+                    fit: BoxFit.cover,
                   ),
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
                 ),
-                const Text(
-                  "Artist",
-                  style: TextStyle(color: Colors.white54, fontSize: AuvyTokens.fontSm),
+                const SizedBox(width: 14),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        artist.title,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontWeight: FontWeight.w500,
+                          fontSize: AuvyTokens.fontLg,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      const Text(
+                        "Artist",
+                        style: TextStyle(
+                          color: Colors.white54,
+                          fontSize: AuvyTokens.fontSm,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                withSwipeHover(
+                  const Icon(Icons.chevron_right_rounded, color: Colors.white54),
                 ),
               ],
             ),
           ),
-          const Icon(Icons.chevron_right, color: Colors.white54),
-        ],
+        ),
       ),
     );
   }
 
-  // CHANGE 6: Playlist list tile builder
-  Widget _buildPlaylistListTile(Song playlist) {
-    return ListTile(
-      // Vertical from the density setting, not a literal. A ListTile's own
-      // contentPadding REPLACES the themed one, so a hardcoded 8 here pinned the
-      // row height at every density. See AppDensity for why that made the whole
-      // setting look broken everywhere except the album page.
-      contentPadding: EdgeInsets.symmetric(
-          horizontal: 16, vertical: densityNow.rowVerticalPadding),
-      leading: ClipRRect(
-        borderRadius: BorderRadius.circular(ListeningPolicy.roundArtwork(8)),
-        child: AuvyImage(
-            path: playlist.image,
-            width: densityNow.artwork(56),
-            height: densityNow.artwork(56),
-            fit: BoxFit.cover),
-      ),
-      title: Text(
-        playlist.title,
-        style: const TextStyle(color: Colors.white, fontWeight: FontWeight.w500),
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-      ),
-      subtitle: Text(
-        (playlist.songCount != null && playlist.songCount! > 0)
-            ? "Playlist • ${playlist.songCount} tracks"
-            : "Playlist • ${playlist.artist}",
-        style: const TextStyle(color: Colors.white54, fontSize: AuvyTokens.fontSm),
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-      ),
-      onTap: () {
-        FocusScope.of(context).unfocus();
-        HapticService.selection();
-        _safeNavigate(() {
-        AppNavigation.push(
-          context,
-          PlaylistPage(
-            externalId: playlist.id.replaceFirst('playlist_', ''),
-            externalTitle: playlist.title,
-            externalImage: playlist.image,
-            externalSubtitle: "${playlist.songCount ?? 0} tracks",
-            isAlbumView: false,
+  // Playlist row with FlowRowSurface + desktop hover / mobile swipe Queue &
+  // Save actions, consistent with track, album, and artist tiles.
+  Widget _buildPlaylistListTile(Song playlist, Color themeColor) {
+    final artSize = densityNow.artwork(56);
+    final playlistId = playlist.id.replaceFirst('playlist_', '');
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 2, 12, 2),
+      child: FlowRowSurface(
+        enabled: DesktopShell.computer(context),
+        child: SwipeActionTile(
+          swipeId: 'playlist_${playlist.id}',
+          enableTapShrink: true,
+          flyImageUrl: playlist.image,
+          onTap: () {
+            FocusScope.of(context).unfocus();
+            if (_completionsOpen &&
+                _hasSubmittedSearchForCurrentText(ref.read(searchProvider))) {
+              setState(() => _completionsOpen = false);
+            }
+            HapticService.selection();
+            _safeNavigate(() {
+              AppNavigation.push(
+                context,
+                PlaylistPage(
+                  externalId: playlistId,
+                  externalTitle: playlist.title,
+                  externalImage: playlist.image,
+                  externalSubtitle: "${playlist.songCount ?? 0} tracks",
+                  isAlbumView: false,
+                ),
+                name: AppNavigation.playlistTag(playlistId),
+              );
+            });
+          },
+          leftAction: SwipeAction(
+            icon: Icons.queue_music_rounded,
+            label: "Queue",
+            color: const Color(0xFFFFD740),
+            flyToMiniPlayer: true,
+            onTap: (_) async {
+              final search = ref.read(searchServiceProvider);
+              final player = ref.read(playerProvider.notifier);
+              final tracks = await search.getPlaylistTracks(playlistId);
+              if (tracks.isNotEmpty) {
+                player.addListToQueue(tracks);
+                AnimatedToast.message("Playlist added to queue");
+              } else {
+                AnimatedToast.message("Couldn't load playlist tracks");
+              }
+            },
           ),
-          name: AppNavigation.playlistTag(playlist.id.replaceFirst('playlist_', '')),
-        );
-        });
-      },
+          rightAction: SwipeAction(
+            icon: Icons.bookmark_add_rounded,
+            label: "Save",
+            color: themeColor,
+            onTap: (_) async {
+              final search = ref.read(searchServiceProvider);
+              final library = ref.read(libraryProvider.notifier);
+              final libState = ref.read(libraryProvider);
+              final wasSaved =
+                  libState.likedPlaylists.any((p) => p.title == playlist.title) ||
+                      libState.allItems.any((i) =>
+                          i.title == playlist.title &&
+                          !i.isSystemFolder &&
+                          i.category == LibraryCategory.playlist);
+              final item = LibraryItem(
+                title: playlist.title,
+                subtitle: playlist.artist,
+                image: playlist.image,
+                category: LibraryCategory.playlist,
+                dateAdded: DateTime.now(),
+                songCount: playlist.songCount ?? 0,
+              );
+              if (wasSaved) {
+                library.togglePlaylistLike(item);
+                AnimatedToast.message("Removed from Playlists");
+                return;
+              }
+              final tracks = await search.getPlaylistTracks(playlistId);
+              library.togglePlaylistLike(item, tracks: tracks);
+              AnimatedToast.message("Saved to Playlists");
+            },
+          ),
+          child: Container(
+            color: Colors.transparent,
+            padding: EdgeInsets.symmetric(
+              horizontal: 10,
+              vertical: densityNow.rowVerticalPadding,
+            ),
+            child: Row(
+              children: [
+                ClipRRect(
+                  borderRadius:
+                      BorderRadius.circular(ListeningPolicy.roundArtwork(8)),
+                  child: AuvyImage(
+                    path: playlist.image,
+                    width: artSize,
+                    height: artSize,
+                    fit: BoxFit.cover,
+                  ),
+                ),
+                const SizedBox(width: 14),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        playlist.title,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontWeight: FontWeight.w500,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      Text(
+                        (playlist.songCount != null && playlist.songCount! > 0)
+                            ? "Playlist • ${playlist.songCount} tracks"
+                            : "Playlist • ${playlist.artist}",
+                        style: const TextStyle(
+                          color: Colors.white54,
+                          fontSize: AuvyTokens.fontSm,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ],
+                  ),
+                ),
+                withSwipeHover(
+                  const Icon(Icons.chevron_right_rounded, color: Colors.white54),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 
@@ -1122,12 +1320,16 @@ return TweenAnimationBuilder<double>(
   /// YouTube Music's query completions for what's typed. Shows nothing while
   /// loading or on error, so nothing flickers next to the field as you type;
   /// suggestions are an accelerator, and their absence should be silent.
-  Widget _buildSuggestions(Color themeColor) {
-    // Only while the field has focus: after a search is submitted they'd just push
-    // results down. Both submit paths unfocus, so this gives the right behaviour both
-    // ways, and tapping the field again brings them back. Rebuilt via the focus
-    // listener registered in initState.
-    final shownHere = DesktopShell.computer(context) ? _completionsOpen : _searchFocusNode.hasFocus;
+  Widget _buildSuggestions(SearchState searchState, Color themeColor) {
+    // Keep live suggestions visible whenever no full submitted search matches
+    // the current text — otherwise clicking a suggested track or losing focus
+    // would wipe out the entire results list and leave a blank page. Once a
+    // full search is submitted, suggestions only appear while actively typing
+    // or focused on mobile.
+    final hasSubmitted = _hasSubmittedSearchForCurrentText(searchState);
+    final shownHere = DesktopShell.computer(context)
+        ? (_completionsOpen || !hasSubmitted)
+        : (_searchFocusNode.hasFocus || !hasSubmitted);
     if (!shownHere) {
       return const SliverToBoxAdapter(child: SizedBox.shrink());
     }
@@ -1160,10 +1362,7 @@ return TweenAnimationBuilder<double>(
             KeyedSubtree(
               key: ValueKey('suggest_item_${t.song.id}'),
               child: switch (t.kind) {
-                'artist' => Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 4),
-                    child: _buildArtistListItem(t.song),
-                  ),
+                'artist' => _buildArtistListItem(t.song, themeColor),
                 'album' => _buildSwipeableAlbumTile(t.song, themeColor),
                 _ => _buildTrackTile(t.song, songs, songs.indexOf(t.song), themeColor),
               },
@@ -1287,11 +1486,19 @@ return TweenAnimationBuilder<double>(
 
 class _SwipeableSearchTile extends ConsumerWidget {
   final Song song;
+  final bool showTypePrefix;
   final VoidCallback onTap;
   final Function(Offset) onQueue;
   final Function(Offset) onPlaylist;
 
-  const _SwipeableSearchTile({super.key, required this.song, required this.onTap, required this.onQueue, required this.onPlaylist});
+  const _SwipeableSearchTile({
+    super.key,
+    required this.song,
+    this.showTypePrefix = false,
+    required this.onTap,
+    required this.onQueue,
+    required this.onPlaylist,
+  });
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
@@ -1384,7 +1591,9 @@ class _SwipeableSearchTile extends ConsumerWidget {
               ExplicitBadge(isExplicit: song.isExplicit == true, size: 13),
               Expanded(
                 child: Text(
-                  song.displayArtist,
+                  showTypePrefix
+                      ? 'Song • ${song.displayArtist}'
+                      : song.displayArtist,
                   style: const TextStyle(color: Colors.white54, fontSize: AuvyTokens.fontSm),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,

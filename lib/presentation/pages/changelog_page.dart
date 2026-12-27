@@ -108,7 +108,7 @@ class _ChangelogPageState extends ConsumerState<ChangelogPage> {
                 IconButton(
                   tooltip: 'Reload',
                   icon: const Icon(Icons.refresh_rounded, color: Colors.white),
-                  onPressed: _load,
+                  onPressed: (_releases == null && _error == null) ? null : _load,
                 ),
               ]),
               Expanded(

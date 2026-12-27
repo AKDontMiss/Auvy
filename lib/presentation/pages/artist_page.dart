@@ -1001,10 +1001,23 @@ class _SwipeableArtistSongTile extends ConsumerWidget {
           ),
           title: Row(
             children: [
-              if (cacheManager.isExplicitlyDownloaded(song.id)) ...[
-                const Icon(Icons.download_done, color: Colors.grey, size: 16),
-                const SizedBox(width: 4),
-              ],
+              ValueListenableBuilder<int>(
+                valueListenable: AudioCacheManager.cacheEpoch,
+                builder: (_, __, ___) {
+                  final downloaded = cacheManager.isExplicitlyDownloadedOrTwin(
+                          song.id,
+                          verifyFile: true) ||
+                      (display.id != song.id &&
+                          cacheManager.isExplicitlyDownloadedOrTwin(display.id,
+                              verifyFile: true));
+                  return downloaded
+                      ? const Padding(
+                          padding: EdgeInsets.only(right: 4),
+                          child: Icon(Icons.download_done, color: Colors.grey, size: 16),
+                        )
+                      : const SizedBox.shrink();
+                },
+              ),
               Expanded(
                 child: NowPlayingTitle(
                   title: display.title,

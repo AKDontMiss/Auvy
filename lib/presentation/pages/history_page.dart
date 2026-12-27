@@ -18,6 +18,7 @@ import 'package:auvy/presentation/widgets/content_menus.dart';
 import 'package:auvy/presentation/widgets/add_to_playlist_sheet.dart';
 import 'package:auvy/presentation/widgets/flow_row_surface.dart';
 import 'package:auvy/presentation/widgets/swipe_action_tile.dart';
+import 'package:auvy/presentation/widgets/animated_toast.dart';
 import 'package:auvy/presentation/widgets/undo_toast.dart';
 import 'package:auvy/presentation/theme/accent_tones.dart';
 import 'package:auvy/presentation/theme/auvy_tokens.dart';
@@ -548,7 +549,11 @@ class _HistoryPageState extends ConsumerState<HistoryPage> {
                 );
           },
           onAddToPlaylist: () => showAddToPlaylistSheet(context, ref, entry.song, theme),
-          onQueue: () => ref.read(playerProvider.notifier).addToQueue(entry.song),
+          onQueue: () {
+            HapticService.medium();
+            final added = ref.read(playerProvider.notifier).toggleQueue(entry.song);
+            AnimatedToast.message(added ? 'Added to queue' : 'Removed from queue');
+          },
           onDelete: () => deleteEntry(entry),
           onMenu: () => ContentMenus.showSongMenu(context, entry.song, ref),
         );
@@ -716,8 +721,9 @@ class _HistoryPageState extends ConsumerState<HistoryPage> {
   Future<T?> _chipMenu<T>(
       BuildContext chip, Color theme, List<(T, String)> options, T current) {
     final tones = AccentTones.of(theme);
-    final box = chip.findRenderObject() as RenderBox;
-    final overlay = Overlay.of(chip).context.findRenderObject() as RenderBox;
+    final box = chip.findRenderObject() as RenderBox?;
+    final overlay = Overlay.of(chip).context.findRenderObject() as RenderBox?;
+    if (box == null || overlay == null || !box.hasSize) return Future<T?>.value(null);
     final at = box.localToGlobal(Offset(0, box.size.height + 4), ancestor: overlay);
     return showMenu<T>(
       context: chip,
@@ -970,9 +976,11 @@ class _FlowHistoryRow extends ConsumerWidget {
           extraDesktopActions: [
             SwipeAction(
               icon: Icons.queue_music_rounded,
-              label: 'Add to queue',
+              label: 'Queue',
               color: const Color(0xFFFFD740),
               flyToMiniPlayer: true,
+              flyRemoves: () =>
+                  ref.read(playerProvider.notifier).isPendingInQueue(song),
               onTap: (_) => onQueue(),
             ),
           ],

@@ -49,32 +49,34 @@ class _LinksSheet extends ConsumerWidget {
     final accent = ref.watch(themeProvider);
     final ios = Platform.isIOS;
     final desktop = Platform.isMacOS || Platform.isWindows;
-    return SafeArea(
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(16, 24, 16, 24),
-        child: Container(
-          decoration: BoxDecoration(
-            color: AppColors.modalPanel,
-            borderRadius: BorderRadius.circular(24),
-            border: Border.all(color: Colors.white.withValues(alpha: 0.10)),
-          ),
-          padding: const EdgeInsets.fromLTRB(20, 12, 20, 20),
-          child: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                // A dialog on a computer: nothing to drag.
-                if (!desktop)
-                  Center(
-                    child: Container(
-                      width: 38,
-                      height: 4,
-                      decoration: BoxDecoration(
-                          color: Colors.white.withValues(alpha: 0.18), borderRadius: BorderRadius.circular(2)),
-                    ),
-                  ),
-                const SizedBox(height: 18),
+    final inPopup = DesktopPopupScope.of(context);
+    final card = Container(
+      decoration: inPopup
+          ? const BoxDecoration(color: AppColors.modalPanel)
+          : BoxDecoration(
+              color: AppColors.modalPanel,
+              borderRadius: BorderRadius.circular(24),
+              border: Border.all(color: Colors.white.withValues(alpha: 0.10)),
+            ),
+      padding: EdgeInsets.fromLTRB(20, inPopup ? 18 : 12, 20, 20),
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            // A dialog on a computer: nothing to drag.
+            if (!desktop && !inPopup) ...[
+              Center(
+                child: Container(
+                  width: 38,
+                  height: 4,
+                  decoration: BoxDecoration(
+                      color: Colors.white.withValues(alpha: 0.18),
+                      borderRadius: BorderRadius.circular(2)),
+                ),
+              ),
+              const SizedBox(height: 18),
+            ],
                 const Text('Open links from other apps',
                     style: TextStyle(color: Colors.white, fontSize: 18, fontWeight: FontWeight.w600)),
                 const SizedBox(height: 4),
@@ -131,7 +133,12 @@ class _LinksSheet extends ConsumerWidget {
               ],
             ),
           ),
-        ),
+        );
+    if (inPopup) return card;
+    return SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 24, 16, 24),
+        child: card,
       ),
     );
   }

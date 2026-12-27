@@ -128,16 +128,21 @@ class AudioService {
       final songs = await _search.search(query, 'track');
       if (songs.isEmpty) return null;
 
-      // YouTube Music already returns by relevance; prefer the first hit whose
-      // title contains the (paren-stripped) target title.
+      // Prefer explicit masters when multiple matching uploads exist; fall back
+      // to the first matching hit if the track has no explicit upload.
       final needle = title.toLowerCase().split('(').first.trim();
       String? picked;
+      String? fallback;
       for (final s in songs) {
         if (s.id.length == 11 && s.title.toLowerCase().contains(needle)) {
-          picked = s.id;
-          break;
+          if (s.isExplicit == true) {
+            picked = s.id;
+            break;
+          }
+          fallback ??= s.id;
         }
       }
+      picked ??= fallback;
       if (picked == null) {
         final firstYt = songs.firstWhere((s) => s.id.length == 11, orElse: () => songs.first);
         picked = firstYt.id.length == 11 ? firstYt.id : null;
@@ -162,14 +167,17 @@ class AudioService {
       final songs = await _search.search(query, 'track');
       final wantTitle = _plainTitle(title);
       final wantArtist = _primaryArtist(artist);
+      String? fallback;
       for (final s in songs) {
         if (s.id == id || s.id.length != 11) continue;
         if (_plainTitle(s.title) != wantTitle) continue;
         if (wantArtist.isNotEmpty && !s.artist.toLowerCase().contains(wantArtist)) continue;
         final len = _seconds(s.duration);
         if (len <= 0 || (len - lengthS).abs() > 3) continue;
-        return s.id;
+        if (s.isExplicit == true) return s.id;
+        fallback ??= s.id;
       }
+      return fallback;
     } catch (_) {}
     return null;
   }

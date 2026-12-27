@@ -147,6 +147,7 @@ class _QueueSheetState extends ConsumerState<QueueSheet>
 
   /// Pixels the current header drag has moved the pulled sheet.
   double _headerDrag = 0;
+  bool _headerDragging = false;
 
   /// The list's share of a pull: pixels it has moved the sheet this drag.
   double _listPull = 0;
@@ -896,11 +897,12 @@ class _QueueSheetState extends ConsumerState<QueueSheet>
     final drags = !widget.embedded;
     return GestureDetector(
       behavior: HitTestBehavior.opaque,
-      onVerticalDragStart: !drags || widget.pull == null
+      onVerticalDragStart: !drags
           ? null
           : (_) {
+              _headerDragging = true;
               _headerDrag = 0;
-              widget.pull!.claim();
+              widget.pull?.claim();
             },
       onVerticalDragUpdate: !drags ? null : (details) {
         final pull = widget.pull;
@@ -931,9 +933,12 @@ class _QueueSheetState extends ConsumerState<QueueSheet>
         sheet.jumpTo(next.clamp(QueueSheet.minSize * 0.75, 1.0));
       },
       onVerticalDragEnd: !drags ? null : (details) {
+        final drag = _headerDrag;
+        _headerDragging = false;
+        _headerDrag = 0;
         final pull = widget.pull;
         if (pull != null) {
-          pull.settle(details.primaryVelocity ?? 0, _headerDrag);
+          pull.settle(details.primaryVelocity ?? 0, drag);
           return;
         }
         final sheet = widget.sheetController;
@@ -956,6 +961,29 @@ class _QueueSheetState extends ConsumerState<QueueSheet>
             duration: const Duration(milliseconds: 220),
             curve: Curves.easeOutCubic);
       },
+      onVerticalDragCancel: !drags
+          ? null
+          : () {
+              if (!_headerDragging) return;
+              final drag = _headerDrag;
+              _headerDragging = false;
+              _headerDrag = 0;
+              final pull = widget.pull;
+              if (pull != null) {
+                pull.settle(0, drag);
+                return;
+              }
+              final sheet = widget.sheetController;
+              if (sheet == null || _dismissing || !sheet.isAttached) return;
+              final size = sheet.size;
+              final target =
+                  (size - QueueSheet.collapsedSize).abs() < (size - 1.0).abs()
+                      ? QueueSheet.collapsedSize
+                      : 1.0;
+              sheet.animateTo(target,
+                  duration: const Duration(milliseconds: 220),
+                  curve: Curves.easeOutCubic);
+            },
       child: Padding(
         padding: const EdgeInsets.fromLTRB(20, 10, 16, 12),
         child: Column(
@@ -1343,7 +1371,7 @@ class _DownloadedMark extends StatelessWidget {
   @override
   Widget build(BuildContext context) => ValueListenableBuilder<int>(
         valueListenable: AudioCacheManager.cacheEpoch,
-        builder: (context, _, __) => AudioCacheManager().isExplicitlyDownloaded(songId)
+        builder: (context, _, __) => AudioCacheManager().isExplicitlyDownloadedOrTwin(songId)
             ? Padding(
                 padding: const EdgeInsets.only(left: 8),
                 child: Icon(Icons.check_circle_outline_rounded, size: 16, color: color),
@@ -1484,7 +1512,7 @@ class _QueueItemTile extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final cacheManager = AudioCacheManager();
-    final isDownloaded = cacheManager.isExplicitlyDownloaded(song.id);
+    final isDownloaded = cacheManager.isExplicitlyDownloadedOrTwin(song.id);
     // Show the audio cover + clean title for un-played video rows in the queue.
     final display = conformedForDisplay(ref, song);
 
@@ -1699,6 +1727,7 @@ class _PullLock extends StatefulWidget {
 
 class _PullLockState extends State<_PullLock> {
   double _drag = 0;
+  bool _dragging = false;
 
   @override
   Widget build(BuildContext context) {
@@ -1711,6 +1740,7 @@ class _PullLockState extends State<_PullLock> {
         onVerticalDragStart: !locked
             ? null
             : (_) {
+                _dragging = true;
                 _drag = 0;
                 pull.claim();
               },
@@ -1721,8 +1751,23 @@ class _PullLockState extends State<_PullLock> {
                 _drag += dy;
                 pull.dragBy(dy);
               },
-        onVerticalDragEnd: !locked ? null : (d) => pull.settle(d.primaryVelocity ?? 0, _drag),
-        onVerticalDragCancel: !locked ? null : () => pull.settle(0, _drag),
+        onVerticalDragEnd: !locked
+            ? null
+            : (d) {
+                final drag = _drag;
+                _dragging = false;
+                _drag = 0;
+                pull.settle(d.primaryVelocity ?? 0, drag);
+              },
+        onVerticalDragCancel: !locked
+            ? null
+            : () {
+                if (!_dragging) return;
+                final drag = _drag;
+                _dragging = false;
+                _drag = 0;
+                pull.settle(0, drag);
+              },
         child: widget.builder(context, locked),
       ),
     );

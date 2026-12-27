@@ -388,7 +388,10 @@ class _ListenTogetherSheetState extends ConsumerState<ListenTogetherSheet>
         ),
       ),
       onSubmitted: (_) {
-        if (_codeCtrl.text.length == _codeLength) _join();
+        if (_codeCtrl.text.length == _codeLength &&
+            !ref.read(listenTogetherProvider).busy) {
+          _join();
+        }
       },
     );
   }

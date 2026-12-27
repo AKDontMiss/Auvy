@@ -20,11 +20,12 @@ Future<void> saveLyricOffsetForSong(String songId, Duration offset) async {
     final raw = prefs.getString(_lyricOffsetsKey);
     final Map<String, dynamic> map =
         raw != null ? Map<String, dynamic>.from(jsonDecode(raw)) : {};
-    final key = songId.hashCode.toString();
+    final legacyKey = songId.hashCode.toString();
+    map.remove(legacyKey);
     if (offset == Duration.zero) {
-      map.remove(key); // back in sync → no entry needed
+      map.remove(songId); // back in sync → no entry needed
     } else {
-      map[key] = offset.inMilliseconds;
+      map[songId] = offset.inMilliseconds;
     }
     // Cap the ledger so years of nudging can't grow it unbounded.
     while (map.length > 300) {
@@ -39,7 +40,8 @@ Future<Duration> loadLyricOffsetForSong(String songId) async {
     final prefs = await SharedPreferences.getInstance();
     final raw = prefs.getString(_lyricOffsetsKey);
     if (raw == null) return Duration.zero;
-    final ms = (jsonDecode(raw) as Map)[songId.hashCode.toString()];
+    final decoded = jsonDecode(raw) as Map;
+    final ms = decoded[songId] ?? decoded[songId.hashCode.toString()];
     if (ms is int && ms != 0) return Duration(milliseconds: ms);
     return Duration.zero;
   } catch (_) {
@@ -139,6 +141,7 @@ final lyricsProvider = FutureProvider.autoDispose<LyricsData?>((ref) async {
       if (ref.read(lyricsRefreshTriggerProvider) != 0) {
         ref.read(lyricsRefreshTriggerProvider.notifier).state = 0;
       }
+      _forcedRefresh = null;
       LyricsTranslationService().clearCache();
     } catch (_) {}
   }

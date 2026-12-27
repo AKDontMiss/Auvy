@@ -189,7 +189,11 @@ class _SectionRow extends ConsumerWidget {
               Expanded(
                 child: Padding(
                   padding: const EdgeInsets.only(left: 4),
-                  child: FlowTrackRow(song: song, onTap: onTap),
+                  child: FlowTrackRow(
+                    song: song,
+                    onTap: onTap,
+                    showDesktopMore: false,
+                  ),
                 ),
               ),
               if (views != null)

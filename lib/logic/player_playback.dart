@@ -166,6 +166,11 @@ extension PlayerPlaybackController on PlayerNotifier {
   }
 
   void seek(dynamic val) {
+    if (!mounted) return;
+    if (currentState.currentSong == null ||
+        _isLiveRadio(currentState.currentSong)) {
+      return;
+    }
     // The precise playhead (lyrics) and Listen Together's Android estimator
     // start over from where this lands.
     PrecisePlayhead.instance.reset();
@@ -237,6 +242,10 @@ extension PlayerPlaybackController on PlayerNotifier {
   // PlayerState.position, which is updated about once a second and would make
   // repeated taps jump from a stale position.
   void seekForward() {
+    if (currentState.currentSong == null ||
+        _isLiveRadio(currentState.currentSong)) {
+      return;
+    }
     final step = Duration(seconds: currentState.seekJumpSeconds);
     final newPos = currentPositionProvider.value + step;
     final dur = currentState.duration;
@@ -244,6 +253,10 @@ extension PlayerPlaybackController on PlayerNotifier {
   }
 
   void seekBackward() {
+    if (currentState.currentSong == null ||
+        _isLiveRadio(currentState.currentSong)) {
+      return;
+    }
     final step = Duration(seconds: currentState.seekJumpSeconds);
     final newPos = currentPositionProvider.value - step;
     seek(newPos < Duration.zero ? Duration.zero : newPos);
@@ -252,6 +265,10 @@ extension PlayerPlaybackController on PlayerNotifier {
   /// Moves the playhead by [by] (back when negative) from the live clock,
   /// within the track: an episode's back 10 s and forward 30 s.
   void seekBy(Duration by) {
+    if (currentState.currentSong == null ||
+        _isLiveRadio(currentState.currentSong)) {
+      return;
+    }
     final newPos = currentPositionProvider.value + by;
     final dur = currentState.duration;
     seek(newPos < Duration.zero
@@ -589,7 +606,8 @@ extension PlayerPlaybackController on PlayerNotifier {
           contextTitle: contextTitle,
           isNextOrPrev: isNextOrPrev,
           viaQueueAdvance: viaQueueAdvance,
-          alreadyPlayingNatively: alreadyPlayingNatively,
+          // Swapped to a different track id; native is not playing the new audio yet.
+          alreadyPlayingNatively: false,
           replaceContext: replaceContext,
           unshuffledQueue: mappedUnshuffled,
           shuffleOverride: shuffleOverride,
@@ -597,6 +615,69 @@ extension PlayerPlaybackController on PlayerNotifier {
         );
       } else {
         print('Audio-only: no audio version for video "${inputSong.title}" — playing its audio');
+      }
+    }
+
+    // Uncensored-forever upgrade: YouTube Music's radio, autoplay, home, and
+    // playlist feeds frequently serve clean/censored ATV uploads (`isExplicit: false`)
+    // of explicit songs (e.g. clean album editions). Upgrade any unbadged music
+    // track to its exact explicit studio twin whenever one exists.
+    if (currentState.explicitContentPreferred &&
+        inputSong.isExplicit != true &&
+        inputSong.mediaKind == MediaKind.music &&
+        !explicitlyDownloaded &&
+        !inputSong.id.startsWith('http') &&
+        source != 'Listen Together') {
+      final isOfflineNow =
+          ref.read(connectivityProvider).isOffline || ListeningPolicy.offlineMode;
+      final Song? rawExplicit = isOfflineNow
+          ? SearchService.peekExplicitEdition(inputSong.id)
+          : await _searchService.upgradeToExplicitCached(inputSong);
+      if (!mounted || _playSeq != playSeq) return;
+      final explicit = rawExplicit == null
+          ? null
+          : SearchService.mergeExplicitEdition(inputSong, rawExplicit);
+      final chain = {...?conformChain, inputSong.id};
+      final offlineUncachedUpgrade = explicit != null &&
+          explicit.id != inputSong.id &&
+          !_cacheManager.isCached(explicit.id) &&
+          isOfflineNow;
+      if (explicit != null &&
+          explicit.id != inputSong.id &&
+          !chain.contains(explicit.id) &&
+          !offlineUncachedUpgrade) {
+        print('Explicit-upgrade: swapped clean "${inputSong.title}" (${inputSong.id}) '
+            '→ explicit "${explicit.title}" (${explicit.id})');
+        Song swap(Song s) => s.id == inputSong.id ? explicit : s;
+        currentState = currentState.copyWith(
+          queue: currentState.queue.map(swap).toList(),
+          userQueue: currentState.userQueue.map(swap).toList(),
+          contextQueue: currentState.contextQueue.map(swap).toList(),
+          autoplayQueue: currentState.autoplayQueue.map(swap).toList(),
+          originalQueue: currentState.originalQueue.map(swap).toList(),
+        );
+        final mappedQueue = newQueue?.map(swap).toList();
+        final mappedUnshuffled = unshuffledQueue?.map(swap).toList();
+        return playSong(
+          explicit,
+          newQueue: mappedQueue,
+          index: index,
+          isManual: isManual,
+          source: source,
+          locationName: locationName,
+          playImmediately: playImmediately,
+          contextId: contextId,
+          contextType: contextType,
+          contextTitle: contextTitle,
+          isNextOrPrev: isNextOrPrev,
+          viaQueueAdvance: viaQueueAdvance,
+          // Swapped to a different track id; native is not playing the new audio yet.
+          alreadyPlayingNatively: false,
+          replaceContext: replaceContext,
+          unshuffledQueue: mappedUnshuffled,
+          shuffleOverride: shuffleOverride,
+          conformChain: chain,
+        );
       }
     }
 

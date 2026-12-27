@@ -661,9 +661,12 @@ class _FlowShareSheetState extends State<_FlowShareSheet> {
     final boundary = _key.currentContext?.findRenderObject() as RenderRepaintBoundary?;
     if (boundary == null) return null;
     final image = await boundary.toImage(pixelRatio: 3.0);
-    final data = await image.toByteData(format: ui.ImageByteFormat.png);
-    image.dispose();
-    return data?.buffer.asUint8List();
+    try {
+      final data = await image.toByteData(format: ui.ImageByteFormat.png);
+      return data?.buffer.asUint8List();
+    } finally {
+      image.dispose();
+    }
   }
 
   Future<void> _share() async {
@@ -716,25 +719,29 @@ class _FlowShareSheetState extends State<_FlowShareSheet> {
     final tones = AccentTones.of(widget.themeColor);
     final scheme = tones.scheme;
     final screen = MediaQuery.sizeOf(context);
+    final popup = DesktopPopupScope.of(context);
     return FlowDraggableSheet(
       initial: 0.92,
       color: scheme.surfaceContainerLow,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Padding(
-            padding: const EdgeInsets.symmetric(vertical: 22),
-            child: Center(
-              child: Container(
-                width: 32,
-                height: 4,
-                decoration: BoxDecoration(
-                  color: scheme.onSurfaceVariant.withValues(alpha: 0.4),
-                  borderRadius: BorderRadius.circular(2),
+          if (!popup)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 22),
+              child: Center(
+                child: Container(
+                  width: 32,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: scheme.onSurfaceVariant.withValues(alpha: 0.4),
+                    borderRadius: BorderRadius.circular(2),
+                  ),
                 ),
               ),
-            ),
-          ),
+            )
+          else
+            const SizedBox(height: 16),
           // Header: what is being shared, and a close button.
           Padding(
             padding: const EdgeInsets.fromLTRB(24, 0, 12, 8),

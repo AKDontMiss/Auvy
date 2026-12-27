@@ -3,6 +3,7 @@ import 'package:auvy/core/desktop/desktop_platform.dart';
 import 'package:flutter/material.dart';
 import 'package:auvy/presentation/desktop/desktop_shell.dart';
 import 'package:auvy/presentation/widgets/auvy_pill.dart';
+import 'package:auvy/presentation/widgets/apple_glass_slider.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:auvy/presentation/widgets/settings_kit.dart';
@@ -502,72 +503,83 @@ class _ArtworkRoundnessBlockState
   @override
   Widget build(BuildContext context) {
     final accent = ref.watch(themeProvider);
-    final v = ListeningPolicy.artworkRoundness;
-    final String label = v <= 0.05
-        ? 'Square'
-        : (v < 0.85
-            ? 'Less rounded'
-            : (v <= 1.15 ? 'Default' : (v < 1.7 ? 'More rounded' : 'Very rounded')));
+    return ValueListenableBuilder<int>(
+      valueListenable: ListeningPolicy.changeEpoch,
+      builder: (context, _, __) {
+        final v = ListeningPolicy.artworkRoundness;
+        final String label = v <= 0.05
+            ? 'Square'
+            : (v < 0.85
+                ? 'Less rounded'
+                : (v <= 1.15 ? 'Default' : (v < 1.7 ? 'More rounded' : 'Very rounded')));
 
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 4, 16, 18),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(children: [
-            SettingsIconChip(
-                icon: Icons.rounded_corner_rounded, tint: accent),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text('Cover corners',
-                      style: TextStyle(
-                          color: Colors.white,
-                          fontWeight: FontWeight.w600,
-                          fontSize: 14.5)),
-                  const SizedBox(height: 2),
-                  // The player's cover is the one exception: it has its own
-                  // shape setting.
-                  Text('$label · covers in lists, grids and the mini-player',
-                      style: TextStyle(
-                          color: Colors.white.withOpacity(0.66),
-                          fontSize: 11.5)),
-                ],
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 18),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(children: [
+                SettingsIconChip(
+                    icon: Icons.rounded_corner_rounded, tint: accent),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text('Cover corners',
+                          style: TextStyle(
+                              color: Colors.white,
+                              fontWeight: FontWeight.w600,
+                              fontSize: 14.5)),
+                      const SizedBox(height: 2),
+                      // The player's cover is the one exception: it has its own
+                      // shape setting.
+                      Text('$label · covers in lists, grids and the mini-player',
+                          style: TextStyle(
+                              color: Colors.white.withOpacity(0.66),
+                              fontSize: 11.5)),
+                    ],
+                  ),
+                ),
+                // Live preview at a realistic tile size, so the choice is judged on
+                // the thing it changes rather than on a number.
+                Container(
+                  width: 30,
+                  height: 30,
+                  decoration: BoxDecoration(
+                    color: accent.withOpacity(0.85),
+                    borderRadius:
+                        BorderRadius.circular(ListeningPolicy.roundArtwork(8)),
+                  ),
+                ),
+              ]),
+              DesktopGlassSlider(
+                activeTrackColor: accent,
+                inactiveTrackColor: Colors.white.withOpacity(0.14),
+                accentColor: accent,
+                baseTrackHeight: 4.0,
+                child: Slider(
+                  value: v,
+                  min: 0.0,
+                  max: 2.0,
+                  // 8 steps: fine enough to find a look, coarse enough that the value
+                  // is repeatable and a stray drag can't land somewhere unnameable.
+                  divisions: 8,
+                  activeColor: accent,
+                  inactiveColor: Colors.white.withOpacity(0.14),
+                  onChanged: (nv) {
+                    setState(() => ListeningPolicy.previewArtworkRoundness(nv));
+                  },
+                  onChangeEnd: (nv) {
+                    HapticService.selection();
+                    ListeningPolicy.setArtworkRoundness(nv);
+                  },
+                ),
               ),
-            ),
-            // Live preview at a realistic tile size, so the choice is judged on
-            // the thing it changes rather than on a number.
-            Container(
-              width: 30,
-              height: 30,
-              decoration: BoxDecoration(
-                color: accent.withOpacity(0.85),
-                borderRadius:
-                    BorderRadius.circular(ListeningPolicy.roundArtwork(8)),
-              ),
-            ),
-          ]),
-          Slider(
-            value: v,
-            min: 0.0,
-            max: 2.0,
-            // 8 steps: fine enough to find a look, coarse enough that the value
-            // is repeatable and a stray drag can't land somewhere unnameable.
-            divisions: 8,
-            activeColor: accent,
-            inactiveColor: Colors.white.withOpacity(0.14),
-            onChanged: (nv) {
-              setState(() => ListeningPolicy.previewArtworkRoundness(nv));
-            },
-            onChangeEnd: (nv) {
-              HapticService.selection();
-              ListeningPolicy.setArtworkRoundness(nv);
-            },
+            ],
           ),
-        ],
-      ),
+        );
+      },
     );
   }
 }
@@ -588,59 +600,60 @@ class _ArtworkShapeBlockState extends ConsumerState<_ArtworkShapeBlock> {
   @override
   Widget build(BuildContext context) {
     final accent = ref.watch(themeProvider);
-    final current = ListeningPolicy.playerArtworkShape;
-
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 16, 16, 18),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(children: [
-            SettingsIconChip(icon: Icons.crop_square_rounded, tint: accent),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const Text('Cover shape in the player',
-                      style: TextStyle(
-                          color: Colors.white,
-                          fontWeight: FontWeight.w600,
-                          fontSize: 14.5)),
-                  const SizedBox(height: 2),
-                  Text('${_labels[current]} · the big cover on the Now Playing screen',
-                      style: TextStyle(
-                          color: Colors.white.withOpacity(0.66),
-                          fontSize: 11.5)),
-                ],
-              ),
-            ),
-          ]),
-          const SizedBox(height: 14),
-          Row(
+    return ValueListenableBuilder<int>(
+      valueListenable: ListeningPolicy.changeEpoch,
+      builder: (context, _, __) {
+        final current = ListeningPolicy.playerArtworkShape;
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(16, 16, 16, 18),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              for (int i = 0; i < _labels.length; i++) ...[
+              Row(children: [
+                SettingsIconChip(icon: Icons.crop_square_rounded, tint: accent),
+                const SizedBox(width: 12),
                 Expanded(
-                  child: GestureDetector(
-                    onTap: () async {
-                      HapticService.selection();
-                      await ListeningPolicy.setPlayerArtworkShape(i);
-                      if (mounted) setState(() {});
-                    },
-                    child: AnimatedContainer(
-                      duration: const Duration(milliseconds: 180),
-                      height: 62,
-                      decoration: BoxDecoration(
-                        color: i == current
-                            ? accent.withOpacity(0.12)
-                            : Colors.white.withOpacity(0.04),
-                        borderRadius: BorderRadius.circular(12),
-                        border: Border.all(
-                          color: i == current ? accent : Colors.transparent,
-                          width: 1.2,
-                        ),
-                      ),
-                      child: Column(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text('Cover shape in the player',
+                          style: TextStyle(
+                              color: Colors.white,
+                              fontWeight: FontWeight.w600,
+                              fontSize: 14.5)),
+                      const SizedBox(height: 2),
+                      Text('${_labels[current]} · the big cover on the Now Playing screen',
+                          style: TextStyle(
+                              color: Colors.white.withOpacity(0.66),
+                              fontSize: 11.5)),
+                    ],
+                  ),
+                ),
+              ]),
+              const SizedBox(height: 14),
+              Row(
+                children: [
+                  for (int i = 0; i < _labels.length; i++) ...[
+                    Expanded(
+                      child: GestureDetector(
+                        onTap: () async {
+                          HapticService.selection();
+                          await ListeningPolicy.setPlayerArtworkShape(i);
+                        },
+                        child: AnimatedContainer(
+                          duration: const Duration(milliseconds: 180),
+                          height: 62,
+                          decoration: BoxDecoration(
+                            color: i == current
+                                ? accent.withOpacity(0.12)
+                                : Colors.white.withOpacity(0.04),
+                            borderRadius: BorderRadius.circular(12),
+                            border: Border.all(
+                              color: i == current ? accent : Colors.transparent,
+                              width: 1.2,
+                            ),
+                          ),
+                          child: Column(
                         mainAxisAlignment: MainAxisAlignment.center,
                         children: [
                           // A miniature of the actual shape rather than an icon —
@@ -672,6 +685,8 @@ class _ArtworkShapeBlockState extends ConsumerState<_ArtworkShapeBlock> {
           ),
         ],
       ),
+    );
+      },
     );
   }
 }

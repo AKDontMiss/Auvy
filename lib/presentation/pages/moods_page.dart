@@ -251,8 +251,12 @@ class _MoodCategoryPageState extends ConsumerState<_MoodCategoryPage> {
                 FlowTrackLanes(
                   key: PageStorageKey('mood-lane-$i'),
                   songs: [for (final e in shelf.items) e.song!],
-                  onTap: (song, _) => _openItem(
-                      shelf, shelf.items.firstWhere((e) => e.song?.id == song.id)),
+                  onTap: (song, _) {
+                    final hit = shelf.items
+                        .where((e) => e.song?.id == song.id)
+                        .firstOrNull;
+                    if (hit != null) _openItem(shelf, hit);
+                  },
                 ),
               ],
             );
@@ -292,10 +296,12 @@ class _MoodCategoryPageState extends ConsumerState<_MoodCategoryPage> {
       // shelf can never put a playlist entry into the play queue.
       final queue =
           shelf.items.where((e) => e.isTrack).map((e) => e.song!).toList();
+      final tapped = item.song!;
+      final idx = queue.indexWhere((s) => s.id == tapped.id);
       ref.read(playerProvider.notifier).playSong(
-            item.song!,
+            tapped,
             newQueue: queue,
-            index: queue.indexWhere((s) => s.id == item.id),
+            index: idx >= 0 ? idx : 0,
             source: 'Moods & genres',
             locationName: shelf.title,
           );

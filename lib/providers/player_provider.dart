@@ -886,6 +886,8 @@ class PlayerNotifier extends StateNotifier<PlayerState> {
     _sleepFadeRamp?.cancel();
     _stallTimer?.cancel();
     _stallTimer = null;
+    _blacklistCleanupTimer?.cancel();
+    _blacklistCleanupTimer = null;
     _audioSession?.setActive(false);
     // The handler's own stop, not the deprecated AudioService.stop() global —
     // that one routes through a compatibility shim to the same place.

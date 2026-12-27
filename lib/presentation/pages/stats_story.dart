@@ -246,9 +246,21 @@ class _RecapStoryState extends ConsumerState<_RecapStory>
       final boundary = _posterKey.currentContext?.findRenderObject() as RenderRepaintBoundary?;
       if (boundary == null) return;
       final image = await boundary.toImage(pixelRatio: 3.0);
-      final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
+      final ByteData? bytes;
+      try {
+        bytes = await image.toByteData(format: ui.ImageByteFormat.png);
+      } finally {
+        image.dispose();
+      }
       if (bytes == null) return;
       final dir = await getTemporaryDirectory();
+      try {
+        await for (final f in dir.list(followLinks: false)) {
+          if (f is File && f.path.contains('auvy_recap_')) {
+            try { await f.delete(); } catch (_) {}
+          }
+        }
+      } catch (_) {}
       final file = File('${dir.path}/auvy_recap_${DateTime.now().millisecondsSinceEpoch}.png');
       await file.writeAsBytes(bytes.buffer.asUint8List());
       if (!mounted) return;
@@ -286,8 +298,21 @@ class _RecapStoryState extends ConsumerState<_RecapStory>
     final last = _page == _pages.length - 1;
     final pad = MediaQuery.paddingOf(context);
 
-    return Scaffold(
-      backgroundColor: Colors.black,
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.arrowRight): () => _step(1),
+        const SingleActivator(LogicalKeyboardKey.arrowLeft): () => _step(-1),
+        const SingleActivator(LogicalKeyboardKey.space): () {
+          setState(() => _pausedByUser = !_pausedByUser);
+          _sync();
+        },
+        const SingleActivator(LogicalKeyboardKey.escape): () =>
+            Navigator.of(context).maybePop(),
+      },
+      child: Focus(
+        autofocus: true,
+        child: Scaffold(
+          backgroundColor: Colors.black,
       body: Stack(
         children: [
           NotificationListener<ScrollNotification>(
@@ -463,6 +488,8 @@ class _RecapStoryState extends ConsumerState<_RecapStory>
           ),
         ],
       ),
+    ),
+    ),
     );
   }
 

@@ -40,7 +40,7 @@ Future<T?> showFlowMenu<T>(
   final isAnchored = anchored || fromTop;
   if (DesktopShell.computer(context)) {
     return showDesktopPopup<T>(context,
-        width: 288,
+        width: 308,
         atPointer: true,
         anchor: anchor,
         builder: (sheet) => FlowMenuSheet(child: builder(sheet)));
@@ -66,18 +66,35 @@ class FlowMenuSheet extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final scheme = _scheme(ref);
-    // In a computer's popup: compact desktop context menu surface, no drag handle.
+    // In a computer's popup: frosted accent-tinted glass menu surface,
+    // harmonizing with the app's dynamic theme over the blurred backdrop.
     if (DesktopPopupScope.of(context)) {
-      final surface = Color.alphaBlend(
-        Colors.black.withValues(alpha: 0.34),
-        scheme.surfaceContainerHigh,
+      final topTint = Color.alphaBlend(
+        scheme.primary.withValues(alpha: 0.09),
+        Color.alphaBlend(
+          Colors.black.withValues(alpha: 0.36),
+          scheme.surfaceContainerHigh,
+        ),
       );
-      return ColoredBox(
-        color: surface,
+      final bottomTint = Color.alphaBlend(
+        Colors.black.withValues(alpha: 0.46),
+        scheme.surfaceContainerLow,
+      );
+      return DecoratedBox(
+        decoration: BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topCenter,
+            end: Alignment.bottomCenter,
+            colors: [
+              topTint.withValues(alpha: 0.86),
+              bottomTint.withValues(alpha: 0.92),
+            ],
+          ),
+        ),
         child: ScrollConfiguration(
           behavior: ScrollConfiguration.of(context).copyWith(scrollbars: false),
           child: SingleChildScrollView(
-            padding: const EdgeInsets.symmetric(vertical: 6),
+            padding: const EdgeInsets.symmetric(vertical: 8),
             child: child,
           ),
         ),
@@ -159,15 +176,31 @@ class FlowMenuHeader extends ConsumerWidget {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(12, 4, 10, 8),
+            padding: const EdgeInsets.fromLTRB(12, 4, 8, 10),
             child: Row(
               children: [
                 if (artwork != null) ...[
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(6),
-                    child: SizedBox.square(dimension: 38, child: artwork),
+                  DecoratedBox(
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(
+                        color: Colors.white.withValues(alpha: 0.14),
+                        width: 1,
+                      ),
+                      boxShadow: [
+                        BoxShadow(
+                          color: Colors.black.withValues(alpha: 0.32),
+                          blurRadius: 8,
+                          offset: const Offset(0, 3),
+                        ),
+                      ],
+                    ),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(8),
+                      child: SizedBox.square(dimension: 42, child: artwork),
+                    ),
                   ),
-                  const SizedBox(width: 10),
+                  const SizedBox(width: 11),
                 ],
                 Expanded(
                   child: Semantics(
@@ -182,18 +215,22 @@ class FlowMenuHeader extends ConsumerWidget {
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
                             color: scheme.onSurface,
-                            fontSize: 13.5,
+                            fontSize: 14,
                             fontWeight: FontWeight.w600,
-                            height: 1.2,
+                            letterSpacing: -0.1,
+                            height: 1.22,
                           ),
                         ),
                         if (subtitle != null && subtitle!.isNotEmpty) ...[
-                          const SizedBox(height: 1),
+                          const SizedBox(height: 2),
                           Text(
                             subtitle!,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
-                            style: TextStyle(color: scheme.onSurfaceVariant, fontSize: 11.5),
+                            style: TextStyle(
+                              color: scheme.onSurfaceVariant.withValues(alpha: 0.85),
+                              fontSize: 12,
+                            ),
                           ),
                         ],
                       ],
@@ -204,7 +241,13 @@ class FlowMenuHeader extends ConsumerWidget {
               ],
             ),
           ),
-          Divider(height: 1, thickness: 1, color: Colors.white.withValues(alpha: 0.08)),
+          Divider(
+            height: 1,
+            thickness: 1,
+            indent: 12,
+            endIndent: 12,
+            color: Colors.white.withValues(alpha: 0.08),
+          ),
         ],
       );
     }
@@ -278,7 +321,7 @@ class FlowPrimaryActions extends ConsumerWidget {
     final scheme = _scheme(ref);
     if (DesktopPopupScope.of(context)) {
       return Padding(
-        padding: const EdgeInsets.fromLTRB(8, 6, 8, 4),
+        padding: const EdgeInsets.fromLTRB(10, 8, 10, 4),
         child: Row(
           children: [
             for (var i = 0; i < actions.length; i++) ...[
@@ -290,15 +333,19 @@ class FlowPrimaryActions extends ConsumerWidget {
                     final on = a.checked == true;
                     final bg = on
                         ? scheme.primary
-                        : Colors.white.withValues(alpha: 0.06);
+                        : Color.alphaBlend(
+                            scheme.primary.withValues(alpha: 0.10),
+                            Colors.white.withValues(alpha: 0.055),
+                          );
                     final fg = on ? scheme.onPrimary : scheme.onSurface;
-                    final radius = BorderRadius.circular(8);
+                    final iconCol = on ? scheme.onPrimary : scheme.primary;
+                    final radius = BorderRadius.circular(11);
                     return StreamexTiltCard(
                       borderRadius: radius,
                       maxTiltDeg: 4,
                       hoverScale: 1.03,
-                      restBorderAlpha: on ? 0.0 : 0.08,
-                      hoverBorderAlpha: 0.24,
+                      restBorderAlpha: on ? 0.0 : 0.10,
+                      hoverBorderAlpha: 0.28,
                       showRestShadow: false,
                       child: Material(
                         color: bg,
@@ -312,23 +359,27 @@ class FlowPrimaryActions extends ConsumerWidget {
                             a.onTap();
                           },
                           child: SizedBox(
-                            height: 40,
-                            child: Column(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                Icon(on ? a.checkedIcon : a.icon, size: 16, color: fg),
-                                const SizedBox(height: 1),
-                                Text(
-                                  a.label,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    color: fg,
-                                    fontSize: 10.5,
-                                    fontWeight: FontWeight.w600,
+                            height: 48,
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 6),
+                              child: Column(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  Icon(on ? a.checkedIcon : a.icon, size: 18, color: iconCol),
+                                  const SizedBox(height: 3),
+                                  Text(
+                                    a.label,
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      color: fg,
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w600,
+                                      letterSpacing: -0.1,
+                                    ),
                                   ),
-                                ),
-                              ],
+                                ],
+                              ),
                             ),
                           ),
                         ),
@@ -457,19 +508,19 @@ class FlowMenuGroup extends ConsumerWidget {
         mainAxisSize: MainAxisSize.min,
         children: [
           Padding(
-            padding: const EdgeInsets.symmetric(vertical: 4),
+            padding: const EdgeInsets.fromLTRB(12, 6, 12, 5),
             child: Divider(height: 1, thickness: 1, color: Colors.white.withValues(alpha: 0.07)),
           ),
           if (title != null)
             Padding(
-              padding: const EdgeInsets.fromLTRB(12, 2, 12, 4),
+              padding: const EdgeInsets.fromLTRB(14, 1, 14, 4),
               child: Text(
                 title!.toUpperCase(),
                 style: TextStyle(
-                  color: scheme.onSurfaceVariant.withValues(alpha: 0.78),
+                  color: scheme.primary.withValues(alpha: 0.85),
                   fontSize: 10.5,
-                  fontWeight: FontWeight.w600,
-                  letterSpacing: 0.7,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: 0.85,
                 ),
               ),
             ),
@@ -478,7 +529,8 @@ class FlowMenuGroup extends ConsumerWidget {
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                for (var i = 0; i < rows.length; i++) _desktopRow(context, scheme, rows[i]),
+                for (var i = 0; i < rows.length; i++)
+                  _DesktopMenuRow(scheme: scheme, row: rows[i]),
               ],
             ),
           ),
@@ -519,81 +571,6 @@ class FlowMenuGroup extends ConsumerWidget {
           ),
         ),
       ],
-    );
-  }
-
-  Widget _desktopRow(BuildContext context, ColorScheme scheme, FlowMenuRow r) {
-    final fg = r.destructive
-        ? scheme.error
-        : (r.selected ? scheme.onSecondaryContainer : scheme.onSurface);
-    final sub = r.selected ? scheme.onSecondaryContainer : scheme.onSurfaceVariant;
-    final iconColor = r.destructive
-        ? scheme.error
-        : (r.selected ? scheme.onSecondaryContainer : scheme.onSurfaceVariant);
-    final radius = BorderRadius.circular(8);
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 1),
-      child: StreamexRowHover(
-        borderRadius: radius,
-        child: Material(
-          color: r.selected ? scheme.secondaryContainer : Colors.transparent,
-          borderRadius: radius,
-          clipBehavior: Clip.antiAlias,
-          child: InkWell(
-            hoverColor: Colors.transparent,
-            highlightColor: Colors.transparent,
-            onTap: () {
-              HapticService.selection();
-              r.onTap();
-            },
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-              child: Row(
-                children: [
-                  if (r.leading != null) ...[
-                    SizedBox.square(dimension: 20, child: FittedBox(child: r.leading!)),
-                    const SizedBox(width: 10),
-                  ] else if (r.icon != null) ...[
-                    Icon(r.icon, size: 17, color: iconColor),
-                    const SizedBox(width: 10),
-                  ],
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          r.title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            color: fg,
-                            fontSize: 13.5,
-                            fontWeight: r.selected ? FontWeight.w600 : FontWeight.w400,
-                            height: 1.25,
-                          ),
-                        ),
-                        if (r.supporting != null)
-                          Text(
-                            r.supporting!,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(color: sub, fontSize: 11.5, height: 1.25),
-                          ),
-                      ],
-                    ),
-                  ),
-                  if (r.trailing != null) ...[const SizedBox(width: 6), r.trailing!],
-                  if (r.chevron) ...[
-                    const SizedBox(width: 4),
-                    Icon(Icons.chevron_right_rounded, size: 16, color: scheme.onSurfaceVariant),
-                  ],
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
     );
   }
 
@@ -663,5 +640,135 @@ class FlowMenuGroup extends ConsumerWidget {
         ),
       ),
     );
+  }
+}
+
+/// Bespoke desktop menu row: single-line, compact, accent-tinted hover pill
+/// (or soft red hover pill for destructive actions), with icon brightening into
+/// the live theme color on hover and verbose mobile supporting hints moved into
+/// a delayed hover tooltip so menus stay sleek and scannable.
+class _DesktopMenuRow extends StatefulWidget {
+  const _DesktopMenuRow({required this.scheme, required this.row});
+  final ColorScheme scheme;
+  final FlowMenuRow row;
+
+  @override
+  State<_DesktopMenuRow> createState() => _DesktopMenuRowState();
+}
+
+class _DesktopMenuRowState extends State<_DesktopMenuRow> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = widget.scheme;
+    final r = widget.row;
+    final radius = BorderRadius.circular(10);
+
+    final Color bg;
+    if (r.destructive) {
+      bg = _hovered
+          ? scheme.error.withValues(alpha: 0.15)
+          : Colors.transparent;
+    } else if (r.selected) {
+      bg = scheme.primary.withValues(alpha: _hovered ? 0.24 : 0.17);
+    } else {
+      bg = _hovered
+          ? Color.alphaBlend(
+              scheme.primary.withValues(alpha: 0.12),
+              Colors.white.withValues(alpha: 0.06),
+            )
+          : Colors.transparent;
+    }
+
+    final Color fg = r.destructive
+        ? scheme.error
+        : (r.selected || _hovered ? scheme.onSurface : scheme.onSurface.withValues(alpha: 0.90));
+    final Color iconColor = r.destructive
+        ? scheme.error
+        : (r.selected || _hovered
+            ? scheme.primary
+            : scheme.onSurfaceVariant.withValues(alpha: 0.90));
+
+    Widget rowWidget = Padding(
+      padding: const EdgeInsets.symmetric(vertical: 1.5),
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) => setState(() => _hovered = true),
+        onExit: (_) => setState(() => _hovered = false),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 120),
+          curve: Curves.easeOutCubic,
+          decoration: BoxDecoration(
+            color: bg,
+            borderRadius: radius,
+          ),
+          child: Material(
+            type: MaterialType.transparency,
+            borderRadius: radius,
+            clipBehavior: Clip.antiAlias,
+            child: InkWell(
+              borderRadius: radius,
+              hoverColor: Colors.transparent,
+              highlightColor: Colors.white.withValues(alpha: 0.05),
+              splashColor: scheme.primary.withValues(alpha: 0.12),
+              onTap: () {
+                HapticService.selection();
+                r.onTap();
+              },
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                child: Row(
+                  children: [
+                    if (r.leading != null) ...[
+                      SizedBox.square(dimension: 20, child: FittedBox(child: r.leading!)),
+                      const SizedBox(width: 10),
+                    ] else if (r.icon != null) ...[
+                      Icon(r.icon, size: 17.5, color: iconColor),
+                      const SizedBox(width: 10),
+                    ],
+                    Expanded(
+                      child: Text(
+                        r.title,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: fg,
+                          fontSize: 13.5,
+                          fontWeight: r.selected ? FontWeight.w600 : FontWeight.w500,
+                          height: 1.2,
+                        ),
+                      ),
+                    ),
+                    if (r.trailing != null) ...[const SizedBox(width: 6), r.trailing!],
+                    if (r.selected && r.trailing == null) ...[
+                      const SizedBox(width: 6),
+                      Icon(Icons.check_rounded, size: 16, color: scheme.primary),
+                    ],
+                    if (r.chevron) ...[
+                      const SizedBox(width: 4),
+                      Icon(
+                        Icons.chevron_right_rounded,
+                        size: 16,
+                        color: _hovered ? scheme.primary : scheme.onSurfaceVariant,
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    if (r.supporting != null && r.supporting!.isNotEmpty) {
+      rowWidget = Tooltip(
+        message: r.supporting!,
+        waitDuration: const Duration(milliseconds: 550),
+        child: rowWidget,
+      );
+    }
+    return rowWidget;
   }
 }

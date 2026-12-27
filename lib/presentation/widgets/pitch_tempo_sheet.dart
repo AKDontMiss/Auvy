@@ -3,6 +3,7 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:auvy/core/desktop/desktop_platform.dart';
 import 'package:auvy/presentation/desktop/desktop_popup.dart';
+import 'package:auvy/presentation/widgets/apple_glass_slider.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'package:auvy/presentation/theme/accent_tones.dart';
@@ -76,7 +77,13 @@ void showPitchTempoSheet(BuildContext context, PlayerNotifier notifier, Color th
                     inactiveTickMarkColor: Colors.transparent,
                     trackHeight: 16,
                   ),
-                  child: slider,
+                  child: DesktopGlassSlider(
+                    activeTrackColor: tones.primary,
+                    inactiveTrackColor: tones.secondaryContainer,
+                    accentColor: tones.primary,
+                    baseTrackHeight: 5.0,
+                    child: slider,
+                  ),
                 ),
                 const SizedBox(height: 4),
                 presets,

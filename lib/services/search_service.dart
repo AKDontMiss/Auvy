@@ -11,6 +11,7 @@ import 'package:auvy/data/mood_shelf.dart';
 import 'dart:convert';
 import 'package:auvy/services/event_log.dart';
 import 'package:auvy/services/listening_policy.dart';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:shared_preferences/shared_preferences.dart';
 
 enum SearchContextScope { tracks, albums, artists, playlists }
@@ -517,7 +518,15 @@ class SearchService {
   /// Mix"); `radio edit` is matched as a whole phrase for that reason.
   static final RegExp _recordingVariant = RegExp(
       r'\b(remix|instrumental|acoustic|live|unplugged|karaoke|cover|'
-      r'sped\s*up|slowed|reverb|radio\s*edit|extended|demo|mashup|vip|bootleg)\b',
+      r'sped\s*up|slowed|reverb|radio\s*edit|extended|demo|mashup|vip|bootleg|'
+      r'chopped\s*not\s*slopped|chopped|screwed|nightcore)\b',
+      caseSensitive: false);
+
+  /// Clean/censored edition tags stripped from a source title when looking up
+  /// its uncensored explicit master.
+  static final RegExp _cleanEditionTag = RegExp(
+      r'[\(\[]\s*(?:clean(?:\s+(?:version|edit))?|censored|radio\s+edit|edited)\s*[\)\]]'
+      r'|\s*[-–|]\s*(?:clean(?:\s+(?:version|edit))?|censored|radio\s+edit)\s*$',
       caseSensitive: false);
 
   /// Featured artists named in a title, e.g. "(feat. Juice WRLD)" → {juice wrld}.
@@ -644,9 +653,12 @@ class SearchService {
   /// video) requires an exact normalised-title match, so a real audio track is
   /// never swapped for a same-named different song. A confirmed video allows
   /// the looser contains-match, since video titles carry extra decorations.
-  Future<Song?> resolveAudioEquivalent(Song song, {bool strict = false}) async {
+  Future<({Song? match, bool conclusive})> _resolveAudioEquivalentDetailed(
+      Song song,
+      {bool strict = false}) async {
     final wantTitle  = _normalizeTitleForMatch(song.title);
-    if (wantTitle.isEmpty) return null;
+    if (wantTitle.isEmpty) return (match: null, conclusive: true);
+    if (ListeningPolicy.offlineMode) return (match: null, conclusive: false);
     final wantArtist = song.artist.toLowerCase().trim();
     // Primary artist only (drop "feat."/collab tails) — require whitespace around
     // alphabetic separators so names like "Daft Punk", "Taylor Swift", or "Alex"
@@ -688,32 +700,15 @@ class SearchService {
       return (wantSeconds - rs).abs() <= 5;
     }
 
-    /// Whether [r] is the same edition of the recording, not just the same song.
+    /// Whether [r] is the preferred uncensored edition of the recording.
     ///
     /// YouTube publishes explicit masters and clean edits as separate uploads with
-    /// the same title, artist and nearly the same duration, so the other checks all
-    /// pass. Picking the wrong one gives censored audio under an EXPLICIT badge, and
-    /// lyrics that drift (a clean edit is re-cut around the censored words). The
-    /// explicit badge decides first; title markers are a backstop, since clean
-    /// uploads are usually titled identically.
-    bool renditionMatches(Song r) {
-      // Symmetric: the row the listener opened (badged or not) says which edition
-      // they want, so both directions matter.
-      //
-      // `isExplicit` is nullable, and null means "the catalogue didn't say", not
-      // "clean". An unknown candidate isn't credited with the wanted edition. When
-      // the source edition is unknown, prefer the explicit master (the original, and
-      // what lyrics are timed to). This only decides the preferred pass; the
-      // fallback pass accepts either.
-      final want = song.isExplicit;
-      final got = r.isExplicit == true;
-      // A row that explicitly showed NO badge is a distinct clean entry and
-      // wants the edit. Everything else — badged, or unlabelled — wants the
-      // master. Titles that announce themselves ("(Clean)", "Radio Edit") are
-      // the backstop, not the primary signal: a clean upload is usually titled
-      // identically to the master, which is why the badge leads.
-      return want == false ? !got : got;
-    }
+    /// the same title, artist and nearly the same duration, AND music-video rows
+    /// almost never carry an explicit badge (`isExplicit == false`). Always prefer
+    /// the explicit master (`r.isExplicit == true`) in the preferred pass; the
+    /// fallback pass (`sameRendition: false`) accepts unbadged tracks so genuinely
+    /// non-explicit songs still resolve and play normally.
+    bool renditionMatches(Song r) => r.isExplicit == true;
 
     /// An unknown duration isn't a matching duration. `durationMatches` returns true
     /// when either side is unknown (so a missing value can't disable matching), which
@@ -776,6 +771,7 @@ class SearchService {
       // Query with the CLEANED title (strips "[Official Music Video]" etc. that
       // skew search ranking) + primary artist. Then fall back to a title-only
       // search — sometimes the artist token buries the audio song.
+      var sawResults = false;
       for (final q in <String>[
         '$wantTitle $primaryArtist'.trim(),
         wantTitle.trim(),
@@ -783,6 +779,7 @@ class SearchService {
         if (q.isEmpty) continue;
         final results = await search(q, 'track')
             .timeout(const Duration(seconds: 8), onTimeout: () => <Song>[]);
+        if (results.isNotEmpty) sawResults = true;
         // Same guests first, so a remix credited with another artist never
         // wins over the song itself; a confirmed video then allows a title
         // that names fewer guests.
@@ -790,12 +787,173 @@ class SearchService {
             bestMatch(results, sameRendition: false) ??
             (strict ? null : bestMatch(results, sameRendition: true, lenientGuests: true)) ??
             (strict ? null : bestMatch(results, sameRendition: false, lenientGuests: true));
-        if (m != null) return m;
+        if (m != null) return (match: m, conclusive: true);
       }
-      return null;
+      return (match: null, conclusive: sawResults);
     } catch (_) {
-      return null;
+      return (match: null, conclusive: false);
     }
+  }
+
+  /// Audio-only swap: given a music-video [song], finds its audio-song
+  /// equivalent on YouTube Music.
+  Future<Song?> resolveAudioEquivalent(Song song, {bool strict = false}) async {
+    return (await _resolveAudioEquivalentDetailed(song, strict: strict)).match;
+  }
+
+  /// Picks the exact uncensored explicit studio twin for [song] from [results],
+  /// or null if no candidate is an unambiguous explicit match for the exact same
+  /// recording.
+  ///
+  /// Used both at play time, during background preload/autoplay, and before
+  /// saving downloads so clean YouTube Music uploads (like clean album editions
+  /// of explicit tracks) never play or save censored.
+  static Song? pickExplicitCandidate(Song song, List<Song> results) {
+    if (song.isExplicit == true || song.id.isEmpty) return null;
+    final strippedSourceTitle = song.title.replaceAll(_cleanEditionTag, ' ').trim();
+    final wantTitle = _normalizeTitleForMatch(strippedSourceTitle);
+    if (wantTitle.isEmpty) return null;
+
+    final wantArtist = song.artist.toLowerCase().trim();
+    final primaryArtist = song.artist
+        .split(RegExp(
+            r'\s*(?:,|;|&|\+|/|×)\s*|\s+(?:feat\.?|ft\.?|featuring|with|x)\s+',
+            caseSensitive: false))
+        .map((s) => s.trim())
+        .firstWhere((s) => s.isNotEmpty, orElse: () => song.artist.trim());
+    final pa = primaryArtist.toLowerCase().trim();
+
+    bool artistMatches(Song r) {
+      final a = r.artist.toLowerCase().trim();
+      if (wantArtist.isEmpty) return true;
+      if (a.isEmpty) return false;
+      return a == wantArtist ||
+          a.contains(wantArtist) ||
+          wantArtist.contains(a) ||
+          (pa.isNotEmpty && (a.contains(pa) || pa.contains(a)));
+    }
+
+    // YouTube Music often credits a guest in the artist column on the clean
+    // edition ("Metro Boomin, Future, Don Toliver" / "I Can't Save You (Interlude)")
+    // while moving the same guest into the title on the explicit edition
+    // ("Metro Boomin, Future" / "I Can't Save You (Interlude) (feat. Don Toliver)").
+    // Accept title feature differences ONLY when every extra guest is already
+    // credited on the other side's artist/title, so true remixes with unrelated
+    // guests are still rejected.
+    final sourceArtistNorm =
+        wantArtist.replaceAll(RegExp(r'[^\p{L}\p{N} ]', unicode: true), ' ');
+    final sourceFeats = _featuredIn(strippedSourceTitle);
+    bool guestsAccountedFor(Song r) {
+      final rFeats = _featuredIn(r.title);
+      if (_setEquals(sourceFeats, rFeats)) return true;
+      final rArtistNorm = r.artist
+          .toLowerCase()
+          .replaceAll(RegExp(r'[^\p{L}\p{N} ]', unicode: true), ' ');
+      for (final g in rFeats) {
+        if (!sourceFeats.contains(g) && !sourceArtistNorm.contains(g)) {
+          return false;
+        }
+      }
+      for (final g in sourceFeats) {
+        if (!rFeats.contains(g) && !rArtistNorm.contains(g)) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    final wantSeconds = parseDurationSeconds(song.duration);
+    final wantAlbum = _normalizeTitleForMatch(song.albumTitle);
+
+    Song? best;
+    var bestScore = -1;
+    for (var i = 0; i < results.length; i++) {
+      final r = results[i];
+      if (r.isExplicit != true) continue;
+      if (r.isMusicVideo || r.id.isEmpty || r.id == song.id) continue;
+      if (!_sameRecording(strippedSourceTitle, r.title, lenientFeatures: true)) {
+        continue;
+      }
+      if (!guestsAccountedFor(r)) continue;
+      if (_normalizeTitleForMatch(r.title) != wantTitle) continue;
+      if (!artistMatches(r)) continue;
+      final rs = parseDurationSeconds(r.duration);
+      if (wantSeconds > 0 && rs > 0 && (wantSeconds - rs).abs() > 5) continue;
+
+      // Prefer same album edition (e.g. explicit HEROES & VILLAINS over a
+      // compilation), then exact duration match, then earlier search rank.
+      var score = 100 - i.clamp(0, 50);
+      final rAlbum = _normalizeTitleForMatch(r.albumTitle);
+      if (wantAlbum.isNotEmpty && rAlbum.isNotEmpty && rAlbum == wantAlbum) {
+        score += 40;
+      }
+      if (wantSeconds > 0 && rs > 0) {
+        score += (5 - (wantSeconds - rs).abs()) * 4;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        best = r;
+      }
+    }
+    return best;
+  }
+
+  /// Internal detailed explicit lookup returning whether the network actually
+  /// produced results (`conclusive`), so transient timeouts/offline failures
+  /// never poison the 14-day negative cache.
+  Future<({Song? match, bool conclusive})> _resolveExplicitEditionDetailed(
+      Song song) async {
+    if (song.isExplicit == true || song.id.isEmpty || song.id.startsWith('http')) {
+      return (match: null, conclusive: true);
+    }
+    if (ListeningPolicy.offlineMode) {
+      return (match: null, conclusive: false);
+    }
+    final strippedTitle = song.title.replaceAll(_cleanEditionTag, ' ').trim();
+    final wantTitle = _normalizeTitleForMatch(strippedTitle);
+    if (wantTitle.isEmpty) return (match: null, conclusive: true);
+    final primaryArtist = song.artist
+        .split(RegExp(
+            r'\s*(?:,|;|&|\+|/|×)\s*|\s+(?:feat\.?|ft\.?|featuring|with|x)\s+',
+            caseSensitive: false))
+        .map((s) => s.trim())
+        .firstWhere((s) => s.isNotEmpty, orElse: () => song.artist.trim());
+    final query = '$wantTitle $primaryArtist'.trim();
+    if (query.isEmpty) return (match: null, conclusive: true);
+    try {
+      final results = await search(query, 'track')
+          .timeout(const Duration(seconds: 5), onTimeout: () => <Song>[]);
+      if (results.isEmpty) return (match: null, conclusive: false);
+      return (match: pickExplicitCandidate(song, results), conclusive: true);
+    } catch (_) {
+      return (match: null, conclusive: false);
+    }
+  }
+
+  /// Searches YouTube Music for the uncensored explicit studio edition of [song].
+  /// Returns null if [song] is already explicit or has no explicit studio twin.
+  Future<Song?> resolveExplicitEdition(Song song) async {
+    return (await _resolveExplicitEditionDetailed(song)).match;
+  }
+
+  /// Merges an upgraded explicit studio track onto [original].
+  /// Takes the explicit track's id, `isExplicit: true`, albumId, albumTitle and
+  /// duration so playback and "Go to album" stay on the explicit edition.
+  static Song mergeExplicitEdition(Song original, Song explicit) {
+    return explicit.copyWith(
+      isExplicit: true,
+      title: explicit.title.isNotEmpty ? explicit.title : original.title,
+      artist: explicit.artist.isNotEmpty ? explicit.artist : original.artist,
+      image: explicit.image.isNotEmpty ? explicit.image : original.image,
+      albumId: explicit.albumId.isNotEmpty ? explicit.albumId : original.albumId,
+      albumTitle: explicit.albumTitle.isNotEmpty
+          ? explicit.albumTitle
+          : original.albumTitle,
+      duration: explicit.duration.isNotEmpty ? explicit.duration : original.duration,
+      releaseDate: explicit.releaseDate.isNotEmpty
+          ? explicit.releaseDate
+          : original.releaseDate,
+    );
   }
 
   // Shared video→audio conform cache
@@ -806,6 +964,62 @@ class SearchService {
   // audio equivalent") so genuine video-only tracks aren't retried forever.
   static final Map<String, ({Song? audio, int ts})> _conformCache = {};
   static final Map<String, Future<Song?>> _conformInFlight = {};
+
+  // Clean→Explicit upgrade cache (same lifecycle and persistence cap as
+  // _conformCache: negative answers expire after 14 days so genuinely
+  // non-explicit songs incur at most one lookup every two weeks).
+  static final Map<String, ({Song? audio, int ts})> _explicitCache = {};
+  static final Map<String, Future<Song?>> _explicitInFlight = {};
+
+  // Reverse indexes from upgraded target id → original source id(s), keeping
+  // [knownTwinIds] O(1) even inside hot UI selectors (like hearts, download
+  // badges, collection delete protection).
+  static final Map<String, Set<String>> _reverseConform = {};
+  static final Map<String, Set<String>> _reverseExplicit = {};
+
+  static void _indexConform(String fromId, Song? audio) {
+    final prev = _conformCache[fromId]?.audio;
+    if (prev != null && prev.id.isNotEmpty) {
+      final bucket = _reverseConform[prev.id];
+      bucket?.remove(fromId);
+      if (bucket != null && bucket.isEmpty) _reverseConform.remove(prev.id);
+    }
+    if (audio != null && audio.id.isNotEmpty && audio.id != fromId) {
+      _reverseConform.putIfAbsent(audio.id, () => <String>{}).add(fromId);
+    }
+  }
+
+  static void _indexExplicit(String fromId, Song? audio) {
+    final prev = _explicitCache[fromId]?.audio;
+    if (prev != null && prev.id.isNotEmpty) {
+      final bucket = _reverseExplicit[prev.id];
+      bucket?.remove(fromId);
+      if (bucket != null && bucket.isEmpty) _reverseExplicit.remove(prev.id);
+    }
+    if (audio != null && audio.id.isNotEmpty && audio.id != fromId) {
+      _reverseExplicit.putIfAbsent(audio.id, () => <String>{}).add(fromId);
+    }
+  }
+
+  static void _putConform(String fromId, Song? audio, int ts) {
+    _indexConform(fromId, audio);
+    _conformCache[fromId] = (audio: audio, ts: ts);
+    if (_conformCache.length > 500) {
+      final evicted = _conformCache.keys.first;
+      _indexConform(evicted, null);
+      _conformCache.remove(evicted);
+    }
+  }
+
+  static void _putExplicit(String fromId, Song? audio, int ts) {
+    _indexExplicit(fromId, audio);
+    _explicitCache[fromId] = (audio: audio, ts: ts);
+    if (_explicitCache.length > 500) {
+      final evicted = _explicitCache.keys.first;
+      _indexExplicit(evicted, null);
+      _explicitCache.remove(evicted);
+    }
+  }
 
   /// Merges a matched audio track back onto the row the user opened.
   ///
@@ -858,9 +1072,13 @@ class SearchService {
   /// equivalent" answers), so a refetch would replay the same wrong answer.
   static void forgetConform(String id) {
     if (id.isEmpty) return;
-    final removed = _conformCache.remove(id) != null;
+    _indexConform(id, null);
+    _indexExplicit(id, null);
+    final removedConform = _conformCache.remove(id) != null;
+    final removedExplicit = _explicitCache.remove(id) != null;
     _conformInFlight.remove(id);
-    if (removed) _saveConformCacheDebounced();
+    _explicitInFlight.remove(id);
+    if (removedConform || removedExplicit) _saveConformCacheDebounced();
   }
 
   /// Matches are also saved to disk. A video's audio equivalent never changes, and
@@ -876,9 +1094,13 @@ class SearchService {
   // good, so a matcher fix doesn't apply to tracks already resolved; a new key
   // retires the old answers (one re-lookup per track actually played). Bump again
   // whenever the matching rules change. v3: a confirmed video matches its song
-  // within Flow's length window and with fewer credited guests, so the "no
-  // audio version" answers v2 gave for most music videos are retired.
-  static const String _kConformKey = 'auvy_conform_v3';
+  // within Flow's length window and with fewer credited guests. v4: always
+  // prefer the uncensored explicit master even when the source row had no badge
+  // (music videos never carry an explicit badge, so v3 resolved them to clean).
+  static const String _kConformKey = 'auvy_conform_v4';
+  // v2: matches explicit twins whose featured guest moved between artist column
+  // and "(feat. …)" title, and stops caching timeouts/offline failures as negative.
+  static const String _kExplicitKey = 'auvy_explicit_v2';
   /// Sized against the prefs file: each entry is a serialised Song (~300 bytes),
   /// and SharedPreferences is one file rewritten on every write. 400 entries is
   /// ~120 KB, which covers the practical working set.
@@ -931,32 +1153,56 @@ class SearchService {
         ..addAll(known)
         ..addAll(fresh);
       final raw = prefs.getString(_kConformKey);
-      if (raw == null || raw.isEmpty) return;
-      final map = jsonDecode(raw) as Map<String, dynamic>;
-      final now = DateTime.now().millisecondsSinceEpoch;
-      var positive = 0, negative = 0, expired = 0;
-      map.forEach((videoId, v) {
-        if (v is! Map) return;
-        final ts = (v['t'] as num?)?.toInt() ?? 0;
-        final audio = v['a'];
-        if (audio == null) {
-          if (now - ts > _negativeTtl.inMilliseconds) {
-            expired++;
-            return; // re-check it; a twin may exist now
+      if (raw != null && raw.isNotEmpty) {
+        final map = jsonDecode(raw) as Map<String, dynamic>;
+        final now = DateTime.now().millisecondsSinceEpoch;
+        var positive = 0, negative = 0, expired = 0;
+        map.forEach((videoId, v) {
+          if (v is! Map) return;
+          final ts = (v['t'] as num?)?.toInt() ?? 0;
+          final audio = v['a'];
+          if (audio == null) {
+            if (now - ts > _negativeTtl.inMilliseconds) {
+              expired++;
+              return; // re-check it; a twin may exist now
+            }
+            _conformCache[videoId] = (audio: null, ts: ts);
+            negative++;
+            return;
           }
-          _conformCache[videoId] = (audio: null, ts: ts);
-          negative++;
-          return;
-        }
-        try {
-          _conformCache[videoId] =
-              (audio: Song.fromMap(Map<String, dynamic>.from(audio)), ts: ts);
-          positive++;
-        } catch (_) {}
-      });
-      print('conform cache: $positive known audio version(s), '
-          '$negative known-missing, $expired expired — '
-          'that many lookups this session will not need to happen');
+          try {
+            _putConform(
+                videoId, Song.fromMap(Map<String, dynamic>.from(audio)), ts);
+            positive++;
+          } catch (_) {}
+        });
+        print('conform cache: $positive known audio version(s), '
+            '$negative known-missing, $expired expired — '
+            'that many lookups this session will not need to happen');
+      }
+      final rawExp = prefs.getString(_kExplicitKey);
+      if (rawExp != null && rawExp.isNotEmpty) {
+        final map = jsonDecode(rawExp) as Map<String, dynamic>;
+        final now = DateTime.now().millisecondsSinceEpoch;
+        var pos = 0, neg = 0;
+        map.forEach((cleanId, v) {
+          if (v is! Map) return;
+          final ts = (v['t'] as num?)?.toInt() ?? 0;
+          final audio = v['a'];
+          if (audio == null) {
+            if (now - ts > _negativeTtl.inMilliseconds) return;
+            _explicitCache[cleanId] = (audio: null, ts: ts);
+            neg++;
+            return;
+          }
+          try {
+            _putExplicit(
+                cleanId, Song.fromMap(Map<String, dynamic>.from(audio)), ts);
+            pos++;
+          } catch (_) {}
+        });
+        print('explicit cache: $pos known explicit upgrade(s), $neg non-explicit');
+      }
     } catch (e) {
       print('WARN: could not read the conform cache: $e');
     }
@@ -985,9 +1231,150 @@ class SearchService {
         out[e.key] = {'t': e.value.ts, 'a': e.value.audio?.toMap()};
       }
       await prefs.setString(_kConformKey, jsonEncode(out));
+
+      final expEntries = _explicitCache.entries.toList();
+      final expStart = expEntries.length > _conformDiskCap
+          ? expEntries.length - _conformDiskCap
+          : 0;
+      final expOut = <String, dynamic>{};
+      for (var i = expStart; i < expEntries.length; i++) {
+        final e = expEntries[i];
+        expOut[e.key] = {'t': e.value.ts, 'a': e.value.audio?.toMap()};
+      }
+      await prefs.setString(_kExplicitKey, jsonEncode(expOut));
     } catch (e) {
       print('WARN: could not save the conform cache: $e');
     }
+  }
+
+  /// Synchronous peek into the learned clean→explicit upgrade cache.
+  static Song? peekExplicitEdition(String songId) => _explicitCache[songId]?.audio;
+
+  /// Synchronous peek chaining video→audio conform and clean→explicit upgrade
+  /// caches. Returns the preferred audio twin for [songId], or null if none.
+  static Song? peekPreferredAudio(String songId) {
+    if (songId.isEmpty) return null;
+    final conformed = peekConformedAudio(songId);
+    final baseId = conformed?.id ?? songId;
+    final explicit = peekExplicitEdition(baseId);
+    if (explicit != null) return explicit;
+    return conformed;
+  }
+
+  /// True when [a] and [b] are the same non-empty track ID or learned
+  /// audio/explicit twins of each other.
+  static bool isSameOrTwin(String? a, String? b) {
+    if (a == null || b == null || a.isEmpty || b.isEmpty) return false;
+    if (a == b) return true;
+    return knownTwinIds(a).contains(b);
+  }
+
+  /// Returns all learned twin IDs associated with [songId] (excluding [songId]
+  /// itself) across both video→audio conform and clean→explicit upgrade caches,
+  /// in BOTH directions (clean↔explicit and video↔audio). O(1) via reverse
+  /// indexes, returning `const {}` with zero allocations for tracks with no
+  /// known twins.
+  static Set<String> knownTwinIds(String songId) {
+    if (songId.isEmpty) return const {};
+    final conformed = processVideos ? null : _conformCache[songId]?.audio;
+    final explicit = _explicitCache[songId]?.audio;
+    final revConf = processVideos ? null : _reverseConform[songId];
+    final revExp = _reverseExplicit[songId];
+    if (conformed == null &&
+        explicit == null &&
+        (revConf == null || revConf.isEmpty) &&
+        (revExp == null || revExp.isEmpty)) {
+      return const {};
+    }
+    final ids = <String>{};
+    void addHop(String id) {
+      if (id.isEmpty || id == songId || !ids.add(id)) return;
+      final c = processVideos ? null : _conformCache[id]?.audio;
+      if (c != null && c.id.isNotEmpty && c.id != songId) ids.add(c.id);
+      final e = _explicitCache[id]?.audio;
+      if (e != null && e.id.isNotEmpty && e.id != songId) ids.add(e.id);
+      final rc = processVideos ? null : _reverseConform[id];
+      if (rc != null) {
+        for (final k in rc) {
+          if (k != songId) ids.add(k);
+        }
+      }
+      final re = _reverseExplicit[id];
+      if (re != null) {
+        for (final k in re) {
+          if (k != songId) ids.add(k);
+        }
+      }
+    }
+
+    if (conformed != null) addHop(conformed.id);
+    if (explicit != null) addHop(explicit.id);
+    if (revConf != null) {
+      for (final k in revConf) {
+        addHop(k);
+      }
+    }
+    if (revExp != null) {
+      for (final k in revExp) {
+        addHop(k);
+      }
+    }
+    return ids;
+  }
+
+  @visibleForTesting
+  static void seedExplicitTwinForTest(String cleanId, Song explicit) {
+    _putExplicit(cleanId, explicit, DateTime.now().millisecondsSinceEpoch);
+  }
+
+  @visibleForTesting
+  static void seedConformTwinForTest(String videoId, Song audio) {
+    _putConform(videoId, audio, DateTime.now().millisecondsSinceEpoch);
+  }
+
+  @visibleForTesting
+  static void clearTwinCachesForTest() {
+    _conformSaveDebounce?.cancel();
+    _conformSaveDebounce = null;
+    _conformCache.clear();
+    _explicitCache.clear();
+    _reverseConform.clear();
+    _reverseExplicit.clear();
+    _conformInFlight.clear();
+    _explicitInFlight.clear();
+  }
+
+  /// Cached [resolveExplicitEdition]: finds and remembers the explicit studio
+  /// twin for an unbadged/clean audio track (null if genuinely non-explicit).
+  Future<Song?> upgradeToExplicitCached(Song song) {
+    final id = song.id;
+    if (song.isExplicit == true || id.isEmpty || id.startsWith('http')) {
+      return Future.value(null);
+    }
+    if (_explicitCache.containsKey(id)) {
+      return Future.value(_explicitCache[id]!.audio);
+    }
+    if (ListeningPolicy.offlineMode) return Future.value(null);
+    final existing = _explicitInFlight[id];
+    if (existing != null) return existing;
+    late final Future<Song?> fut;
+    fut = _resolveExplicitEditionDetailed(song).then((res) {
+      if (!identical(_explicitInFlight[id], fut)) return res.match;
+      _explicitInFlight.remove(id);
+      if (res.conclusive || res.match != null) {
+        _putExplicit(id, res.match, DateTime.now().millisecondsSinceEpoch);
+        _saveConformCacheDebounced();
+        if (res.match != null) {
+          logEvent('upgraded clean "${song.title}" ($id) → explicit ${res.match!.id}');
+        }
+      }
+      return res.match;
+    }).catchError((_) {
+      if (identical(_explicitInFlight[id], fut)) _explicitInFlight.remove(id);
+      return null;
+    });
+    _explicitInFlight[id] = fut;
+    return fut;
   }
 
   /// Synchronous peek into the learned video→audio conform cache (null if
@@ -1004,24 +1391,23 @@ class SearchService {
     final id = song.id;
     if (id.isEmpty) return Future.value(null);
     if (_conformCache.containsKey(id)) return Future.value(_conformCache[id]!.audio);
+    if (ListeningPolicy.offlineMode) return Future.value(null);
     final existing = _conformInFlight[id];
     if (existing != null) return existing;
     late final Future<Song?> fut;
-    fut = resolveAudioEquivalent(song, strict: strict).then((r) {
-      if (!identical(_conformInFlight[id], fut)) return r;
+    fut = _resolveAudioEquivalentDetailed(song, strict: strict).then((res) {
+      if (!identical(_conformInFlight[id], fut)) return res.match;
       _conformInFlight.remove(id);
-      _conformCache[id] = (audio: r, ts: DateTime.now().millisecondsSinceEpoch);
-      // Learned once, kept for good. See _kConformKey.
-      _saveConformCacheDebounced();
-      logEvent(r == null
-          ? 'no audio version exists for "${song.title}" — remembered, so it '
-              'will not be searched for again'
-          : 'conformed "${song.title}" → audio ${r.id}');
-      // Bound the cache so a long session can't grow it without limit.
-      if (_conformCache.length > 500) {
-        _conformCache.remove(_conformCache.keys.first);
+      if (res.conclusive || res.match != null) {
+        _putConform(id, res.match, DateTime.now().millisecondsSinceEpoch);
+        // Learned once, kept for good. See _kConformKey.
+        _saveConformCacheDebounced();
+        logEvent(res.match == null
+            ? 'no audio version exists for "${song.title}" — remembered, so it '
+                'will not be searched for again'
+            : 'conformed "${song.title}" → audio ${res.match!.id}');
       }
-      return r;
+      return res.match;
     }).catchError((_) {
       if (identical(_conformInFlight[id], fut)) _conformInFlight.remove(id);
       return null;

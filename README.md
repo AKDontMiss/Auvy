@@ -6,10 +6,10 @@
 
 ### Music, podcasts, radio and audiobooks on your phone and your computer: Android, iPhone, Mac and Windows
 
-**~157k lines of Dart** across 280 files &middot; **27 Kotlin** files on media3/ExoPlayer
+**~161k lines of Dart** across 283 files &middot; **27 Kotlin** files on media3/ExoPlayer
 &middot; **13 Swift** files on AVFoundation, **5** more for the Mac &middot; **19 C++** files in the Windows runner
 &middot; a **4.9k-line Cloudflare Worker** in front of the third-party APIs
-&middot; **2,236 tests** in 249 files
+&middot; **2,277 tests** in 254 files
 
 <br/>
 
@@ -328,7 +328,7 @@ instruction was wrong.
 
 | | |
 |---|---|
-| Music | YouTube Music's catalogue: songs, albums, artists, playlists |
+| Music | YouTube Music's catalogue: songs, albums, artists, playlists — preferring uncensored explicit studio masters automatically across playback, preload, and downloads |
 | Community | Listeners' uploads (mashups, edits, mixes) and community playlists show up in search, and an uploader opens as a page of their uploads |
 | Podcasts | Your shows and their new episodes (with one-tap play), continue listening, charts and categories, resume positions, show notes and transcripts with timing sync. The player has back 10 s, forward 30 s and speed |
 | Radio | Thousands of live internet stations: popular in your country, trending, by genre or country, or by name |
@@ -352,7 +352,7 @@ instruction was wrong.
 
 | | |
 |---|---|
-| Collections | Playlists, albums, artists, liked songs |
+| Collections | Playlists, albums, artists, liked songs — with smart dynamic ranking in Add to Playlist based on recency, time of day, and mood |
 | Your ordering | Sort by recently added, recently played, A to Z or most songs, or arrange your own order; custom covers. Pinned items and built-in folders sit apart |
 | My Top 50 | Ranked by real listen counts |
 | Keep fresh | A playlist that swaps in new suggested songs weekly or daily; yours never leave |
@@ -370,7 +370,7 @@ instruction was wrong.
 | Weekly Discovery | A new playlist every Monday of songs you haven't saved, sized to how much and how widely you listen |
 | What's New | New releases from artists you follow (with a dedicated Albums, EPs & Singles grid from Home) and new episodes of your podcasts, with optional notifications |
 | Moods and genres | Picks for this time of day and the genres you play, then browse by feel |
-| Search | Typos corrected ("Showing results for…"), YouTube Music's own top pick, and songs and artists while you type |
+| Search | Typos corrected ("Showing results for…"), multi-item Top Results, live songs and artists while you type, and instant offline search over your downloaded and cached tracks |
 | Charts | What's big now |
 | Taste slider | How adventurous recommendations should be |
 
@@ -378,8 +378,8 @@ instruction was wrong.
 
 | | |
 |---|---|
-| Synced | Line by line |
-| Multiple sources | Best match wins |
+| Synced | Line by line and word-by-word karaoke fill with smooth cross-platform playhead tracking |
+| Multiple sources | Best match wins — preferring uncensored, full-length synced lyrics across LRCLIB, NetEase, and KuGou |
 | Translation | Read in your language |
 | Romanisation | Japanese, Korean, Chinese, Cyrillic and more |
 | Offset | Nudge the timing |
@@ -407,7 +407,7 @@ instruction was wrong.
 
 | | |
 |---|---|
-| Windows and Mac | Flow's wide layout: a sidebar with your pinned playlists, pages that rearrange to the window's width, an Up next pane beside the page, a player with the cover beside its controls and Up next or Lyrics beside it, track tables with album and artist links, and right-click menus |
+| Windows and Mac | Flow's wide layout: a sidebar with Liked Songs, Recently, Downloads and pinned playlists, pages that rearrange to the window's width, an Up next pane beside the page, a player with the cover beside its controls and Up next or Lyrics beside it, Liquid Glass oval sliders, frosted accent-tinted context menus, and track tables with hover quick-actions |
 | Media keys | Auvy shows in Windows' media panel and the Mac's Now Playing, with the cover and controls, and the keyboard's media keys work. Shortcuts for play, skip, seek, volume and like; Esc closes what is open, as Back does on a phone |
 | Keeps playing | Closing the window doesn't stop the music: on Windows Auvy stays in the notification area, on the Mac the Dock icon brings it back |
 | Same account | Sign in as on the phone; the library, history and settings follow through the encrypted backup |

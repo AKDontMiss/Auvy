@@ -1,4 +1,5 @@
 import 'dart:math' as math;
+import 'dart:ui' show ImageFilter;
 
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
@@ -64,16 +65,16 @@ Future<T?> showDesktopPopup<T>(
   Offset? anchor,
 }) {
   final resolvedAnchor = anchor ?? (atPointer ? DesktopPointer.recentAnchor() : null);
-  final radius = BorderRadius.circular(atPointer ? 14 : 18);
+  final radius = BorderRadius.circular(atPointer ? 16 : 18);
   final geometry = PopoverAnchorGeometry();
-  const shadowPad = EdgeInsets.fromLTRB(20, 14, 20, 26);
+  const shadowPad = EdgeInsets.fromLTRB(22, 16, 22, 28);
 
   return showGeneralDialog<T>(
     context: context,
     useRootNavigator: true,
     barrierDismissible: true,
     barrierLabel: 'Close',
-    barrierColor: Colors.black.withValues(alpha: resolvedAnchor == null ? 0.48 : 0.08),
+    barrierColor: Colors.black.withValues(alpha: resolvedAnchor == null ? 0.48 : 0.10),
     transitionDuration: const Duration(milliseconds: 170),
     pageBuilder: (ctx, anim, _) {
       final size = MediaQuery.sizeOf(ctx);
@@ -86,18 +87,25 @@ Future<T?> showDesktopPopup<T>(
               decoration: BoxDecoration(
                 borderRadius: radius,
                 border: Border.all(
-                  color: Colors.white.withValues(alpha: atPointer ? 0.13 : 0.10),
+                  color: Colors.white.withValues(alpha: atPointer ? 0.14 : 0.11),
                   width: 1,
                 ),
                 boxShadow: [
                   BoxShadow(
-                    color: Colors.black.withValues(alpha: atPointer ? 0.52 : 0.44),
-                    blurRadius: atPointer ? 22 : 26,
-                    offset: Offset(0, atPointer ? 8 : 10),
+                    color: Colors.black.withValues(alpha: atPointer ? 0.56 : 0.46),
+                    blurRadius: atPointer ? 32 : 28,
+                    spreadRadius: atPointer ? -2 : 0,
+                    offset: Offset(0, atPointer ? 12 : 10),
                   ),
                 ],
               ),
-              child: ClipRRect(borderRadius: radius, child: builder(ctx)),
+              child: ClipRRect(
+                borderRadius: radius,
+                child: BackdropFilter(
+                  filter: ImageFilter.blur(sigmaX: 24, sigmaY: 24),
+                  child: builder(ctx),
+                ),
+              ),
             ),
           ),
         ),

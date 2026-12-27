@@ -196,6 +196,7 @@ class ListenTogetherNotifier extends StateNotifier<ListenTogetherState> {
 
       // Signed out, or Firebase not ready: keep the memory and try next launch
       // rather than discarding a live session over a transient condition.
+      if (!CloudSyncService.isAvailable) return;
       if (FirebaseAuth.instance.currentUser == null) return;
 
       final snap = await _roomRef(code).get();

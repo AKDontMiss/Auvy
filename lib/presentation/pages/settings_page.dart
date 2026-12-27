@@ -502,16 +502,22 @@ class _PlaybackToggles extends ConsumerWidget {
               thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 7),
               overlayShape: const RoundSliderOverlayShape(overlayRadius: 14),
             ),
-            child: Slider(
-              value: s.crossfadeSecs.toDouble(),
-              min: 1,
-              max: 12,
-              divisions: 11,
-              activeColor: themeColor,
-              inactiveColor: Colors.white.withOpacity(0.12),
-              label: "${s.crossfadeSecs}s",
-              onChanged: (val) =>
-                  notifier.setCrossfadeDuration(Duration(seconds: val.toInt())),
+            child: DesktopGlassSlider(
+              activeTrackColor: themeColor,
+              inactiveTrackColor: Colors.white.withOpacity(0.12),
+              accentColor: themeColor,
+              baseTrackHeight: 4.0,
+              child: Slider(
+                value: s.crossfadeSecs.toDouble(),
+                min: 1,
+                max: 12,
+                divisions: 11,
+                activeColor: themeColor,
+                inactiveColor: Colors.white.withOpacity(0.12),
+                label: "${s.crossfadeSecs}s",
+                onChanged: (val) =>
+                    notifier.setCrossfadeDuration(Duration(seconds: val.toInt())),
+              ),
             ),
           ),
         ),
@@ -636,20 +642,22 @@ class RomanizationNavRow extends ConsumerStatefulWidget {
 class RomanizationNavRowState extends ConsumerState<RomanizationNavRow> {
   @override
   Widget build(BuildContext context) {
-    final on = ListeningPolicy.romanizeScripts;
-    return _NavRow(
-      icon: Icons.translate_rounded,
-      tint: const Color(0xFF9FA8DA),
-      title: "Romanization",
-      subtitle: on.isEmpty
-          ? "Read non-Latin lyrics in Latin letters"
-          // Name what's on rather than counting it: "2 enabled" makes you open
-          // the page to find out which two.
-          : on.map((s) => s.label).join(' · '),
-      onTap: () async {
-        await Navigator.push(
-            context, MainLayout.smoothRoute(const RomanizationPage()));
-        if (mounted) setState(() {});
+    return ValueListenableBuilder<int>(
+      valueListenable: ListeningPolicy.changeEpoch,
+      builder: (context, _, __) {
+        final on = ListeningPolicy.romanizeScripts;
+        return _NavRow(
+          icon: Icons.translate_rounded,
+          tint: const Color(0xFF9FA8DA),
+          title: "Romanization",
+          subtitle: on.isEmpty
+              ? "Read non-Latin lyrics in Latin letters"
+              // Name what's on rather than counting it: "2 enabled" makes you open
+              // the page to find out which two.
+              : on.map((s) => s.label).join(' · '),
+          onTap: () => Navigator.push(
+              context, MainLayout.smoothRoute(const RomanizationPage())),
+        );
       },
     );
   }
@@ -668,16 +676,18 @@ class CentreLyricsRow extends ConsumerStatefulWidget {
 class CentreLyricsRowState extends ConsumerState<CentreLyricsRow> {
   @override
   Widget build(BuildContext context) {
-    return _ToggleRow(
-      icon: Icons.format_align_center_rounded,
-      tint: const Color(0xFF9FA8DA),
-      title: "Centre lyrics",
-      subtitle: "Centred like a sleeve, or left-aligned for long lines",
-      value: ListeningPolicy.lyricsCentered,
-      onChanged: (v) {
-        setState(() => ListeningPolicy.lyricsCentered = v);
-        ListeningPolicy.setLyricsCentered(v);
-      },
+    return ValueListenableBuilder<int>(
+      valueListenable: ListeningPolicy.changeEpoch,
+      builder: (context, _, __) => _ToggleRow(
+        icon: Icons.format_align_center_rounded,
+        tint: const Color(0xFF9FA8DA),
+        title: "Centre lyrics",
+        subtitle: "Centred like a sleeve, or left-aligned for long lines",
+        value: ListeningPolicy.lyricsCentered,
+        onChanged: (v) {
+          ListeningPolicy.setLyricsCentered(v);
+        },
+      ),
     );
   }
 }
@@ -699,43 +709,54 @@ class LyricShareLinesRowState extends ConsumerState<LyricShareLinesRow> {
   @override
   Widget build(BuildContext context) {
     final themeColor = ref.watch(themeProvider);
-    final value = ListeningPolicy.lyricShareMaxLines;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(18, 14, 18, 8),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Row(children: [
-          const _IconChip(
-              icon: Icons.format_quote_rounded, tint: Color(0xFF80DEEA)),
-          const SizedBox(width: 14),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text("Lyric lines per share", style: settingsTitleStyle(context)),
-                SizedBox(height: 2),
-                Text("Most you can select when sharing lyrics",
-                    style: settingsSubtitleStyle(context)),
-              ],
+    return ValueListenableBuilder<int>(
+      valueListenable: ListeningPolicy.changeEpoch,
+      builder: (context, _, __) {
+        final value = ListeningPolicy.lyricShareMaxLines;
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(18, 14, 18, 8),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Row(children: [
+              const _IconChip(
+                  icon: Icons.format_quote_rounded, tint: Color(0xFF80DEEA)),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text("Lyric lines per share", style: settingsTitleStyle(context)),
+                    const SizedBox(height: 2),
+                    Text("Most you can select when sharing lyrics",
+                        style: settingsSubtitleStyle(context)),
+                  ],
+                ),
+              ),
+              Text('$value',
+                  style: TextStyle(
+                      color: themeColor,
+                      fontSize: AuvyTokens.fontLg,
+                      fontWeight: FontWeight.w600)),
+            ]),
+            DesktopGlassSlider(
+              activeTrackColor: themeColor,
+              inactiveTrackColor: Colors.white.withOpacity(0.14),
+              accentColor: themeColor,
+              baseTrackHeight: 4.0,
+              child: Slider(
+                value: value.toDouble(),
+                min: 1,
+                max: 10,
+                divisions: 9,
+                activeColor: themeColor,
+                label: '$value',
+                onChanged: (v) =>
+                    setState(() => ListeningPolicy.lyricShareMaxLines = v.round()),
+                onChangeEnd: (v) => ListeningPolicy.setLyricShareMaxLines(v.round()),
+              ),
             ),
-          ),
-          Text('$value',
-              style: TextStyle(
-                  color: themeColor,
-                  fontSize: AuvyTokens.fontLg,
-                  fontWeight: FontWeight.w600)),
-        ]),
-        Slider(
-          value: value.toDouble(),
-          min: 1,
-          max: 10,
-          divisions: 9,
-          activeColor: themeColor,
-          label: '$value',
-          onChanged: (v) =>
-              setState(() => ListeningPolicy.lyricShareMaxLines = v.round()),
-          onChangeEnd: (v) => ListeningPolicy.setLyricShareMaxLines(v.round()),
-        ),
-      ]),
+          ]),
+        );
+      },
     );
   }
 }
@@ -757,44 +778,55 @@ class LyricTextScaleRowState extends ConsumerState<LyricTextScaleRow> {
   @override
   Widget build(BuildContext context) {
     final themeColor = ref.watch(themeProvider);
-    final value = ListeningPolicy.lyricTextScale;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(18, 14, 18, 8),
-      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        Row(children: [
-          const _IconChip(
-              icon: Icons.format_size_rounded, tint: Color(0xFF9FA8DA)),
-          const SizedBox(width: 14),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text("Lyrics size", style: settingsTitleStyle(context)),
-                SizedBox(height: 2),
-                Text("Type size on the player's lyrics view",
-                    style: settingsSubtitleStyle(context)),
-              ],
+    return ValueListenableBuilder<int>(
+      valueListenable: ListeningPolicy.changeEpoch,
+      builder: (context, _, __) {
+        final value = ListeningPolicy.lyricTextScale;
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(18, 14, 18, 8),
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Row(children: [
+              const _IconChip(
+                  icon: Icons.format_size_rounded, tint: Color(0xFF9FA8DA)),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text("Lyrics size", style: settingsTitleStyle(context)),
+                    const SizedBox(height: 2),
+                    Text("Type size on the player's lyrics view",
+                        style: settingsSubtitleStyle(context)),
+                  ],
+                ),
+              ),
+              Text('${(value * 100).round()}%',
+                  style: TextStyle(
+                      color: themeColor,
+                      fontSize: AuvyTokens.fontLg,
+                      fontWeight: FontWeight.w600)),
+            ]),
+            DesktopGlassSlider(
+              activeTrackColor: themeColor,
+              inactiveTrackColor: Colors.white.withOpacity(0.14),
+              accentColor: themeColor,
+              baseTrackHeight: 4.0,
+              child: Slider(
+                value: value,
+                min: 0.8,
+                max: 1.4,
+                // 0.05 steps: finer than this and the difference between neighbouring
+                // stops is invisible, so the slider would feel unresponsive.
+                divisions: 12,
+                activeColor: themeColor,
+                label: '${(value * 100).round()}%',
+                onChanged: (v) => setState(() => ListeningPolicy.lyricTextScale = v),
+                onChangeEnd: (v) => ListeningPolicy.setLyricTextScale(v),
+              ),
             ),
-          ),
-          Text('${(value * 100).round()}%',
-              style: TextStyle(
-                  color: themeColor,
-                  fontSize: AuvyTokens.fontLg,
-                  fontWeight: FontWeight.w600)),
-        ]),
-        Slider(
-          value: value,
-          min: 0.8,
-          max: 1.4,
-          // 0.05 steps: finer than this and the difference between neighbouring
-          // stops is invisible, so the slider would feel unresponsive.
-          divisions: 12,
-          activeColor: themeColor,
-          label: '${(value * 100).round()}%',
-          onChanged: (v) => setState(() => ListeningPolicy.lyricTextScale = v),
-          onChangeEnd: (v) => ListeningPolicy.setLyricTextScale(v),
-        ),
-      ]),
+          ]),
+        );
+      },
     );
   }
 }
@@ -968,22 +1000,24 @@ class _ExternalPlayRow extends ConsumerStatefulWidget {
 class _ExternalPlayRowState extends ConsumerState<_ExternalPlayRow> {
   @override
   Widget build(BuildContext context) {
-    return _ToggleRow(
-      icon: Icons.headset_mic_rounded,
-      tint: const Color(0xFF9FA8DA),
-      title: "Wake Auvy with a headset button",
-      // Describes what the switch does. It's only consulted when nothing has played in
-      // this session; once you're listening, a press is honoured regardless (see
-      // _shouldIgnoreExternalPlay).
-      subtitle: "Lets a headset or lock-screen button start Auvy when nothing "
-          "has played yet — once you're listening they always work. Off if a "
-          "headset paired to two devices starts Auvy from the other one",
-      value: ListeningPolicy.allowExternalPlayStart,
-      onChanged: (v) async {
-        await ListeningPolicy.setAllowExternalPlayStart(v);
-        if (mounted) setState(() {});
-      },
-      unavailableReason: DesktopPlatform.isComputer ? DesktopPlatform.notYet : null,
+    return ValueListenableBuilder<int>(
+      valueListenable: ListeningPolicy.changeEpoch,
+      builder: (context, _, __) => _ToggleRow(
+        icon: Icons.headset_mic_rounded,
+        tint: const Color(0xFF9FA8DA),
+        title: "Wake Auvy with a headset button",
+        // Describes what the switch does. It's only consulted when nothing has played in
+        // this session; once you're listening, a press is honoured regardless (see
+        // _shouldIgnoreExternalPlay).
+        subtitle: "Lets a headset or lock-screen button start Auvy when nothing "
+            "has played yet — once you're listening they always work. Off if a "
+            "headset paired to two devices starts Auvy from the other one",
+        value: ListeningPolicy.allowExternalPlayStart,
+        onChanged: (v) async {
+          await ListeningPolicy.setAllowExternalPlayStart(v);
+        },
+        unavailableReason: DesktopPlatform.isComputer ? DesktopPlatform.notYet : null,
+      ),
     );
   }
 }
@@ -1000,19 +1034,21 @@ class _EarbudBounceRow extends ConsumerStatefulWidget {
 class _EarbudBounceRowState extends ConsumerState<_EarbudBounceRow> {
   @override
   Widget build(BuildContext context) {
-    return _ToggleRow(
-      icon: Icons.earbuds_rounded,
-      tint: const Color(0xFF80DEEA),
-      title: "Ignore earbud play after a pause",
-      subtitle: "Some earbuds start music by themselves a few seconds after "
-          "pausing, when one goes into its case. A quick press always plays, "
-          "and headphones you press again are remembered as pressed",
-      value: ListeningPolicy.ignoreEarbudBounce,
-      onChanged: (v) async {
-        await ListeningPolicy.setIgnoreEarbudBounce(v);
-        if (mounted) setState(() {});
-      },
-      unavailableReason: DesktopPlatform.isComputer ? DesktopPlatform.notYet : null,
+    return ValueListenableBuilder<int>(
+      valueListenable: ListeningPolicy.changeEpoch,
+      builder: (context, _, __) => _ToggleRow(
+        icon: Icons.earbuds_rounded,
+        tint: const Color(0xFF80DEEA),
+        title: "Ignore earbud play after a pause",
+        subtitle: "Some earbuds start music by themselves a few seconds after "
+            "pausing, when one goes into its case. A quick press always plays, "
+            "and headphones you press again are remembered as pressed",
+        value: ListeningPolicy.ignoreEarbudBounce,
+        onChanged: (v) async {
+          await ListeningPolicy.setIgnoreEarbudBounce(v);
+        },
+        unavailableReason: DesktopPlatform.isComputer ? DesktopPlatform.notYet : null,
+      ),
     );
   }
 }
@@ -1068,9 +1104,10 @@ class _ScrobbleRowState extends ConsumerState<_ScrobbleRow> {
             TextField(
               controller: controller,
               autofocus: true,
-              // One opaque line, pasted rather than typed. `done` dismisses;
-              // there is no newline to want here.
+              // One opaque line, pasted rather than typed. `done` submits so
+              // pressing Enter saves immediately without hunting for the button.
               textInputAction: TextInputAction.done,
+              onSubmitted: (v) => Navigator.pop(ctx, v),
               style: AuvyTokens.field(const TextStyle(color: Colors.white, fontSize: AuvyTokens.fontMd)),
               decoration: InputDecoration(
                 hintText: 'Paste token',
@@ -1166,26 +1203,41 @@ class _ListeningPolicyBlockState extends ConsumerState<_ListeningPolicyBlock> {
   Future<String?> _pickRegion(BuildContext context) async {
     return showAdaptiveSheet<String>(
       context: context,
+      useRootNavigator: true,
       backgroundColor: AppColors.modalPanel,
       isScrollControlled: true,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(22)),
       ),
-      builder: (ctx) => SafeArea(
+      builder: (ctx) {
+        final popup = DesktopPopupScope.of(ctx);
+        return SafeArea(
+        top: !popup,
+        bottom: !popup,
         child: ConstrainedBox(
           constraints: BoxConstraints(
               maxHeight: MediaQuery.of(ctx).size.height * 0.7),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              const Padding(
-                padding: EdgeInsets.fromLTRB(20, 18, 20, 8),
+              Padding(
+                padding: EdgeInsets.fromLTRB(20, 18, popup ? 10 : 20, 8),
                 child: Row(children: [
-                  Text('Content region',
-                      style: TextStyle(
-                          color: Colors.white,
-                          fontSize: AuvyTokens.fontXl,
-                          fontWeight: FontWeight.w600)),
+                  const Expanded(
+                    child: Text('Content region',
+                        style: TextStyle(
+                            color: Colors.white,
+                            fontSize: AuvyTokens.fontXl,
+                            fontWeight: FontWeight.w600)),
+                  ),
+                  if (popup)
+                    IconButton(
+                      tooltip: 'Close',
+                      visualDensity: VisualDensity.compact,
+                      icon: const Icon(Icons.close_rounded,
+                          color: Colors.white60, size: 20),
+                      onPressed: () => Navigator.pop(ctx),
+                    ),
                 ]),
               ),
               const Padding(
@@ -1223,19 +1275,23 @@ class _ListeningPolicyBlockState extends ConsumerState<_ListeningPolicyBlock> {
             ],
           ),
         ),
-      ),
+      );
+      },
     );
   }
 
   @override
   Widget build(BuildContext context) {
     final themeColor = ref.watch(themeProvider);
-    final seconds = ListeningPolicy.scrobbleSeconds;
-    final percent = ListeningPolicy.scrobblePercent;
+    return ValueListenableBuilder<int>(
+      valueListenable: ListeningPolicy.changeEpoch,
+      builder: (context, _, __) {
+        final seconds = ListeningPolicy.scrobbleSeconds;
+        final percent = ListeningPolicy.scrobblePercent;
 
-    // The "pause history" switches are on PrivacyPage, next to the matching
-    // clear actions.
-    return Column(children: [
+        // The "pause history" switches are on PrivacyPage, next to the matching
+        // clear actions.
+        return Column(children: [
       _ToggleRow(
         icon: Icons.download_for_offline_rounded,
         tint: const Color(0xFFA5D6A7),
@@ -1389,33 +1445,47 @@ class _ListeningPolicyBlockState extends ConsumerState<_ListeningPolicyBlock> {
             ),
           ]),
           const SizedBox(height: 6),
-          Slider(
-            value: seconds.toDouble(),
-            min: 5,
-            max: 120,
-            divisions: 23,
-            activeColor: themeColor,
-            label: "${seconds}s",
-            onChanged: (v) => setState(() {
-              ListeningPolicy.scrobbleSeconds = v.round();
-            }),
-            onChangeEnd: (v) => ListeningPolicy.setScrobbleSeconds(v.round()),
+          DesktopGlassSlider(
+            activeTrackColor: themeColor,
+            inactiveTrackColor: Colors.white.withOpacity(0.14),
+            accentColor: themeColor,
+            baseTrackHeight: 4.0,
+            child: Slider(
+              value: seconds.toDouble(),
+              min: 5,
+              max: 120,
+              divisions: 23,
+              activeColor: themeColor,
+              label: "${seconds}s",
+              onChanged: (v) => setState(() {
+                ListeningPolicy.scrobbleSeconds = v.round();
+              }),
+              onChangeEnd: (v) => ListeningPolicy.setScrobbleSeconds(v.round()),
+            ),
           ),
-          Slider(
-            value: percent,
-            min: 0.1,
-            max: 1.0,
-            divisions: 9,
-            activeColor: themeColor,
-            label: "${(percent * 100).round()}%",
-            onChanged: (v) => setState(() {
-              ListeningPolicy.scrobblePercent = v;
-            }),
-            onChangeEnd: (v) => ListeningPolicy.setScrobblePercent(v),
+          DesktopGlassSlider(
+            activeTrackColor: themeColor,
+            inactiveTrackColor: Colors.white.withOpacity(0.14),
+            accentColor: themeColor,
+            baseTrackHeight: 4.0,
+            child: Slider(
+              value: percent,
+              min: 0.1,
+              max: 1.0,
+              divisions: 9,
+              activeColor: themeColor,
+              label: "${(percent * 100).round()}%",
+              onChanged: (v) => setState(() {
+                ListeningPolicy.scrobblePercent = v;
+              }),
+              onChangeEnd: (v) => ListeningPolicy.setScrobblePercent(v),
+            ),
           ),
         ]),
       ),
     ]);
+      },
+    );
   }
 }
 
@@ -1812,114 +1882,126 @@ class _CacheBlock extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final cacheManager = AudioCacheManager();
-    final stats = cacheManager.getCacheStats();
     final currentLimit = ref.watch(playerProvider.select((s) => s.maxCacheSizeMB));
     final themeColor = ref.watch(themeProvider);
 
-    // The limit cannot be dragged below the space the cache already holds — that
-    // setting would be violated the moment it was made, and honouring it would
-    // mean deleting tracks the user never asked to lose. Kept 100 MB below the
-    // ceiling so the control always has somewhere left to travel.
-    final cachedFloorMB = cacheManager.autoCacheFloorMB();
-    final double sliderMin =
-        cachedFloorMB <= 100 ? 100 : cachedFloorMB.clamp(100, 1900).toDouble();
+    return ValueListenableBuilder<int>(
+      valueListenable: AudioCacheManager.cacheEpoch,
+      builder: (context, _, __) {
+        final stats = cacheManager.getCacheStats();
+        // The limit cannot be dragged below the space the cache already holds — that
+        // setting would be violated the moment it was made, and honouring it would
+        // mean deleting tracks the user never asked to lose. Kept 100 MB below the
+        // ceiling so the control always has somewhere left to travel.
+        final cachedFloorMB = cacheManager.autoCacheFloorMB();
+        final double sliderMin =
+            cachedFloorMB <= 100 ? 100 : cachedFloorMB.clamp(100, 1900).toDouble();
 
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(children: [
-            const _IconChip(icon: Icons.sd_storage_rounded, tint: Color(0xFF90CAF9)),
-            const SizedBox(width: 12),
-            const Text("Storage & Cache",
-                style: TextStyle(
-                    color: Colors.white, fontWeight: FontWeight.w600, fontSize: AuvyTokens.fontMd)),
-          ]),
-          const SizedBox(height: 12),
-          _RowStat("Cached Tracks", "${stats['cachedTracks']}"),
-          Divider(color: Colors.white.withOpacity(0.06), height: 20),
-          _RowStat("Storage Used", "${stats['totalSizeMB']} / $currentLimit MB"),
-          const SizedBox(height: 14),
-          Text("Cache size limit",
-              style: TextStyle(
-                  color: Colors.white.withOpacity(0.75),
-                  fontSize: AuvyTokens.fontSm,
-                  fontWeight: FontWeight.w600)),
-          SliderTheme(
-            data: SliderTheme.of(context).copyWith(
-              trackHeight: 3,
-              thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 7),
-              overlayShape: const RoundSliderOverlayShape(overlayRadius: 14),
-            ),
-            child: Slider(
-              // Clamped so the thumb can't sit outside its own track after the
-              // floor rises — Slider asserts on a value below `min`.
-              value: currentLimit.toDouble().clamp(sliderMin, 2000),
-              min: sliderMin,
-              max: 2000, // 2GB
-              // One stop per 100 MB across whatever range is left, so the steps
-              // stay round numbers as the floor moves.
-              divisions: ((2000 - sliderMin) / 100).round().clamp(1, 19),
-              activeColor: themeColor,
-              inactiveColor: Colors.white.withOpacity(0.12),
-              label: "$currentLimit MB",
-              onChanged: (val) =>
-                  ref.read(playerProvider.notifier).setCacheLimit(val.toInt()),
-            ),
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(children: [
+                const _IconChip(icon: Icons.sd_storage_rounded, tint: Color(0xFF90CAF9)),
+                const SizedBox(width: 12),
+                const Text("Storage & Cache",
+                    style: TextStyle(
+                        color: Colors.white, fontWeight: FontWeight.w600, fontSize: AuvyTokens.fontMd)),
+              ]),
+              const SizedBox(height: 12),
+              _RowStat("Cached Tracks", "${stats['cachedTracks']}"),
+              Divider(color: Colors.white.withOpacity(0.06), height: 20),
+              _RowStat("Storage Used", "${stats['totalSizeMB']} / $currentLimit MB"),
+              const SizedBox(height: 14),
+              Text("Cache size limit",
+                  style: TextStyle(
+                      color: Colors.white.withOpacity(0.75),
+                      fontSize: AuvyTokens.fontSm,
+                      fontWeight: FontWeight.w600)),
+              SliderTheme(
+                data: SliderTheme.of(context).copyWith(
+                  trackHeight: 3,
+                  thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 7),
+                  overlayShape: const RoundSliderOverlayShape(overlayRadius: 14),
+                ),
+                child: DesktopGlassSlider(
+                  activeTrackColor: themeColor,
+                  inactiveTrackColor: Colors.white.withOpacity(0.12),
+                  accentColor: themeColor,
+                  baseTrackHeight: 4.0,
+                  child: Slider(
+                    // Clamped so the thumb can't sit outside its own track after the
+                    // floor rises — Slider asserts on a value below `min`.
+                    value: currentLimit.toDouble().clamp(sliderMin, 2000),
+                    min: sliderMin,
+                    max: 2000, // 2GB
+                    // One stop per 100 MB across whatever range is left, so the steps
+                    // stay round numbers as the floor moves.
+                    divisions: ((2000 - sliderMin) / 100).round().clamp(1, 19),
+                    activeColor: themeColor,
+                    inactiveColor: Colors.white.withOpacity(0.12),
+                    label: "$currentLimit MB",
+                    onChanged: (val) =>
+                        ref.read(playerProvider.notifier).setCacheLimit(val.toInt()),
+                  ),
+                ),
+              ),
+              // Says WHY the slider stops where it does. Without this the floor just
+              // reads as a broken control.
+              if (sliderMin > 100)
+                Padding(
+                  padding: const EdgeInsets.only(top: 2),
+                  child: Text(
+                    "Can't go below the ${cachedFloorMB} MB already cached — "
+                    "clear the cache to free it",
+                    style: TextStyle(
+                        color: Colors.white.withOpacity(0.66), fontSize: AuvyTokens.fontXs),
+                  ),
+                ),
+              const SizedBox(height: 8),
+              Row(children: [
+                Expanded(
+                  child: _PillButton(
+                    icon: Icons.delete_sweep_rounded,
+                    label: "Clear cache",
+                    onTap: () async {
+                      HapticService.medium();
+                      await cacheManager.clearAllCache();
+                      if (!context.mounted) return;
+                      AnimatedToast.show(context,
+                          text: "Cache cleared (Downloads kept)",
+                          icon: Icons.cleaning_services,
+                          color: themeColor);
+                    },
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: _PillButton(
+                    icon: Icons.folder_open_rounded,
+                    label: "Scan device",
+                    onTap: () async {
+                      AnimatedToast.show(context,
+                          text: "Scanning device…", icon: Icons.search, color: themeColor);
+                      final n =
+                          await ref.read(libraryProvider.notifier).importDeviceDownloads();
+                      if (context.mounted) {
+                        AnimatedToast.show(
+                          context,
+                          text: n > 0 ? "Imported $n track(s) from device" : "No new tracks found",
+                          icon: n > 0 ? Icons.library_music : Icons.info_outline,
+                          color: themeColor,
+                        );
+                      }
+                    },
+                  ),
+                ),
+              ]),
+            ],
           ),
-          // Says WHY the slider stops where it does. Without this the floor just
-          // reads as a broken control.
-          if (sliderMin > 100)
-            Padding(
-              padding: const EdgeInsets.only(top: 2),
-              child: Text(
-                "Can't go below the ${cachedFloorMB} MB already cached — "
-                "clear the cache to free it",
-                style: TextStyle(
-                    color: Colors.white.withOpacity(0.66), fontSize: AuvyTokens.fontXs),
-              ),
-            ),
-          const SizedBox(height: 8),
-          Row(children: [
-            Expanded(
-              child: _PillButton(
-                icon: Icons.delete_sweep_rounded,
-                label: "Clear cache",
-                onTap: () {
-                  HapticService.medium();
-                  cacheManager.clearAllCache();
-                  AnimatedToast.show(context,
-                      text: "Cache cleared (Downloads kept)",
-                      icon: Icons.cleaning_services,
-                      color: themeColor);
-                },
-              ),
-            ),
-            const SizedBox(width: 10),
-            Expanded(
-              child: _PillButton(
-                icon: Icons.folder_open_rounded,
-                label: "Scan device",
-                onTap: () async {
-                  AnimatedToast.show(context,
-                      text: "Scanning device…", icon: Icons.search, color: themeColor);
-                  final n =
-                      await ref.read(libraryProvider.notifier).importDeviceDownloads();
-                  if (context.mounted) {
-                    AnimatedToast.show(
-                      context,
-                      text: n > 0 ? "Imported $n track(s) from device" : "No new tracks found",
-                      icon: n > 0 ? Icons.library_music : Icons.info_outline,
-                      color: themeColor,
-                    );
-                  }
-                },
-              ),
-            ),
-          ]),
-        ],
-      ),
+        );
+      },
     );
   }
 }
@@ -2145,8 +2227,11 @@ class _AccountBlock extends ConsumerWidget {
   /// [AccountNotifier.deleteAuvyAccount]), then hard-resets the app to the
   /// splash/login-gate so the user starts as a brand-new user.
   void _confirmDeleteAccount(BuildContext context, WidgetRef ref, Color themeColor) {
+    final accountNotifier = ref.read(accountProvider.notifier);
+    final rootNav = Navigator.of(context, rootNavigator: true);
     showDialog(
       context: context,
+      useRootNavigator: true,
       builder: (ctx) => AlertDialog(
         // Surface/shape/typography come from ThemeData.dialogTheme. See main.dart.
         title: const Text("Delete account?", style: TextStyle(color: Colors.white)),
@@ -2169,24 +2254,31 @@ class _AccountBlock extends ConsumerWidget {
               Navigator.pop(ctx); // close the confirm dialog
               // Non-dismissible progress spinner while everything is wiped.
               showDialog(
-                context: context,
+                context: rootNav.context,
+                useRootNavigator: true,
                 barrierDismissible: false,
                 builder: (_) => const Center(child: CircularProgressIndicator()),
               );
-              final erased =
-                  await ref.read(accountProvider.notifier).deleteAuvyAccount();
-              if (!context.mounted) return;
+              bool erased = false;
+              try {
+                erased = await accountNotifier.deleteAuvyAccount();
+              } catch (_) {
+                if (rootNav.mounted && rootNav.canPop()) rootNav.pop();
+                AnimatedToast.message("Couldn't delete account right now — try again");
+                return;
+              }
+              if (!rootNav.mounted) return;
               // A partial delete mustn't look complete: if the cloud copy survived, signing in
               // again with the same account would restore everything (the backup is keyed by
               // the Google identity), so the user is told now.
               if (!erased) {
                 AnimatedToast.message(
-                    'Deleted on this phone, but the cloud copy could not be '
+                    'Deleted on this device, but the cloud copy could not be '
                     'erased — try again while signed in');
               }
               // Hard-reset the navigation stack back to the splash screen, which
               // re-runs the login-gate → onboarding → tutorial as a new user.
-              Navigator.of(context, rootNavigator: true).pushAndRemoveUntil(
+              rootNav.pushAndRemoveUntil(
                 MaterialPageRoute(builder: (_) => const SplashScreen()),
                 (route) => false,
               );
@@ -2343,47 +2435,54 @@ class _EqBandSliderState extends ConsumerState<EqBandSlider> {
             thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 7),
             overlayShape: const RoundSliderOverlayShape(overlayRadius: 14),
           ),
-          child: Slider(
-            min: -12.0,
-            max: 12.0,
-            divisions: 24, // Snaps to 1dB increments
-            value: currentValue,
-            label: '${currentValue > 0 ? '+' : ''}${currentValue.round()} dB',
-            activeColor: themeColor,
-            inactiveColor: Colors.white.withOpacity(0.12),
-            // Only enable the slider if the master EQ switch is ON
-            onChanged: isEqEnabled
-                ? (newValue) {
-                    // 1. Update UI smoothly
-                    setState(() {
-                      _localDragValue = newValue;
-                    });
+          child: DesktopGlassSlider(
+            activeTrackColor: themeColor,
+            inactiveTrackColor: Colors.white.withOpacity(0.12),
+            accentColor: themeColor,
+            baseTrackHeight: 4.0,
+            enabled: isEqEnabled,
+            child: Slider(
+              min: -12.0,
+              max: 12.0,
+              divisions: 24, // Snaps to 1dB increments
+              value: currentValue,
+              label: '${currentValue > 0 ? '+' : ''}${currentValue.round()} dB',
+              activeColor: themeColor,
+              inactiveColor: Colors.white.withOpacity(0.12),
+              // Only enable the slider if the master EQ switch is ON
+              onChanged: isEqEnabled
+                  ? (newValue) {
+                      // 1. Update UI smoothly
+                      setState(() {
+                        _localDragValue = newValue;
+                      });
 
-                    // 2. Apply DSP effect in real-time to the audio layer, but DON'T persist/save yet
-                    final newBands =
-                        List<double>.from(ref.read(playerProvider).eqBands);
-                    newBands[widget.bandIndex] = newValue;
-                    ref
-                        .read(playerProvider.notifier)
-                        .applyEqBands(newBands, persist: false);
-                  }
-                : null,
-            onChangeEnd: isEqEnabled
-                ? (finalValue) {
-                    // 3. User let go of the slider. Save to disk and update global Riverpod state.
-                    final newBands =
-                        List<double>.from(ref.read(playerProvider).eqBands);
-                    newBands[widget.bandIndex] = finalValue;
-                    ref
-                        .read(playerProvider.notifier)
-                        .applyEqBands(newBands, persist: true);
+                      // 2. Apply DSP effect in real-time to the audio layer, but DON'T persist/save yet
+                      final newBands =
+                          List<double>.from(ref.read(playerProvider).eqBands);
+                      newBands[widget.bandIndex] = newValue;
+                      ref
+                          .read(playerProvider.notifier)
+                          .applyEqBands(newBands, persist: false);
+                    }
+                  : null,
+              onChangeEnd: isEqEnabled
+                  ? (finalValue) {
+                      // 3. User let go of the slider. Save to disk and update global Riverpod state.
+                      final newBands =
+                          List<double>.from(ref.read(playerProvider).eqBands);
+                      newBands[widget.bandIndex] = finalValue;
+                      ref
+                          .read(playerProvider.notifier)
+                          .applyEqBands(newBands, persist: true);
 
-                    // 4. Clear local state so it goes back to safely reading from Riverpod
-                    setState(() {
-                      _localDragValue = null;
-                    });
-                  }
-                : null,
+                      // 4. Clear local state so it goes back to safely reading from Riverpod
+                      setState(() {
+                        _localDragValue = null;
+                      });
+                    }
+                  : null,
+            ),
           ),
         ),
       ],
@@ -2601,6 +2700,8 @@ class _CloudBackupStatusRowState extends ConsumerState<_CloudBackupStatusRow> {
 
   @override
   Widget build(BuildContext context) {
+    // Watch accountProvider so sign-in/out or backup updates repaint this row live.
+    ref.watch(accountProvider);
     final active = CloudSyncService.instance.isActive;
     final error = CloudSyncService.lastPushError;
     final needsMerge = active && CloudSyncService.instance.needsRemoteMerge;
@@ -2765,22 +2866,38 @@ class _LibraryExportRowState extends ConsumerState<_LibraryExportRow> {
     setState(() => _busy = false);
     final chosen = await showAdaptiveSheet<File>(
       context: context,
+      useRootNavigator: true,
       backgroundColor: AppColors.modalPanel,
       shape: const RoundedRectangleBorder(
           borderRadius: BorderRadius.vertical(top: Radius.circular(20))),
-      builder: (ctx) => SafeArea(
+      builder: (ctx) {
+        final popup = DesktopPopupScope.of(ctx);
+        return SafeArea(
+        top: !popup,
+        bottom: !popup,
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            const Padding(
-              padding: EdgeInsets.fromLTRB(20, 18, 20, 6),
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: Text('Restore from a file',
-                    style: TextStyle(
-                        color: Colors.white,
-                        fontSize: AuvyTokens.fontLg,
-                        fontWeight: FontWeight.w600)),
+            Padding(
+              padding: EdgeInsets.fromLTRB(20, 18, popup ? 10 : 20, 6),
+              child: Row(
+                children: [
+                  const Expanded(
+                    child: Text('Restore from a file',
+                        style: TextStyle(
+                            color: Colors.white,
+                            fontSize: AuvyTokens.fontLg,
+                            fontWeight: FontWeight.w600)),
+                  ),
+                  if (popup)
+                    IconButton(
+                      tooltip: 'Close',
+                      visualDensity: VisualDensity.compact,
+                      icon: const Icon(Icons.close_rounded,
+                          color: Colors.white60, size: 20),
+                      onPressed: () => Navigator.pop(ctx),
+                    ),
+                ],
               ),
             ),
             Padding(
@@ -2865,7 +2982,8 @@ class _LibraryExportRowState extends ConsumerState<_LibraryExportRow> {
             const SizedBox(height: 8),
           ],
         ),
-      ),
+      );
+      },
     );
     if (chosen == null || !mounted) return;
 
@@ -3196,6 +3314,7 @@ class _LibraryExportRowState extends ConsumerState<_LibraryExportRow> {
       progress.dispose();
     });
 
+    final rootNav = Navigator.of(context, rootNavigator: true);
     final lib = ref.read(libraryProvider.notifier);
     final search = ref.read(searchServiceProvider);
     final playlists = <String, List<Song>>{};
@@ -3227,8 +3346,8 @@ class _LibraryExportRowState extends ConsumerState<_LibraryExportRow> {
       importError = e;
       print('ERROR: track list import error: $e');
     } finally {
-      if (dialogOpen && mounted) {
-        Navigator.of(context, rootNavigator: true).pop();
+      if (dialogOpen && rootNav.mounted && rootNav.canPop()) {
+        rootNav.pop();
       }
     }
 
@@ -3753,16 +3872,21 @@ class _StorageSummaryRow extends ConsumerWidget {
 
   @override
   Widget build(BuildContext context, WidgetRef ref) {
-    final stats = AudioCacheManager().getCacheStats();
     final limit = ref.watch(playerProvider.select((s) => s.maxCacheSizeMB));
-    return _NavRow(
-      icon: Icons.sd_storage_rounded,
-      tint: const Color(0xFF90CAF9),
-      title: "Storage & data",
-      subtitle:
-          "${stats['totalSizeMB']} of $limit MB used · ${stats['cachedTracks']} cached tracks",
-      onTap: () =>
-          Navigator.push(context, MainLayout.smoothRoute(const StoragePage())),
+    return ValueListenableBuilder<int>(
+      valueListenable: AudioCacheManager.cacheEpoch,
+      builder: (context, _, __) {
+        final stats = AudioCacheManager().getCacheStats();
+        return _NavRow(
+          icon: Icons.sd_storage_rounded,
+          tint: const Color(0xFF90CAF9),
+          title: "Storage & data",
+          subtitle:
+              "${stats['totalSizeMB']} of $limit MB used · ${stats['cachedTracks']} cached tracks",
+          onTap: () =>
+              Navigator.push(context, MainLayout.smoothRoute(const StoragePage())),
+        );
+      },
     );
   }
 }
@@ -3789,18 +3913,16 @@ class _PrivacySummaryRowState extends State<_PrivacySummaryRow> {
 
   @override
   Widget build(BuildContext context) {
-    return _NavRow(
-      icon: Icons.shield_outlined,
-      tint: const Color(0xFF80CBC4),
-      title: 'Privacy',
-      subtitle: _summary,
-      // The sub-page mutates ListeningPolicy statics, not a provider, so the
-      // summary is refreshed when it pops rather than watched.
-      onTap: () async {
-        await Navigator.push(
-            context, MainLayout.smoothRoute(const PrivacyPage()));
-        if (mounted) setState(() {});
-      },
+    return ValueListenableBuilder<int>(
+      valueListenable: ListeningPolicy.changeEpoch,
+      builder: (context, _, __) => _NavRow(
+        icon: Icons.shield_outlined,
+        tint: const Color(0xFF80CBC4),
+        title: 'Privacy',
+        subtitle: _summary,
+        onTap: () => Navigator.push(
+            context, MainLayout.smoothRoute(const PrivacyPage())),
+      ),
     );
   }
 }
@@ -3839,22 +3961,20 @@ class _AutoplayRow extends ConsumerStatefulWidget {
 }
 
 class _AutoplayRowState extends ConsumerState<_AutoplayRow> {
-  // Mirrors the static so the switch is instant; ListeningPolicy is already
-  // loaded by the time Settings can be opened.
-  late bool _value = ListeningPolicy.autoplay;
-
   @override
   Widget build(BuildContext context) {
-    return _ToggleRow(
-      icon: Icons.auto_mode_rounded,
-      tint: const Color(0xFFCE93D8),
-      title: "Autoplay similar music",
-      subtitle: "Keep playing when the queue ends — off lets albums finish",
-      value: _value,
-      onChanged: (v) async {
-        setState(() => _value = v);
-        await ListeningPolicy.setAutoplay(v);
-      },
+    return ValueListenableBuilder<int>(
+      valueListenable: ListeningPolicy.changeEpoch,
+      builder: (context, _, __) => _ToggleRow(
+        icon: Icons.auto_mode_rounded,
+        tint: const Color(0xFFCE93D8),
+        title: "Autoplay similar music",
+        subtitle: "Keep playing when the queue ends — off lets albums finish",
+        value: ListeningPolicy.autoplay,
+        onChanged: (v) async {
+          await ListeningPolicy.setAutoplay(v);
+        },
+      ),
     );
   }
 }
@@ -4026,7 +4146,19 @@ class _StorageBreakdownBlockState extends ConsumerState<_StorageBreakdownBlock> 
   @override
   void initState() {
     super.initState();
+    AudioCacheManager.cacheEpoch.addListener(_onCacheEpochChanged);
     _reload();
+  }
+
+  @override
+  void dispose() {
+    AudioCacheManager.cacheEpoch.removeListener(_onCacheEpochChanged);
+    super.dispose();
+  }
+
+  void _onCacheEpochChanged() {
+    if (!mounted) return;
+    setState(() => _b = AudioCacheManager().getStorageBreakdown());
   }
 
   /// "Recalculate" re-measures files on disk first, so files deleted outside the app
@@ -4193,20 +4325,20 @@ class _ReduceMotionRow extends ConsumerStatefulWidget {
 }
 
 class _ReduceMotionRowState extends ConsumerState<_ReduceMotionRow> {
-  late bool _value = ListeningPolicy.reduceMotion;
-
   @override
   Widget build(BuildContext context) {
-    return _ToggleRow(
-      icon: Icons.motion_photos_off_rounded,
-      tint: const Color(0xFF9FA8DA),
-      title: "Reduce motion",
-      subtitle: "Pages cross-fade instead of sliding",
-      value: _value,
-      onChanged: (v) async {
-        setState(() => _value = v);
-        await ListeningPolicy.setReduceMotion(v);
-      },
+    return ValueListenableBuilder<int>(
+      valueListenable: ListeningPolicy.changeEpoch,
+      builder: (context, _, __) => _ToggleRow(
+        icon: Icons.motion_photos_off_rounded,
+        tint: const Color(0xFF9FA8DA),
+        title: "Reduce motion",
+        subtitle: "Pages cross-fade instead of sliding",
+        value: ListeningPolicy.reduceMotion,
+        onChanged: (v) async {
+          await ListeningPolicy.setReduceMotion(v);
+        },
+      ),
     );
   }
 }
@@ -4225,7 +4357,26 @@ class _DiscoveryBiasBlock extends ConsumerStatefulWidget {
 }
 
 class _DiscoveryBiasBlockState extends ConsumerState<_DiscoveryBiasBlock> {
-  late double _value = ListeningPolicy.discoveryBias;
+  double? _draggingValue;
+
+  double get _value => _draggingValue ?? ListeningPolicy.discoveryBias;
+
+  @override
+  void initState() {
+    super.initState();
+    ListeningPolicy.changeEpoch.addListener(_onPolicyChanged);
+  }
+
+  @override
+  void dispose() {
+    ListeningPolicy.changeEpoch.removeListener(_onPolicyChanged);
+    super.dispose();
+  }
+
+  void _onPolicyChanged() {
+    if (!mounted || _draggingValue != null) return;
+    setState(() {});
+  }
 
   String get _label {
     if (_value < 0.2) return 'Mostly what you know';
@@ -4271,18 +4422,27 @@ class _DiscoveryBiasBlockState extends ConsumerState<_DiscoveryBiasBlock> {
               thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 7),
               overlayShape: const RoundSliderOverlayShape(overlayRadius: 14),
             ),
-            child: Slider(
-              value: _value,
-              min: 0.0,
-              max: 1.0,
-              divisions: 10,
-              label: '${(_value * 100).round()}%',
-              activeColor: themeColor,
-              inactiveColor: Colors.white.withOpacity(0.12),
-              // Written on release, not on every tick: each change is a disk
-              // write, and dragging would fire dozens.
-              onChanged: (v) => setState(() => _value = v),
-              onChangeEnd: (v) => ListeningPolicy.setDiscoveryBias(v),
+            child: DesktopGlassSlider(
+              activeTrackColor: themeColor,
+              inactiveTrackColor: Colors.white.withOpacity(0.12),
+              accentColor: themeColor,
+              baseTrackHeight: 4.0,
+              child: Slider(
+                value: _value,
+                min: 0.0,
+                max: 1.0,
+                divisions: 10,
+                label: '${(_value * 100).round()}%',
+                activeColor: themeColor,
+                inactiveColor: Colors.white.withOpacity(0.12),
+                // Written on release, not on every tick: each change is a disk
+                // write, and dragging would fire dozens.
+                onChanged: (v) => setState(() => _draggingValue = v),
+                onChangeEnd: (v) {
+                  setState(() => _draggingValue = null);
+                  ListeningPolicy.setDiscoveryBias(v);
+                },
+              ),
             ),
           ),
           Padding(

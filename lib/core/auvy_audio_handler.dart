@@ -2296,7 +2296,7 @@ class AuvyAudioHandler extends BaseAudioHandler with QueueHandler {
   bool _isSongLiked(String? songId) {
     if (songId == null || songId.isEmpty) return false;
     try {
-      return _playerNotifier.ref.read(libraryProvider).likedSongIds.contains(songId);
+      return _playerNotifier.ref.read(libraryProvider).isSongLiked(songId);
     } catch (e) {
       return false;
     }

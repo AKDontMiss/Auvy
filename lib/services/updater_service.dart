@@ -242,9 +242,14 @@ class UpdaterService {
     }
   }
 
-  /// Runs the Windows Inno Setup installer silently in place with zero wizard
-  /// prompts and automatic relaunch (`/VERYSILENT /RESTARTAUVY`). Inno Setup's
+  /// Runs the Windows Inno Setup installer in place with a compact non-interactive
+  /// progress bar and automatic relaunch (`/SILENT /RESTARTAUVY`). Inno Setup's
   /// `AskAuvyToQuit()` cleanly closes this running instance first.
+  ///
+  /// Uses `/SILENT` rather than stealth `/VERYSILENT /SUPPRESSMSGBOXES` and
+  /// stages the installer inside Auvy's own application-support folder rather
+  /// than `%TEMP%` so behavioral antivirus engines (Bitdefender ATC, Windows
+  /// Defender) do not confuse a legitimate upgrade with a silent dropper.
   ///
   /// The ONLY place an installer is launched, so every check lives here and no
   /// caller can skip one: the file must be signed by Auvy's release key
@@ -283,8 +288,7 @@ class UpdaterService {
       await Process.start(
         path.replaceAll('/', r'\'),
         const [
-          '/VERYSILENT',
-          '/SUPPRESSMSGBOXES',
+          '/SILENT',
           '/NORESTART',
           '/CLOSEAPPLICATIONS',
           '/SP-',
@@ -432,10 +436,19 @@ class UpdaterService {
     }
   }
 
-  /// Allocates a fresh random path inside `<temp>/updates/` after confirming
-  /// `updates/` is not a symlink (prevents dangling-symlink overwrite).
+  /// Allocates a fresh random path inside Auvy's private `updates/` folder
+  /// after confirming `updates/` is not a symlink (prevents dangling-symlink
+  /// overwrite).
+  ///
+  /// Android uses `getTemporaryDirectory()/updates/` to match its scoped
+  /// FileProvider (`cache-path`). Desktop platforms use
+  /// `getApplicationSupportDirectory()/updates/` instead of `%TEMP%`/`/tmp` so
+  /// behavioral AV engines do not treat a downloaded installer as a `%TEMP%`
+  /// dropper.
   static Future<String> _prepareUpdateFilePath(String extension) async {
-    final dir = await getTemporaryDirectory();
+    final dir = (Platform.isWindows || Platform.isMacOS)
+        ? await getApplicationSupportDirectory()
+        : await getTemporaryDirectory();
     final updatesPath = '${dir.path}/updates';
     final dirType = FileSystemEntity.typeSync(updatesPath, followLinks: false);
     if (dirType == FileSystemEntityType.link) {
@@ -456,6 +469,40 @@ class UpdaterService {
       throw Exception('Update temp file collision.');
     }
     return path;
+  }
+
+  /// Removes leftover `auvy_update_*` installers from previous upgrades once
+  /// the app has restarted, keeping disk clean across desktop and Android.
+  static Future<void> cleanupStaleUpdates() async {
+    if (_desktopUpdateInFlight) return;
+    final roots = <Directory>[];
+    try {
+      roots.add(await getTemporaryDirectory());
+    } catch (_) {}
+    if (Platform.isWindows || Platform.isMacOS) {
+      try {
+        roots.add(await getApplicationSupportDirectory());
+      } catch (_) {}
+    }
+    for (final root in roots) {
+      final updatesPath = '${root.path}/updates';
+      if (FileSystemEntity.typeSync(updatesPath, followLinks: false) !=
+          FileSystemEntityType.directory) {
+        continue;
+      }
+      try {
+        await for (final entity in Directory(updatesPath).list(followLinks: false)) {
+          if (entity is! File) continue;
+          final name = entity.uri.pathSegments.isEmpty
+              ? ''
+              : entity.uri.pathSegments.last;
+          if (!name.startsWith('auvy_update_')) continue;
+          try {
+            await entity.delete();
+          } catch (_) {}
+        }
+      } catch (_) {}
+    }
   }
 
   /// Invisibly downloads, verifies, and installs a desktop update (macOS DMG
@@ -705,6 +752,7 @@ class UpdaterService {
   /// immediately knows why Auvy restarted.
   static Future<void> announceIfJustUpdated(
       BuildContext context, Color themeColor) async {
+    unawaited(cleanupStaleUpdates());
     final target = await UpdateState.consumeJustUpdated();
     if (target == null || !context.mounted) return;
     String installed = displayVersion(target);

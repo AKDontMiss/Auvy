@@ -161,6 +161,11 @@ class _MiniPlayerState extends ConsumerState<MiniPlayer>
     }
 
     // 4. Snap Back
+    _animateRecenter();
+  }
+
+  void _animateRecenter() {
+    ref.read(playerProvider.notifier).updateSwipeProgress(0.0);
     _recenterAnimation = _recenterController.drive(
       Tween<Offset>(begin: Offset(_dragX, _dragY), end: Offset.zero)
           .chain(CurveTween(curve: Curves.elasticOut)),
@@ -338,7 +343,7 @@ class _MiniPlayerState extends ConsumerState<MiniPlayer>
     final isPlaying   = ref.watch(playerProvider.select((s) => s.isPlaying));
     final isLoading   = ref.watch(playerProvider.select((s) => s.isLoading));
     final swipeProgress = ref.watch(playerProvider.select((s) => s.swipeProgress));
-    final isLiked     = ref.watch(libraryProvider.select((s) => s.likedSongIds.contains(song?.id ?? '')));
+    final isLiked     = ref.watch(libraryProvider.select((s) => s.isSongLiked(song?.id ?? '')));
     final themeColor  = ref.watch(themeProvider);
     // Appearance → Mini-player. Watched, so a new style restyles the bar on screen.
     final m = MiniPlayerMetrics.of(ref.watch(miniPlayerStyleProvider));
@@ -399,6 +404,9 @@ class _MiniPlayerState extends ConsumerState<MiniPlayer>
       child: GestureDetector(
       onHorizontalDragUpdate: (details) => setState(() => _dragX += details.delta.dx),
       onHorizontalDragEnd: (details) => _handleDragEnd(details.velocity),
+      onHorizontalDragCancel: () {
+        if (_dragX != 0.0) _animateRecenter();
+      },
       onVerticalDragStart: (_) {
         if (_pulling != null) return;
         if (_recenterController.isAnimating) _recenterController.stop();
@@ -407,9 +415,11 @@ class _MiniPlayerState extends ConsumerState<MiniPlayer>
       },
       onVerticalDragUpdate: _onVerticalDragUpdate,
       onVerticalDragEnd: _onVerticalDragEnd,
-      // A pull the system takes away part-way still settles the sheet.
-      // A pull is followed past the push's cancel; see _onRawPackets.
-      onVerticalDragCancel: () {},
+      // A pull is followed past the push's cancel (see _onRawPackets); a plain
+      // downward dismiss drag that gets cancelled mid-flight still springs back.
+      onVerticalDragCancel: () {
+        if (_pulling == null && _dragY != 0.0) _animateRecenter();
+      },
       onTap: () => _openPlayer(context),
       child: Stack(
         alignment: Alignment.center,
@@ -737,7 +747,7 @@ class _MiniPlayerState extends ConsumerState<MiniPlayer>
                 behavior: HitTestBehavior.opaque,
                 onTap: () {
                   HapticService.selection();
-                  ref.read(libraryProvider.notifier).toggleSongLike(song);
+                  ref.read(playerProvider.notifier).toggleLike();
                 },
                 child: Container(
                   width: 40,

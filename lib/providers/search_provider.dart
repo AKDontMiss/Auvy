@@ -1,9 +1,58 @@
 // lib/providers/search_provider.dart
 
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:auvy/logic/audio_cache_manager.dart';
 import 'package:auvy/services/search_service.dart';
 import 'package:auvy/services/listening_policy.dart';
 import 'package:auvy/data/dummy_data.dart';
+
+/// Searches locally available tracks (downloads + auto-cached) for [query]
+/// when offline. Matches case-insensitively across title, artist, and album,
+/// requiring every whitespace-separated term to appear in the track metadata,
+/// and ranks exact/prefix title hits first.
+List<Song> searchLocalTracks(String query, Iterable<Song> pool) {
+  final q = query.trim().toLowerCase();
+  if (q.isEmpty) return const [];
+  final terms = q.split(RegExp(r'\s+')).where((t) => t.isNotEmpty).toList();
+  if (terms.isEmpty) return const [];
+
+  final seen = <String>{};
+  final scored = <({Song song, int score})>[];
+  for (final song in pool) {
+    if (song.id.isEmpty || !seen.add(song.id)) continue;
+    final title = song.title.toLowerCase();
+    final artist = song.artist.toLowerCase();
+    final album = song.albumTitle.toLowerCase();
+    final haystack = '$title $artist $album';
+    if (!terms.every(haystack.contains)) continue;
+
+    var score = 0;
+    if (title == q) {
+      score += 100;
+    } else if (title.startsWith(q)) {
+      score += 60;
+    } else if (title.contains(q)) {
+      score += 40;
+    }
+    if (artist == q || artist.startsWith(q)) {
+      score += 30;
+    } else if (artist.contains(q)) {
+      score += 20;
+    }
+    if (album.contains(q)) score += 10;
+    for (final term in terms) {
+      if (title.contains(term)) score += 5;
+    }
+    scored.add((song: song, score: score));
+  }
+
+  scored.sort((a, b) {
+    final cmp = b.score.compareTo(a.score);
+    if (cmp != 0) return cmp;
+    return a.song.title.toLowerCase().compareTo(b.song.title.toLowerCase());
+  });
+  return [for (final s in scored) s.song];
+}
 
 final searchServiceProvider = Provider<SearchService>((ref) => SearchService());
 
@@ -23,6 +72,10 @@ class SearchState {
   /// Why the last search produced nothing, or null when it simply matched nothing,
   /// so offline, parse errors and throttling aren't all shown as "no results".
   final String? error;
+
+  /// True when the current results were produced by searching locally
+  /// downloaded and cached tracks while offline.
+  final bool isOfflineResults;
 
   /// YouTube Music's own Top result for [query] (`{id, kind}`), a hint
   /// SearchRanker weighs; null when it gave none.
@@ -49,6 +102,7 @@ class SearchState {
     this.history = const [],
     this.isLoading = false,
     this.error,
+    this.isOfflineResults = false,
   });
 
   List<Song> get results => tracks;
@@ -68,6 +122,7 @@ class SearchState {
     // `error: null` cannot clear a field through `??`, so a successful search
     // needs a way to say "no error" explicitly.
     bool clearError = false,
+    bool? isOfflineResults,
     Map<String, String>? youtubeTop,
     bool clearYoutubeTop = false,
     Map<String, String>? correction,
@@ -87,6 +142,7 @@ class SearchState {
       history: history ?? this.history,
       isLoading: isLoading ?? this.isLoading,
       error: clearError ? null : (error ?? this.error),
+      isOfflineResults: isOfflineResults ?? this.isOfflineResults,
     );
   }
 }
@@ -117,9 +173,36 @@ class SearchNotifier extends StateNotifier<SearchState> {
       artists: const [],
       playlists: const [],
       isLoading: false,
+      isOfflineResults: false,
       clearError: true,
     );
     print('Search: cleared search results');
+  }
+
+  List<Song> _offlinePool() {
+    final cache = AudioCacheManager();
+    return <Song>[
+      ...cache.getDownloadedTracks(),
+      ...cache.getAutoCachedTracks(),
+    ];
+  }
+
+  void _applyOfflineSearch(String trimmed) {
+    final matched = searchLocalTracks(trimmed, _offlinePool());
+    state = state.copyWith(
+      query: trimmed,
+      tracks: matched,
+      albums: const [],
+      artists: const [],
+      playlists: const [],
+      isLoading: false,
+      isOfflineResults: true,
+      clearYoutubeTop: true,
+      clearError: matched.isNotEmpty,
+      error: matched.isEmpty
+          ? 'No downloaded or cached tracks match "$trimmed"'
+          : null,
+    );
   }
 
   Future<void> executeGlobalSearch(String query) async {
@@ -130,21 +213,13 @@ class SearchNotifier extends StateNotifier<SearchState> {
     }
     if (ListeningPolicy.offlineMode) {
       ++_searchId;
-      state = state.copyWith(
-        query: trimmed,
-        tracks: const [],
-        albums: const [],
-        artists: const [],
-        playlists: const [],
-        isLoading: false,
-        error: "You're offline — search requires an internet connection",
-      );
+      _applyOfflineSearch(trimmed);
       return;
     }
     final currentId = ++_searchId;
     final logQuery = ListeningPolicy.searchPaused ? '<redacted>' : '"$trimmed"';
     print('Search: starting global search #$currentId for $logQuery');
-    state = state.copyWith(isLoading: true, clearError: true);
+    state = state.copyWith(isLoading: true, isOfflineResults: false, clearError: true);
 
     try {
       Object? firstError;
@@ -192,6 +267,7 @@ class SearchNotifier extends StateNotifier<SearchState> {
         artists: results[2].items,
         playlists: results[3].items,
         isLoading: false,
+        isOfflineResults: false,
         youtubeTop: hints.top,
         correction: hints.correction,
         clearYoutubeTop: true,
@@ -204,17 +280,36 @@ class SearchNotifier extends StateNotifier<SearchState> {
       // Name the reason. A throttle is temporary and worth retrying; being
       // offline is not the same thing; and neither is "no matches".
       final msg = e.toString();
+      final isNetworkError = msg.contains('SocketException') ||
+          msg.contains('Failed host lookup') ||
+          msg.contains('TimeoutException');
+      if (isNetworkError) {
+        final localMatches = searchLocalTracks(trimmed, _offlinePool());
+        if (localMatches.isNotEmpty) {
+          state = state.copyWith(
+            query: trimmed,
+            tracks: localMatches,
+            albums: const [],
+            artists: const [],
+            playlists: const [],
+            isLoading: false,
+            isOfflineResults: true,
+            clearYoutubeTop: true,
+            clearError: true,
+          );
+          return;
+        }
+      }
       state = state.copyWith(
         tracks: const [],
         albums: const [],
         artists: const [],
         playlists: const [],
         isLoading: false,
+        isOfflineResults: false,
         error: msg.contains('Throttled')
             ? 'YouTube is rate-limiting right now — try again in a moment'
-            : (msg.contains('SocketException') ||
-                    msg.contains('Failed host lookup') ||
-                    msg.contains('TimeoutException'))
+            : isNetworkError
                 ? "Couldn't reach YouTube — check your connection"
                 : "Search failed — try again",
       );
